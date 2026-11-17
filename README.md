@@ -3,6 +3,11 @@
 Internal FastAPI + React dashboard for Viper-tracked attendance, daily reports,
 performance (What/How/Why), goals, and project condition.
 
+> **Platform redesign (in development, not released):** a GitHub-connected project-delivery
+> platform is being built privately as an evolution of this Dashboard. It is **not** on `main`
+> and **not** deployed; everything below describes the current legacy Dashboard. Current status
+> and plans: [docs/platform/STATUS.md](docs/platform/STATUS.md).
+
 ## Dashboard
 
 Seven tabs (`frontend/src/App.tsx`):
