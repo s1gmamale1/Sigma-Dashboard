@@ -112,3 +112,30 @@ SIGMA_SESSION_MINUTES=480            # session lifetime, default 480
 
 The SPA and API must be served from one origin for the `SameSite` cookie to work. The legacy
 bearer login at `/api/v1/auth/login` is unchanged.
+
+### PostgreSQL, migrations and sample data (W1)
+
+The rebuild runs on PostgreSQL 17. The schema comes from Alembic (`backend/migrations/`), and its
+baseline is built from the models, not from a legacy database. The legacy :8001 app keeps its
+SQLite file and is not touched.
+
+```bash
+# throwaway local Postgres 17 (Debian/Ubuntu: apt install postgresql-17)
+P=/usr/lib/postgresql/17/bin
+$P/initdb -D /tmp/sigma-pg -A trust -U postgres
+$P/pg_ctl -D /tmp/sigma-pg -o "-p 55432 -k /tmp" -l /tmp/sigma-pg.log start
+psql -h /tmp -p 55432 -U postgres -c "create database sigma"
+
+export SIGMA_DATABASE_URL="postgresql+psycopg://postgres@/sigma?host=/tmp&port=55432"
+alembic -c backend/alembic.ini upgrade head     # create the schema
+alembic -c backend/alembic.ini check            # must print: No new upgrade operations detected.
+python scripts/seed_sample.py                   # synthetic sample data only; rerun is a no-op
+
+# migration round-trip test (DROPS and recreates the public schema of the DB you point it at)
+psql -h /tmp -p 55432 -U postgres -c "create database sigma_test"
+SIGMA_TEST_PG_URL="postgresql+psycopg://postgres@/sigma_test?host=/tmp&port=55432" \
+  pytest -q backend/tests/test_alembic_baseline.py
+```
+
+The seed creates obviously fake people, attendance, a report, a goal and one viewer account whose
+random password is never printed. It contains no real names, emails or IDs.
