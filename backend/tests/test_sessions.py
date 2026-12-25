@@ -450,3 +450,51 @@ def test_login_runs_bcrypt_for_unknown_and_disabled_users(env, monkeypatch):
         login(client, username=username, password="wrong")
         assert len(calls) == 1, username
         assert calls[0].startswith("$2"), username
+
+
+# Unsafe routes that are deliberately reachable without a session/CSRF.
+_PUBLIC_WRITES = {
+    ("POST", "/api/v1/auth/login"),
+    ("POST", "/api/v1/platform/auth/login"),
+}
+
+
+def _unsafe_routes():
+    from fastapi.routing import APIRoute
+
+    for route in app.routes:
+        if not isinstance(route, APIRoute):
+            continue
+        for method in sorted(route.methods & {"POST", "PUT", "PATCH", "DELETE"}):
+            if (method, route.path) not in _PUBLIC_WRITES:
+                yield method, route.path
+
+
+def _concrete(path: str) -> str:
+    import re
+
+    return re.sub(r"\{[^}]+\}", "syn-probe", path)
+
+
+def test_unsafe_route_sweep_is_not_empty():
+    routes = list(_unsafe_routes())
+    assert len(routes) > 10
+    assert any(p.startswith("/api/v1/hq") for _, p in routes)
+    assert any("/assistant/" in p for _, p in routes)
+
+
+@pytest.mark.parametrize("method,path", list(_unsafe_routes()))
+def test_every_write_refuses_no_credentials_and_cookie_without_csrf(env, method, path):
+    client, _, _ = env
+    url = _concrete(path)
+    anon = client.request(method, url, json={})
+    assert anon.status_code in (401, 403), (method, path, anon.status_code, anon.text[:200])
+
+    login(client)  # admin cookie session, deliberately no X-CSRF-Token below
+    no_csrf = client.request(method, url, json={})
+    if path.startswith("/api/v1/viper/"):
+        # Viper ingest is token-only: a user cookie grants nothing there, CSRF or not.
+        assert no_csrf.status_code == 401, (method, path, no_csrf.status_code, no_csrf.text[:200])
+        return
+    assert no_csrf.status_code == 403, (method, path, no_csrf.status_code, no_csrf.text[:200])
+    assert "CSRF" in no_csrf.text, (method, path, no_csrf.text[:200])
