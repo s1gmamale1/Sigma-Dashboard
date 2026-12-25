@@ -1,0 +1,208 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { Outlet, RouterProvider, createMemoryRouter, useLocation } from "react-router-dom";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { appRoutes } from "../app/router";
+import { ThemeProvider } from "../app/theme";
+import { AuthProvider } from "../lib/auth";
+import { safeNextPath } from "../lib/redirect";
+
+class RouterRequest {
+  readonly url: string;
+  readonly method: string;
+  readonly signal?: AbortSignal;
+  constructor(input: string | URL, init: { method?: string; signal?: AbortSignal } = {}) {
+    this.url = String(input);
+    this.method = init.method ?? "GET";
+    this.signal = init.signal;
+  }
+}
+vi.stubGlobal("Request", RouterRequest);
+
+function json(status: number, body: unknown) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+const ADMIN = { username: "synth_admin", display_name: "Synthetic Admin", role: "admin", must_change_password: false };
+const VIEWER = { username: "synth_viewer", display_name: "Synthetic Viewer", role: "viewer", must_change_password: false };
+
+let signedIn: typeof ADMIN | null = null;
+let sessionDelay: Promise<void> | null = null;
+
+const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+  const url = String(input);
+  const method = (init?.method ?? "GET").toUpperCase();
+  if (url.includes("/auth/session")) {
+    if (sessionDelay) await sessionDelay;
+    return signedIn ? json(200, { data: signedIn, meta: null, error: null }) : json(401, { detail: "Not authenticated" });
+  }
+  if (url.includes("/auth/login") && method === "POST") {
+    signedIn = ADMIN;
+    return json(200, { data: { ...ADMIN, csrf_token: "csrf-synth" }, meta: null, error: null });
+  }
+  if (url.includes("/auth/logout") && method === "POST") {
+    signedIn = null;
+    return json(200, { data: { logged_out: true }, meta: null, error: null });
+  }
+  return json(404, { detail: "Not found" });
+});
+
+function LocationProbe() {
+  const location = useLocation();
+  return <output data-testid="loc">{`${location.pathname}${location.search}`}</output>;
+}
+
+function renderAt(path: string) {
+  const router = createMemoryRouter(
+    [
+      {
+        element: (
+          <>
+            <LocationProbe />
+            <Outlet />
+          </>
+        ),
+        children: appRoutes,
+      },
+    ],
+    { initialEntries: [path] },
+  );
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <AuthProvider>
+          <RouterProvider router={router} />
+        </AuthProvider>
+      </ThemeProvider>
+    </QueryClientProvider>,
+  );
+  return { router, queryClient };
+}
+
+const loc = () => screen.getByTestId("loc").textContent;
+
+beforeEach(() => {
+  window.localStorage.clear();
+  signedIn = null;
+  sessionDelay = null;
+  fetchMock.mockClear();
+  vi.stubGlobal("fetch", fetchMock);
+});
+
+const GUARDED = ["/", "/projects", "/projects/demo", "/reviews", "/team", "/admin"];
+
+describe("RequireSession", () => {
+  it("shows a neutral loading state while GET /session is pending", async () => {
+    let release: () => void = () => {};
+    sessionDelay = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    signedIn = ADMIN;
+    renderAt("/projects");
+    expect(screen.getByText(/checking your session/i)).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { level: 1, name: "Projects" })).not.toBeInTheDocument();
+    release();
+    expect(await screen.findByRole("heading", { level: 1, name: "Projects" })).toBeInTheDocument();
+  });
+
+  it.each(GUARDED)("signed-out deep link %s redirects to /login with next", async (path) => {
+    renderAt(path);
+    await waitFor(() => expect(loc()).toMatch(/^\/login/));
+    const expected = path === "/" ? "/login" : `/login?next=${encodeURIComponent(path)}`;
+    expect(loc()).toBe(expected);
+    expect(screen.getByRole("heading", { level: 1, name: "Sign in to Sigma" })).toBeInTheDocument();
+  });
+
+  it.each(GUARDED.filter((p) => p !== "/"))("login returns to the deep link %s", async (path) => {
+    renderAt(path);
+    await screen.findByRole("heading", { level: 1, name: "Sign in to Sigma" });
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText("Username"), "synth_admin");
+    await user.type(screen.getByLabelText("Password"), "pw");
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(loc()).toBe(path));
+    const heading = path === "/admin" ? "Admin" : path === "/projects/demo" ? "Project overview" : path.slice(1, 2).toUpperCase() + path.slice(2);
+    expect(await screen.findByRole("heading", { level: 1, name: heading })).toBeInTheDocument();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(loc()).toBe(path);
+  });
+
+  it.each(["//evil.com", "https://evil.com", "/\\evil.com", "javascript:alert(1)", "/login"])(
+    "rejects open redirect next=%s and lands on /",
+    async (evil) => {
+      renderAt(`/login?next=${encodeURIComponent(evil)}`);
+      await screen.findByRole("heading", { level: 1, name: "Sign in to Sigma" });
+      const user = userEvent.setup();
+      await user.type(screen.getByLabelText("Username"), "synth_admin");
+      await user.type(screen.getByLabelText("Password"), "pw");
+      await user.click(screen.getByRole("button", { name: "Sign in" }));
+      await waitFor(() => expect(loc()).toBe("/"));
+    },
+  );
+
+  it("/login while already signed in redirects to /", async () => {
+    signedIn = ADMIN;
+    renderAt("/login");
+    await waitFor(() => expect(loc()).toBe("/"));
+    expect(await screen.findByRole("heading", { level: 1, name: "Home" })).toBeInTheDocument();
+  });
+
+  it("/login?next=/team while already signed in still goes to /", async () => {
+    signedIn = ADMIN;
+    renderAt("/login?next=%2Fteam");
+    await waitFor(() => expect(loc()).toBe("/"));
+  });
+
+  it("logout clears the query cache and lands on /login", async () => {
+    signedIn = ADMIN;
+    const { queryClient } = renderAt("/team");
+    await screen.findByRole("heading", { level: 1, name: "Team" });
+    queryClient.setQueryData(["cached"], { secret: "signed-in data" });
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: /synthetic/i }));
+    await user.click(screen.getByRole("menuitem", { name: /sign out/i }));
+    await waitFor(() => expect(loc()).toBe("/login"));
+    expect(queryClient.getQueryCache().getAll()).toHaveLength(0);
+  });
+});
+
+describe("Admin role gating", () => {
+  it("hides Admin and redirects /admin for a non-admin", async () => {
+    signedIn = VIEWER;
+    renderAt("/admin");
+    await waitFor(() => expect(loc()).toBe("/"));
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: /synthetic/i }));
+    expect(screen.queryByRole("menuitem", { name: /admin/i })).not.toBeInTheDocument();
+  });
+
+  it("shows Admin to an admin", async () => {
+    signedIn = ADMIN;
+    renderAt("/admin");
+    expect(await screen.findByRole("heading", { level: 1, name: "Admin" })).toBeInTheDocument();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: /synthetic/i }));
+    expect(screen.getByRole("menuitem", { name: /admin/i })).toBeInTheDocument();
+  });
+});
+
+describe("safeNextPath", () => {
+  it.each([
+    ["/projects", "/projects"],
+    ["/projects/demo?tab=x#y", "/projects/demo?tab=x#y"],
+    ["//evil.com", "/"],
+    ["https://evil.com", "/"],
+    ["/\\evil.com", "/"],
+    ["//evil.com/path", "/"],
+    ["/login", "/"],
+    [null, "/"],
+  ])("%s -> %s", (input, expected) => {
+    expect(safeNextPath(input as string | null)).toBe(expected);
+  });
+});

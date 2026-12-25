@@ -14,12 +14,12 @@ export default function AdminPage() {
           <p className="support">
             People, roles, integrations and the audit trail. This page is in the
             account menu rather than the primary destinations, and it will be
-            role-gated once the auth layer can say who you are.
+            shown only to signed-in users whose session role is admin.
           </p>
         </div>
         <div className="page-head__actions">
           <span className="chip chip--mock">MOCKED</span>
-          <span className="chip chip--open">Not role-gated yet</span>
+          <span className="chip chip--open">Admin role only</span>
         </div>
       </div>
 

@@ -17,6 +17,8 @@ export interface MobileMenuProps {
   onToggleTheme: () => void;
   onSignOut?: () => void;
   isMocked?: boolean;
+  /** Admin is shown only to a signed-in admin (role from GET /session). */
+  showAdmin?: boolean;
 }
 
 /* Everything the drawer can hand focus to. Kept in one place because the open
@@ -54,6 +56,7 @@ export function MobileMenu({
   onToggleTheme,
   onSignOut,
   isMocked = false,
+  showAdmin = false,
 }: MobileMenuProps) {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -198,9 +201,11 @@ export function MobileMenu({
               ) : (
                 <p className="mobile-menu__support mobile-menu__signedout">Not signed in</p>
               )}
-              <NavLink to="/admin" className="mobile-menu__item" onClick={close}>
-                Admin
-              </NavLink>
+              {showAdmin ? (
+                <NavLink to="/admin" className="mobile-menu__item" onClick={close}>
+                  Admin
+                </NavLink>
+              ) : null}
               <button type="button" className="mobile-menu__item" onClick={onToggleTheme}>
                 Switch to {nextTheme} theme
                 <span className="mobile-menu__support">Now: {resolvedTheme}</span>

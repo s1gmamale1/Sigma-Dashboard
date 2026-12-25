@@ -120,6 +120,8 @@ from `web/` itself and kills it on exit, so run `npm run build` first.
 | Login screen, cookie session & CSRF wrapper (`src/lib/api.ts`, `src/lib/auth.tsx`, `src/routes/LoginPage.tsx`) | **Built** | wired to real `POST /api/v1/platform/auth/login`, `GET /api/v1/platform/auth/session`, `POST /api/v1/platform/auth/logout` with `sigma_session` + `sigma_csrf` cookies, `X-CSRF-Token` header, and `{data, meta, error}` envelope; dev preview fallback is visibly tagged `MOCKED` only when backend is unreachable |
 | Projects / reviews / team / admin page data | **Mocked** | honest empty states with zero invented rows, labelled on screen with a `MOCKED` badge |
 | Attendance, progress and acceptance figures | **Mocked** | never inferred — no real numbers are displayed anywhere yet |
+| Route guard (`src/app/RequireSession.tsx`, `src/lib/redirect.ts`) | **Built** | every app route except `/login` waits for `GET /session` (neutral loading state), redirects signed-out visitors to `/login?next=<path>` with `replace`, and returns to `next` after login only when it is a same-origin relative path; `/login` while signed in goes to `/`; logout clears the TanStack Query cache and replaces to `/login` |
+| Admin role gating | **Built** | `GET /session` returns `role`; the Admin link (account menu and mobile drawer) and the `/admin` route are limited to `role === "admin"`. Server-side enforcement stays with the backend lane |
 | Viper endpoints (`X-Viper-Token`, `{data, meta, error}`) | **Spec-only** | backend lane owns the contract; the client does not call them yet |
 
 Any screen showing mocked data renders a visible `MOCKED` badge, so a
@@ -132,3 +134,21 @@ SIGMA_SESSION_COOKIE_SECURE=false SIGMA_JWT_SECRET=dev-secret-change-me-16chars 
   PYTHONPATH=backend uvicorn app.main:app --host 127.0.0.1 --port 8002
 ```
 Then start the SPA with `VITE_API_TARGET=http://127.0.0.1:8002 npm run dev` (or `npm run preview`). Vite proxies `/api/*` on the same origin so `SameSite=Lax` cookies (`sigma_session` HttpOnly, `sigma_csrf` readable) flow cleanly while legacy `:8001` stays untouched.
+
+## Route guard
+
+- Signed out on `/`, `/projects`, `/projects/:projectId`, `/reviews`, `/team`, `/admin` (or any unknown path) → `/login?next=<path>` (`/` omits `next`).
+- After a successful login, the app goes to `next` only if it starts with a single `/`, is not `//…` or `/\…`, has no backslash or control characters, and resolves to this origin. Otherwise it goes to `/`.
+- `/login` while signed in → `/`. Logout → `/login` (replace) and `queryClient.clear()`.
+- The dev-only MOCKED preview sign-in works only when the backend is unreachable or `VITE_MOCK_AUTH=true`, and always shows the MOCKED badge. The preview user is a viewer, so it does not see Admin.
+
+## Contrast check with the route guard
+
+Guarded routes need a session, so `npm run check:contrast` signs in first with a synthetic seeded user on the local backend, passed through the environment (never committed):
+
+```bash
+SIGMA_E2E_USER=<synthetic user> SIGMA_E2E_PASSWORD=<synthetic password> \
+  npm run check:contrast -- --url http://127.0.0.1:4174 --out /workspace/qa-receipts/sigma-w1-fe
+```
+
+The `/login` cases run signed out. Each case fails if the browser ends on a different path than the route under test.

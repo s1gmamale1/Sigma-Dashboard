@@ -224,6 +224,32 @@ async function scrollToBottom(page) {
   }
 }
 
+/* Route guard: app routes need a session. Credentials come from the
+   environment (a synthetic seeded user on the local backend), never from the
+   repo. The /login cases stay signed out, because a signed-in /login redirects. */
+const LOGIN_USER = process.env.SIGMA_E2E_USER ?? "";
+const LOGIN_PASSWORD = process.env.SIGMA_E2E_PASSWORD ?? "";
+
+/* One real login for the whole run. The backend rate-limits login (5 per
+   60 s), so signing in per case would trip 429. The session cookies are
+   captured once and replayed into every guarded case's browser context. */
+let sharedSessionCookies = null;
+
+async function signIn(context, baseUrl) {
+  if (!sharedSessionCookies) {
+    const response = await context.request.post(new URL("/api/v1/platform/auth/login", baseUrl).toString(), {
+      data: { username: LOGIN_USER, password: LOGIN_PASSWORD },
+    });
+    if (!response.ok()) {
+      throw new Error(`login for contrast run failed with HTTP ${response.status()}`);
+    }
+    const state = await context.request.storageState();
+    sharedSessionCookies = state.cookies;
+    await context.clearCookies();
+  }
+  await context.addCookies(sharedSessionCookies);
+}
+
 async function checkCase({ browser, baseUrl, outDir, route, viewport, theme, menuOpen = false }) {
   const label = `${route.name}-${viewport.width}x${viewport.height}-${theme}${menuOpen ? "-menu-open" : ""}`;
   const record = {
@@ -261,6 +287,21 @@ async function checkCase({ browser, baseUrl, outDir, route, viewport, theme, men
     [THEME_STORAGE_KEY, theme],
   );
 
+  const wantsSession = route.path !== "/login";
+  record.signedIn = false;
+  if (wantsSession) {
+    if (!LOGIN_USER || !LOGIN_PASSWORD) {
+      record.failures.push("SIGMA_E2E_USER / SIGMA_E2E_PASSWORD not set; guarded routes need a signed-in session");
+    } else {
+      try {
+        await signIn(context, baseUrl);
+        record.signedIn = true;
+      } catch (error) {
+        record.failures.push(String(error && error.message ? error.message : error));
+      }
+    }
+  }
+
   const page = await context.newPage();
   page.on("console", (message) => {
     if (message.type() !== "error") return;
@@ -287,6 +328,15 @@ async function checkCase({ browser, baseUrl, outDir, route, viewport, theme, men
     record.status = response ? response.status() : null;
     await page.waitForLoadState("load");
     await page.waitForTimeout(400);
+    record.finalPath = new URL(page.url()).pathname;
+    const expectedPath = route.path;
+    if (record.finalPath !== expectedPath) {
+      record.failures.push(`landed on ${record.finalPath}, expected ${expectedPath}`);
+    }
+    if (wantsSession) {
+      const shell = await page.locator(".frame").count();
+      if (shell === 0) record.failures.push("signed-in app shell (.frame) not rendered");
+    }
 
     const appliedTheme = await page.evaluate(() =>
       document.documentElement.getAttribute("data-theme"),

@@ -144,6 +144,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     void refreshSession();
   }, [refreshSession]);
 
+  // A page restored from the back/forward cache keeps its old React state.
+  // Re-ask the server so a session revoked by logout cannot reappear.
+  useEffect(() => {
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) void refreshSession();
+    };
+    window.addEventListener("pageshow", onPageShow);
+    return () => window.removeEventListener("pageshow", onPageShow);
+  }, [refreshSession]);
+
   const login = useCallback(
     async (username: string, password: string): Promise<AuthUser> => {
       const gen = ++requestGenRef.current;
@@ -213,6 +223,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [state.isMocked]);
 
   const loginAsMockedPreview = useCallback((username = "preview") => {
+    // Preview sign-in is only legitimate when the backend is unreachable or
+    // VITE_MOCK_AUTH=true; otherwise it would fake a session the guard trusts.
+    if (!MOCK_AUTH_FORCED && !state.isMocked) return;
     requestGenRef.current += 1;
     setState({
       user: {
@@ -227,7 +240,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       isMocked: true,
       csrfToken: null,
     });
-  }, []);
+  }, [state.isMocked]);
 
   const value = useMemo<AuthContextValue>(
     () => ({ ...state, login, logout, refreshSession, loginAsMockedPreview }),

@@ -6,10 +6,11 @@
  * wrong without repeating anything the server said about its internals.
  */
 import { useId, useState, type CSSProperties, type FormEvent } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 
 import { ApiError } from "../lib/api";
 import { useAuth } from "../lib/auth";
+import { safeNextPath } from "../lib/redirect";
 
 const MESSAGES = {
   rateLimited: "Too many attempts — please wait a minute before trying again.",
@@ -102,8 +103,10 @@ const styles: Record<string, CSSProperties> = {
   },
 };
 
-export default function LoginPage() {
+export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = {}) {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const nextPath = safeNextPath(searchParams.get("next"));
   const { login, loginAsMockedPreview, isMocked } = useAuth();
 
   const usernameId = useId();
@@ -123,7 +126,8 @@ export default function LoginPage() {
     setSubmitting(true);
     try {
       await login(username, password);
-      navigate("/", { replace: true });
+      onSignedIn?.();
+      navigate(nextPath, { replace: true });
     } catch (caught) {
       setError(messageForError(caught));
     } finally {
@@ -132,8 +136,9 @@ export default function LoginPage() {
   }
 
   function handlePreview() {
+    onSignedIn?.();
     loginAsMockedPreview();
-    navigate("/", { replace: true });
+    navigate(nextPath, { replace: true });
   }
 
   return (

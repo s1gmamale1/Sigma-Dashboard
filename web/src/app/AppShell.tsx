@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { ReactNode } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import {
   ChevronUp,
@@ -208,15 +209,17 @@ function UserMenu({ onNavigate, onSignOut }: { onNavigate?: () => void; onSignOu
           role="menu"
           aria-labelledby={triggerId}
         >
-          <Link
-            className="usermenu__item"
-            role="menuitem"
-            to="/admin"
-            onClick={leave}
-          >
-            <Settings size={16} strokeWidth={1.8} aria-hidden="true" />
-            Admin
-          </Link>
+          {user?.role === "admin" ? (
+            <Link
+              className="usermenu__item"
+              role="menuitem"
+              to="/admin"
+              onClick={leave}
+            >
+              <Settings size={16} strokeWidth={1.8} aria-hidden="true" />
+              Admin
+            </Link>
+          ) : null}
           <ThemeToggle className="usermenu__item" role="menuitem" />
           <span className="usermenu__sep" role="separator" />
           <button
@@ -265,6 +268,8 @@ export function AppShell({ mobileMenuTrigger }: AppShellProps) {
   const navigate = useNavigate();
   const { resolvedTheme, toggleTheme } = useTheme();
   const { user, isMocked, logout } = useAuth();
+  const queryClient = useQueryClient();
+  const isAdmin = user?.role === "admin";
   const searchHintId = useId();
 
   const [signOutError, setSignOutError] = useState<string | null>(null);
@@ -273,11 +278,13 @@ export function AppShell({ mobileMenuTrigger }: AppShellProps) {
     setSignOutError(null);
     try {
       await logout();
-      navigate("/login");
+      // Drop every cached query so Back cannot resurface signed-in data.
+      queryClient.clear();
+      navigate("/login", { replace: true });
     } catch {
       setSignOutError("Could not sign out right now. Please try again.");
     }
-  }, [logout, navigate]);
+  }, [logout, navigate, queryClient]);
 
   return (
     <>
@@ -312,6 +319,7 @@ export function AppShell({ mobileMenuTrigger }: AppShellProps) {
                 onToggleTheme={toggleTheme}
                 onSignOut={handleSignOut}
                 isMocked={isMocked}
+                showAdmin={isAdmin}
               />
             )}
 

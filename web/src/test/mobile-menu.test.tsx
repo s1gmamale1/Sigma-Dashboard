@@ -26,7 +26,7 @@ function renderMenu(props: Partial<ComponentProps<typeof MobileMenu>> = {}) {
   const onToggleTheme = props.onToggleTheme ?? vi.fn();
   const utils = render(
     <MemoryRouter initialEntries={["/projects"]}>
-      <MobileMenu
+      <MobileMenu showAdmin
         items={items}
         user={user}
         resolvedTheme="light"
