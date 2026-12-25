@@ -50,7 +50,7 @@ def test_viper_auth_and_response_envelope(viper_client, path, auth):
                 assert type(data[field]) is str
     else:
         message = "Invalid Viper token"
-        if path == IMPORT_PATH and auth in {"missing", "empty"}:
+        if path == IMPORT_PATH and auth == "missing":
             message = "Missing bearer token"
         assert_envelope(response, 401, message=message)
 
@@ -102,6 +102,10 @@ def test_header_precedence_over_legacy_bearer(viper_client, path, header):
     if header == "wrong":
         message = "Invalid token" if path == IMPORT_PATH else "Invalid Viper token"
         assert_envelope(response, 401, message=message)
+    elif header == "empty":
+        # W2 hardening: a present-but-empty X-Viper-Token is rejected (401) and never
+        # falls through to the Authorization bearer token.
+        assert_envelope(response, 401, message="Invalid Viper token")
     else:
         assert_envelope(response, 200)
 
