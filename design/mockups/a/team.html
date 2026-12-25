@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A · Team — Sigma (Glass Console evolved) mockup (MOCKED)</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="app.css">
+<script>
+  (function () {
+    var t = new URLSearchParams(location.search).get('theme');
+    if (t === 'dark' || t === 'light') document.documentElement.setAttribute('data-theme', t);
+  })();
+</script>
+</head>
+<body>
+<a class="sr-only" href="#main">Skip to main content</a>
+<div class="app-shell">
+
+  <header class="topbar glass">
+    <div class="topbar__brand">
+      <span class="sigma-orb" aria-hidden="true"></span>
+      <span class="topbar__brand-text">
+        <span class="eyebrow">Viper operations</span>
+        <strong>Sigma</strong>
+      </span>
+    </div>
+    <nav class="topbar__nav" aria-label="Primary">
+      <div class="segmented">
+        <a class="segmented__item" href="home.html">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9.5 12 3l9 6.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1Z"/></svg>
+          Home
+        </a>
+        <a class="segmented__item" href="project-overview.html">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/><path d="M8 10v4"/><path d="M12 10v2"/><path d="M16 10v6"/></svg>
+          Projects
+        </a>
+        <a class="segmented__item" href="reviews.html">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="8" height="4" x="8" y="2" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="m9 14 2 2 4-4"/></svg>
+          Reviews
+        </a>
+        <a class="segmented__item" href="team.html" aria-current="page">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          Team
+        </a>
+      </div>
+    </nav>
+    <div class="topbar__tools">
+      <button class="cmdk" type="button" aria-label="Search or run a command">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <span class="cmdk__label">Search or jump to&hellip;</span>
+        <span class="kbd">Ctrl K</span>
+      </button>
+      <button class="icon-button" type="button" aria-label="Switch to dark theme">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+      </button>
+      <button class="user-menu" type="button" aria-haspopup="menu" aria-expanded="false">
+        <span class="avatar" aria-hidden="true">PL</span>
+        <span class="user-menu__name">Placeholder Lead</span>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main class="content" id="main">
+    <nav class="breadcrumbs" aria-label="Breadcrumb">
+      <ol>
+        <li><a href="home.html">Home</a></li>
+        <li><a href="team.html">Team</a></li>
+        <li><span aria-current="page">Tonight</span></li>
+      </ol>
+    </nav>
+
+    <div class="view-head">
+      <div class="view-head__text">
+        <h1 class="title">Team</h1>
+        <p class="view-subtitle">Night-shift operations. The shift-date control lives here, not in the global chrome. All values are placeholder sample data.</p>
+      </div>
+      <div class="view-head__actions">
+        <div class="toolbar">
+          <button class="btn btn--ghost btn--compact" type="button">Today</button>
+          <div class="datestepper">
+            <button class="icon-button" type="button" aria-label="Previous shift date">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+            </button>
+            <input type="date" value="2026-01-15" aria-label="Shift date">
+            <button class="icon-button" type="button" aria-label="Next shift date">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <nav class="subnav" aria-label="Team sections">
+      <div class="segmented segmented--sub">
+        <a class="segmented__item" href="team.html" aria-current="page">Tonight</a>
+        <a class="segmented__item" href="team.html#history">Attendance history</a>
+        <a class="segmented__item" href="team.html#reports">Reports</a>
+        <a class="segmented__item" href="team.html#performance">Performance</a>
+        <a class="segmented__item" href="team.html#goals">Goals</a>
+        <a class="segmented__item" href="team.html#people">People</a>
+      </div>
+    </nav>
+
+    <div class="grid">
+      <div class="metric-row">
+        <div class="stat">
+          <span class="stat__icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v4"/><path d="M16 2v4"/><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M3 10h18"/><path d="m9 16 2 2 4-4"/></svg></span>
+          <span class="stat__label">On shift</span>
+          <strong class="stat__value">5 <small>(sample)</small></strong>
+        </div>
+        <div class="stat">
+          <span class="stat__icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg></span>
+          <span class="stat__label">Late tonight</span>
+          <strong class="stat__value">2 <small>(sample)</small></strong>
+        </div>
+        <div class="stat">
+          <span class="stat__icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></span>
+          <span class="stat__label">No shows</span>
+          <strong class="stat__value">1 <small>(sample)</small></strong>
+        </div>
+        <div class="stat">
+          <span class="stat__icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 22h14a2 2 0 0 0 2-2V7l-5-5H6a2 2 0 0 0-2 2v3"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M5 12v5"/><path d="M5 20h.01"/></svg></span>
+          <span class="stat__label">Needs chasing</span>
+          <strong class="stat__value">2 <small>(sample)</small></strong>
+        </div>
+      </div>
+
+      <section class="card span-all" aria-labelledby="h-roster">
+        <header class="section-header">
+          <div><span class="eyebrow">Shift of Thu 15 Jan 2026 (sample)</span><h2 class="h2" id="h-roster">Tonight&rsquo;s roster</h2></div>
+          <div class="section-header__actions"><span class="chip">5 people (sample)</span></div>
+        </header>
+        <div class="table-wrap">
+          <table>
+            <caption class="sr-only">Sample roster for the selected shift date. Placeholder data.</caption>
+            <thead>
+              <tr>
+                <th scope="col">Person</th>
+                <th scope="col">Check in</th>
+                <th scope="col">Check out</th>
+                <th scope="col">Status</th>
+                <th scope="col">Chase</th>
+                <th scope="col">Report</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">
+                  <span class="cell-person"><span class="avatar" aria-hidden="true">SA</span><strong>Sample Person A</strong></span>
+                </th>
+                <td class="num">21:02</td>
+                <td class="num">06:00</td>
+                <td><span class="pill pill--success">On time</span></td>
+                <td><span class="pill">None needed</span></td>
+                <td><span class="pill pill--success">Filed</span></td>
+              </tr>
+              <tr>
+                <th scope="row">
+                  <span class="cell-person"><span class="avatar" aria-hidden="true">SB</span><strong>Sample Person B</strong></span>
+                </th>
+                <td class="num">21:26</td>
+                <td class="num">06:04</td>
+                <td><span class="pill pill--danger">15+ late</span></td>
+                <td><span class="pill pill--warning">Needs chase</span></td>
+                <td><span class="pill pill--warning">Missing</span></td>
+              </tr>
+              <tr>
+                <th scope="row">
+                  <span class="cell-person"><span class="avatar" aria-hidden="true">SC</span><strong>Sample Person C</strong></span>
+                </th>
+                <td class="num">&mdash; (mock)</td>
+                <td class="num">&mdash; (mock)</td>
+                <td><span class="pill pill--danger">No show</span></td>
+                <td><span class="pill pill--accent">Chased</span></td>
+                <td><span class="pill pill--warning">Missing</span></td>
+              </tr>
+              <tr>
+                <th scope="row">
+                  <span class="cell-person"><span class="avatar" aria-hidden="true">SD</span><strong>Sample Person D</strong></span>
+                </th>
+                <td class="num">&mdash; (mock)</td>
+                <td class="num">&mdash; (mock)</td>
+                <td><span class="pill pill--norecord">No record</span></td>
+                <td><span class="pill">None needed</span></td>
+                <td><span class="pill pill--unknown">Not yet due</span></td>
+              </tr>
+              <tr>
+                <th scope="row">
+                  <span class="cell-person"><span class="avatar" aria-hidden="true">PL</span><strong>Placeholder Lead</strong></span>
+                </th>
+                <td class="num">&mdash; (mock)</td>
+                <td class="num">&mdash; (mock)</td>
+                <td><span class="pill">Off</span></td>
+                <td><span class="pill">None needed</span></td>
+                <td><span class="pill">Not required</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <div class="grid grid-2">
+        <section class="card" id="history" aria-labelledby="h-history">
+          <header class="section-header">
+            <div><span class="eyebrow">Last 5 shifts</span><h2 class="h2" id="h-history">Lateness</h2></div>
+          </header>
+          <figure class="chart" style="margin: 0" role="img" aria-label="Sample lateness counts for the last five shifts. Placeholder data: 3, 1, 4, 2 and 0 out of 5 people on shift.">
+            <svg viewBox="0 0 320 140" width="100%" height="160" aria-hidden="true" style="display: block">
+              <line x1="34" y1="112" x2="312" y2="112" stroke="var(--separator)" stroke-width="1"/>
+              <text x="26" y="20" text-anchor="end" font-size="11" fill="var(--label-secondary)">5</text>
+              <text x="26" y="116" text-anchor="end" font-size="11" fill="var(--label-secondary)">0</text>
+              <rect x="44" y="52" width="36" height="60" rx="4" fill="var(--accent)"/>
+              <rect x="100" y="92" width="36" height="20" rx="4" fill="var(--accent)"/>
+              <rect x="156" y="32" width="36" height="80" rx="4" fill="var(--accent)"/>
+              <rect x="212" y="72" width="36" height="40" rx="4" fill="var(--accent)"/>
+              <rect x="268" y="110" width="36" height="2" rx="1" fill="var(--accent)"/>
+              <text x="62" y="130" text-anchor="middle" font-size="11" fill="var(--label-secondary)">Jan 11</text>
+              <text x="118" y="130" text-anchor="middle" font-size="11" fill="var(--label-secondary)">Jan 12</text>
+              <text x="174" y="130" text-anchor="middle" font-size="11" fill="var(--label-secondary)">Jan 13</text>
+              <text x="230" y="130" text-anchor="middle" font-size="11" fill="var(--label-secondary)">Jan 14</text>
+              <text x="286" y="130" text-anchor="middle" font-size="11" fill="var(--label-secondary)">Jan 15</text>
+            </svg>
+            <figcaption class="denominator" style="margin-top: 8px">Late arrivals out of 5 people rostered each night (sample).</figcaption>
+          </figure>
+          <table style="margin-top: 12px">
+            <caption class="sr-only">Accessible table for the lateness chart. Placeholder data.</caption>
+            <thead><tr><th scope="col">Shift</th><th scope="col">Late</th><th scope="col">Rostered</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">Jan 11</th><td class="num">3</td><td class="num">5</td></tr>
+              <tr><th scope="row">Jan 12</th><td class="num">1</td><td class="num">5</td></tr>
+              <tr><th scope="row">Jan 13</th><td class="num">4</td><td class="num">5</td></tr>
+              <tr><th scope="row">Jan 14</th><td class="num">2</td><td class="num">5</td></tr>
+              <tr><th scope="row">Jan 15</th><td class="num">0</td><td class="num">5</td></tr>
+            </tbody>
+          </table>
+        </section>
+
+        <section class="card" id="people" aria-labelledby="h-people">
+          <header class="section-header">
+            <div><span class="eyebrow">Profiles</span><h2 class="h2" id="h-people">People</h2></div>
+            <div class="section-header__actions"><button class="btn btn--ghost btn--compact" type="button">Invite</button></div>
+          </header>
+          <div class="rows">
+            <div class="row">
+              <span class="avatar" aria-hidden="true">SA</span>
+              <span class="row__main"><strong>Sample Person A</strong><span class="muted">Manager &middot; 2 projects (sample)</span></span>
+              <span class="row__side"><span class="pill pill--success">Active</span></span>
+            </div>
+            <div class="row">
+              <span class="avatar" aria-hidden="true">SB</span>
+              <span class="row__main"><strong>Sample Person B</strong><span class="muted">Contributor &middot; 1 project (sample)</span></span>
+              <span class="row__side"><span class="pill pill--success">Active</span></span>
+            </div>
+            <div class="row">
+              <span class="avatar" aria-hidden="true">ER</span>
+              <span class="row__main"><strong>Example Reviewer</strong><span class="muted">Viewer &middot; no projects (sample)</span></span>
+              <span class="row__side"><span class="pill">Disabled</span></span>
+            </div>
+            <div class="row">
+              <span class="avatar" aria-hidden="true">DC</span>
+              <span class="row__main"><strong>Demo Contributor</strong><span class="muted">Contributor &middot; 3 projects (sample)</span></span>
+              <span class="row__side"><span class="pill pill--success">Active</span></span>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div class="grid grid-2">
+        <section class="card" id="reports" aria-labelledby="h-reports">
+          <header class="section-header"><div><span class="eyebrow">Nightly</span><h2 class="h2" id="h-reports">Reports</h2></div></header>
+          <div class="rows">
+            <div class="row"><span class="avatar" aria-hidden="true">SA</span><span class="row__main"><strong>Sample Person A</strong><span class="muted">filed &mdash; (mock)</span></span><span class="row__side"><span class="pill pill--success">Filed</span></span></div>
+            <div class="row"><span class="avatar" aria-hidden="true">SB</span><span class="row__main"><strong>Sample Person B</strong><span class="muted">2 shifts outstanding (sample)</span></span><span class="row__side"><span class="pill pill--warning">Missing</span></span></div>
+            <div class="row"><span class="avatar" aria-hidden="true">SC</span><span class="row__main"><strong>Sample Person C</strong><span class="muted">1 shift outstanding (sample)</span></span><span class="row__side"><span class="pill pill--warning">Missing</span></span></div>
+          </div>
+        </section>
+
+        <section class="card" id="goals" aria-labelledby="h-goals">
+          <header class="section-header"><div><span class="eyebrow">Quarter</span><h2 class="h2" id="h-goals">Goals</h2></div></header>
+          <div class="rows">
+            <div class="row" style="grid-template-columns: minmax(0,1fr)">
+              <span class="row__main">
+                <span class="queue__top"><strong>Demo goal: sample onboarding target</strong><span class="queue__age">due 28 Feb (sample)</span></span>
+                <span class="progress progress--warm" role="img" aria-label="5 of 12 sample steps done"><span style="width: 42%"></span></span>
+                <span class="denominator">5 of 12 sample steps done</span>
+              </span>
+            </div>
+            <div class="row" style="grid-template-columns: minmax(0,1fr)">
+              <span class="row__main">
+                <span class="queue__top"><strong>Demo goal: placeholder coverage target</strong><span class="queue__age">no deadline</span></span>
+                <span class="progress progress--warm" role="img" aria-label="2 of 11 sample steps done"><span style="width: 18%"></span></span>
+                <span class="denominator">2 of 11 sample steps done</span>
+              </span>
+            </div>
+            <div class="row" id="performance" style="grid-template-columns: minmax(0,1fr)">
+              <span class="row__main">
+                <span class="queue__top"><strong>Demo goal: example response-time target</strong><span class="queue__age">due 14 Mar (sample)</span></span>
+                <span class="progress" role="img" aria-label="13 of 20 sample steps done"><span style="width: 65%"></span></span>
+                <span class="denominator">13 of 20 sample steps done</span>
+              </span>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <nav class="bottom-nav glass" aria-label="Primary (mobile)">
+    <a href="home.html">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9.5 12 3l9 6.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1Z"/></svg>
+      Home
+    </a>
+    <a href="project-overview.html">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+      Projects
+    </a>
+    <a href="reviews.html">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="8" height="4" x="8" y="2" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="m9 14 2 2 4-4"/></svg>
+      Reviews
+    </a>
+    <a href="team.html" aria-current="page">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/></svg>
+      Team
+    </a>
+    <a href="home.html#h-usermenu">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>
+      More
+    </a>
+  </nav>
+</div>
+
+<div class="mock-badges" aria-hidden="true"><span class="mock-badge">MOCKED</span></div>
+</body>
+</html>

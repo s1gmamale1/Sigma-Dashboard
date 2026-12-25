@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>B · Project overview — Sigma (Paper Desk) mockup (MOCKED)</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="app.css">
+<script>
+  (function () {
+    var t = new URLSearchParams(location.search).get('theme');
+    if (t === 'dark' || t === 'light') document.documentElement.setAttribute('data-theme', t);
+  })();
+</script>
+</head>
+<body>
+<a class="sr-only" href="#main">Skip to main content</a>
+<div class="frame">
+
+  <aside class="sidebar">
+    <div class="workspace">
+      <span class="overline">Workspace</span>
+      <strong>Sigma</strong>
+      <span class="support">Viper operations</span>
+    </div>
+
+    <nav class="navgroup" aria-label="Primary">
+      <span class="overline">Destinations</span>
+      <a class="navitem" href="home.html">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9.5 12 3l9 6.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1Z"/></svg>
+        Home
+      </a>
+      <a class="navitem" href="project-overview.html" aria-current="page">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+        Projects <span class="count">4</span>
+      </a>
+      <a class="navitem" href="reviews.html">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="8" height="4" x="8" y="2" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="m9 14 2 2 4-4"/></svg>
+        Reviews <span class="count">3</span>
+      </a>
+      <a class="navitem" href="team.html">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/></svg>
+        Team
+      </a>
+      <a class="navitem" href="home.html#admin">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/></svg>
+        Admin
+      </a>
+    </nav>
+
+    <nav class="navgroup" aria-label="Projects">
+      <span class="overline">Projects</span>
+      <a class="navitem" href="project-overview.html" aria-current="true">Demo Project Alpha</a>
+      <a class="navitem" href="project-overview.html">Example Service Beta</a>
+      <a class="navitem" href="project-overview.html">Placeholder Platform Gamma</a>
+      <a class="navitem" href="project-overview.html">Sample Tool Delta</a>
+    </nav>
+
+    <div class="sidebar__foot">
+      <div class="who">
+        <span class="initials" aria-hidden="true">PL</span>
+        <span><span class="sub-title">Placeholder Lead</span><br><span class="micro">Manager (sample)</span></span>
+      </div>
+      <button class="action action--link" type="button">Theme: light / dark</button>
+      <a class="action action--link" href="home.html">Sign out</a>
+    </div>
+  </aside>
+
+  <div>
+    <header class="topbar">
+      <button class="menu-button" type="button" aria-expanded="false" aria-label="Open navigation menu">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        Menu
+      </button>
+      <nav class="topbar__crumbs" aria-label="Breadcrumb">
+        <a href="home.html">Sigma</a><span aria-hidden="true">/</span>
+        <a href="project-overview.html">Projects</a><span aria-hidden="true">/</span>
+        <span aria-current="page">Demo Project Alpha</span>
+      </nav>
+      <span class="topbar__spacer"></span>
+      <label class="sr-only" for="q">Search records</label>
+      <input class="field" id="q" type="search" placeholder="Search records&hellip;">
+      <button class="action action--quiet action--small" type="button">Dark</button>
+    </header>
+
+    <main class="workarea" id="main">
+
+      <!-- ===== Identity header: what this record is, right now ============ -->
+      <section class="record" aria-labelledby="h-id">
+        <div class="identity">
+          <div class="identity__text">
+            <span class="overline">Project record &middot; PRJ-0001 (sample)</span>
+            <h1 class="page-title" id="h-id">Demo Project Alpha</h1>
+            <p class="support" style="margin: 0; max-width: 62ch">
+              Placeholder one-line description of a sample project. Every value on this page is
+              mock data; none of it reflects real scope, acceptance or progress.
+            </p>
+            <div class="identity__chips">
+              <span class="chip chip--attn"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m12 3 9 16H3Z"/></svg>At risk</span>
+              <span class="chip chip--open"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>No repository linked</span>
+              <span class="tag">Lead: Placeholder Lead</span>
+              <span class="tag">Opened 2 Jan 2026 (sample)</span>
+            </div>
+          </div>
+          <div class="identity__actions page-head__actions">
+            <button class="action action--quiet action--small" type="button">Project settings</button>
+            <a class="action" href="reviews.html">Review 2 waiting</a>
+          </div>
+        </div>
+      </section>
+
+      <nav class="tabs" aria-label="Project sections">
+        <a href="project-overview.html" aria-current="page">Overview</a>
+        <a href="project-overview.html#work">Work <span class="count">31</span></a>
+        <a href="project-overview.html#milestones">Milestones <span class="count">4</span></a>
+        <a href="project-overview.html#documents">Documents <span class="count">6</span></a>
+        <a href="project-overview.html#history">Activity</a>
+      </nav>
+
+      <!-- ===== Accepted progress, always with its denominator ============ -->
+      <section class="record" aria-labelledby="h-progress">
+        <div class="record__head">
+          <div>
+            <span class="overline">Accepted work only</span>
+            <h2 class="section-title" id="h-progress">Progress</h2>
+          </div>
+          <span class="tag">Sample period 1 &ndash; 15 Jan 2026</span>
+        </div>
+
+        <div class="cols-3" style="margin-block-end: 20px">
+          <div class="meter">
+            <span class="figure-block"><span class="figure num">12 of 28</span></span>
+            <span class="track"><span style="--len: 43%"></span></span>
+            <span class="support">scope items accepted &mdash; 43% of 28 (sample)</span>
+          </div>
+          <div class="meter">
+            <span class="figure-block"><span class="figure num">9 of 31</span></span>
+            <span class="track"><span style="--len: 29%"></span></span>
+            <span class="support">tasks still open &mdash; 29% of 31 (sample)</span>
+          </div>
+          <div class="meter">
+            <span class="figure-block"><span class="figure num">2 of 31</span></span>
+            <span class="track"><span style="--len: 6%"></span></span>
+            <span class="support">waiting on a human decision, oldest 2d (sample)</span>
+          </div>
+        </div>
+
+        <p class="support" style="margin: 0">
+          Progress counts only work a reviewer accepted. Submitted-but-unreviewed work is
+          <strong>not</strong> counted, which is why &ldquo;accepted&rdquo; can sit below &ldquo;done&rdquo;.
+        </p>
+      </section>
+
+      <div class="cols-2">
+
+        <!-- ===== Milestones, each with its own denominator =============== -->
+        <section class="panel" id="milestones" aria-labelledby="h-ms">
+          <div class="panel__head">
+            <div>
+              <span class="overline">4 milestones</span>
+              <h2 class="section-title" id="h-ms">Milestones</h2>
+            </div>
+            <button class="action action--quiet action--small" type="button">Add</button>
+          </div>
+          <div class="panel__body panel__body--flush">
+            <div class="table-wrap">
+              <table>
+                <caption class="sr-only">Sample milestones with accepted counts out of their scope. Placeholder data.</caption>
+                <thead>
+                  <tr><th scope="col">Milestone</th><th scope="col">Accepted</th><th scope="col">Target</th><th scope="col">State</th></tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row">Sample milestone 1</th>
+                    <td class="num">9 of 9</td>
+                    <td class="support num">8 Jan</td>
+                    <td><span class="chip chip--ok"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Accepted</span></td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Sample milestone 2</th>
+                    <td class="num">3 of 19</td>
+                    <td class="support num">12 Jan</td>
+                    <td><span class="chip chip--err"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>Behind</span></td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Sample milestone 3</th>
+                    <td class="num">0 of 7</td>
+                    <td class="support num">29 Jan</td>
+                    <td><span class="chip"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>Not started</span></td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Sample milestone 4</th>
+                    <td class="num">&mdash; (mock)</td>
+                    <td class="support num">&mdash; (mock)</td>
+                    <td><span class="chip chip--open"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>No scope yet</span></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- ===== Evidence: what a decision would be made on ============== -->
+        <section class="panel" id="documents" aria-labelledby="h-ev">
+          <div class="panel__head">
+            <div>
+              <span class="overline">Attached to the last 3 decisions</span>
+              <h2 class="section-title" id="h-ev">Evidence</h2>
+            </div>
+            <button class="action action--quiet action--small" type="button">Filter</button>
+          </div>
+          <div class="panel__body">
+            <div class="rowlist">
+              <div class="rowline">
+                <span class="tag">Doc</span>
+                <span class="rowline__main">
+                  <span class="sub-title">Placeholder scope note (revision 3)</span>
+                  <span class="micro">uploaded by Demo Contributor &middot; &mdash; (mock)</span>
+                </span>
+                <span class="chip chip--attn"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m12 3 9 16H3Z"/></svg>Waiting</span>
+              </div>
+              <div class="rowline">
+                <span class="tag">Shot</span>
+                <span class="rowline__main">
+                  <span class="sub-title">Sample screenshot set (3 files)</span>
+                  <span class="micro">attached to &ldquo;Placeholder deliverable 014&rdquo;</span>
+                </span>
+                <span class="chip chip--ok"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Checked</span>
+              </div>
+              <div class="rowline">
+                <span class="tag">Log</span>
+                <span class="rowline__main">
+                  <span class="sub-title">Sample run output</span>
+                  <span class="micro">attached to &ldquo;Placeholder item 021&rdquo;</span>
+                </span>
+                <span class="chip chip--ok"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Checked</span>
+              </div>
+              <div class="rowline">
+                <span class="tag">Repo</span>
+                <span class="rowline__main">
+                  <span class="sub-title">Repository evidence</span>
+                  <span class="micro">planned for a later wave</span>
+                </span>
+                <span class="chip chip--open"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>Not connected</span>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div class="cols-2">
+        <!-- ===== Work list ============================================== -->
+        <section class="panel" id="work" aria-labelledby="h-work">
+          <div class="panel__head">
+            <div>
+              <span class="overline">9 open of 31 &middot; newest first</span>
+              <h2 class="section-title" id="h-work">Work</h2>
+            </div>
+            <button class="action action--small" type="button">New task</button>
+          </div>
+          <div class="panel__body panel__body--flush">
+            <div class="table-wrap">
+              <table>
+                <caption class="sr-only">Sample work items. Placeholder data.</caption>
+                <thead>
+                  <tr><th scope="col">Item</th><th scope="col">Owner</th><th scope="col">State</th></tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row">Placeholder item 021</th>
+                    <td class="support">Sample Person A</td>
+                    <td><span class="chip chip--attn"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m12 3 9 16H3Z"/></svg>In progress</span></td>
+                  </tr>
+                  <tr class="is-selected">
+                    <th scope="row">Placeholder deliverable 014</th>
+                    <td class="support">Sample Person A</td>
+                    <td><span class="chip chip--attn"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m12 3 9 16H3Z"/></svg>Waiting on you</span></td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Placeholder item 019</th>
+                    <td class="support">Demo Contributor</td>
+                    <td><span class="chip chip--err"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>Blocked</span></td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Placeholder item 012</th>
+                    <td class="support">Sample Person C</td>
+                    <td><span class="chip chip--ok"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Accepted</span></td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Placeholder item 008</th>
+                    <td class="support">Sample Person B</td>
+                    <td><span class="chip chip--ok"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Accepted</span></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- ===== History ================================================ -->
+        <section class="record" id="history" aria-labelledby="h-hist">
+          <div class="record__head">
+            <div>
+              <span class="overline">Newest first &middot; sample entries</span>
+              <h2 class="section-title" id="h-hist">History</h2>
+            </div>
+            <button class="action action--link" type="button">Full activity</button>
+          </div>
+          <ul class="history">
+            <li>
+              <div>
+                <span class="sub-title">Scope change proposed: &ldquo;Add placeholder work item set B&rdquo;</span>
+                <span class="micro">Placeholder Lead &middot; 2d ago (sample) &middot; +4 items, no decision yet</span>
+              </div>
+            </li>
+            <li>
+              <div>
+                <span class="sub-title">&ldquo;Placeholder item 012&rdquo; accepted</span>
+                <span class="micro">Placeholder Lead &middot; 4d ago (sample) &middot; 2 evidence items attached</span>
+              </div>
+            </li>
+            <li>
+              <div>
+                <span class="sub-title">&ldquo;Placeholder item 019&rdquo; returned for rework</span>
+                <span class="micro">Placeholder Lead &middot; 6d ago (sample) &middot; reason recorded</span>
+              </div>
+            </li>
+            <li>
+              <div>
+                <span class="sub-title">Sample milestone 1 closed</span>
+                <span class="micro">system &middot; 8d ago (sample) &middot; 9 of 9 accepted</span>
+              </div>
+            </li>
+            <li>
+              <div>
+                <span class="sub-title">Project record created</span>
+                <span class="micro">Placeholder Lead &middot; 2 Jan 2026 (sample)</span>
+              </div>
+            </li>
+          </ul>
+        </section>
+      </div>
+    </main>
+  </div>
+</div>
+
+<div class="mock-badges" aria-hidden="true"><span class="mock-badge">MOCKED</span></div>
+</body>
+</html>

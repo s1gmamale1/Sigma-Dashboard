@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BEFORE · Team (legacy Attendance + Users) — Sigma Dashboard mockup (MOCKED)</title>
+<link rel="stylesheet" href="css/tokens.css">
+<link rel="stylesheet" href="css/base.css">
+<link rel="stylesheet" href="css/components.css">
+<link rel="stylesheet" href="css/decor.css">
+<link rel="stylesheet" href="css/views/attendance.css">
+<link rel="stylesheet" href="css/views/users.css">
+<link rel="stylesheet" href="mock.css">
+<script>
+  (function () {
+    var t = new URLSearchParams(location.search).get('theme');
+    if (t === 'dark' || t === 'light') document.documentElement.setAttribute('data-theme', t);
+  })();
+</script>
+</head>
+<body>
+<div class="app-shell">
+
+  <header class="topbar glass">
+    <div class="topbar__brand">
+      <span class="sigma-orb brand-orb" aria-hidden="true"></span>
+      <span class="topbar__brand-text">
+        <span class="brand-default">
+          <span class="eyebrow">Viper operations</span>
+          <strong>Sigma Dashboard</strong>
+        </span>
+        <strong class="brand-collapsed" aria-hidden="true">Attendance</strong>
+      </span>
+    </div>
+    <nav class="topbar__nav" aria-label="Dashboard views">
+      <div class="segmented" role="tablist" aria-label="Dashboard views">
+        <span class="segmented__indicator" aria-hidden="true" style="transform: translateX(96px)"></span>
+        <button class="segmented__item" role="tab" type="button" aria-selected="false" title="Overview">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+          <span class="segmented__label">Overview</span>
+        </button>
+        <button class="segmented__item" role="tab" type="button" aria-selected="false" title="HQ">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg>
+          <span class="segmented__label">HQ</span>
+        </button>
+        <button class="segmented__item is-active" role="tab" type="button" aria-selected="true" title="Attendance">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2v4"/><path d="M16 2v4"/><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M3 10h18"/><path d="M8 14h.01"/><path d="M12 14h.01"/><path d="M16 14h.01"/><path d="M8 18h.01"/><path d="M12 18h.01"/><path d="M16 18h.01"/></svg>
+          <span class="segmented__label">Attendance</span>
+        </button>
+        <button class="segmented__item" role="tab" type="button" aria-selected="false" title="Reports">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
+          <span class="segmented__label">Reports</span>
+        </button>
+        <button class="segmented__item" role="tab" type="button" aria-selected="false" title="Performance">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>
+          <span class="segmented__label">Performance</span>
+        </button>
+        <button class="segmented__item" role="tab" type="button" aria-selected="false" title="Goals">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg>
+          <span class="segmented__label">Goals</span>
+        </button>
+        <button class="segmented__item" role="tab" type="button" aria-selected="false" title="Projects">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/><path d="M8 10v4"/><path d="M12 10v2"/><path d="M16 10v6"/></svg>
+          <span class="segmented__label">Projects</span>
+        </button>
+        <button class="segmented__item" role="tab" type="button" aria-selected="false" title="Sheets">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M3 15h18"/><path d="M9 3v18"/><path d="M15 3v18"/></svg>
+          <span class="segmented__label">Sheets</span>
+        </button>
+        <button class="segmented__item" role="tab" type="button" aria-selected="false" title="Users">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span class="segmented__label">Users</span>
+        </button>
+      </div>
+    </nav>
+    <div class="topbar__actions">
+      <button class="today-button" type="button">Today</button>
+      <div class="datestepper">
+        <button class="icon-button" type="button" aria-label="Previous day">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+        </button>
+        <input type="date" value="2026-01-15" aria-label="Dashboard date">
+        <button class="icon-button" type="button" aria-label="Next day">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+        </button>
+      </div>
+      <button class="icon-button" type="button" aria-label="Sign out">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main class="content">
+    <h1 class="title view-title">Attendance</h1>
+    <div id="view-panel" role="tabpanel" aria-label="Attendance" tabindex="0" class="view-enter">
+
+      <section class="view-grid">
+        <p class="recon-banner">
+          <strong>Reconstruction &middot; MOCKED.</strong>
+          <span>Legacy had no Team screen; the nearest legacy surfaces are Attendance
+          (<code>frontend/src/components/AttendanceView.tsx</code> &mdash; Today roster with chase control, History matrix, weekly totals) and Users
+          (<code>frontend/src/components/UsersView.tsx</code> &mdash; account table). Both are shown below. All names, times and counts are placeholder sample data.</span>
+        </p>
+
+        <section class="card card--wide tile">
+          <header class="section-header">
+            <div><h2 class="h2">Today</h2></div>
+          </header>
+          <div class="att-rows">
+            <div class="att-row">
+              <span class="avatar" aria-hidden="true">SA</span>
+              <div class="att-row__main">
+                <strong>Sample Person A</strong>
+                <span class="muted num">in 21:02 &middot; out 06:00</span>
+              </div>
+              <div class="att-row__status">
+                <span class="pill pill-on_time"><span class="pill__dot" aria-hidden="true"></span>On time</span>
+              </div>
+              <div class="chase" role="group" aria-label="Chase state for Sample Person A">
+                <button type="button" class="chase__btn is-active" aria-pressed="true">None</button>
+                <button type="button" class="chase__btn" aria-pressed="false">Needs chase</button>
+                <button type="button" class="chase__btn" aria-pressed="false">Chased</button>
+                <button type="button" class="chase__btn" aria-pressed="false">Resolved</button>
+              </div>
+            </div>
+            <div class="att-row">
+              <span class="avatar" aria-hidden="true">SB</span>
+              <div class="att-row__main">
+                <strong>Sample Person B</strong>
+                <span class="muted num">in 21:26 &middot; out 06:04 &middot; 26m late</span>
+              </div>
+              <div class="att-row__status">
+                <span class="pill pill-late_15"><span class="pill__dot" aria-hidden="true"></span>15+ Late</span>
+              </div>
+              <div class="chase" role="group" aria-label="Chase state for Sample Person B">
+                <button type="button" class="chase__btn" aria-pressed="false">None</button>
+                <button type="button" class="chase__btn is-active" aria-pressed="true">Needs chase</button>
+                <button type="button" class="chase__btn" aria-pressed="false">Chased</button>
+                <button type="button" class="chase__btn" aria-pressed="false">Resolved</button>
+              </div>
+            </div>
+            <div class="att-row">
+              <span class="avatar" aria-hidden="true">SC</span>
+              <div class="att-row__main">
+                <strong>Sample Person C</strong>
+                <span class="muted num">in &mdash; (mock) &middot; out &mdash; (mock)</span>
+              </div>
+              <div class="att-row__status">
+                <span class="pill pill-no_show"><span class="pill__dot" aria-hidden="true"></span>No Show</span>
+              </div>
+              <div class="chase" role="group" aria-label="Chase state for Sample Person C">
+                <button type="button" class="chase__btn" aria-pressed="false">None</button>
+                <button type="button" class="chase__btn" aria-pressed="false">Needs chase</button>
+                <button type="button" class="chase__btn is-active" aria-pressed="true">Chased</button>
+                <button type="button" class="chase__btn" aria-pressed="false">Resolved</button>
+              </div>
+            </div>
+            <div class="att-row">
+              <span class="avatar" aria-hidden="true">PL</span>
+              <div class="att-row__main">
+                <strong>Placeholder Lead</strong>
+                <span class="muted num">in &mdash; (mock) &middot; out &mdash; (mock)</span>
+              </div>
+              <div class="att-row__status">
+                <span class="pill pill-off_day"><span class="pill__dot" aria-hidden="true"></span>Off</span>
+              </div>
+              <div class="chase" role="group" aria-label="Chase state for Placeholder Lead">
+                <button type="button" class="chase__btn is-active" aria-pressed="true">None</button>
+                <button type="button" class="chase__btn" aria-pressed="false">Needs chase</button>
+                <button type="button" class="chase__btn" aria-pressed="false">Chased</button>
+                <button type="button" class="chase__btn" aria-pressed="false">Resolved</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="card card--wide tile">
+          <header class="section-header">
+            <div><h2 class="h2">History</h2></div>
+          </header>
+          <div class="matrix-wrap">
+            <table class="matrix">
+              <caption class="sr-only">Sample attendance history matrix. Placeholder data.</caption>
+              <thead>
+                <tr><th scope="col">Person</th><th scope="col">Jan 11</th><th scope="col">Jan 12</th><th scope="col">Jan 13</th><th scope="col">Jan 14</th><th scope="col">Jan 15</th></tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Sample Person A</td>
+                  <td><span class="pill pill-on_time"><span class="pill__dot" aria-hidden="true"></span>On time</span><div class="cell-times"><small class="muted num">in 21:00</small><small class="muted num">out 06:00</small></div></td>
+                  <td><span class="pill pill-on_time"><span class="pill__dot" aria-hidden="true"></span>On time</span><div class="cell-times"><small class="muted num">in 20:58</small><small class="muted num">out 06:01</small></div></td>
+                  <td><span class="pill pill-late"><span class="pill__dot" aria-hidden="true"></span>Late</span><div class="cell-times"><small class="muted num">in 21:09</small><small class="muted num">out 06:05</small></div></td>
+                  <td><span class="pill pill-on_time"><span class="pill__dot" aria-hidden="true"></span>On time</span><div class="cell-times"><small class="muted num">in 21:01</small><small class="muted num">out 06:00</small></div></td>
+                  <td><span class="pill pill-on_time"><span class="pill__dot" aria-hidden="true"></span>On time</span><div class="cell-times"><small class="muted num">in 21:02</small><small class="muted num">out 06:00</small></div></td>
+                </tr>
+                <tr>
+                  <td>Sample Person B</td>
+                  <td><span class="pill pill-late"><span class="pill__dot" aria-hidden="true"></span>Late</span><div class="cell-times"><small class="muted num">in 21:12</small><small class="muted num">out 06:03</small></div></td>
+                  <td><span class="pill pill-on_time"><span class="pill__dot" aria-hidden="true"></span>On time</span><div class="cell-times"><small class="muted num">in 20:59</small><small class="muted num">out 06:02</small></div></td>
+                  <td><span class="pill pill-absent"><span class="pill__dot" aria-hidden="true"></span>Absent</span><small class="muted">&mdash;</small></td>
+                  <td><span class="pill pill-late_15"><span class="pill__dot" aria-hidden="true"></span>15+ Late</span><div class="cell-times"><small class="muted num">in 21:22</small><small class="muted num">out 06:06</small></div></td>
+                  <td><span class="pill pill-late_15"><span class="pill__dot" aria-hidden="true"></span>15+ Late</span><div class="cell-times"><small class="muted num">in 21:26</small><small class="muted num">out 06:04</small></div></td>
+                </tr>
+                <tr>
+                  <td>Sample Person C</td>
+                  <td><span class="pill pill-on_time"><span class="pill__dot" aria-hidden="true"></span>On time</span><div class="cell-times"><small class="muted num">in 21:00</small><small class="muted num">out 06:00</small></div></td>
+                  <td><span class="pill pill-no_show"><span class="pill__dot" aria-hidden="true"></span>No Show</span><small class="muted">&mdash;</small></td>
+                  <td><span class="pill pill-on_time"><span class="pill__dot" aria-hidden="true"></span>On time</span><div class="cell-times"><small class="muted num">in 20:57</small><small class="muted num">out 06:00</small></div></td>
+                  <td><span class="pill pill-on_time"><span class="pill__dot" aria-hidden="true"></span>On time</span><div class="cell-times"><small class="muted num">in 21:03</small><small class="muted num">out 06:02</small></div></td>
+                  <td><span class="pill pill-no_show"><span class="pill__dot" aria-hidden="true"></span>No Show</span><small class="muted">&mdash;</small></td>
+                </tr>
+                <tr>
+                  <td>Placeholder Lead</td>
+                  <td><span class="pill pill-off_day"><span class="pill__dot" aria-hidden="true"></span>Off</span><small class="muted">&mdash;</small></td>
+                  <td><span class="pill pill-off_day"><span class="pill__dot" aria-hidden="true"></span>Off</span><small class="muted">&mdash;</small></td>
+                  <td><span class="pill pill-on_time"><span class="pill__dot" aria-hidden="true"></span>On time</span><div class="cell-times"><small class="muted num">in 21:00</small><small class="muted num">out 06:00</small></div></td>
+                  <td><span class="pill pill-on_time"><span class="pill__dot" aria-hidden="true"></span>On time</span><div class="cell-times"><small class="muted num">in 21:00</small><small class="muted num">out 06:00</small></div></td>
+                  <td><span class="pill pill-off_day"><span class="pill__dot" aria-hidden="true"></span>Off</span><small class="muted">&mdash;</small></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="card tile">
+          <header class="section-header">
+            <div><h2 class="h2">Weekly totals</h2></div>
+          </header>
+          <div class="total-rows">
+            <div class="total-row"><strong>Sample Person A</strong><span class="muted">1 late &middot; 0 &times; 15+ &middot; 0 no-show (sample)</span></div>
+            <div class="total-row"><strong>Sample Person B</strong><span class="muted">1 late &middot; 2 &times; 15+ &middot; 0 no-show (sample)</span></div>
+            <div class="total-row"><strong>Sample Person C</strong><span class="muted">0 late &middot; 0 &times; 15+ &middot; 2 no-show (sample)</span></div>
+            <div class="total-row"><strong>Placeholder Lead</strong><span class="muted">0 late &middot; 0 &times; 15+ &middot; 0 no-show (sample)</span></div>
+          </div>
+        </section>
+
+        <section class="card table-wrap tile">
+          <header class="section-header">
+            <div>
+              <span class="eyebrow">Legacy Users tab</span>
+              <h2 class="h2">Accounts</h2>
+            </div>
+          </header>
+          <table class="users-table">
+            <caption class="sr-only">Sample user accounts. Placeholder data.</caption>
+            <thead>
+              <tr><th scope="col">User</th><th scope="col">Role</th><th scope="col">Status</th><th scope="col">Last login</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><div class="users-table__name"><strong>Sample Person A</strong><span class="muted">@sample-a</span></div></td>
+                <td>manager</td>
+                <td><span class="pill pill-active"><span class="pill__dot" aria-hidden="true"></span>active</span></td>
+                <td class="muted">&mdash; (mock)</td>
+              </tr>
+              <tr>
+                <td><div class="users-table__name"><strong>Sample Person B</strong><span class="muted">@sample-b</span></div></td>
+                <td>viewer</td>
+                <td><span class="pill pill-active"><span class="pill__dot" aria-hidden="true"></span>active</span> <span class="pill pill-needs_chase">temp pw</span></td>
+                <td class="muted">&mdash; (mock)</td>
+              </tr>
+              <tr class="is-disabled">
+                <td><div class="users-table__name"><strong>Example Reviewer</strong><span class="muted">@example-reviewer</span></div></td>
+                <td>viewer</td>
+                <td><span class="pill pill-paused"><span class="pill__dot" aria-hidden="true"></span>disabled</span></td>
+                <td class="muted">&mdash; (mock)</td>
+              </tr>
+            </tbody>
+          </table>
+        </section>
+      </section>
+
+    </div>
+  </main>
+</div>
+
+<div class="mock-badges" aria-hidden="true">
+  <span class="mock-badge">MOCKED</span>
+  <span class="mock-badge mock-badge--recon">RECONSTRUCTION</span>
+</div>
+</body>
+</html>

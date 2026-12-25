@@ -1,0 +1,244 @@
+/* ============================================================================
+   Direction B — Tuff Designs "Paper Desk", Paper Red colorway.  MOCKED.
+
+   Three layers: primitive ramp -> semantic role -> component value.
+   Light is the default. Dark comes from [data-theme="dark"], with a
+   prefers-color-scheme fallback scoped so an explicit light choice always wins.
+
+   Palette values are the Paper Desk skill's own Paper Red tokens
+   (tuff-designs-paper-desk/assets/tokens.css); the only additions are
+   neutral-chip and sidebar roles the skill does not name. Measured ratios live
+   in ../checks/contrast.py.
+   ========================================================================== */
+
+:root {
+  /* ---- Layer 1: primitives -------------------------------------------- */
+  --p-paper: #fbfcff;
+  --p-sheet: #ffffff;
+  --p-ink: #151922;
+  --p-ink-60: #4b5160;
+  --p-rule: #e4e8f2;
+  --p-edge: #8a90a0;
+  --p-wash: #eef0f6;
+
+  --p-red-action: #ec031d;
+  --p-red-ink: #d0021a;
+  --p-red-pressed: #b00218;
+  --p-red-wash: #fde7ea;
+  --p-coral: #ff6b7a;
+
+  --p-velvet: #140d17;
+  --p-velvet-sheet: #1d1322;
+  --p-velvet-wash: #2a1f31;
+  --p-velvet-rule: #3a2d43;
+  --p-velvet-edge: #6e6479;
+  --p-velvet-row: #3b1520;
+  --p-chalk: #f7f4fa;
+  --p-chalk-60: #b9b0c2;
+
+  --p-green: #067647;   --p-green-bg: #ecfdf3;
+  --p-amber: #92400e;   --p-amber-bg: #fffbeb;
+  --p-crimson: #b91c1c; --p-crimson-bg: #fef2f2;
+  --p-green-d: #75e0a7; --p-green-bg-d: #0e2a1c;
+  --p-amber-d: #fcd34d; --p-amber-bg-d: #422f0d;
+  --p-crimson-d: #fca5a5; --p-crimson-bg-d: #451a1a;
+
+  /* ---- Layer 2: semantic roles (light) --------------------------------- */
+  color-scheme: light;
+
+  --canvas: var(--p-paper);
+  --surface: var(--p-sheet);
+  --surface-wash: var(--p-wash);
+  --sidebar: var(--p-sheet);
+
+  --ink: var(--p-ink);
+  --secondary: var(--p-ink-60);
+
+  --link: var(--p-red-ink);
+  --action: var(--p-red-action);
+  --on-action: #ffffff;
+  --action-hover: var(--p-red-ink);
+  --action-pressed: var(--p-red-pressed);
+
+  --selected: var(--p-red-wash);
+  --divider: var(--p-rule);
+  --field-edge: var(--p-edge);
+  --focus: var(--p-red-ink);
+
+  --success: var(--p-green);     --success-bg: var(--p-green-bg);
+  --attention: var(--p-amber);   --attention-bg: var(--p-amber-bg);
+  --error: var(--p-crimson);     --error-bg: var(--p-crimson-bg);
+  --neutral: var(--p-ink-60);    --neutral-bg: var(--p-wash);
+
+  --chrome-glass: rgba(251, 252, 255, 0.92);
+  --chrome-edge: rgba(255, 255, 255, 0.7);
+
+  /* ---- Layer 3: component values --------------------------------------- */
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --fs-page-title: 28px;    --lh-page-title: 36px;
+  --fs-section: 18px;       --lh-section: 24px;
+  --fs-body: 14px;          --lh-body: 20px;
+  --fs-support: 13px;       --lh-support: 18px;
+  --fs-micro: 12px;         --lh-micro: 16px;
+  --fs-figure: 24px;        --lh-figure: 30px;
+
+  --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px;
+  --sp-5: 20px; --sp-6: 28px; --sp-7: 40px;
+
+  --r-record: 20px;   /* record card */
+  --r-field: 10px;    /* boxed field */
+  --r-action: 12px;   /* compact action */
+  --r-chip: 6px;      /* status chip — a rectangle, not a capsule */
+  --r-pill: 999px;    /* reserved for prominent actions only */
+
+  --sidebar-w: 256px;
+  --workarea-max: 1192px;
+
+  /* Elevation. Paper Desk is a flat material: a record is told apart by its
+     1px rule, not by a drop shadow. Only genuinely floating things (the
+     sticky chrome, a menu) get e-1/e-2, and nothing goes past e-2. */
+  --e-0: none;
+  --e-1: 0 1px 2px rgba(21, 25, 34, 0.06), 0 1px 1px rgba(21, 25, 34, 0.04);
+  --e-2: 0 6px 16px rgba(21, 25, 34, 0.10), 0 2px 4px rgba(21, 25, 34, 0.06);
+  --e-inset-top: inset 0 1px var(--chrome-edge);
+
+  /* Motion. Two durations only: fast for a state flip the pointer causes,
+     base for something entering or leaving. One easing in, one out. */
+  --dur-fast: 120ms;
+  --dur-base: 200ms;
+  --ease: cubic-bezier(0.2, 0.6, 0.2, 1);        /* standard / entering */
+  --ease-exit: cubic-bezier(0.4, 0.0, 1, 1);     /* leaving */
+  --motion-slide: 6px;                           /* travel for an entering row */
+  --motion-scale: 1;                             /* records never scale */
+
+  /* Focus. One ring, same geometry everywhere; only the colour flips. */
+  --focus-width: 2px;
+  --focus-offset: 2px;
+  --focus-ring: var(--focus-width) solid var(--focus);
+}
+
+/* Reduced motion is a token-level fallback, not a per-component afterthought:
+   both durations collapse and the entering offset goes to zero, so every
+   component built on these tokens stops moving at once. */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-fast: 0.01ms;
+    --dur-base: 0.01ms;
+    --motion-slide: 0px;
+  }
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --canvas: var(--p-velvet);
+  --surface: var(--p-velvet-sheet);
+  --surface-wash: var(--p-velvet-wash);
+  --sidebar: var(--p-velvet-sheet);
+
+  --ink: var(--p-chalk);
+  --secondary: var(--p-chalk-60);
+
+  --link: var(--p-coral);
+  --action: var(--p-red-action);
+  --on-action: #ffffff;
+  --action-hover: var(--p-red-ink);
+  --action-pressed: var(--p-red-ink);
+
+  --selected: var(--p-velvet-row);
+  --divider: var(--p-velvet-rule);
+  --field-edge: var(--p-velvet-edge);
+  --focus: #ffffff;
+
+  --success: var(--p-green-d);     --success-bg: var(--p-green-bg-d);
+  --attention: var(--p-amber-d);   --attention-bg: var(--p-amber-bg-d);
+  --error: var(--p-crimson-d);     --error-bg: var(--p-crimson-bg-d);
+  --neutral: var(--p-chalk-60);    --neutral-bg: var(--p-velvet-wash);
+
+  --chrome-glass: rgba(29, 19, 34, 0.88);
+  --chrome-edge: rgba(247, 244, 250, 0.08);
+
+  /* On velvet a light shadow is invisible, so elevation is carried by a
+     deeper black plus the 1px rule. */
+  --e-1: 0 1px 2px rgba(0, 0, 0, 0.40);
+  --e-2: 0 8px 24px rgba(0, 0, 0, 0.55), 0 2px 6px rgba(0, 0, 0, 0.40);
+}
+
+/* An explicit light scope. The light roles live on :root, so a
+   [data-theme="light"] subtree inside a dark page would otherwise inherit the
+   dark ones. Restating them here makes "light" a real scope at any depth —
+   which is what lets tokens.html show both columns side by side in either
+   page theme, and what makes an explicit light choice win everywhere. */
+[data-theme="light"] {
+  color-scheme: light;
+
+  --canvas: var(--p-paper);
+  --surface: var(--p-sheet);
+  --surface-wash: var(--p-wash);
+  --sidebar: var(--p-sheet);
+
+  --ink: var(--p-ink);
+  --secondary: var(--p-ink-60);
+
+  --link: var(--p-red-ink);
+  --action: var(--p-red-action);
+  --on-action: #ffffff;
+  --action-hover: var(--p-red-ink);
+  --action-pressed: var(--p-red-pressed);
+
+  --selected: var(--p-red-wash);
+  --divider: var(--p-rule);
+  --field-edge: var(--p-edge);
+  --focus: var(--p-red-ink);
+
+  --success: var(--p-green);     --success-bg: var(--p-green-bg);
+  --attention: var(--p-amber);   --attention-bg: var(--p-amber-bg);
+  --error: var(--p-crimson);     --error-bg: var(--p-crimson-bg);
+  --neutral: var(--p-ink-60);    --neutral-bg: var(--p-wash);
+
+  --chrome-glass: rgba(251, 252, 255, 0.92);
+  --chrome-edge: rgba(255, 255, 255, 0.7);
+
+  --e-1: 0 1px 2px rgba(21, 25, 34, 0.06), 0 1px 1px rgba(21, 25, 34, 0.04);
+  --e-2: 0 6px 16px rgba(21, 25, 34, 0.10), 0 2px 4px rgba(21, 25, 34, 0.06);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+
+    --canvas: var(--p-velvet);
+    --surface: var(--p-velvet-sheet);
+    --surface-wash: var(--p-velvet-wash);
+    --sidebar: var(--p-velvet-sheet);
+
+    --ink: var(--p-chalk);
+    --secondary: var(--p-chalk-60);
+
+    --link: var(--p-coral);
+    --action: var(--p-red-action);
+    --on-action: #ffffff;
+    --action-hover: var(--p-red-ink);
+    --action-pressed: var(--p-red-ink);
+
+    --selected: var(--p-velvet-row);
+    --divider: var(--p-velvet-rule);
+    --field-edge: var(--p-velvet-edge);
+    --focus: #ffffff;
+
+    --success: var(--p-green-d);     --success-bg: var(--p-green-bg-d);
+    --attention: var(--p-amber-d);   --attention-bg: var(--p-amber-bg-d);
+    --error: var(--p-crimson-d);     --error-bg: var(--p-crimson-bg-d);
+    --neutral: var(--p-chalk-60);    --neutral-bg: var(--p-velvet-wash);
+
+    --chrome-glass: rgba(29, 19, 34, 0.88);
+    --chrome-edge: rgba(247, 244, 250, 0.08);
+
+    --e-1: 0 1px 2px rgba(0, 0, 0, 0.40);
+    --e-2: 0 8px 24px rgba(0, 0, 0, 0.55), 0 2px 6px rgba(0, 0, 0, 0.40);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  :root { --chrome-glass: var(--surface); }
+}

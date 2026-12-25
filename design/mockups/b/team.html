@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>B · Team — Sigma (Paper Desk) mockup (MOCKED)</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="app.css">
+<script>
+  (function () {
+    var t = new URLSearchParams(location.search).get('theme');
+    if (t === 'dark' || t === 'light') document.documentElement.setAttribute('data-theme', t);
+  })();
+</script>
+</head>
+<body>
+<a class="sr-only" href="#main">Skip to main content</a>
+<div class="frame">
+
+  <aside class="sidebar">
+    <div class="workspace">
+      <span class="overline">Workspace</span>
+      <strong>Sigma</strong>
+      <span class="support">Viper operations</span>
+    </div>
+
+    <nav class="navgroup" aria-label="Primary">
+      <span class="overline">Destinations</span>
+      <a class="navitem" href="home.html">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9.5 12 3l9 6.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1Z"/></svg>
+        Home
+      </a>
+      <a class="navitem" href="project-overview.html">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+        Projects <span class="count">4</span>
+      </a>
+      <a class="navitem" href="reviews.html">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="8" height="4" x="8" y="2" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="m9 14 2 2 4-4"/></svg>
+        Reviews <span class="count">3</span>
+      </a>
+      <a class="navitem" href="team.html" aria-current="page">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/></svg>
+        Team
+      </a>
+      <a class="navitem" href="home.html#admin">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/></svg>
+        Admin
+      </a>
+    </nav>
+
+    <nav class="navgroup" aria-label="Projects">
+      <span class="overline">Projects</span>
+      <a class="navitem" href="project-overview.html">Demo Project Alpha</a>
+      <a class="navitem" href="project-overview.html">Example Service Beta</a>
+      <a class="navitem" href="project-overview.html">Placeholder Platform Gamma</a>
+      <a class="navitem" href="project-overview.html">Sample Tool Delta</a>
+    </nav>
+
+    <div class="sidebar__foot">
+      <div class="who">
+        <span class="initials" aria-hidden="true">PL</span>
+        <span><span class="sub-title">Placeholder Lead</span><br><span class="micro">Manager (sample)</span></span>
+      </div>
+      <button class="action action--link" type="button">Theme: light / dark</button>
+      <a class="action action--link" href="home.html">Sign out</a>
+    </div>
+  </aside>
+
+  <div>
+    <header class="topbar">
+      <button class="menu-button" type="button" aria-expanded="false" aria-label="Open navigation menu">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        Menu
+      </button>
+      <nav class="topbar__crumbs" aria-label="Breadcrumb">
+        <a href="home.html">Sigma</a><span aria-hidden="true">/</span><span aria-current="page">Team</span>
+      </nav>
+      <span class="topbar__spacer"></span>
+      <label class="sr-only" for="q">Search records</label>
+      <input class="field" id="q" type="search" placeholder="Search records&hellip;">
+      <button class="action action--quiet action--small" type="button">Dark</button>
+    </header>
+
+    <main class="workarea" id="main">
+      <div class="page-head">
+        <div class="page-head__text">
+          <h1 class="page-title">Team</h1>
+          <p class="support" style="margin: 0">
+            5 people in the sample roster. Every name, time and count on this page is placeholder data.
+          </p>
+        </div>
+        <div class="page-head__actions">
+          <button class="action action--quiet action--small" type="button">Export</button>
+          <button class="action" type="button">Add person</button>
+        </div>
+      </div>
+
+      <nav class="tabs" aria-label="Team sections">
+        <a href="team.html" aria-current="page">Directory</a>
+        <a href="team.html#tonight">Tonight <span class="count">5</span></a>
+        <a href="team.html#history">Attendance history</a>
+        <a href="team.html#reports">Reports <span class="count">2</span></a>
+        <a href="team.html#performance">Performance</a>
+        <a href="team.html#goals">Goals</a>
+      </nav>
+
+      <!-- ===== The shift-date control lives here, not in global chrome === -->
+      <form class="filters" aria-label="Filter the directory" onsubmit="return false">
+        <label for="d-shift">Shift date
+          <input class="field" id="d-shift" type="date" value="2026-01-15">
+        </label>
+        <label for="f-role">Role
+          <select class="field" id="f-role"><option>All roles</option><option>Manager</option><option>Contributor</option></select>
+        </label>
+        <label for="f-state">Tonight
+          <select class="field" id="f-state"><option>Any state</option><option>On time</option><option>Late</option><option>No show</option><option>Off</option></select>
+        </label>
+        <label for="f-name" class="sr-only">Search names</label>
+        <input class="field" id="f-name" type="search" placeholder="Search names&hellip;" style="max-inline-size: 220px">
+      </form>
+
+      <!-- ===== Directory of compact rows ============================== -->
+      <section class="panel" id="tonight" aria-labelledby="h-dir">
+        <div class="panel__head">
+          <div>
+            <span class="overline">5 people &middot; sorted by tonight&rsquo;s state</span>
+            <h2 class="section-title" id="h-dir">Directory</h2>
+          </div>
+          <span class="micro num">Shift of 15 Jan 2026 (sample)</span>
+        </div>
+        <div class="panel__body panel__body--flush">
+
+          <div class="dirrow">
+            <span class="initials" aria-hidden="true">SA</span>
+            <span class="dirrow__name">
+              <span class="sub-title">Sample Person A</span>
+              <span class="micro">Contributor &middot; Demo Project Alpha</span>
+            </span>
+            <span class="dirrow__wrap support">In 20:58 &middot; out &mdash; (mock)</span>
+            <span class="chip chip--ok"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>On time</span>
+            <button class="action action--quiet action--small" type="button">Open</button>
+          </div>
+
+          <div class="dirrow">
+            <span class="initials" aria-hidden="true">SB</span>
+            <span class="dirrow__name">
+              <span class="sub-title">Sample Person B</span>
+              <span class="micro">Contributor &middot; Sample Tool Delta</span>
+            </span>
+            <span class="dirrow__wrap support">In 21:26 &middot; 26 min late (sample)</span>
+            <span class="chip chip--attn"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m12 3 9 16H3Z"/></svg>Late &middot; chased</span>
+            <button class="action action--quiet action--small" type="button">Open</button>
+          </div>
+
+          <div class="dirrow">
+            <span class="initials" aria-hidden="true">SC</span>
+            <span class="dirrow__name">
+              <span class="sub-title">Sample Person C</span>
+              <span class="micro">Contributor &middot; Demo Project Alpha</span>
+            </span>
+            <span class="dirrow__wrap support">In 21:41 &middot; 41 min late (sample)</span>
+            <span class="chip chip--attn"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m12 3 9 16H3Z"/></svg>Late &middot; not chased</span>
+            <button class="action action--small" type="button">Chase</button>
+          </div>
+
+          <div class="dirrow">
+            <span class="initials" aria-hidden="true">DC</span>
+            <span class="dirrow__name">
+              <span class="sub-title">Demo Contributor</span>
+              <span class="micro">Contributor &middot; Example Service Beta</span>
+            </span>
+            <span class="dirrow__wrap support">No check-in recorded (sample)</span>
+            <span class="chip chip--err"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>No show</span>
+            <button class="action action--small" type="button">Escalate</button>
+          </div>
+
+          <div class="dirrow">
+            <span class="initials" aria-hidden="true">PL</span>
+            <span class="dirrow__name">
+              <span class="sub-title">Placeholder Lead</span>
+              <span class="micro">Manager &middot; all projects</span>
+            </span>
+            <span class="dirrow__wrap support">Rostered off (sample)</span>
+            <span class="chip"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>Off</span>
+            <button class="action action--quiet action--small" type="button">Open</button>
+          </div>
+        </div>
+      </section>
+
+      <div class="cols-2">
+
+        <!-- ===== Attendance history: chart + the same numbers as a table = -->
+        <section class="panel" id="history" aria-labelledby="h-hist">
+          <div class="panel__head">
+            <div>
+              <span class="overline">Last 5 shifts</span>
+              <h2 class="section-title" id="h-hist">On time, out of 5 rostered</h2>
+            </div>
+            <span class="micro">11&ndash;15 Jan 2026 (sample)</span>
+          </div>
+          <div class="panel__body">
+            <ul class="bars" style="margin-block-end: 16px">
+              <li><span>Wed 11 Jan</span><span class="num">2 of 5</span><span class="track"><span style="--len: 40%"></span></span></li>
+              <li><span>Thu 12 Jan</span><span class="num">4 of 5</span><span class="track"><span style="--len: 80%"></span></span></li>
+              <li><span>Fri 13 Jan</span><span class="num">1 of 5</span><span class="track"><span style="--len: 20%"></span></span></li>
+              <li><span>Sat 14 Jan</span><span class="num">3 of 5</span><span class="track"><span style="--len: 60%"></span></span></li>
+              <li><span>Sun 15 Jan</span><span class="num">1 of 5</span><span class="track"><span style="--len: 20%"></span></span></li>
+            </ul>
+            <details>
+              <summary class="support">Same figures as a table</summary>
+              <div class="table-wrap" style="margin-block-start: 8px">
+                <table>
+                  <caption>Population: 5 people rostered each shift. Unit: count on time. No shift is missing from this range.</caption>
+                  <thead><tr><th scope="col">Shift</th><th scope="col">On time</th><th scope="col">Late</th><th scope="col">No show</th><th scope="col">Off</th></tr></thead>
+                  <tbody>
+                    <tr><th scope="row">Wed 11 Jan</th><td class="num">2</td><td class="num">2</td><td class="num">0</td><td class="num">1</td></tr>
+                    <tr><th scope="row">Thu 12 Jan</th><td class="num">4</td><td class="num">1</td><td class="num">0</td><td class="num">0</td></tr>
+                    <tr><th scope="row">Fri 13 Jan</th><td class="num">1</td><td class="num">3</td><td class="num">1</td><td class="num">0</td></tr>
+                    <tr><th scope="row">Sat 14 Jan</th><td class="num">3</td><td class="num">1</td><td class="num">0</td><td class="num">1</td></tr>
+                    <tr><th scope="row">Sun 15 Jan</th><td class="num">1</td><td class="num">2</td><td class="num">1</td><td class="num">1</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <!-- ===== Reports due ========================================== -->
+        <section class="panel" id="reports" aria-labelledby="h-rep">
+          <div class="panel__head">
+            <div>
+              <span class="overline">Shift of 15 Jan &middot; 4 due</span>
+              <h2 class="section-title" id="h-rep">Reports</h2>
+            </div>
+            <button class="action action--quiet action--small" type="button">Chase all</button>
+          </div>
+          <div class="panel__body">
+            <div class="rowlist">
+              <div class="rowline">
+                <span class="initials" aria-hidden="true">SA</span>
+                <span class="rowline__main"><span class="sub-title">Sample Person A</span><span class="micro">filed &mdash; (mock)</span></span>
+                <span class="chip chip--ok"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Filed</span>
+              </div>
+              <div class="rowline">
+                <span class="initials" aria-hidden="true">SB</span>
+                <span class="rowline__main"><span class="sub-title">Sample Person B</span><span class="micro">due at end of shift</span></span>
+                <span class="chip chip--attn"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m12 3 9 16H3Z"/></svg>Missing</span>
+              </div>
+              <div class="rowline">
+                <span class="initials" aria-hidden="true">SC</span>
+                <span class="rowline__main"><span class="sub-title">Sample Person C</span><span class="micro">due at end of shift</span></span>
+                <span class="chip chip--attn"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m12 3 9 16H3Z"/></svg>Missing</span>
+              </div>
+              <div class="rowline">
+                <span class="initials" aria-hidden="true">DC</span>
+                <span class="rowline__main"><span class="sub-title">Demo Contributor</span><span class="micro">no shift recorded</span></span>
+                <span class="chip chip--open"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>Not due</span>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- ===== Performance: dense table, no colour-only meaning ======== -->
+      <section class="panel" id="performance" aria-labelledby="h-perf">
+        <div class="panel__head">
+          <div>
+            <span class="overline">Sample evaluation period &middot; 1 &ndash; 15 Jan 2026</span>
+            <h2 class="section-title" id="h-perf">Performance</h2>
+          </div>
+          <button class="action action--quiet action--small" type="button">How this is scored</button>
+        </div>
+        <div class="panel__body panel__body--flush">
+          <div class="table-wrap">
+            <table>
+              <caption>Placeholder evaluation figures. Report completion and punctuality are counts out of the shifts each person was rostered for, shown as &ldquo;n of d&rdquo; so the denominator is never hidden.</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Person</th><th scope="col">Grade</th><th scope="col">Rating</th>
+                  <th scope="col">Reports filed</th><th scope="col">On time</th><th scope="col">Note</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">Sample Person A</th>
+                  <td><span class="chip chip--ok"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Strong</span></td>
+                  <td class="num">4.4 of 5</td><td class="num">9 of 10</td><td class="num">8 of 10</td>
+                  <td class="support">Sample note text only</td>
+                </tr>
+                <tr>
+                  <th scope="row">Placeholder Lead</th>
+                  <td><span class="chip chip--ok"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Strong</span></td>
+                  <td class="num">4.1 of 5</td><td class="num">10 of 10</td><td class="num">7 of 10</td>
+                  <td class="support">Sample note text only</td>
+                </tr>
+                <tr>
+                  <th scope="row">Sample Person B</th>
+                  <td><span class="chip chip--attn"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m12 3 9 16H3Z"/></svg>Watch</span></td>
+                  <td class="num">3.2 of 5</td><td class="num">6 of 10</td><td class="num">4 of 10</td>
+                  <td class="support">Sample note text only</td>
+                </tr>
+                <tr>
+                  <th scope="row">Sample Person C</th>
+                  <td><span class="chip chip--attn"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m12 3 9 16H3Z"/></svg>Watch</span></td>
+                  <td class="num">2.9 of 5</td><td class="num">5 of 10</td><td class="num">3 of 10</td>
+                  <td class="support">Sample note text only</td>
+                </tr>
+                <tr>
+                  <th scope="row">Demo Contributor</th>
+                  <td><span class="chip chip--open"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>No record</span></td>
+                  <td class="num">&mdash; (mock)</td><td class="num">0 of 2</td><td class="num">&mdash; (mock)</td>
+                  <td class="support">Too few sample shifts to score</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===== Goals: an honest empty state ============================ -->
+      <section class="panel" id="goals" aria-labelledby="h-goals">
+        <div class="panel__head">
+          <div>
+            <span class="overline">Per-person goals</span>
+            <h2 class="section-title" id="h-goals">Goals</h2>
+          </div>
+        </div>
+        <div class="empty">
+          <strong class="sub-title">No goals in this sample data set</strong>
+          <span class="support">Goals carry over from the legacy Goals tab. The mockup shows the empty state so the shape of &ldquo;nothing here yet&rdquo; is decided before it is built.</span>
+          <button class="action action--quiet action--small" type="button" style="justify-self: center; margin-block-start: 8px">Set a goal</button>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<div class="mock-badges" aria-hidden="true"><span class="mock-badge">MOCKED</span></div>
+</body>
+</html>

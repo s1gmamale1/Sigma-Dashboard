@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BEFORE · Project Overview (legacy Projects tab) — Sigma Dashboard mockup (MOCKED)</title>
+<link rel="stylesheet" href="css/tokens.css">
+<link rel="stylesheet" href="css/base.css">
+<link rel="stylesheet" href="css/components.css">
+<link rel="stylesheet" href="css/decor.css">
+<link rel="stylesheet" href="css/views/projects.css">
+<link rel="stylesheet" href="mock.css">
+<script>
+  (function () {
+    var t = new URLSearchParams(location.search).get('theme');
+    if (t === 'dark' || t === 'light') document.documentElement.setAttribute('data-theme', t);
+  })();
+</script>
+</head>
+<body>
+<div class="app-shell">
+
+  <header class="topbar glass">
+    <div class="topbar__brand">
+      <span class="sigma-orb brand-orb" aria-hidden="true"></span>
+      <span class="topbar__brand-text">
+        <span class="brand-default">
+          <span class="eyebrow">Viper operations</span>
+          <strong>Sigma Dashboard</strong>
+        </span>
+        <strong class="brand-collapsed" aria-hidden="true">Projects</strong>
+      </span>
+    </div>
+    <nav class="topbar__nav" aria-label="Dashboard views">
+      <div class="segmented" role="tablist" aria-label="Dashboard views">
+        <span class="segmented__indicator" aria-hidden="true" style="transform: translateX(280px)"></span>
+        <button class="segmented__item" role="tab" type="button" aria-selected="false" title="Overview">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+          <span class="segmented__label">Overview</span>
+        </button>
+        <button class="segmented__item" role="tab" type="button" aria-selected="false" title="HQ">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg>
+          <span class="segmented__label">HQ</span>
+        </button>
+        <button class="segmented__item" role="tab" type="button" aria-selected="false" title="Attendance">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2v4"/><path d="M16 2v4"/><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M3 10h18"/><path d="M8 14h.01"/><path d="M12 14h.01"/><path d="M16 14h.01"/><path d="M8 18h.01"/><path d="M12 18h.01"/><path d="M16 18h.01"/></svg>
+          <span class="segmented__label">Attendance</span>
+        </button>
+        <button class="segmented__item" role="tab" type="button" aria-selected="false" title="Reports">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
+          <span class="segmented__label">Reports</span>
+        </button>
+        <button class="segmented__item" role="tab" type="button" aria-selected="false" title="Performance">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>
+          <span class="segmented__label">Performance</span>
+        </button>
+        <button class="segmented__item" role="tab" type="button" aria-selected="false" title="Goals">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg>
+          <span class="segmented__label">Goals</span>
+        </button>
+        <button class="segmented__item is-active" role="tab" type="button" aria-selected="true" title="Projects">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/><path d="M8 10v4"/><path d="M12 10v2"/><path d="M16 10v6"/></svg>
+          <span class="segmented__label">Projects</span>
+        </button>
+        <button class="segmented__item" role="tab" type="button" aria-selected="false" title="Sheets">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M3 15h18"/><path d="M9 3v18"/><path d="M15 3v18"/></svg>
+          <span class="segmented__label">Sheets</span>
+        </button>
+        <button class="segmented__item" role="tab" type="button" aria-selected="false" title="Users">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span class="segmented__label">Users</span>
+        </button>
+      </div>
+    </nav>
+    <div class="topbar__actions">
+      <button class="today-button" type="button">Today</button>
+      <div class="datestepper">
+        <button class="icon-button" type="button" aria-label="Previous day">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+        </button>
+        <input type="date" value="2026-01-15" aria-label="Dashboard date">
+        <button class="icon-button" type="button" aria-label="Next day">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+        </button>
+      </div>
+      <button class="icon-button" type="button" aria-label="Sign out">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main class="content">
+    <h1 class="title view-title">Projects</h1>
+    <div id="view-panel" role="tabpanel" aria-label="Projects" tabindex="0" class="view-enter">
+
+      <section class="view-grid">
+        <p class="recon-banner">
+          <strong>Reconstruction &middot; MOCKED.</strong>
+          <span>Legacy had no per-project Overview page; this is the Projects tab
+          (<code>frontend/src/components/ProjectConditionView.tsx</code>) &mdash; one wide "Project condition" card over a grid of topic cards. All titles, summaries and checklists below are placeholder sample data.</span>
+        </p>
+
+        <section class="card card--wide tile">
+          <header class="section-header">
+            <div><h2 class="h2">Project condition</h2></div>
+            <div class="section-header__actions">
+              <span class="projects-toolbar">
+                <button type="button" class="ghost-button" aria-pressed="false">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>
+                  Show archived
+                </button>
+                <button type="button" class="primary-button compact">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+                  New project
+                </button>
+              </span>
+            </div>
+          </header>
+
+          <div class="topic-grid">
+            <div role="button" tabindex="0" class="card topic-card topic-card--button">
+              <span class="topic-card__head">
+                <strong>Demo Project Alpha</strong>
+                <span class="topic-chip">#101</span>
+              </span>
+              <span class="muted topic-card__summary">Placeholder condition summary for a sample delivery topic. Not real status.</span>
+              <span class="topic-meta">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>
+                <span class="muted">2d ago (sample)</span>
+                <span class="muted"> &middot; 2 open</span>
+              </span>
+              <ul class="checklist">
+                <li class="checklist__item"><span class="checklist__box" aria-hidden="true"></span><span class="checklist__text">Sample open item one</span></li>
+                <li class="checklist__item"><span class="checklist__box" aria-hidden="true"></span><span class="checklist__text">Sample open item two</span></li>
+                <li class="checklist__item is-done"><span class="checklist__box" aria-hidden="true">&#10003;</span><span class="checklist__text">Sample completed item</span></li>
+              </ul>
+            </div>
+
+            <div role="button" tabindex="0" class="card topic-card topic-card--button">
+              <span class="topic-card__head">
+                <strong>Example Service Beta</strong>
+                <span class="topic-chip">#102</span>
+              </span>
+              <span class="muted topic-card__summary">Another placeholder summary line. Values here are sample text only.</span>
+              <span class="topic-meta">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>
+                <span class="muted">6h ago (sample)</span>
+                <span class="muted"> &middot; 1 open</span>
+              </span>
+              <ul class="checklist">
+                <li class="checklist__item"><span class="checklist__box" aria-hidden="true"></span><span class="checklist__text">Sample open item</span></li>
+                <li class="checklist__item is-done"><span class="checklist__box" aria-hidden="true">&#10003;</span><span class="checklist__text">Sample completed item</span></li>
+              </ul>
+            </div>
+
+            <div role="button" tabindex="0" class="card topic-card topic-card--button">
+              <span class="topic-card__head">
+                <strong>Placeholder Platform Gamma</strong>
+                <span class="topic-chip">#103</span>
+              </span>
+              <span class="muted topic-card__summary">No condition summary yet</span>
+              <span class="topic-meta">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>
+                <span class="muted">No activity</span>
+              </span>
+              <small class="muted">No open items</small>
+            </div>
+
+            <div role="button" tabindex="0" class="card topic-card topic-card--button">
+              <span class="topic-card__head">
+                <strong>Sample Tool Delta</strong>
+                <span class="topic-chip">#104</span>
+              </span>
+              <span class="muted topic-card__summary">Placeholder text describing a sample tool topic in one line.</span>
+              <span class="topic-meta">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>
+                <span class="muted">21d ago (sample)</span>
+                <span class="muted"> &middot; 3 open</span>
+              </span>
+              <ul class="checklist">
+                <li class="checklist__item"><span class="checklist__box" aria-hidden="true"></span><span class="checklist__text">Sample open item one</span></li>
+                <li class="checklist__item"><span class="checklist__box" aria-hidden="true"></span><span class="checklist__text">Sample open item two</span></li>
+                <li class="checklist__item"><span class="checklist__box" aria-hidden="true"></span><span class="checklist__text">Sample open item three</span></li>
+              </ul>
+            </div>
+
+            <div role="button" tabindex="0" class="card topic-card topic-card--button topic-card--archived">
+              <span class="topic-card__head">
+                <strong>Retired Demo Topic Epsilon</strong>
+                <span class="topic-chip topic-chip--archived">Archived</span>
+              </span>
+              <span class="muted topic-card__summary">Placeholder archived topic, shown only when "Show archived" is on.</span>
+              <span class="topic-meta">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>
+                <span class="muted">4mo ago (sample)</span>
+              </span>
+              <small class="muted">No open items</small>
+            </div>
+          </div>
+        </section>
+      </section>
+
+    </div>
+  </main>
+</div>
+
+<div class="mock-badges" aria-hidden="true">
+  <span class="mock-badge">MOCKED</span>
+  <span class="mock-badge mock-badge--recon">RECONSTRUCTION</span>
+</div>
+</body>
+</html>

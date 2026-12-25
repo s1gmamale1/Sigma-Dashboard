@@ -1,0 +1,379 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>B · Component states — Sigma (Paper Desk) mockup (MOCKED)</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="app.css">
+<style>
+  /* Sheet-only layout. Nothing here is part of the component layer. */
+  .sheet { display: grid; gap: var(--sp-5); }
+  .spec { display: grid; gap: var(--sp-3); }
+  .states {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+    gap: var(--sp-4);
+    align-items: start;
+  }
+  .state { display: grid; gap: var(--sp-2); justify-items: start; min-width: 0; }
+  .state > * { min-width: 0; max-width: 100%; }
+  .state > .overline { margin: 0; }
+  .state--wide { grid-column: 1 / -1; }
+  /* min-width: 0 matters here: .pad is a grid item, so its automatic minimum
+     size would otherwise be the max-content width of the 5-tab nav inside it
+     and the sheet would scroll sideways at 390. With the floor removed the
+     nav scrolls on its own axis instead. */
+  .pad {
+    width: 100%; min-width: 0; padding: var(--sp-3);
+    border: 1px dashed var(--divider); border-radius: var(--r-field);
+    background: var(--canvas);
+  }
+  .note { margin: 0; max-width: 72ch; }
+  @media (max-width: 860px) {
+    .states { grid-template-columns: minmax(0, 1fr); }
+  }
+</style>
+<script>
+  (function () {
+    var t = new URLSearchParams(location.search).get('theme');
+    if (t === 'dark' || t === 'light') document.documentElement.setAttribute('data-theme', t);
+  })();
+</script>
+</head>
+<body>
+<a class="sr-only" href="#main">Skip to main content</a>
+<div class="frame" style="grid-template-columns: minmax(0, 1fr)">
+  <div>
+    <header class="topbar">
+      <nav class="topbar__crumbs" aria-label="Breadcrumb">
+        <a href="../index.html">Mockups</a><span aria-hidden="true">/</span>
+        <a href="home.html">Direction B</a><span aria-hidden="true">/</span>
+        <span aria-current="page">Component states</span>
+      </nav>
+      <span class="topbar__spacer"></span>
+      <a class="action action--quiet action--small" href="tokens.html">Tokens</a>
+    </header>
+
+    <main class="workarea" id="main">
+      <div class="page-head">
+        <div class="page-head__text">
+          <h1 class="page-title">Direction B &mdash; component states</h1>
+          <p class="support" style="margin: 0; max-width: 78ch">
+            Every interactive component in the Paper Desk set, with the states a static page
+            cannot produce by itself forced on with <code>.is-hover</code>, <code>.is-focus</code>,
+            <code>.is-active</code>, <code>.is-selected</code> and <code>.is-disabled</code>.
+            Each forced class is declared in the same selector list as the real
+            <code>:hover</code> / <code>:focus-visible</code> / <code>:active</code> rule in
+            <code>app.css</code>, so this sheet cannot drift away from the shipped behaviour.
+            Switch themes with <a href="components.html?theme=light">?theme=light</a> and
+            <a href="components.html?theme=dark">?theme=dark</a>.
+          </p>
+        </div>
+      </div>
+
+      <!-- ===== Buttons =============================================== -->
+      <section class="record" aria-labelledby="c-btn">
+        <div class="record__head">
+          <div>
+            <span class="overline">Pills for the prominent action, 12px radius for everything else</span>
+            <h2 class="section-title" id="c-btn">Buttons</h2>
+          </div>
+        </div>
+        <div class="spec">
+          <span class="overline">Primary (prominent &mdash; one per view)</span>
+          <div class="states">
+            <div class="state"><span class="overline">Default</span><button class="action" type="button">Accept</button></div>
+            <div class="state"><span class="overline">Hover</span><button class="action is-hover" type="button">Accept</button></div>
+            <div class="state"><span class="overline">Focus</span><button class="action is-focus" type="button">Accept</button></div>
+            <div class="state"><span class="overline">Active</span><button class="action is-active" type="button">Accept</button></div>
+            <div class="state"><span class="overline">Disabled</span><button class="action" type="button" disabled>Accept</button></div>
+          </div>
+
+          <span class="overline" style="margin-block-start: 12px">Quiet (the default for a secondary action)</span>
+          <div class="states">
+            <div class="state"><span class="overline">Default</span><button class="action action--quiet" type="button">Return</button></div>
+            <div class="state"><span class="overline">Hover</span><button class="action action--quiet is-hover" type="button">Return</button></div>
+            <div class="state"><span class="overline">Focus</span><button class="action action--quiet is-focus" type="button">Return</button></div>
+            <div class="state"><span class="overline">Active</span><button class="action action--quiet is-active" type="button">Return</button></div>
+            <div class="state"><span class="overline">Disabled</span><button class="action action--quiet" type="button" disabled>Return</button></div>
+          </div>
+
+          <span class="overline" style="margin-block-start: 12px">Compact and link</span>
+          <div class="states">
+            <div class="state"><span class="overline">Compact</span><button class="action action--quiet action--small" type="button">Filter</button></div>
+            <div class="state"><span class="overline">Compact hover</span><button class="action action--quiet action--small is-hover" type="button">Filter</button></div>
+            <div class="state"><span class="overline">Link</span><button class="action action--link" type="button">Full activity</button></div>
+            <div class="state"><span class="overline">Link hover</span><button class="action action--link is-hover" type="button">Full activity</button></div>
+            <div class="state"><span class="overline">Link focus</span><button class="action action--link is-focus" type="button">Full activity</button></div>
+          </div>
+
+          <p class="note support">
+            Disabled uses <code>--surface-wash</code> plus <code>--secondary</code> text rather than
+            an opacity fade, so the label still clears 4.5:1. Opacity dimming is never used on a
+            live record.
+          </p>
+        </div>
+      </section>
+
+      <!-- ===== Fields ================================================ -->
+      <section class="record" aria-labelledby="c-field">
+        <div class="record__head">
+          <div>
+            <span class="overline">10px radius, 1px <code>--field-edge</code>, label always above</span>
+            <h2 class="section-title" id="c-field">Fields</h2>
+          </div>
+        </div>
+        <div class="states">
+          <div class="state">
+            <span class="overline">Default</span>
+            <div class="field-row" style="width: 100%">
+              <label for="f1">Reason</label>
+              <input class="field" id="f1" type="text" value="Sample text" style="width: 100%">
+            </div>
+          </div>
+          <div class="state">
+            <span class="overline">Focus</span>
+            <div class="field-row" style="width: 100%">
+              <label for="f2">Reason</label>
+              <input class="field is-focus" id="f2" type="text" value="Sample text" style="width: 100%">
+            </div>
+          </div>
+          <div class="state">
+            <span class="overline">Invalid</span>
+            <div class="field-row" style="width: 100%">
+              <label for="f3">Reason</label>
+              <input class="field is-invalid" id="f3" type="text" value="" aria-invalid="true" aria-describedby="f3e" style="width: 100%">
+              <span class="field-error" id="f3e">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m12 3 9 16H3Z"/></svg>
+                A reason is required before a decision is recorded
+              </span>
+            </div>
+          </div>
+          <div class="state">
+            <span class="overline">Disabled</span>
+            <div class="field-row" style="width: 100%">
+              <label for="f4">Reason</label>
+              <input class="field" id="f4" type="text" value="Locked" disabled style="width: 100%">
+            </div>
+          </div>
+          <div class="state">
+            <span class="overline">Select</span>
+            <div class="field-row" style="width: 100%">
+              <label for="f5">Kind</label>
+              <select class="field" id="f5" style="width: 100%"><option>All kinds</option><option>Task acceptance</option></select>
+            </div>
+          </div>
+          <div class="state">
+            <span class="overline">Search</span>
+            <div class="field-row" style="width: 100%">
+              <label for="f6">Search</label>
+              <input class="field" id="f6" type="search" placeholder="Search records&hellip;" style="width: 100%">
+            </div>
+          </div>
+        </div>
+        <p class="note support" style="margin-block-start: 12px">
+          Invalid is never colour alone: the border thickens, a triangle icon appears and the
+          message is tied to the input with <code>aria-describedby</code>.
+        </p>
+      </section>
+
+      <!-- ===== Nav items ============================================= -->
+      <section class="record" aria-labelledby="c-nav">
+        <div class="record__head">
+          <div>
+            <span class="overline">3px left-edge indicator marks the current destination</span>
+            <h2 class="section-title" id="c-nav">Navigation items</h2>
+          </div>
+        </div>
+        <div class="states">
+          <div class="state state--wide">
+            <span class="overline">Sidebar &mdash; default, hover, focus, current</span>
+            <div class="pad" style="max-width: 280px; background: var(--sidebar)">
+              <nav class="navgroup" aria-label="Sample navigation (sheet)">
+                <a class="navitem" href="components.html">Home</a>
+                <a class="navitem is-hover" href="components.html">Projects <span class="count">4</span></a>
+                <a class="navitem is-focus" href="components.html">Reviews <span class="count">3</span></a>
+                <a class="navitem" href="components.html" aria-current="page">Team</a>
+              </nav>
+            </div>
+          </div>
+          <div class="state state--wide">
+            <span class="overline">Section tabs &mdash; the same 3px indicator, rotated</span>
+            <div class="pad">
+              <nav class="tabs" aria-label="Sample tabs (sheet)">
+                <a href="components.html" aria-current="page">Overview</a>
+                <a href="components.html" class="is-hover">Work <span class="count">31</span></a>
+                <a href="components.html">Milestones</a>
+                <a href="components.html">Documents</a>
+                <a href="components.html">Activity</a>
+              </nav>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===== Status chips ========================================== -->
+      <section class="record" aria-labelledby="c-chip">
+        <div class="record__head">
+          <div>
+            <span class="overline">6px rectangles &mdash; a word plus a shape, never colour alone</span>
+            <h2 class="section-title" id="c-chip">Status chips</h2>
+          </div>
+        </div>
+        <div class="filters">
+          <span class="chip chip--ok"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Accepted</span>
+          <span class="chip chip--attn"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m12 3 9 16H3Z"/></svg>Waiting</span>
+          <span class="chip chip--err"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>Blocked</span>
+          <span class="chip"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>Not started</span>
+          <span class="chip chip--open"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>No record</span>
+          <span class="tag">Demo Project Alpha</span>
+        </div>
+        <p class="note support" style="margin-block-start: 12px">
+          Each state owns one shape: tick = accepted, triangle = needs attention, cross = blocked,
+          square = not started, outlined circle = <em>absence of a record</em>. An absence is always
+          outlined so it can never be mistaken for a measured value.
+        </p>
+      </section>
+
+      <!-- ===== Queue rows ============================================ -->
+      <section class="record" aria-labelledby="c-row">
+        <div class="record__head">
+          <div>
+            <span class="overline">Default, hover, selected, focus</span>
+            <h2 class="section-title" id="c-row">Queue rows</h2>
+          </div>
+        </div>
+        <div class="panel">
+          <a class="qrow" href="components.html">
+            <span class="qrow__title">Placeholder deliverable 014</span><span class="support num">2d</span>
+            <span class="qrow__meta"><span class="chip"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>Task</span><span class="tag">Alpha</span><span class="micro">default</span></span>
+          </a>
+          <a class="qrow is-hover" href="components.html">
+            <span class="qrow__title">Example scope note, revision 3</span><span class="support num">5d</span>
+            <span class="qrow__meta"><span class="chip chip--attn"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m12 3 9 16H3Z"/></svg>Document</span><span class="tag">Beta</span><span class="micro">hover</span></span>
+          </a>
+          <a class="qrow is-selected" href="components.html">
+            <span class="qrow__title">Add placeholder work item set B</span><span class="support num">9d</span>
+            <span class="qrow__meta"><span class="chip chip--err"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>Scope change</span><span class="tag">Gamma</span><span class="micro">selected</span></span>
+          </a>
+          <a class="qrow is-focus" href="components.html">
+            <span class="qrow__title">Sample handbook page, revision 1</span><span class="support num">1d</span>
+            <span class="qrow__meta"><span class="chip chip--attn"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m12 3 9 16H3Z"/></svg>Document</span><span class="tag">Delta</span><span class="micro">keyboard focus</span></span>
+          </a>
+        </div>
+        <p class="note support" style="margin-block-start: 12px">
+          Selection is carried by the same 3px left edge as the sidebar plus a wash, so it survives
+          forced-colors and does not rely on the wash alone.
+        </p>
+      </section>
+
+      <!-- ===== Surfaces ============================================== -->
+      <section class="record" aria-labelledby="c-surf">
+        <div class="record__head">
+          <div>
+            <span class="overline">Record 20px, panel 20px, field 10px, action 12px, chip 6px</span>
+            <h2 class="section-title" id="c-surf">Cards and panels</h2>
+          </div>
+        </div>
+        <div class="cols-3">
+          <div class="record">
+            <span class="overline">Record &mdash; e-0 (flat)</span>
+            <p class="support" style="margin: 4px 0 0">The default. A 1px rule does the separating; paper does not float.</p>
+          </div>
+          <div class="record is-raised">
+            <span class="overline">Record &mdash; e-1</span>
+            <p class="support" style="margin: 4px 0 0">Reserved for something that genuinely lifts, such as sticky chrome.</p>
+          </div>
+          <div class="record is-floating">
+            <span class="overline">Record &mdash; e-2</span>
+            <p class="support" style="margin: 4px 0 0">The ceiling. Menus and popovers only; nothing higher exists.</p>
+          </div>
+        </div>
+        <div class="panel" style="margin-block-start: 20px">
+          <div class="panel__head">
+            <div><span class="overline">Panel</span><h3 class="sub-title">Head, flush body, rule between</h3></div>
+            <button class="action action--quiet action--small" type="button">Action</button>
+          </div>
+          <div class="panel__body">
+            <p class="support" style="margin: 0">A panel is a record whose head is separated by a rule and whose body can go flush for a table.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===== Empty and loading ===================================== -->
+      <section class="record" aria-labelledby="c-states">
+        <div class="record__head">
+          <div>
+            <span class="overline">The two states a queue spends real time in</span>
+            <h2 class="section-title" id="c-states">Empty and loading</h2>
+          </div>
+        </div>
+        <div class="cols-2">
+          <div class="panel">
+            <div class="panel__head"><div><span class="overline">Empty</span><h3 class="sub-title">Nothing is waiting</h3></div></div>
+            <div class="empty">
+              <strong class="sub-title">Your review queue is clear</strong>
+              <span class="support">Nothing is waiting on a decision from you. New items arrive here as they are submitted.</span>
+              <button class="action action--quiet action--small" type="button" style="margin-block-start: 8px">See decided items</button>
+            </div>
+          </div>
+          <div class="panel" aria-busy="true">
+            <div class="panel__head"><div><span class="overline">Loading</span><h3 class="sub-title">Skeleton</h3></div></div>
+            <div>
+              <span class="sr-only">Loading the review queue</span>
+              <div class="sk-row" aria-hidden="true">
+                <span class="skeleton sk-line sk-line--title" style="width: 72%"></span>
+                <span class="skeleton sk-line" style="width: 28px"></span>
+                <span class="sk-row__meta"><span class="skeleton sk-chip"></span><span class="skeleton sk-chip" style="width: 60px"></span></span>
+              </div>
+              <div class="sk-row" aria-hidden="true">
+                <span class="skeleton sk-line sk-line--title" style="width: 58%"></span>
+                <span class="skeleton sk-line" style="width: 28px"></span>
+                <span class="sk-row__meta"><span class="skeleton sk-chip" style="width: 78px"></span><span class="skeleton sk-chip" style="width: 52px"></span></span>
+              </div>
+              <div class="sk-row" aria-hidden="true">
+                <span class="skeleton sk-line sk-line--title" style="width: 66%"></span>
+                <span class="skeleton sk-line" style="width: 28px"></span>
+                <span class="sk-row__meta"><span class="skeleton sk-chip" style="width: 66px"></span><span class="skeleton sk-chip" style="width: 48px"></span></span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <p class="note support" style="margin-block-start: 12px">
+          The skeleton rows use the real row geometry, so nothing jumps when data lands. The sheen is
+          a transform animation that <code>prefers-reduced-motion</code> removes; the bars stay
+          visible either way, so the state never disappears. The live region is the
+          <code>aria-busy</code> panel, and the shapes are <code>aria-hidden</code>.
+        </p>
+      </section>
+
+      <!-- ===== Focus ================================================= -->
+      <section class="record" aria-labelledby="c-focus">
+        <div class="record__head">
+          <div>
+            <span class="overline">One ring everywhere &mdash; 2px, 2px offset</span>
+            <h2 class="section-title" id="c-focus">Focus</h2>
+          </div>
+        </div>
+        <p class="note support" style="margin-block-end: 12px">
+          <code>--focus</code> is Paper Red <code>#D0021A</code> in light and white
+          <code>#FFFFFF</code> in dark, so the ring always contrasts with the surface behind it.
+          Rows and nav items use a negative offset so the ring sits inside the row instead of
+          overlapping the one above. Under <code>forced-colors</code> the ring becomes
+          <code>Highlight</code>.
+        </p>
+        <div class="filters">
+          <button class="action is-focus" type="button">Primary</button>
+          <button class="action action--quiet is-focus" type="button">Quiet</button>
+          <input class="field is-focus" type="text" value="Field" style="max-inline-size: 160px">
+          <a class="navitem is-focus" href="components.html" style="max-inline-size: 160px">Nav item</a>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<div class="mock-badges" aria-hidden="true"><span class="mock-badge">MOCKED</span></div>
+</body>
+</html>

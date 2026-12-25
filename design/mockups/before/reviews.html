@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BEFORE · Reviews (legacy Performance tab) — Sigma Dashboard mockup (MOCKED)</title>
+<link rel="stylesheet" href="css/tokens.css">
+<link rel="stylesheet" href="css/base.css">
+<link rel="stylesheet" href="css/components.css">
+<link rel="stylesheet" href="css/decor.css">
+<link rel="stylesheet" href="css/views/performance.css">
+<link rel="stylesheet" href="mock.css">
+<script>
+  (function () {
+    var t = new URLSearchParams(location.search).get('theme');
+    if (t === 'dark' || t === 'light') document.documentElement.setAttribute('data-theme', t);
+  })();
+</script>
+</head>
+<body>
+<div class="app-shell">
+
+  <header class="topbar glass">
+    <div class="topbar__brand">
+      <span class="sigma-orb brand-orb" aria-hidden="true"></span>
+      <span class="topbar__brand-text">
+        <span class="brand-default">
+          <span class="eyebrow">Viper operations</span>
+          <strong>Sigma Dashboard</strong>
+        </span>
+        <strong class="brand-collapsed" aria-hidden="true">Performance</strong>
+      </span>
+    </div>
+    <nav class="topbar__nav" aria-label="Dashboard views">
+      <div class="segmented" role="tablist" aria-label="Dashboard views">
+        <span class="segmented__indicator" aria-hidden="true" style="transform: translateX(188px)"></span>
+        <button class="segmented__item" role="tab" type="button" aria-selected="false" title="Overview">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+          <span class="segmented__label">Overview</span>
+        </button>
+        <button class="segmented__item" role="tab" type="button" aria-selected="false" title="HQ">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg>
+          <span class="segmented__label">HQ</span>
+        </button>
+        <button class="segmented__item" role="tab" type="button" aria-selected="false" title="Attendance">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2v4"/><path d="M16 2v4"/><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M3 10h18"/><path d="M8 14h.01"/><path d="M12 14h.01"/><path d="M16 14h.01"/><path d="M8 18h.01"/><path d="M12 18h.01"/><path d="M16 18h.01"/></svg>
+          <span class="segmented__label">Attendance</span>
+        </button>
+        <button class="segmented__item" role="tab" type="button" aria-selected="false" title="Reports">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
+          <span class="segmented__label">Reports</span>
+        </button>
+        <button class="segmented__item is-active" role="tab" type="button" aria-selected="true" title="Performance">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>
+          <span class="segmented__label">Performance</span>
+        </button>
+        <button class="segmented__item" role="tab" type="button" aria-selected="false" title="Goals">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg>
+          <span class="segmented__label">Goals</span>
+        </button>
+        <button class="segmented__item" role="tab" type="button" aria-selected="false" title="Projects">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/><path d="M8 10v4"/><path d="M12 10v2"/><path d="M16 10v6"/></svg>
+          <span class="segmented__label">Projects</span>
+        </button>
+        <button class="segmented__item" role="tab" type="button" aria-selected="false" title="Sheets">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M3 15h18"/><path d="M9 3v18"/><path d="M15 3v18"/></svg>
+          <span class="segmented__label">Sheets</span>
+        </button>
+        <button class="segmented__item" role="tab" type="button" aria-selected="false" title="Users">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span class="segmented__label">Users</span>
+        </button>
+      </div>
+    </nav>
+    <div class="topbar__actions">
+      <button class="today-button" type="button">Today</button>
+      <div class="datestepper">
+        <button class="icon-button" type="button" aria-label="Previous day">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+        </button>
+        <input type="date" value="2026-01-15" aria-label="Dashboard date">
+        <button class="icon-button" type="button" aria-label="Next day">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+        </button>
+      </div>
+      <button class="icon-button" type="button" aria-label="Sign out">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main class="content">
+    <h1 class="title view-title">Performance</h1>
+    <div id="view-panel" role="tabpanel" aria-label="Performance" tabindex="0" class="view-enter">
+
+      <section class="view-grid">
+        <p class="recon-banner">
+          <strong>Reconstruction &middot; MOCKED.</strong>
+          <span>Legacy had no Reviews screen; the nearest legacy surface is Performance evaluations
+          (<code>frontend/src/components/PerformanceView.tsx</code>) &mdash; a ranked list with a grade pill, rating, report completion, punctuality and an expandable What / How / Why detail. All names, grades and percentages are placeholder sample data.</span>
+        </p>
+
+        <section class="card card--wide perf-card tile">
+          <header class="section-header">
+            <div>
+              <span class="eyebrow">What &middot; How &middot; Why</span>
+              <h2 class="h2">Performance leaderboard</h2>
+            </div>
+            <div class="section-header__actions">
+              <div class="perf-controls">
+                <div class="segmented" role="tablist" aria-label="Performance period">
+                  <span class="segmented__indicator" aria-hidden="true" style="transform: translateX(4px); width: 66px"></span>
+                  <button class="segmented__item is-active" role="tab" type="button" aria-selected="true"><span class="segmented__label">Week</span></button>
+                  <button class="segmented__item" role="tab" type="button" aria-selected="false"><span class="segmented__label">Month</span></button>
+                  <button class="segmented__item" role="tab" type="button" aria-selected="false"><span class="segmented__label">Custom</span></button>
+                </div>
+                <button type="button" class="perf-sort" aria-pressed="false">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21 16-4 4-4-4"/><path d="M17 20V4"/><path d="m3 8 4-4 4 4"/><path d="M7 4v16"/></svg>
+                  Best first
+                </button>
+              </div>
+            </div>
+          </header>
+
+          <div class="perf-list">
+            <div class="perf-list__head" aria-hidden="true">
+              <span>#</span><span>Grade</span><span>Name</span><span>Rating</span><span>Reports</span><span>Punctual</span><span>Highlight</span><span></span>
+            </div>
+
+            <div class="perf-row is-open">
+              <button type="button" class="perf-row__head" aria-expanded="true" aria-controls="perf-panel-1" aria-label="Rank 1, Sample Person A, grade Over (sample)">
+                <span class="perf-rank num perf-rank--medal perf-rank--medal-1" aria-hidden="true">1</span>
+                <span class="pill perf-grade pill-over"><span class="pill__dot" aria-hidden="true"></span>Over</span>
+                <span class="perf-name">Sample Person A</span>
+                <span class="perf-rating">
+                  <span class="num">88%</span>
+                  <svg class="sparkline" role="img" aria-label="Sample rating trend" width="88" height="28" viewBox="0 0 88 28" preserveAspectRatio="none">
+                    <path class="sparkline__line" d="M2 14 L23 10 L44 12 L65 7 L86 5"/>
+                    <circle class="sparkline__dot" cx="86" cy="5" r="2"/>
+                  </svg>
+                </span>
+                <span class="perf-stat num" title="Report completion">92%</span>
+                <span class="perf-stat num" title="Punctuality">95%</span>
+                <span class="perf-accomplishment-line">Placeholder highlight sentence for the sample period.</span>
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" class="perf-chevron is-open"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+              <div class="perf-row__panel" id="perf-panel-1" role="region" aria-label="Sample Person A — performance detail">
+                <div class="perf-detail">
+                  <section class="perf-col" aria-label="What — output">
+                    <h3 class="perf-col__title">What</h3>
+                    <div class="perf-col__rating">
+                      <strong class="num">88%</strong><span class="muted"> avg</span>
+                      <svg class="sparkline" role="img" aria-label="Sample rating trend" width="88" height="28" viewBox="0 0 88 28" preserveAspectRatio="none">
+                        <path class="sparkline__line" d="M2 14 L23 10 L44 12 L65 7 L86 5"/>
+                        <circle class="sparkline__dot" cx="86" cy="5" r="2"/>
+                      </svg>
+                    </div>
+                    <p class="perf-accomplishment">Placeholder accomplishment text. Sample content only &mdash; not a real evaluation.</p>
+                    <p class="perf-col__meta muted num">92% reports complete &middot; 1 missing (sample)</p>
+                  </section>
+                  <section class="perf-col" aria-label="How — work pattern">
+                    <h3 class="perf-col__title">How</h3>
+                    <p class="perf-col__meta num">In 21:01 &middot; Out 06:03 (sample)</p>
+                    <ul class="perf-counts">
+                      <li><span class="muted">On time</span><b class="num">5</b></li>
+                      <li><span class="muted">Late</span><b class="num">1</b></li>
+                      <li><span class="muted">15+</span><b class="num">0</b></li>
+                      <li><span class="muted">No Show</span><b class="num">0</b></li>
+                      <li><span class="muted">Absent</span><b class="num">0</b></li>
+                    </ul>
+                    <p class="perf-col__meta muted num">95% punctual &middot; 9.1h vs ~9h (sample)</p>
+                  </section>
+                  <section class="perf-col" aria-label="Why — verdict">
+                    <h3 class="perf-col__title">Why</h3>
+                    <div class="perf-verdict">
+                      <div class="perf-verdict__head">
+                        <span class="perf-verdict__grade">Over</span>
+                        <button type="button" class="perf-toggle" aria-expanded="false">
+                          Show full narrative
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" class="perf-chevron"><path d="m6 9 6 6 6-6"/></svg>
+                        </button>
+                      </div>
+                      <dl class="perf-verdict__lines">
+                        <div><dt>What</dt><dd>Placeholder "what" line.</dd></div>
+                        <div><dt>How</dt><dd>Placeholder "how" line.</dd></div>
+                        <div><dt>Why</dt><dd>Placeholder "why" line.</dd></div>
+                      </dl>
+                    </div>
+                    <ul class="perf-feedback">
+                      <li class="perf-feedback__item">
+                        <p class="perf-feedback__note">Sample feedback note &mdash; placeholder text.</p>
+                        <p class="perf-feedback__meta muted num">Jan 9, 2026 &middot; sample source</p>
+                      </li>
+                    </ul>
+                  </section>
+                </div>
+              </div>
+            </div>
+
+            <div class="perf-row">
+              <button type="button" class="perf-row__head" aria-expanded="false" aria-controls="perf-panel-2" aria-label="Rank 2, Sample Person B, grade Good (sample)">
+                <span class="perf-rank num perf-rank--medal perf-rank--medal-2" aria-hidden="true">2</span>
+                <span class="pill perf-grade pill-good"><span class="pill__dot" aria-hidden="true"></span>Good</span>
+                <span class="perf-name">Sample Person B</span>
+                <span class="perf-rating">
+                  <span class="num">79%</span>
+                  <svg class="sparkline" role="img" aria-label="Sample rating trend" width="88" height="28" viewBox="0 0 88 28" preserveAspectRatio="none">
+                    <path class="sparkline__line" d="M2 10 L23 13 L44 11 L65 14 L86 9"/>
+                    <circle class="sparkline__dot" cx="86" cy="9" r="2"/>
+                  </svg>
+                </span>
+                <span class="perf-stat num" title="Report completion">84%</span>
+                <span class="perf-stat num" title="Punctuality">81%</span>
+                <span class="perf-accomplishment-line">Placeholder highlight sentence, sample row two.</span>
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" class="perf-chevron"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+            </div>
+
+            <div class="perf-row">
+              <button type="button" class="perf-row__head" aria-expanded="false" aria-controls="perf-panel-3" aria-label="Rank 3, Sample Person C, grade Average (sample)">
+                <span class="perf-rank num perf-rank--medal perf-rank--medal-3" aria-hidden="true">3</span>
+                <span class="pill perf-grade pill-average"><span class="pill__dot" aria-hidden="true"></span>Average</span>
+                <span class="perf-name">Sample Person C</span>
+                <span class="perf-rating">
+                  <span class="num">66%</span>
+                  <svg class="sparkline" role="img" aria-label="Sample rating trend" width="88" height="28" viewBox="0 0 88 28" preserveAspectRatio="none">
+                    <path class="sparkline__line" d="M2 12 L23 15 L44 17 L65 16 L86 15"/>
+                    <circle class="sparkline__dot" cx="86" cy="15" r="2"/>
+                  </svg>
+                </span>
+                <span class="perf-stat num" title="Report completion">70%</span>
+                <span class="perf-stat num" title="Punctuality">62%</span>
+                <span class="perf-accomplishment-line">&mdash; (mock)</span>
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" class="perf-chevron"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+            </div>
+
+            <div class="perf-row">
+              <button type="button" class="perf-row__head" aria-expanded="false" aria-controls="perf-panel-4" aria-label="Rank 4, Sample Person D, grade Under (sample)">
+                <span class="perf-rank num" aria-hidden="true">4</span>
+                <span class="pill perf-grade pill-under"><span class="pill__dot" aria-hidden="true"></span>Under</span>
+                <span class="perf-name">Sample Person D</span>
+                <span class="perf-rating">
+                  <span class="num">&mdash;</span>
+                  <span class="sparkline sparkline--empty num" role="img" aria-label="No rating trend">&mdash;</span>
+                </span>
+                <span class="perf-stat num" title="Report completion">48%</span>
+                <span class="perf-stat num" title="Punctuality">55%</span>
+                <span class="perf-accomplishment-line">&mdash; (mock)</span>
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" class="perf-chevron"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+            </div>
+          </div>
+        </section>
+      </section>
+
+    </div>
+  </main>
+</div>
+
+<div class="mock-badges" aria-hidden="true">
+  <span class="mock-badge">MOCKED</span>
+  <span class="mock-badge mock-badge--recon">RECONSTRUCTION</span>
+</div>
+</body>
+</html>
