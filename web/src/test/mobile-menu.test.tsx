@@ -151,10 +151,7 @@ describe("MobileMenu", () => {
     }
 
     expect(within(drawer).getByRole("link", { name: "Admin" })).toHaveAttribute("href", "/admin");
-    expect(within(drawer).getByRole("link", { name: "Sign out" })).toHaveAttribute(
-      "href",
-      "/login",
-    );
+    expect(within(drawer).getByRole("button", { name: "Sign out" })).toBeInTheDocument();
     expect(within(drawer).getByText("Leo Hamato")).toBeInTheDocument();
 
     await u.click(within(drawer).getByRole("button", { name: /Switch to dark theme/ }));
@@ -167,7 +164,7 @@ describe("MobileMenu", () => {
     renderMenu({ onSignOut });
     await u.click(trigger());
 
-    await u.click(within(screen.getByRole("dialog")).getByRole("link", { name: "Sign out" }));
+    await u.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Sign out" }));
 
     expect(onSignOut).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();

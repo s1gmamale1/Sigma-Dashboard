@@ -20,7 +20,7 @@ This app is new and runs alongside the legacy app; **the legacy deployment on
 
 The platform API is optional for UI work: with no backend running the app still
 renders (auth falls back to its mocked state) and the contrast gate still
-passes, because the expected `/api/v1/platform/auth/me` failure is filtered out
+passes, because the expected `/api/v1/platform/auth/session` failure is filtered out
 of the error assertions.
 
 ## Install
@@ -90,7 +90,7 @@ theme. For each case it asserts:
 - `documentElement.scrollWidth <= clientWidth` (no horizontal overflow),
 - at 390x844, a clean scroll to the bottom (`scrollHeight >= clientHeight`),
 - zero `console.error` and zero uncaught page errors — the expected
-  `/api/v1/platform/auth/me` 404 / connection refusal with no backend running is
+  `/api/v1/platform/auth/session` 404 / connection refusal with no backend running is
   filtered out by name; real JS and React errors are not.
 
 It writes `<out>/contrast-report.json` plus
@@ -118,7 +118,7 @@ from `web/` itself and kills it on exit, so run `npm run build` first.
 | Rendered contrast + overflow gate (`scripts/contrast-check.mjs`) | **Built** | axe-core in real Chrome, 7 routes x 2 viewports x 2 themes + menu-open |
 | Unit tests for the drawer (`src/test/mobile-menu.test.tsx`) | **Built** | Vitest + Testing Library, 11 cases |
 | Login screen, cookie session & CSRF wrapper (`src/lib/api.ts`, `src/lib/auth.tsx`, `src/routes/LoginPage.tsx`) | **Built** | wired to real `POST /api/v1/platform/auth/login`, `GET /api/v1/platform/auth/session`, `POST /api/v1/platform/auth/logout` with `sigma_session` + `sigma_csrf` cookies, `X-CSRF-Token` header, and `{data, meta, error}` envelope; dev preview fallback is visibly tagged `MOCKED` only when backend is unreachable |
-| Projects / reviews / team / admin page data | **Mocked** | clearly fake placeholder rows, labelled on screen with a `MOCKED` badge |
+| Projects / reviews / team / admin page data | **Mocked** | honest empty states with zero invented rows, labelled on screen with a `MOCKED` badge |
 | Attendance, progress and acceptance figures | **Mocked** | never inferred — no real numbers are displayed anywhere yet |
 | Viper endpoints (`X-Viper-Token`, `{data, meta, error}`) | **Spec-only** | backend lane owns the contract; the client does not call them yet |
 
@@ -126,9 +126,9 @@ Any screen showing mocked data renders a visible `MOCKED` badge, so a
 screenshot can never be mistaken for real operations data. The drawer shows one
 too when it is handed `isMocked`.
 
-**Provenance.** Only the drawer, its tests and the contrast script were built
-and verified on this branch (`wave1/fe-mobile-contrast`) — `npm run typecheck`,
-`npm run lint` and `npm test` all pass here. The other rows describe the W1
-frontend as a whole and arrive from the sibling W1 slots; a full green
-`npm run check:contrast` needs those routes present, so it can only be run once
-the W1 frontend branches are merged.
+**Local HTTP backend startup (same-origin cookie dev):**
+```bash
+SIGMA_SESSION_COOKIE_SECURE=false SIGMA_JWT_SECRET=dev-secret-change-me-16chars SIGMA_VIPER_TOKEN=dev-viper-token-16chars \
+  PYTHONPATH=backend uvicorn app.main:app --host 127.0.0.1 --port 8002
+```
+Then start the SPA with `VITE_API_TARGET=http://127.0.0.1:8002 npm run dev` (or `npm run preview`). Vite proxies `/api/*` on the same origin so `SameSite=Lax` cookies (`sigma_session` HttpOnly, `sigma_csrf` readable) flow cleanly while legacy `:8001` stays untouched.

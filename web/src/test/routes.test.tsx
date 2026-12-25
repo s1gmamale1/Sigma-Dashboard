@@ -241,3 +241,24 @@ describe("theme", () => {
     expect(window.localStorage.length).toBe(1);
   });
 });
+
+describe("shell review regressions", () => {
+  it("handles malformed percent-encoded route segments without crashing", () => {
+    renderRoute("/projects/%");
+    expect(screen.getByRole("heading", { level: 1 })).toBeInTheDocument();
+  });
+
+  it("moves focus between UserMenu items with ArrowDown and ArrowUp", async () => {
+    const user = userEvent.setup();
+    renderRoute("/");
+    const trigger = screen.getByRole("button", { name: /account/i });
+    await user.click(trigger);
+    const menu = screen.getByRole("menu");
+    const items = within(menu).getAllByRole("menuitem");
+    expect(items[0]).toHaveFocus();
+    await user.keyboard("{ArrowDown}");
+    expect(items[1]).toHaveFocus();
+    await user.keyboard("{ArrowUp}");
+    expect(items[0]).toHaveFocus();
+  });
+});

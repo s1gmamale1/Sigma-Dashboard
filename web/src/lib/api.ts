@@ -215,7 +215,12 @@ export async function apiFetch<T>(
 
   if (UNSAFE_METHODS.has(verb) && !skipCsrf) {
     const token = resolveCsrfToken();
-    if (token) headers[CSRF_HEADER_NAME] = token;
+    if (token) {
+      for (const key of Object.keys(headers)) {
+        if (key.toLowerCase() === CSRF_HEADER_NAME.toLowerCase()) delete headers[key];
+      }
+      headers[CSRF_HEADER_NAME] = token;
+    }
   }
 
   let response: Response;

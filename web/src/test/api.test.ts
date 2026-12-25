@@ -307,3 +307,26 @@ describe("browser storage", () => {
     expect(sessionStorage.length).toBe(0);
   });
 });
+
+describe("apiFetch review regressions", () => {
+  it("overwrites caller-supplied lowercase x-csrf-token without creating duplicate headers", async () => {
+    setCsrfToken("fresh-csrf-token");
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ data: { ok: true }, meta: null, error: null }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await apiFetch("/api/v1/platform/auth/logout", {
+      method: "POST",
+      headers: { "x-csrf-token": "stale-token" },
+    });
+
+    const sentHeaders = fetchMock.mock.calls[0][1].headers as Record<string, string>;
+    const csrfKeys = Object.keys(sentHeaders).filter((k) => k.toLowerCase() === "x-csrf-token");
+    expect(csrfKeys).toEqual(["X-CSRF-Token"]);
+    expect(sentHeaders["X-CSRF-Token"]).toBe("fresh-csrf-token");
+  });
+});

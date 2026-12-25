@@ -210,8 +210,15 @@ async function scrollToBottom(page) {
         clientHeight: document.documentElement.clientHeight,
       };
     });
-    const clean = result.scrollHeight >= result.clientHeight;
-    return { ok: clean, ...result, error: clean ? null : "scrollHeight < clientHeight" };
+    const reachedBottom = result.scrollY + result.clientHeight >= result.scrollHeight - 2;
+    const clean = result.scrollHeight >= result.clientHeight && reachedBottom;
+    return {
+      ok: clean,
+      ...result,
+      error: clean
+        ? null
+        : `scroll failed (scrollY=${result.scrollY}, clientHeight=${result.clientHeight}, scrollHeight=${result.scrollHeight})`,
+    };
   } catch (error) {
     return { ok: false, error: String(error && error.message ? error.message : error) };
   }

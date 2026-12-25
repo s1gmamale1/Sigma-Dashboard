@@ -50,6 +50,14 @@ interface Crumb {
   label: string;
 }
 
+function safeDecodeSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
 function useBreadcrumbs(): Crumb[] {
   const { pathname } = useLocation();
   const segments = pathname.split("/").filter(Boolean);
@@ -63,7 +71,7 @@ function useBreadcrumbs(): Crumb[] {
   segments.forEach((segment, index) => {
     crumbs.push({
       to: `/${segments.slice(0, index + 1).join("/")}`,
-      label: CRUMB_LABELS[segment] ?? decodeURIComponent(segment),
+      label: CRUMB_LABELS[segment] ?? safeDecodeSegment(segment),
     });
   });
   return crumbs;
@@ -120,7 +128,33 @@ function UserMenu({ onNavigate, onSignOut }: { onNavigate?: () => void; onSignOu
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") close(true);
+      if (event.key === "Escape") {
+        event.preventDefault();
+        close(true);
+        return;
+      }
+      if (event.key === "Tab") {
+        close(false);
+        return;
+      }
+      const items = Array.from(
+        panelRef.current?.querySelectorAll<HTMLElement>("[role='menuitem']") ?? [],
+      );
+      if (items.length === 0) return;
+      const idx = items.indexOf(document.activeElement as HTMLElement);
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        items[(idx + 1) % items.length]?.focus();
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        items[(idx - 1 + items.length) % items.length]?.focus();
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        items[0]?.focus();
+      } else if (event.key === "End") {
+        event.preventDefault();
+        items[items.length - 1]?.focus();
+      }
     };
     const onPointerDown = (event: PointerEvent) => {
       if (!wrapRef.current?.contains(event.target as Node)) close(false);
@@ -233,10 +267,16 @@ export function AppShell({ mobileMenuTrigger }: AppShellProps) {
   const { user, isMocked, logout } = useAuth();
   const searchHintId = useId();
 
-  const handleSignOut = useCallback(() => {
-    void logout().finally(() => {
+  const [signOutError, setSignOutError] = useState<string | null>(null);
+
+  const handleSignOut = useCallback(async () => {
+    setSignOutError(null);
+    try {
+      await logout();
       navigate("/login");
-    });
+    } catch {
+      setSignOutError("Could not sign out right now. Please try again.");
+    }
   }, [logout, navigate]);
 
   return (
@@ -315,6 +355,11 @@ export function AppShell({ mobileMenuTrigger }: AppShellProps) {
           </header>
 
           <main className="workarea" id="main">
+            {signOutError ? (
+              <div className="status status--error" role="alert" style={{ marginBottom: "16px" }}>
+                {signOutError}
+              </div>
+            ) : null}
             <Outlet />
           </main>
         </div>

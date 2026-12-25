@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Link, NavLink } from "react-router-dom";
+import { NavLink } from "react-router-dom";
 
 import type { AuthUser, ResolvedTheme } from "../lib/types";
 import "./mobile-menu.css";
@@ -110,8 +110,9 @@ export function MobileMenu({
   }, [open, close]);
 
   const handleSignOut = () => {
-    onSignOut?.();
-    close();
+    void Promise.resolve(onSignOut?.()).finally(() => {
+      close();
+    });
   };
 
   const nextTheme: ResolvedTheme = resolvedTheme === "dark" ? "light" : "dark";
@@ -204,9 +205,9 @@ export function MobileMenu({
                 Switch to {nextTheme} theme
                 <span className="mobile-menu__support">Now: {resolvedTheme}</span>
               </button>
-              <Link to="/login" className="mobile-menu__item" onClick={handleSignOut}>
+              <button type="button" className="mobile-menu__item" onClick={handleSignOut}>
                 Sign out
-              </Link>
+              </button>
             </div>
 
             {isMocked ? <p className="mobile-menu__mocked">MOCKED</p> : null}

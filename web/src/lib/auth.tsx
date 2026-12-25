@@ -17,6 +17,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -101,6 +102,7 @@ const SIGNED_OUT: AuthState = {
 /* -------------------------------------------------------------------------- */
 
 export function AuthProvider({ children }: { children: ReactNode }) {
+  const requestGenRef = useRef(0);
   const [state, setState] = useState<AuthState>({
     user: null,
     status: "loading",
@@ -109,6 +111,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   });
 
   const refreshSession = useCallback(async (): Promise<AuthUser | null> => {
+    const gen = ++requestGenRef.current;
     if (MOCK_AUTH_FORCED) {
       setState({ ...SIGNED_OUT, isMocked: true });
       return null;
@@ -116,6 +119,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     try {
       const { data } = await apiFetch<SessionPayload | null>(`${AUTH_BASE}/session`);
+      if (gen !== requestGenRef.current) return null;
       const user = mapUser(data);
       if (!user) {
         setState(SIGNED_OUT);
@@ -129,6 +133,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       });
       return user;
     } catch (error) {
+      if (gen !== requestGenRef.current) return null;
       // 401 here is a real signed-out state: the backend answered.
       setState({ ...SIGNED_OUT, isMocked: isUnreachable(error) });
       return null;
@@ -141,10 +146,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const login = useCallback(
     async (username: string, password: string): Promise<AuthUser> => {
+      const gen = ++requestGenRef.current;
       try {
+        // Login is the endpoint that mints sigma_csrf (ADR 0003), so it cannot require a pre-existing CSRF token.
         const { data } = await apiFetch<SessionPayload | null>(`${AUTH_BASE}/login`, {
           method: "POST",
           body: JSON.stringify({ username, password }),
+          skipCsrf: true,
         });
 
         const source = unwrapPayload(data);
@@ -158,17 +166,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
         // Memory only — the cookie is the source of truth, this is the fallback.
         const token = source?.csrf_token ?? readCsrfCookie();
-        setCsrfToken(token ?? null);
-        setState({ user, status: "authenticated", isMocked: false, csrfToken: token ?? null });
+        if (gen === requestGenRef.current) {
+          setCsrfToken(token ?? null);
+          setState({ user, status: "authenticated", isMocked: false, csrfToken: token ?? null });
+        }
         return user;
       } catch (error) {
-        // Surface an unreachable backend so the UI can offer preview mode.
-        setState((previous) => ({
-          ...previous,
-          user: null,
-          status: "unauthenticated",
-          isMocked: previous.isMocked || isUnreachable(error),
-        }));
+        if (gen === requestGenRef.current) {
+          // Never make isMocked sticky: a real 401/403/429 proves the backend is reachable.
+          setState({
+            user: null,
+            status: "unauthenticated",
+            isMocked: isUnreachable(error),
+            csrfToken: null,
+          });
+        }
         throw error;
       }
     },
@@ -176,20 +188,32 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const logout = useCallback(async (): Promise<void> => {
-    try {
-      if (!MOCK_AUTH_FORCED) {
-        // apiFetch attaches X-CSRF-Token for us (cookie, then in-memory token).
-        await apiFetch<{ logged_out: boolean } | null>(`${AUTH_BASE}/logout`, {
-          method: "POST",
-        });
-      }
-    } finally {
+    const gen = ++requestGenRef.current;
+    if (MOCK_AUTH_FORCED || state.isMocked) {
       setCsrfToken(null);
-      setState((previous) => ({ ...SIGNED_OUT, isMocked: previous.isMocked }));
+      setState({ ...SIGNED_OUT, isMocked: true });
+      return;
     }
-  }, []);
+    try {
+      // apiFetch attaches X-CSRF-Token for us (cookie, then in-memory token).
+      await apiFetch<{ logged_out: boolean } | null>(`${AUTH_BASE}/logout`, {
+        method: "POST",
+      });
+    } catch (error) {
+      // A 401 means the session is already gone server-side; any other failure
+      // leaves the server session intact, so do not claim logout succeeded.
+      if (!(error instanceof ApiError && error.status === 401)) {
+        throw error;
+      }
+    }
+    if (gen === requestGenRef.current) {
+      setCsrfToken(null);
+      setState(SIGNED_OUT);
+    }
+  }, [state.isMocked]);
 
   const loginAsMockedPreview = useCallback((username = "preview") => {
+    requestGenRef.current += 1;
     setState({
       user: {
         id: username,
