@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .. import ratelimit
-from ..auth import check_password, get_current_user
+from ..auth import check_password, get_current_user, hash_password
 from ..config import Settings, get_settings
 from ..db import get_db, utc_now
 from ..models import User
@@ -25,6 +25,9 @@ from .sessions import (
 )
 
 router = APIRouter(prefix="/api/v1/platform/auth", tags=["Platform auth"])
+
+# Fixed-cost stand-in hash for logins with an unknown username (timing equalisation).
+_DUMMY_HASH = hash_password("sigma-timing-equaliser")
 
 
 def _user_payload(user: User) -> dict:
@@ -76,7 +79,10 @@ def session_login(
             detail="Too many login attempts — try again in a minute",
         )
     user = db.scalar(select(User).where(User.username == payload.username))
-    if user is None or not user.active or not check_password(payload.password, user.password_hash):
+    # Always pay for exactly one bcrypt check so unknown and disabled usernames take
+    # as long as a wrong password and the response time doesn't reveal which accounts exist.
+    password_ok = check_password(payload.password, user.password_hash if user else _DUMMY_HASH)
+    if user is None or not user.active or not password_ok:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid username or password")
     user.last_login_at = utc_now()
     raw_session, raw_csrf, _ = issue_session(db, user, settings)

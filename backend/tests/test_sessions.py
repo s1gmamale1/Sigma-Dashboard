@@ -430,3 +430,23 @@ def test_platform_auth_responses_are_never_cached(env):
     anon = client.get("/api/v1/platform/auth/session")
     assert anon.status_code == 401
     assert "no-store" in anon.headers.get("cache-control", "")
+
+
+def test_login_runs_bcrypt_for_unknown_and_disabled_users(env, monkeypatch):
+    """Unknown or disabled usernames must cost one bcrypt check, like a wrong password."""
+    from backend.app.platform import routes as platform_routes
+
+    calls = []
+    real = platform_routes.check_password
+
+    def counting(password, password_hash):
+        calls.append(password_hash)
+        return real(password, password_hash)
+
+    monkeypatch.setattr(platform_routes, "check_password", counting)
+    client, _, _ = env
+    for username in ("no-such-user", "syn-off", "syn-admin"):
+        calls.clear()
+        login(client, username=username, password="wrong")
+        assert len(calls) == 1, username
+        assert calls[0].startswith("$2"), username
