@@ -467,9 +467,9 @@ async function main() {
 
 main()
   .then((code) => {
-    process.exitCode = code;
+    process.exit(code);
   })
   .catch((error) => {
     process.stderr.write(`contrast-check failed: ${error && error.stack ? error.stack : error}\n`);
-    process.exitCode = 1;
+    process.exit(1);
   });

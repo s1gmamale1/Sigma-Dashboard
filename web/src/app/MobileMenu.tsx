@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Link, NavLink } from "react-router-dom";
 
 import type { AuthUser, ResolvedTheme } from "../lib/types";
@@ -137,7 +138,7 @@ export function MobileMenu({
         Menu
       </button>
 
-      {open ? (
+      {open ? createPortal(
         <div className="mobile-menu">
           <div
             className="mobile-menu__backdrop"
@@ -210,7 +211,8 @@ export function MobileMenu({
 
             {isMocked ? <p className="mobile-menu__mocked">MOCKED</p> : null}
           </div>
-        </div>
+        </div>,
+        document.body
       ) : null}
     </>
   );
