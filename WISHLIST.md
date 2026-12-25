@@ -396,3 +396,5 @@ pill fallback. The legacy file:line references above stay valid for the legacy a
   `npm audit --omit=dev` shows exactly **one shipped** advisory: `zod` (high, fix available). The rest are build- or
   dev-only. Legacy stays byte-frozen until cutover (:8001 rule), so the `zod` bump waits for Leo's call or cutover.
   `web/` must carry zero high or critical advisories on shipped dependencies.
+  Jorvis call (2026-12-25): **hold until cutover**. The legacy app is only reachable internally until then,
+  and the `zod` fix is due at cutover. If Raphael rates it Critical for legacy, it goes to Jorvis, then Leo.
