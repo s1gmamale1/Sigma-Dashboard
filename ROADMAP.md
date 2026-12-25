@@ -20,8 +20,8 @@ Everything in this file is **Spec-only** unless a later wave's merged PR says ot
 2026 platform docs describe code that exists only in a private local workspace and was never
 committed here (`docs/platform/STATUS.md:7-8`); for this repo it counts as Spec-only.
 
-**Plan Page (authoritative wave table):**
-<https://cursor.com/canvas/store-97c60f65-9b67-42ca-9b1e-039bdb500a68/8f253b3b-5546-49d8-9235-cbd0f9f35781>
+**Plan Page (authoritative wave table):** the squad's private Plan Page, linked from the W0 PR
+(#10). Its URL is kept out of this public file under rule 5.
 
 ## Evidence paths used in this file
 
@@ -53,7 +53,8 @@ Every `path:line` below was read or grepped before being written down. New files
 6. **One PR per wave**, with `docs/plans/<wave>.md` written before code (new, proposed path).
    Authors ping Raphael with the tip SHA for medium/major work.
 7. **Ship gate per wave:** Raphael light gate → sigma-check (fresh reviewer, max 3 rounds, CI green
-   on head, no unresolved Critical/Important, secret scan clean, not behind `main`) → squash-merge
+   on head once W1 adds CI, reported as SKIP before that and never claimed green, no unresolved
+   Critical/Important, secret scan clean, not behind `main`) → squash-merge
    → keep the remote wave branch → wrap-up.
 8. **Disjoint lanes.** Leonardo owns APIs/auth/data contracts, Donatello systems/schemas/jobs/CI,
    Michelangelo frontend/UX, Raphael the gate and all verdicts. No cross-lane edits.
@@ -72,8 +73,8 @@ Status: in progress · docs only · no code, CI or config touched.
 | Everything those documents describe | — | **Spec-only** |
 
 Gate for W0: Raphael light gate → sigma-check → squash-merge, keep the `wave0/planning-lock`
-branch. Done when ROADMAP + WISHLIST are seeded, the five ADRs are drafted, and Leo has approved
-the before/after mock-ups are on the branch. Direction B is the default; Leo may override at review.
+branch. Done when ROADMAP + WISHLIST are seeded, the five ADRs are drafted, and the before/after
+mock-ups are on the branch. Direction B is the default; Leo may override at review.
 
 ---
 
@@ -675,7 +676,8 @@ readiness evidence — without any shared secret and without ever accepting work
 
 ### Why now
 
-This is the wave that retires shared secrets. Legacy still authenticates its machine writer with one
+This is the wave that stops adding shared secrets: new work uses scoped clients, and retirement of
+the legacy one is planned, not done. Legacy still authenticates its machine writer with one
 shared token accepted as either a header or a bearer
 (`backend/app/auth.py:117-132`, `:135-158`, configured at
 `backend/app/config.py:18`), which means any holder is fully Viper. Scoped clients
@@ -701,7 +703,7 @@ replace that. It also arrives after W7 because evidence-driven readiness needs e
 ### Findings + recommendation
 
 - **ADR 0003** governs machine auth: `X-Viper-Token` stays allowlisted to legacy
-  `/api/v1/viper/*` and never reaches the platform; scoped clients are the forward path.
+  `/api/v1/viper/*` plus the dual-auth `/attendance/import-sheet` (see W1 above) and never reaches the platform; scoped clients are the forward path.
 - **ADR 0005**: evidence informs, humans accept. W8 does not change that.
 - HQ control actions remain a separate, unsigned-off scope (`WISHLIST.md:150-154`) and are
   not part of this wave.
@@ -761,10 +763,12 @@ through every prior wave (ADR 0004), so this is the first wave where it changes 
 3. **Raphael + Donatello** — load test and security/dependency review.
 4. **Leonardo** — cutover sequencing: stop the sheet importer and Viper writes, capture final
    changes, reconcile, switch, ensure **exactly one writer**, then the documented rollback including
-   what happens to post-switch writes. The import writers that must be quiesced are the sheet loop
+   what happens to post-switch writes. The writers that must be quiesced are the sheet loop
    (`backend/app/main.py:36-57`), the on-demand import
-   (`backend/app/routes.py:893-906`) and the `/viper/*` upserts
-   (`backend/app/routes.py:741-817`).
+   (`backend/app/routes.py:893-906`), the Google Sheet tab import
+   (`POST /google-sheet/import`, `backend/app/routes.py:867-880`), the `/viper/*` upserts
+   (`backend/app/routes.py:741-817`) and the chase-state writes
+   (`PATCH /attendance/{record_id}/chase-state`, `backend/app/routes.py:381-402`).
 5. **Leonardo** — the legacy service is stopped only at cutover: launchd `com.sigma.dashboard` on
    port 8001 (`config/com.sigma.dashboard.plist:7`, `:17`).
 6. **Leo** — pilot, then the release decision. **Migrations, releases and deploys stop for Leo**;
@@ -817,7 +821,8 @@ through every prior wave (ADR 0004), so this is the first wave where it changes 
   test environment.
 - **W6 + W7 → W8:** scoped clients need documents and evidence to act on.
 - **Decision 1 (hosting/budget) before W9 can start**; **decision 7 (cutover window)** before the
-  switch. Decision 3 blocks W1; the rest block the waves named above.
+  switch. Decision 3 does not block W1 (B is the default; an A override only swaps tokens); the
+  rest block the waves named above.
 - **Every wave:** `docs/plans/<wave>.md` before code, one PR, Raphael light gate → sigma-check →
   squash-merge, keep the branch, wrap-up.
 
@@ -859,4 +864,5 @@ which had no Nov estimate at all.
 | 8 | Mobile scope — proposal: Home, Team Tonight, Reviews fully; Projects readable | W5 acceptance criteria | — (wave scope) |
 | 9 | Access to a legacy DB copy for rehearsal | W2 rehearsal | ADR 0002 |
 
-Decisions 3 and 2 are the two that stop work today: 3 locks W1, 2 makes W2 unplannable in detail.
+Decision 2 is the only one that stops planning today: it makes W2 unplannable in detail. Decision 3
+only swaps W1 tokens if Leo overrides to A.

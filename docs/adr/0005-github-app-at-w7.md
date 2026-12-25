@@ -85,7 +85,8 @@ This repository is public. Nothing about App credentials can live in it.
 
 **Positive**
 
-- W7 starts without waiting on a registration or grant decision.
+- W7 starts without waiting on App registration. Installing the App on, or granting it, the
+  repositories is still confirmed at W7.
 - Read-only scope bounds the worst case: the integration can be wrong, but it cannot change anything
   on GitHub.
 - Immutable-provider-ID keying makes renames and transfers non-events.

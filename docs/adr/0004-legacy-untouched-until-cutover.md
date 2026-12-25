@@ -16,13 +16,17 @@ API and the built SPA from one origin (`backend/app/main.py:162-167`,
 `docs/API.md:6-7`). On startup it validates runtime secrets, bootstraps the database and
 schedules the HR sheet importer (`backend/app/main.py:99-104`).
 
-Three independent writers touch attendance data today:
+Five independent writers touch attendance data today:
 
 1. the in-process sheet importer loop, running on a short interval with backoff on consecutive
    failures (`backend/app/main.py:36-57`);
 2. the on-demand import endpoint, callable by an edit-capable user **or** the Viper token
    (`backend/app/routes.py:893-906`, `backend/app/auth.py:135-158`);
-3. the `/viper/*` upsert endpoints (`backend/app/routes.py:741-817`).
+3. the `/viper/*` upsert endpoints (`backend/app/routes.py:741-817`);
+4. the Google Sheet tab import, `POST /google-sheet/import`, callable by an edit-capable user
+   (`backend/app/routes.py:867-880`);
+5. the chase-state write, `PATCH /attendance/{record_id}/chase-state`, also edit-capable users
+   (`backend/app/routes.py:381-402`).
 
 They are not fully serialized with each other: the dashboard-import path bypasses the attendance
 import lock and can collide on `uq_attendance_person_shift`
@@ -50,7 +54,7 @@ this ADR closes.
 3. **The legacy database is read-only to the rebuild.** Rehearsals work from snapshots; nothing in
    the new stack writes to the legacy database at any point before cutover.
 4. **Single-writer cutover.** At the switch, in order: stop the sheet importer and Viper writes,
-   capture final changes, reconcile, switch, and ensure **exactly one writer** afterwards. All three
+   capture final changes, reconcile, switch, and ensure **exactly one writer** afterwards. All five
    legacy writers above are enumerated in the runbook, not discovered during the window.
 5. **Documented rollback**, including what happens to writes accepted after the switch. A rollback
    that silently drops post-switch writes is not a rollback; the runbook states the disposition.
