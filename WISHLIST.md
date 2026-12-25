@@ -361,3 +361,26 @@ rate-limit window, role × area permission matrix, grace-minute 15/16 boundary, 
 and error paths, core read-route tests, lifespan sync gating, optimistic chase-state rollback, expired-session
 logout, SSE assistant stream parsing, destructive-action guards, date helpers, chart NaN clamping, unknown-status
 pill fallback. The legacy file:line references above stay valid for the legacy app only.
+
+---
+
+## 🔁 Wave 1 corrections to the Wave 0 carry-over (2026-12-25)
+
+> Append-only corrections from the Wave 0 gate on PR #10 (Raphael light gate Important #7, sigma
+> second-look Minors at WISHLIST:310 and :338). The Wave 0 lines above stay as written; these lines win.
+
+- ✏️ **[correction] "Glass Console recipes" (Wave 0 deferral: Tailwind / shadcn)** — Direction B, the full
+  Tuff Designs redesign, is the default W1 target per Leo's EXECUTE (Dec 25). Radix primitives are dressed in
+  the **selected direction's** component recipes (B's token system and states sheet). Glass Console recipes
+  apply only if Leo overrides to A, which is a token swap. Plain CSS custom properties stay the one token source.
+- ✏️ **[correction] auto-accept "(W8 territory)"** — ROADMAP keeps an auto-accept policy out of W8. It is
+  separately designed future scope that needs Leo's explicit approval of an auditable policy. Acceptance stays
+  human in every wave through W9.
+- ✏️ **[correction] typed client "(W1)"** — W1 ships only the OpenAPI drift check in CI. Generating and adopting
+  the typed client is a W4 deliverable per ROADMAP. `openapi.d.ts` drift stays open until then.
+
+### 🧹 Parked from Wave 0 mockups
+
+- 🧹 **[low] Mocked — Direction A bottom nav overlaps content at the fold at 390×844** — the page still scrolls
+  past it. A is the alternate, not the default; fix only if Leo overrides to A or it's cheap in W1
+  (Michelangelo's nit, Raphael light gate Important #2).
