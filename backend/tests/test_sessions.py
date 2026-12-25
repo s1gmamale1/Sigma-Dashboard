@@ -415,3 +415,18 @@ def test_bearer_logout_does_not_revoke_unrelated_cookie_session(env):
     me = client.get("/api/v1/platform/auth/session")
     assert me.status_code == 200
     assert me.json()["data"]["username"] == "syn-manager"
+
+
+def test_platform_auth_responses_are_never_cached(env):
+    client, _, _ = env
+    bad = login(client, password="wrong")
+    assert "no-store" in bad.headers.get("cache-control", "")
+    resp = login(client)
+    assert "no-store" in resp.headers.get("cache-control", "")
+    me = client.get("/api/v1/platform/auth/session")
+    assert "no-store" in me.headers.get("cache-control", "")
+    out = client.post("/api/v1/platform/auth/logout", headers=csrf(resp))
+    assert "no-store" in out.headers.get("cache-control", "")
+    anon = client.get("/api/v1/platform/auth/session")
+    assert anon.status_code == 401
+    assert "no-store" in anon.headers.get("cache-control", "")
