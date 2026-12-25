@@ -143,8 +143,19 @@ def _is_viper_token(token: str | None, settings: Settings) -> bool:
     )
 
 
-def require_viper(
+def _allowlisted_viper_token(
+    request: Request,
     x_viper_token: str | None = Depends(viper_scheme),
+) -> str | None:
+    """Keep both Viper auth dependencies confined to the ingest surfaces."""
+    path = request.url.path
+    if not (path.startswith("/api/v1/viper/") or path == "/api/v1/attendance/import-sheet"):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid Viper token")
+    return x_viper_token
+
+
+def require_viper(
+    x_viper_token: str | None = Depends(_allowlisted_viper_token),
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     settings: Settings = Depends(get_settings),
 ) -> str:
@@ -155,7 +166,7 @@ def require_viper(
 
 
 def require_edit_or_viper(
-    x_viper_token: str | None = Depends(viper_scheme),
+    x_viper_token: str | None = Depends(_allowlisted_viper_token),
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     settings: Settings = Depends(get_settings),
     db: Session = Depends(get_db),
