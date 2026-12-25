@@ -131,11 +131,25 @@ alembic -c backend/alembic.ini upgrade head     # create the schema
 alembic -c backend/alembic.ini check            # must print: No new upgrade operations detected.
 python scripts/seed_sample.py                   # synthetic sample data only; rerun is a no-op
 
-# migration round-trip test (DROPS and recreates the public schema of the DB you point it at)
-psql -h /tmp -p 55432 -U postgres -c "create database sigma_test"
-SIGMA_TEST_PG_URL="postgresql+psycopg://postgres@/sigma_test?host=/tmp&port=55432" \
+# migration round-trip test. SIGMA_TEST_PG_URL is a *server* connection: the test
+# creates its own sigma_alembic_test_<uuid> database and drops it afterwards. It
+# never drops the database you name, and never touches a schema inside it.
+SIGMA_TEST_PG_URL="postgresql+psycopg://postgres@/postgres?host=/tmp&port=55432" \
   pytest -q backend/tests/test_alembic_baseline.py
 ```
 
-The seed creates obviously fake people, attendance, a report, a goal and one viewer account whose
-random password is never printed. It contains no real names, emails or IDs.
+**Both tools require an explicit PostgreSQL URL.** `migrations/env.py` and `scripts/seed_sample.py`
+accept `postgresql://`, `postgresql+psycopg://` or `postgres://` (all normalized to
+`postgresql+psycopg://`, since this repo pins psycopg 3) from `SIGMA_DATABASE_URL` or `.env`.
+Anything missing or non-PostgreSQL is a clear error and a nonzero exit — neither tool ever falls
+back to the app's `sqlite:///./dashboard.db` default, so a forgotten env var can't quietly migrate
+or seed a developer's SQLite file. For the same reason, `env.py` aborts when `alembic.ini`'s
+`sqlalchemy.url` is set programmatically *and* `SIGMA_DATABASE_URL` names a different database,
+rather than letting the ambient variable win.
+
+The seed is exactly 4 obviously-fake people, 12 attendance records, 1 report and 1 goal. It
+contains no real names, emails or IDs, and it creates **no user accounts**: the first `admin` is
+bootstrapped from `SIGMA_ADMIN_USERNAME` + `SIGMA_ADMIN_PASSWORD` (or `SIGMA_ADMIN_PASSWORD_HASH`)
+on the first API start, and that bootstrap only runs while the `users` table is empty — a seeded
+account would leave the deployment with zero admins. Add further accounts with
+`scripts/create_user.py` or the admin Users UI.

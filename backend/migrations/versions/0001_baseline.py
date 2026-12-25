@@ -16,12 +16,10 @@ and tables emitted in foreign-key dependency order.
 Conventions worth knowing before editing:
 
 * ``created_at`` / ``updated_at`` come from ``db.TimestampMixin`` and are
-  **naive** ``DateTime`` (``timestamp without time zone``) — the dashboard
-  stores naive UTC throughout. The explicitly declared datetime columns
-  (``last_login_at``, ``check_in_at``, ``started_at``, ...) are
-  ``DateTime(timezone=True)``. That split is intentional; do not "fix" it here,
-  because the models are the source of truth and ``alembic check`` compares
-  against them.
+  ``DateTime(timezone=True)`` (``timestamptz``), like every other datetime
+  column. The mixin was made timezone-aware in W1 (2026-12-25, Leo's call) so
+  the PostgreSQL baseline ships with no naive timestamps; ``utc_now`` already
+  returns aware UTC, and the SQLite DDL is unchanged by the flag.
 * CHECK constraints are spelled exactly as the models render them. SQLAlchemy
   interpolates the status tuples from ``models.py`` into SQL text, so the
   literal lists below must stay in step with ``ATTENDANCE_STATUSES`` and
@@ -57,8 +55,8 @@ def upgrade() -> None:
         sa.Column("display_name", sa.String(length=160), nullable=False),
         sa.Column("active", sa.Boolean(), nullable=False),
         sa.Column("sort_order", sa.Integer(), nullable=False),
-        sa.Column("created_at", sa.DateTime(), nullable=False),
-        sa.Column("updated_at", sa.DateTime(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.PrimaryKeyConstraint("id"),
     )
     op.create_index(op.f("ix_people_slug"), "people", ["slug"], unique=True)
@@ -68,8 +66,8 @@ def upgrade() -> None:
         sa.Column("topic_id", sa.String(length=80), nullable=False),
         sa.Column("title", sa.String(length=180), nullable=True),
         sa.Column("active", sa.Boolean(), nullable=False),
-        sa.Column("created_at", sa.DateTime(), nullable=False),
-        sa.Column("updated_at", sa.DateTime(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.PrimaryKeyConstraint("topic_id"),
     )
 
@@ -83,8 +81,8 @@ def upgrade() -> None:
         sa.Column("active", sa.Boolean(), nullable=False),
         sa.Column("must_change_password", sa.Boolean(), nullable=False),
         sa.Column("last_login_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("created_at", sa.DateTime(), nullable=False),
-        sa.Column("updated_at", sa.DateTime(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.CheckConstraint("role in ('admin', 'manager', 'viewer')", name="ck_user_role"),
         sa.PrimaryKeyConstraint("id"),
     )
@@ -119,8 +117,8 @@ def upgrade() -> None:
         sa.Column("week_start", sa.String(length=16), nullable=False),
         sa.Column("charge_amount_uzs", sa.Integer(), nullable=False),
         sa.Column("currency", sa.String(length=8), nullable=False),
-        sa.Column("created_at", sa.DateTime(), nullable=False),
-        sa.Column("updated_at", sa.DateTime(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.PrimaryKeyConstraint("id"),
     )
 
@@ -145,8 +143,8 @@ def upgrade() -> None:
         sa.Column("started_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("finished_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("error_message", sa.Text(), nullable=True),
-        sa.Column("created_at", sa.DateTime(), nullable=False),
-        sa.Column("updated_at", sa.DateTime(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.CheckConstraint("status in ('success', 'failed')", name="ck_sheet_sync_status"),
         sa.PrimaryKeyConstraint("id"),
     )
@@ -163,8 +161,8 @@ def upgrade() -> None:
         sa.Column("minutes_late", sa.Integer(), nullable=False),
         sa.Column("chase_state", sa.String(length=24), nullable=False),
         sa.Column("notes", sa.Text(), nullable=True),
-        sa.Column("created_at", sa.DateTime(), nullable=False),
-        sa.Column("updated_at", sa.DateTime(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.CheckConstraint(
             "chase_state in ('none', 'needs_chase', 'chased', 'resolved')",
             name="ck_chase_state",
@@ -194,8 +192,8 @@ def upgrade() -> None:
         sa.Column("rating", sa.Integer(), nullable=True),
         sa.Column("missing", sa.Boolean(), nullable=False),
         sa.Column("source_topic", sa.String(length=80), nullable=True),
-        sa.Column("created_at", sa.DateTime(), nullable=False),
-        sa.Column("updated_at", sa.DateTime(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         # 0-100 percent since 2026-06-12; the legacy 1-4 band lives only in the
         # SQLite rebuild path in app/bootstrap.py.
         sa.CheckConstraint(
@@ -216,8 +214,8 @@ def upgrade() -> None:
         sa.Column("source_topic", sa.String(length=80), nullable=False),
         sa.Column("since_date", sa.Date(), nullable=False),
         sa.Column("active", sa.Boolean(), nullable=False),
-        sa.Column("created_at", sa.DateTime(), nullable=False),
-        sa.Column("updated_at", sa.DateTime(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.ForeignKeyConstraint(["person_id"], ["people.id"]),
         sa.PrimaryKeyConstraint("id"),
     )
@@ -234,8 +232,8 @@ def upgrade() -> None:
         sa.Column("how", sa.Text(), nullable=False),
         sa.Column("why", sa.Text(), nullable=False),
         sa.Column("composite_score", sa.Integer(), nullable=True),
-        sa.Column("created_at", sa.DateTime(), nullable=False),
-        sa.Column("updated_at", sa.DateTime(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.ForeignKeyConstraint(["person_id"], ["people.id"]),
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint(
@@ -255,8 +253,8 @@ def upgrade() -> None:
         sa.Column("note", sa.Text(), nullable=False),
         sa.Column("source", sa.String(length=40), nullable=True),
         sa.Column("grade_adjustment", sa.Integer(), nullable=False),
-        sa.Column("created_at", sa.DateTime(), nullable=False),
-        sa.Column("updated_at", sa.DateTime(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.ForeignKeyConstraint(["person_id"], ["people.id"]),
         sa.PrimaryKeyConstraint("id"),
     )
@@ -276,8 +274,8 @@ def upgrade() -> None:
         sa.Column("progress_percent", sa.Integer(), nullable=False),
         sa.Column("last_update_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("next_nudge_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("created_at", sa.DateTime(), nullable=False),
-        sa.Column("updated_at", sa.DateTime(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.CheckConstraint(
             "status in ('active', 'overdue', 'done', 'paused')", name="ck_goal_status"
         ),
@@ -295,8 +293,8 @@ def upgrade() -> None:
         sa.Column("id", sa.Integer(), nullable=False),
         sa.Column("goal_id", sa.Integer(), nullable=False),
         sa.Column("body", sa.Text(), nullable=False),
-        sa.Column("created_at", sa.DateTime(), nullable=False),
-        sa.Column("updated_at", sa.DateTime(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.ForeignKeyConstraint(["goal_id"], ["goals.id"]),
         sa.PrimaryKeyConstraint("id"),
     )
@@ -309,8 +307,8 @@ def upgrade() -> None:
         sa.Column("summary", sa.Text(), nullable=False),
         sa.Column("last_activity_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("open_items_json", sa.Text(), nullable=False),
-        sa.Column("created_at", sa.DateTime(), nullable=False),
-        sa.Column("updated_at", sa.DateTime(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.ForeignKeyConstraint(["topic_id"], ["project_topics.topic_id"]),
         sa.PrimaryKeyConstraint("id"),
         # Unnamed on purpose — see the module docstring.
@@ -322,8 +320,8 @@ def upgrade() -> None:
         sa.Column("id", sa.Integer(), nullable=False),
         sa.Column("topic_id", sa.String(length=80), nullable=False),
         sa.Column("body", sa.Text(), nullable=False),
-        sa.Column("created_at", sa.DateTime(), nullable=False),
-        sa.Column("updated_at", sa.DateTime(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.ForeignKeyConstraint(["topic_id"], ["project_topics.topic_id"]),
         sa.PrimaryKeyConstraint("id"),
     )
