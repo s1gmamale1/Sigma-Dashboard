@@ -384,3 +384,12 @@ pill fallback. The legacy file:line references above stay valid for the legacy a
 - 🧹 **[low] Mocked — Direction A bottom nav overlaps content at the fold at 390×844** — the page still scrolls
   past it. A is the alternate, not the default; fix only if Leo overrides to A or it's cheap in W1
   (Michelangelo's nit, Raphael light gate Important #2).
+
+### 🧰 W1 CI scoping (2026-12-25)
+
+- 🧹 **[med] CI ruff runs error-level rules only (`E9,F63,F7,F82`)** — the full ruleset reports 155 findings in
+  legacy `backend/app/**` and `scripts/**`. Widen the CI selection as legacy modules are touched or retired.
+- 🧹 **[low] Legacy `frontend/` lint step skips with a notice** — `eslint` isn't installed or configured in the legacy
+  SPA. The new `web/` app gets real lint in W1, and legacy lint is retired at cutover rather than retrofitted.
+- 🧹 **[med] Legacy `frontend/` `npm ci` reports 12 advisories (1 critical, 8 high)** — these were already there
+  before W1. Triage at cutover, or sooner if one is reachable at runtime.
