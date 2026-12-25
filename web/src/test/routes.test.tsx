@@ -230,13 +230,26 @@ describe("empty states", () => {
   });
 
   it("says why each section is empty", async () => {
-    renderRoute("/team");
+    // Team now writes its own wording per section (see team.test.tsx), so the
+    // shared PendingSection wording is checked on a route that still uses it.
+    renderRoute("/projects");
     await screen.findByRole("heading", { level: 1 });
     const empties = screen.getAllByText(/stays empty until the W\d/);
     expect(empties.length).toBeGreaterThan(0);
     expect(screen.getAllByText("Nothing to show yet").length).toBe(
       empties.length,
     );
+  });
+
+  it("says why the Team roster is empty", async () => {
+    renderRoute("/team");
+    await screen.findByRole("heading", { level: 1 });
+    expect(
+      screen.getByText(/No roster data yet — awaits the W2 attendance API/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/No sample names, check-in times or chase counts/),
+    ).toBeInTheDocument();
   });
 
   it("keeps the reviews queue and detail pane honestly empty", async () => {

@@ -1,21 +1,48 @@
-import { PendingSection } from "../app/AppShell";
+import { useSearchParams } from "react-router-dom";
+
+import { AttendanceHistoryView } from "../components/team/AttendanceHistoryView";
+import { PerformanceView } from "../components/team/PerformanceView";
+import { ReportsView } from "../components/team/ReportsView";
+import { TonightView } from "../components/team/TonightView";
+import {
+  TeamTabs,
+  asTeamTab,
+  teamPanelId,
+  teamTabId,
+} from "../components/team/TeamTabs";
+import type { TeamTabId } from "../components/team/TeamTabs";
 
 /**
  * The roster and its attendance sections. This is the page the "never invent
  * attendance" rule was written for: no names, no check-in times, no late
  * counts, no reports appear until the W2 import is reconciled.
+ *
+ * The section is held in ?tab= rather than component state, so a deep link
+ * (and a screenshot run) can open any section directly, and Back steps
+ * between sections the way it steps between pages.
  */
 export default function TeamPage() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const active = asTeamTab(searchParams.get("tab"));
+
+  const selectTab = (tab: TeamTabId) => {
+    const next = new URLSearchParams(searchParams);
+    next.set("tab", tab);
+    // Replace, not push: four tabs would otherwise bury the previous page
+    // under a trail of same-page entries.
+    setSearchParams(next, { replace: true });
+  };
+
   return (
     <>
       <div className="page-head">
         <div className="page-head__text">
           <h1 className="page-title">Team</h1>
           <p className="support">
-            Roster, tonight&rsquo;s attendance, history and reports. Every figure
-            here comes from legacy attendance data that W2 migrates and
-            reconciles; until then each section stays empty rather than showing a
-            sample roster.
+            Roster, tonight&rsquo;s attendance, history and reports. Every
+            figure here comes from legacy attendance data that W2 migrates and
+            reconciles; until then each section stays empty rather than showing
+            a sample roster.
           </p>
         </div>
         <div className="page-head__actions">
@@ -23,43 +50,23 @@ export default function TeamPage() {
         </div>
       </div>
 
-      <nav className="tabs" aria-label="Team sections">
-        <a href="#directory" aria-current="page">
-          Directory
-        </a>
-        <a href="#history">Attendance history</a>
-        <a href="#reports">Reports</a>
-        <a href="#performance">Performance</a>
-      </nav>
+      <TeamTabs active={active} onSelect={selectTab} />
 
-      <PendingSection
-        id="directory"
-        overline="Sorted by tonight's state"
-        title="Directory"
-        waits="the W2 attendance API (people, roster and chase state)"
-      />
-
-      <div className="cols-2">
-        <PendingSection
-          id="history"
-          overline="Per shift"
-          title="Attendance history"
-          waits="the W2 attendance API, after the legacy import reconciles"
-        />
-        <PendingSection
-          id="reports"
-          overline="Per shift"
-          title="Reports"
-          waits="the W2 reports API"
-        />
+      {/* One panel at a time. The unselected sections are unmounted rather
+          than hidden, so nothing off-screen can be read out or tabbed into. */}
+      <div
+        className="team-panel"
+        role="tabpanel"
+        key={active}
+        id={teamPanelId(active)}
+        aria-labelledby={teamTabId(active)}
+        tabIndex={-1}
+      >
+        {active === "tonight" ? <TonightView /> : null}
+        {active === "history" ? <AttendanceHistoryView /> : null}
+        {active === "reports" ? <ReportsView /> : null}
+        {active === "performance" ? <PerformanceView /> : null}
       </div>
-
-      <PendingSection
-        id="performance"
-        overline="Ratings and goals"
-        title="Performance"
-        waits="the W3 performance and goals API"
-      />
     </>
   );
 }

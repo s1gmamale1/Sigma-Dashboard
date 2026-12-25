@@ -1,0 +1,471 @@
+/* ============================================================================
+   Team — Direction B ("Paper Desk", Paper Red) component sheet.
+
+   Every value here resolves through a token from design/tokens.css, so the
+   whole page flips with [data-theme="dark"] without a single hard-coded hex.
+   The one exception is the MOCKED chip, which is a deliberately fixed pair
+   (#3f1d52 / #ffffff) already defined in app.css as .chip--mock.
+
+   Layout rule that drives most of this file: a `1fr` grid track keeps a
+   min-content floor, so a wide header row can widen the whole page at 390.
+   Every column strip therefore lives inside an `overflow-x: auto` wrapper and
+   every grid child gets `min-width: 0`.
+   ========================================================================== */
+
+/* ---- Section tabs -------------------------------------------------------
+   Same geometry as app.css `.tabs`, but these are real buttons in a tablist
+   (the page syncs them to ?tab=), so the selectors cannot be shared. The 3px
+   bottom rule is the sidebar's selected edge rotated — one nav idea, two
+   levels. */
+.team-tabs {
+  display: flex;
+  gap: var(--sp-1);
+  min-inline-size: 0;
+  overflow-x: auto;
+  border-block-end: 1px solid var(--divider);
+  scrollbar-width: thin;
+}
+.team-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex: none;
+  min-block-size: 40px;
+  padding: 0 var(--sp-3);
+  margin-block-end: -1px;
+  border-block-end: 3px solid transparent;
+  border-radius: var(--r-action) var(--r-action) 0 0;
+  color: var(--secondary);
+  font-weight: 600;
+  white-space: nowrap;
+  transition:
+    color var(--dur-fast) var(--ease),
+    background var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease);
+}
+.team-tab:hover {
+  color: var(--ink);
+  background: var(--surface-wash);
+}
+.team-tab[aria-selected="true"] {
+  color: var(--link);
+  border-block-end-color: var(--link);
+}
+.team-tab:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: calc(var(--focus-offset) * -1);
+}
+
+/* The panel fades/slides in on a tab change. --motion-slide is 0 and both
+   durations collapse under prefers-reduced-motion, so this stops moving
+   without a second rule. */
+.team-panel {
+  display: grid;
+  gap: var(--sp-5);
+  min-inline-size: 0;
+  animation: team-panel-in var(--dur-base) var(--ease) both;
+}
+@keyframes team-panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(var(--motion-slide));
+  }
+}
+
+/* ---- Filter / shift toolbar --------------------------------------------- */
+.team-toolbar {
+  display: grid;
+  gap: var(--sp-3);
+  min-inline-size: 0;
+  padding: var(--sp-4) var(--sp-5);
+  border: 1px solid var(--divider);
+  border-radius: var(--r-record);
+  background: var(--surface);
+}
+.team-toolbar__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2) var(--sp-3);
+  min-inline-size: 0;
+}
+.team-toolbar__row--split {
+  justify-content: space-between;
+}
+.team-toolbar__group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  min-inline-size: 0;
+}
+.team-toolbar__label {
+  font-size: var(--fs-support);
+  line-height: var(--lh-support);
+  font-weight: 600;
+  color: var(--secondary);
+  white-space: nowrap;
+}
+
+/* A read-only statement of the shift window — a boxed field, not a control,
+   so it is never mistaken for something that can be changed yet. */
+.team-shiftpill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-block-size: 40px;
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--field-edge);
+  border-radius: var(--r-field);
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.team-shiftpill svg {
+  flex: none;
+  color: var(--secondary);
+}
+/* Disabled, not dimmed: the label still uses --secondary rather than a faded
+   copy of --ink, so it keeps its 4.5:1 in both themes. */
+.team-shiftpill[disabled] {
+  background: var(--surface-wash);
+  border-color: var(--divider);
+  color: var(--secondary);
+  cursor: not-allowed;
+  opacity: 1;
+}
+
+.team-note {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-inline-size: 0;
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-field);
+  background: var(--surface-wash);
+  color: var(--secondary);
+  font-size: var(--fs-support);
+  line-height: var(--lh-support);
+}
+.team-note svg {
+  flex: none;
+}
+.team-note > span {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+/* ---- Chase-state filters (aria-pressed toggles) -------------------------- */
+.team-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  min-inline-size: 0;
+}
+.team-filter {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: 32px;
+  padding: var(--sp-1) var(--sp-3);
+  border: 1px solid var(--field-edge);
+  border-radius: var(--r-action);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: var(--fs-support);
+  line-height: var(--lh-support);
+  font-weight: 600;
+  white-space: nowrap;
+  transition:
+    background var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease);
+}
+.team-filter:hover {
+  background: var(--surface-wash);
+}
+.team-filter[aria-pressed="true"] {
+  border-color: transparent;
+  background: var(--action);
+  color: var(--on-action);
+}
+.team-filter[aria-pressed="true"]:hover {
+  background: var(--action-hover);
+}
+.team-filter:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-offset);
+}
+
+/* ---- Attendance legend ---------------------------------------------------
+   The six backend ATTENDANCE_STATUSES, in backend order. Colour alone never
+   carries the meaning — each chip states its status in words, and the two
+   escalated states (Late 15+, Absent) also take a 1px ring so they differ by
+   shape as well as hue. */
+.team-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  min-inline-size: 0;
+}
+.chip--ring {
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+
+/* ---- Summary strip ------------------------------------------------------- */
+.team-summary {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--sp-4);
+  min-inline-size: 0;
+}
+.team-stat {
+  display: grid;
+  gap: var(--sp-2);
+  min-inline-size: 0;
+  padding: var(--sp-4);
+  border: 1px solid var(--divider);
+  border-radius: var(--r-record);
+  background: var(--surface);
+}
+.team-stat__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  min-inline-size: 0;
+}
+.team-stat__label {
+  font-weight: 600;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+/* The figure slot holds an em dash, never a number, until the API lands. It
+   keeps the height a real figure would take so nothing jumps on arrival. */
+.team-stat__figure {
+  font-size: var(--fs-figure);
+  line-height: var(--lh-figure);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+/* ---- Record panels ------------------------------------------------------- */
+.team-record {
+  min-inline-size: 0;
+  border: 1px solid var(--divider);
+  border-radius: var(--r-record);
+  background: var(--surface);
+  overflow: hidden;
+}
+.team-record__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-2) var(--sp-3);
+  padding: var(--sp-4) var(--sp-5);
+}
+.team-record__title {
+  display: grid;
+  gap: 2px;
+  min-inline-size: 0;
+}
+.team-record__chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+/* ---- Column header strip -------------------------------------------------
+   Deliberately not a <table>: with no rows to show, a table would announce an
+   empty grid. These are plain cells inside a scroller, so a header can never
+   wrap letter-by-letter (`white-space: nowrap`) and can never widen the page
+   (`overflow-x: auto` + `min-inline-size: max-content`). */
+.team-scroll {
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  border-block: 1px solid var(--divider);
+  background: var(--surface-wash);
+}
+.team-head-row {
+  display: grid;
+  gap: var(--sp-3);
+  align-items: center;
+  padding: var(--sp-3) var(--sp-5);
+}
+.team-head-row > span {
+  min-inline-size: 0;
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--secondary);
+  white-space: nowrap;
+}
+.team-head-row > span.is-now {
+  color: var(--link);
+}
+.team-head-row > span.is-end {
+  text-align: end;
+}
+
+/* Each strip states its own floor (the column minimums + gaps + padding)
+   rather than taking a `max-content` one. A max-content floor makes the fr
+   tracks grow proportionally even when there is room, which is what clipped
+   the narrow trailing column (STATUS) inside the Reports panel at 1440. With
+   a px floor the grid fills the panel when it fits and scrolls when it does
+   not — and a header still never wraps, because every cell is `nowrap`. */
+.team-head-row--tonight {
+  grid-template-columns:
+    minmax(180px, 1.6fr) minmax(140px, 1fr) minmax(130px, 1fr)
+    minmax(130px, 1fr) minmax(88px, auto);
+  min-inline-size: 756px;
+}
+.team-head-row--history {
+  grid-template-columns: minmax(170px, 1.4fr) repeat(7, minmax(92px, 1fr));
+  min-inline-size: 938px;
+}
+.team-head-row--reports {
+  grid-template-columns:
+    minmax(130px, 1.4fr) minmax(96px, auto) minmax(116px, auto)
+    minmax(120px, 1.6fr) minmax(70px, auto);
+  min-inline-size: 620px;
+}
+
+/* ---- Honest empty state --------------------------------------------------
+   A dashed well, not a card: it reads as "a space that is waiting", which is
+   exactly what it is. No sample row is ever drawn behind it. */
+.team-empty {
+  display: grid;
+  justify-items: center;
+  gap: var(--sp-3);
+  min-inline-size: 0;
+  margin: var(--sp-5);
+  padding: var(--sp-6) var(--sp-4);
+  border: 1px dashed var(--field-edge);
+  border-radius: var(--r-record);
+  background: var(--canvas);
+  text-align: center;
+}
+.team-empty--tight {
+  margin: var(--sp-4);
+  padding: var(--sp-5) var(--sp-4);
+}
+.team-empty__icon {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: var(--r-field);
+  background: var(--surface-wash);
+  color: var(--secondary);
+}
+.team-empty__body {
+  display: grid;
+  gap: var(--sp-1);
+  max-inline-size: 64ch;
+  min-inline-size: 0;
+}
+.team-empty__body p {
+  margin: 0;
+}
+.team-empty__tags {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--sp-2);
+  min-inline-size: 0;
+}
+/* An endpoint path is one unbreakable string; without this it sets a
+   min-content floor and widens the page at 390. */
+.team-empty__tags .path {
+  overflow-wrap: anywhere;
+}
+
+/* ---- Reports: record + rollup rail --------------------------------------- */
+.team-cols {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  gap: var(--sp-5);
+  align-items: start;
+  min-inline-size: 0;
+}
+.team-rollup {
+  display: grid;
+  border-block-start: 1px solid var(--divider);
+}
+.team-rollup__row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  min-inline-size: 0;
+  padding: var(--sp-3) var(--sp-5);
+  border-block-end: 1px solid var(--divider);
+}
+.team-rollup__label {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+.team-rollup__value {
+  font-size: var(--fs-section);
+  line-height: var(--lh-section);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* ---- Responsive ----------------------------------------------------------
+   1440 and 1280 both sit above every breakpoint below, so they get the full
+   four-column strip and the side-by-side Reports layout. */
+@media (max-width: 1100px) {
+  .team-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 960px) {
+  .team-cols {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 860px) {
+  /* Same call app.css makes for `.tabs`: wrap rather than scroll, so every
+     section stays visible at 390 instead of hiding behind a sideways swipe. */
+  .team-tabs {
+    flex-wrap: wrap;
+    overflow-x: visible;
+  }
+  .team-toolbar {
+    padding: var(--sp-4);
+  }
+  .team-record__head,
+  .team-head-row,
+  .team-rollup__row {
+    padding-inline: var(--sp-4);
+  }
+  .team-empty {
+    margin: var(--sp-4);
+    padding: var(--sp-5) var(--sp-3);
+  }
+  .team-toolbar__row--split {
+    justify-content: flex-start;
+  }
+}
+@media (max-width: 560px) {
+  .team-summary {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (forced-colors: active) {
+  .team-tab[aria-selected="true"] {
+    border-block-end-color: Highlight;
+  }
+  .team-filter[aria-pressed="true"] {
+    border-color: Highlight;
+  }
+}
