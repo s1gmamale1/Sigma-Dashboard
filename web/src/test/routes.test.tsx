@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PRIMARY_NAV_ITEMS } from "../app/AppShell";
 import { appRoutes } from "../app/router";
 import { THEME_STORAGE_KEY, ThemeProvider } from "../app/theme";
+import { AuthProvider } from "../lib/auth";
 
 /**
  * The shell makes no network calls. The only Request built in these tests is
@@ -41,7 +42,9 @@ function renderRoute(path: string) {
   return render(
     <QueryClientProvider client={queryClient}>
       <ThemeProvider>
-        <RouterProvider router={router} />
+        <AuthProvider>
+          <RouterProvider router={router} />
+        </AuthProvider>
       </ThemeProvider>
     </QueryClientProvider>,
   );
@@ -55,7 +58,7 @@ const ROUTE_HEADINGS: Array<[string, string]> = [
   ["/reviews", "Reviews"],
   ["/team", "Team"],
   ["/admin", "Admin"],
-  ["/login", "Sign in"],
+  ["/login", "Sign in to Sigma"],
 ];
 
 /** The routes that will one day hold data, and today must hold none. */
@@ -64,6 +67,15 @@ const DATA_ROUTES = ["/", "/projects", "/projects/demo", "/reviews", "/team", "/
 beforeEach(() => {
   window.localStorage.clear();
   document.documentElement.removeAttribute("data-theme");
+  vi.stubGlobal(
+    "fetch",
+    vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({ data: null, meta: null, error: { code: "unauthorized", message: "Not authenticated" } }),
+        { status: 401, headers: { "Content-Type": "application/json" } },
+      ),
+    ),
+  );
 });
 
 describe("routes", () => {
@@ -128,7 +140,7 @@ describe("user menu", () => {
     ).toBeInTheDocument();
     expect(
       within(menu).getByRole("menuitem", { name: /sign out/i }),
-    ).toHaveAttribute("href", "/login");
+    ).toBeInTheDocument();
   });
 
   it("closes on Escape and gives focus back to the trigger", async () => {

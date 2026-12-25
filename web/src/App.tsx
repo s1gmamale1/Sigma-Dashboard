@@ -3,11 +3,8 @@ import { RouterProvider } from "react-router-dom";
 
 import { router } from "./app/router";
 import { ThemeProvider } from "./app/theme";
+import { AuthProvider } from "./lib/auth";
 
-/**
- * One client for the app. Nothing queries yet; the defaults are set now so the
- * first slot that does inherits sane retry and refetch behaviour.
- */
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
@@ -22,7 +19,9 @@ export default function App() {
   return (
     <QueryClientProvider client={queryClient}>
       <ThemeProvider>
-        <RouterProvider router={router} />
+        <AuthProvider>
+          <RouterProvider router={router} />
+        </AuthProvider>
       </ThemeProvider>
     </QueryClientProvider>
   );

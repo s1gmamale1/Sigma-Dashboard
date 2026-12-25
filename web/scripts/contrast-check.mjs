@@ -63,14 +63,13 @@ const THEMES = ["light", "dark"];
    that is an expected 404 / connection refusal, not a UI defect. Everything
    else -- including React warnings and thrown errors -- still counts. */
 const EXPECTED_NOISE = [
-  /\/api\/v1\/platform\/auth\/me/,
+  /\/api\/v1\/platform\/auth\/session/,
   /net::ERR_CONNECTION_REFUSED.*\/api\//,
-  /Failed to load resource.*\/api\//,
-  /the server responded with a status of 404.*\/api\//,
   /ECONNREFUSED/,
 ];
 
-function isExpectedNoise(text) {
+function isExpectedNoise(text, url = "") {
+  if (url && /\/api\/v1\/platform\/auth\/session/.test(url)) return true;
   return EXPECTED_NOISE.some((pattern) => pattern.test(text));
 }
 
@@ -259,7 +258,8 @@ async function checkCase({ browser, baseUrl, outDir, route, viewport, theme, men
   page.on("console", (message) => {
     if (message.type() !== "error") return;
     const text = message.text();
-    if (isExpectedNoise(text)) {
+    const locUrl = message.location()?.url ?? "";
+    if (isExpectedNoise(text, locUrl)) {
       record.ignoredConsole.push(text.slice(0, 240));
       return;
     }

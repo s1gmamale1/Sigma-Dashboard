@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
+import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import {
   ChevronUp,
   CircleUser,
@@ -8,7 +8,6 @@ import {
   FolderKanban,
   House,
   LogOut,
-  Menu as MenuIcon,
   Moon,
   Settings,
   Sun,
@@ -17,6 +16,8 @@ import {
 import type { LucideIcon } from "lucide-react";
 
 import { useTheme } from "./theme";
+import { MobileMenu } from "./MobileMenu";
+import { useAuth } from "../lib/auth";
 
 export interface PrimaryNavItem {
   to: string;
@@ -92,7 +93,8 @@ function ThemeToggle({ className, role }: { className?: string; role?: string })
  * Account menu. Admin, the theme switch and Sign out live here rather than in
  * the primary rail, which keeps the rail to the four destinations.
  */
-function UserMenu({ onNavigate }: { onNavigate?: () => void }) {
+function UserMenu({ onNavigate, onSignOut }: { onNavigate?: () => void; onSignOut: () => void }) {
+  const { user, isMocked } = useAuth();
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -152,8 +154,14 @@ function UserMenu({ onNavigate }: { onNavigate?: () => void }) {
           <CircleUser size={18} strokeWidth={1.8} />
         </span>
         <span className="usermenu__who">
-          <span className="sub-title">Account</span>
-          <span className="micro">Signed-in name — MOCKED</span>
+          <span className="sub-title">{user ? user.displayName : "Account"}</span>
+          <span className="micro">
+            {user
+              ? `${user.role}${user.isMocked || isMocked ? " (MOCKED)" : ""}`
+              : isMocked
+                ? "Not signed in — MOCKED"
+                : "Not signed in"}
+          </span>
         </span>
         <ChevronUp className="chevron" size={16} aria-hidden="true" />
       </button>
@@ -177,15 +185,18 @@ function UserMenu({ onNavigate }: { onNavigate?: () => void }) {
           </Link>
           <ThemeToggle className="usermenu__item" role="menuitem" />
           <span className="usermenu__sep" role="separator" />
-          <Link
+          <button
+            type="button"
             className="usermenu__item"
             role="menuitem"
-            to="/login"
-            onClick={leave}
+            onClick={() => {
+              leave();
+              onSignOut();
+            }}
           >
             <LogOut size={16} strokeWidth={1.8} aria-hidden="true" />
             Sign out
-          </Link>
+          </button>
         </div>
       ) : null}
     </div>
@@ -217,14 +228,16 @@ export interface AppShellProps {
 
 export function AppShell({ mobileMenuTrigger }: AppShellProps) {
   const crumbs = useBreadcrumbs();
-  const { pathname } = useLocation();
-  const [fallbackNavOpen, setFallbackNavOpen] = useState(false);
+  const navigate = useNavigate();
+  const { resolvedTheme, toggleTheme } = useTheme();
+  const { user, isMocked, logout } = useAuth();
   const searchHintId = useId();
 
-  // A route change must not leave the compact panel hanging open.
-  useEffect(() => {
-    setFallbackNavOpen(false);
-  }, [pathname]);
+  const handleSignOut = useCallback(() => {
+    void logout().finally(() => {
+      navigate("/login");
+    });
+  }, [logout, navigate]);
 
   return (
     <>
@@ -245,23 +258,21 @@ export function AppShell({ mobileMenuTrigger }: AppShellProps) {
           </nav>
 
           <div className="sidebar__foot">
-            <UserMenu />
+            <UserMenu onSignOut={handleSignOut} />
           </div>
         </aside>
 
         <div>
           <header className="topbar">
             {mobileMenuTrigger ?? (
-              <button
-                type="button"
-                className="menu-button"
-                aria-expanded={fallbackNavOpen}
-                aria-controls="shell-fallback-nav"
-                onClick={() => setFallbackNavOpen((wasOpen) => !wasOpen)}
-              >
-                <MenuIcon size={18} strokeWidth={1.8} aria-hidden="true" />
-                Menu
-              </button>
+              <MobileMenu
+                items={PRIMARY_NAV_ITEMS.map(({ to, label }) => ({ to, label }))}
+                user={user}
+                resolvedTheme={resolvedTheme}
+                onToggleTheme={toggleTheme}
+                onSignOut={handleSignOut}
+                isMocked={isMocked}
+              />
             )}
 
             <nav className="topbar__crumbs" aria-label="Breadcrumb">
@@ -302,33 +313,6 @@ export function AppShell({ mobileMenuTrigger }: AppShellProps) {
 
             <ThemeToggle className="action action--quiet action--small" />
           </header>
-
-          {!mobileMenuTrigger && fallbackNavOpen ? (
-            <nav
-              className="shellnav"
-              id="shell-fallback-nav"
-              aria-label="Primary (compact)"
-            >
-              <PrimaryNav onNavigate={() => setFallbackNavOpen(false)} />
-              <span className="usermenu__sep" role="separator" />
-              <Link
-                className="usermenu__item"
-                to="/admin"
-                onClick={() => setFallbackNavOpen(false)}
-              >
-                <Settings size={16} strokeWidth={1.8} aria-hidden="true" />
-                Admin
-              </Link>
-              <Link
-                className="usermenu__item"
-                to="/login"
-                onClick={() => setFallbackNavOpen(false)}
-              >
-                <LogOut size={16} strokeWidth={1.8} aria-hidden="true" />
-                Sign out
-              </Link>
-            </nav>
-          ) : null}
 
           <main className="workarea" id="main">
             <Outlet />

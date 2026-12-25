@@ -603,3 +603,31 @@ tbody tr.is-hover > * { background: var(--surface-wash); }
 /* An API path is one unbreakable string; a 1fr track keeps a min-content floor,
    so without this a path can widen the whole page at 390. */
 .path { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+
+/* ---- Status chips (Paper Desk rectangular chips, used by LoginPage & alerts) ---- */
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: var(--r-chip);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  font-weight: 600;
+}
+.status--neutral {
+  background: var(--neutral-bg);
+  color: var(--neutral);
+}
+.status--error {
+  background: var(--error-bg);
+  color: var(--error);
+}
+.status--attention {
+  background: var(--attention-bg);
+  color: var(--attention);
+}
+.status--success {
+  background: var(--success-bg);
+  color: var(--success);
+}

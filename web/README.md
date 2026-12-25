@@ -117,8 +117,7 @@ from `web/` itself and kills it on exit, so run `npm run build` first.
 | Mobile navigation drawer (`src/app/MobileMenu.tsx`, `src/app/mobile-menu.css`) | **Built** | focus move-in, Tab/Shift+Tab trap, Escape/backdrop/link close, focus return; `role="dialog" aria-modal="true"`; drawer scrolls itself and never locks `body` overflow (QA gate #5) |
 | Rendered contrast + overflow gate (`scripts/contrast-check.mjs`) | **Built** | axe-core in real Chrome, 7 routes x 2 viewports x 2 themes + menu-open |
 | Unit tests for the drawer (`src/test/mobile-menu.test.tsx`) | **Built** | Vitest + Testing Library, 11 cases |
-| Login screen and session plumbing | **Built** | owned by the `wave1/fe-login` slot; status as reported by that slot, not verified from this branch |
-| Auth user, role and `mustChangePassword` state | **Mocked** | served from the mocked auth fallback until the platform API lands |
+| Login screen, cookie session & CSRF wrapper (`src/lib/api.ts`, `src/lib/auth.tsx`, `src/routes/LoginPage.tsx`) | **Built** | wired to real `POST /api/v1/platform/auth/login`, `GET /api/v1/platform/auth/session`, `POST /api/v1/platform/auth/logout` with `sigma_session` + `sigma_csrf` cookies, `X-CSRF-Token` header, and `{data, meta, error}` envelope; dev preview fallback is visibly tagged `MOCKED` only when backend is unreachable |
 | Projects / reviews / team / admin page data | **Mocked** | clearly fake placeholder rows, labelled on screen with a `MOCKED` badge |
 | Attendance, progress and acceptance figures | **Mocked** | never inferred — no real numbers are displayed anywhere yet |
 | Viper endpoints (`X-Viper-Token`, `{data, meta, error}`) | **Spec-only** | backend lane owns the contract; the client does not call them yet |
