@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Outlet, RouterProvider, createMemoryRouter, useLocation } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -87,6 +87,13 @@ function renderAt(path: string) {
 
 const loc = () => screen.getByTestId("loc").textContent;
 
+/** Dispatch a bfcache restore. jsdom's Event has no `persisted`, so we add it. */
+function firePageShow(persisted: boolean) {
+  const event = new Event("pageshow");
+  Object.defineProperty(event, "persisted", { value: persisted });
+  window.dispatchEvent(event);
+}
+
 beforeEach(() => {
   window.localStorage.clear();
   signedIn = null;
@@ -169,6 +176,57 @@ describe("RequireSession", () => {
     await user.click(screen.getByRole("menuitem", { name: /sign out/i }));
     await waitFor(() => expect(loc()).toBe("/login"));
     expect(queryClient.getQueryCache().getAll()).toHaveLength(0);
+  });
+});
+
+describe("RequireSession after a bfcache restore", () => {
+  it("hides the protected view behind the session gate while /session revalidates", async () => {
+    signedIn = ADMIN;
+    renderAt("/projects");
+    await screen.findByRole("heading", { level: 1, name: "Projects" });
+
+    let release: () => void = () => {};
+    sessionDelay = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    act(() => {
+      firePageShow(true);
+    });
+
+    // The restored page must not keep showing protected content on trust.
+    expect(screen.getByText(/checking your session/i)).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { level: 1, name: "Projects" })).not.toBeInTheDocument();
+
+    release();
+    expect(await screen.findByRole("heading", { level: 1, name: "Projects" })).toBeInTheDocument();
+  });
+
+  it("sends a restored page whose session is gone to /login?next=", async () => {
+    signedIn = ADMIN;
+    renderAt("/projects");
+    await screen.findByRole("heading", { level: 1, name: "Projects" });
+
+    signedIn = null;
+    await act(async () => {
+      firePageShow(true);
+    });
+
+    await waitFor(() => expect(loc()).toBe(`/login?next=${encodeURIComponent("/projects")}`));
+    expect(screen.queryByRole("heading", { level: 1, name: "Projects" })).not.toBeInTheDocument();
+  });
+
+  it("leaves a normal (non-persisted) pageshow alone", async () => {
+    signedIn = ADMIN;
+    renderAt("/projects");
+    await screen.findByRole("heading", { level: 1, name: "Projects" });
+
+    act(() => {
+      firePageShow(false);
+    });
+
+    expect(screen.getByRole("heading", { level: 1, name: "Projects" })).toBeInTheDocument();
+    expect(screen.queryByText(/checking your session/i)).not.toBeInTheDocument();
   });
 });
 

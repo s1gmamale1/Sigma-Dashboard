@@ -308,6 +308,100 @@ describe("browser storage", () => {
   });
 });
 
+describe("apiFetch malformed 2xx responses", () => {
+  function unparseable(status: number, headers: Record<string, string> = {}) {
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      headers: new Headers(headers),
+      json: async () => {
+        throw new SyntaxError("Unexpected token <");
+      },
+    } as unknown as Response;
+  }
+
+  it("throws instead of returning { data: null } for a 200 HTML page", async () => {
+    fetchMock.mockResolvedValue(unparseable(200, { "content-type": "text/html; charset=utf-8" }));
+
+    const error = await apiFetch("/api/v1/platform/auth/logout", { method: "POST" }).catch(
+      (caught) => caught,
+    );
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.code).toBe("malformed_response");
+  });
+
+  it("throws for a 200 with a JSON content type but an unparseable body", async () => {
+    fetchMock.mockResolvedValue(unparseable(200, { "content-type": "application/json" }));
+    const error = await apiFetch("/api/v1/platform/auth/session").catch((caught) => caught);
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.code).toBe("malformed_response");
+  });
+
+  it.each(["text/html", "text/plain", "text/html; charset=utf-8", "application/octet-stream"])(
+    "throws for a 200 whose content-type is %s even when the body parses",
+    async (contentType) => {
+      fetchMock.mockResolvedValue(
+        jsonResponse(200, { data: { ok: true }, meta: null, error: null }, {
+          "content-type": contentType,
+        }),
+      );
+      const error = await apiFetch("/api/v1/platform/auth/session").catch((caught) => caught);
+      expect(error).toBeInstanceOf(ApiError);
+      expect(error.code).toBe("malformed_response");
+    },
+  );
+
+  it.each([
+    ["an array", [1, 2, 3]],
+    ["a bare string", "logged out"],
+    ["null", null],
+    ["an object with no data key", { logged_out: true }],
+    ["an object with only meta", { meta: { request_id: "req-1" } }],
+  ])("throws for a 200 whose body is %s", async (_label, body) => {
+    fetchMock.mockResolvedValue(jsonResponse(200, body));
+    const error = await apiFetch("/api/v1/platform/auth/logout", { method: "POST" }).catch(
+      (caught) => caught,
+    );
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.code).toBe("malformed_response");
+  });
+
+  it("accepts a 200 with no content-type header but a valid envelope", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, { data: { ok: true }, error: null }));
+    const result = await apiFetch<{ ok: boolean }>("/api/v1/platform/auth/session");
+    expect(result.data).toEqual({ ok: true });
+  });
+
+  it.each(["application/json", "application/json; charset=utf-8", "application/vnd.sigma+json"])(
+    "accepts a 200 sent as %s",
+    async (contentType) => {
+      fetchMock.mockResolvedValue(
+        jsonResponse(200, { data: { ok: true }, meta: null, error: null }, {
+          "content-type": contentType,
+        }),
+      );
+      const result = await apiFetch<{ ok: boolean }>("/api/v1/platform/auth/session");
+      expect(result.data).toEqual({ ok: true });
+    },
+  );
+
+  it("accepts the real logout envelope", async () => {
+    fetchMock.mockResolvedValue(
+      jsonResponse(
+        200,
+        { data: { logged_out: true }, meta: { request_id: "req-9" }, error: null },
+        { "content-type": "application/json" },
+      ),
+    );
+    const result = await apiFetch<{ logged_out: boolean }>("/api/v1/platform/auth/logout", {
+      method: "POST",
+    });
+    expect(result.data).toEqual({ logged_out: true });
+    expect(result.meta).toEqual({ request_id: "req-9" });
+  });
+});
+
 describe("apiFetch review regressions", () => {
   it("overwrites caller-supplied lowercase x-csrf-token without creating duplicate headers", async () => {
     setCsrfToken("fresh-csrf-token");

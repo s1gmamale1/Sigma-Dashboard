@@ -102,7 +102,14 @@ const SIGNED_OUT: AuthState = {
 /* -------------------------------------------------------------------------- */
 
 export function AuthProvider({ children }: { children: ReactNode }) {
+  /** Bumped by every auth call; only the newest one may write state. */
   const requestGenRef = useRef(0);
+  /** Bumped once per *completed* logout, so a probe can see it was lapped. */
+  const logoutEpochRef = useRef(0);
+  /** > 0 while a POST /logout is in flight. */
+  const logoutPendingRef = useRef(0);
+  /** Bumped once per completed login, so a late logout cannot clobber it. */
+  const loginEpochRef = useRef(0);
   const [state, setState] = useState<AuthState>({
     user: null,
     status: "loading",
@@ -112,14 +119,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const refreshSession = useCallback(async (): Promise<AuthUser | null> => {
     const gen = ++requestGenRef.current;
+    const logoutEpoch = logoutEpochRef.current;
+    const startedDuringLogout = logoutPendingRef.current > 0;
     if (MOCK_AUTH_FORCED) {
       setState({ ...SIGNED_OUT, isMocked: true });
       return null;
     }
 
+    /**
+     * A probe that overlapped a logout must never write state: GET /session
+     * can have been answered by the backend *before* the logout landed, so its
+     * 200 still carries the user whose session is now gone. Both directions
+     * are covered — the probe started before the logout (epoch moved) and the
+     * probe started while the logout was still in flight.
+     */
+    const superseded = () =>
+      gen !== requestGenRef.current ||
+      startedDuringLogout ||
+      logoutPendingRef.current > 0 ||
+      logoutEpochRef.current !== logoutEpoch;
+
     try {
       const { data } = await apiFetch<SessionPayload | null>(`${AUTH_BASE}/session`);
-      if (gen !== requestGenRef.current) return null;
+      if (superseded()) return null;
       const user = mapUser(data);
       if (!user) {
         setState(SIGNED_OUT);
@@ -133,7 +155,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       });
       return user;
     } catch (error) {
-      if (gen !== requestGenRef.current) return null;
+      if (superseded()) return null;
       // 401 here is a real signed-out state: the backend answered.
       setState({ ...SIGNED_OUT, isMocked: isUnreachable(error) });
       return null;
@@ -148,7 +170,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // Re-ask the server so a session revoked by logout cannot reappear.
   useEffect(() => {
     const onPageShow = (event: PageTransitionEvent) => {
-      if (event.persisted) void refreshSession();
+      if (!event.persisted) return;
+      // Drop to the loading gate *before* the probe runs: until GET /session
+      // confirms the session, the restored protected view is unverified, so
+      // RequireSession must hide it instead of trusting the cached render.
+      setState((previous) =>
+        previous.status === "loading" ? previous : { ...previous, status: "loading" },
+      );
+      void refreshSession();
     };
     window.addEventListener("pageshow", onPageShow);
     return () => window.removeEventListener("pageshow", onPageShow);
@@ -177,6 +206,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         // Memory only — the cookie is the source of truth, this is the fallback.
         const token = source?.csrf_token ?? readCsrfCookie();
         if (gen === requestGenRef.current) {
+          loginEpochRef.current += 1;
           setCsrfToken(token ?? null);
           setState({ user, status: "authenticated", isMocked: false, csrfToken: token ?? null });
         }
@@ -198,25 +228,49 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const logout = useCallback(async (): Promise<void> => {
-    const gen = ++requestGenRef.current;
+    // Invalidate any session probe already in flight: its answer predates us.
+    requestGenRef.current += 1;
+    const loginEpoch = loginEpochRef.current;
+
     if (MOCK_AUTH_FORCED || state.isMocked) {
+      logoutEpochRef.current += 1;
       setCsrfToken(null);
       setState({ ...SIGNED_OUT, isMocked: true });
       return;
     }
+
+    logoutPendingRef.current += 1;
+    let sessionEnded = false;
     try {
       // apiFetch attaches X-CSRF-Token for us (cookie, then in-memory token).
-      await apiFetch<{ logged_out: boolean } | null>(`${AUTH_BASE}/logout`, {
+      const { data } = await apiFetch<{ logged_out?: boolean } | null>(`${AUTH_BASE}/logout`, {
         method: "POST",
       });
+      // A 2xx that does not say `logged_out: true` is not a logout. The server
+      // session may still be live, so keep the user signed in and let the
+      // caller surface "could not sign out" rather than faking success.
+      sessionEnded = data?.logged_out === true;
+      if (!sessionEnded) {
+        throw new ApiError("Logout did not confirm that the session was ended.", {
+          status: 200,
+          code: "malformed_logout_response",
+        });
+      }
     } catch (error) {
       // A 401 means the session is already gone server-side; any other failure
       // leaves the server session intact, so do not claim logout succeeded.
       if (!(error instanceof ApiError && error.status === 401)) {
         throw error;
       }
+      sessionEnded = true;
+    } finally {
+      logoutPendingRef.current -= 1;
+      if (sessionEnded) logoutEpochRef.current += 1;
     }
-    if (gen === requestGenRef.current) {
+
+    // Logout always wins over a concurrent session probe — only a *newer*
+    // login (which proves a fresh session) may keep its state.
+    if (loginEpochRef.current === loginEpoch) {
       setCsrfToken(null);
       setState(SIGNED_OUT);
     }

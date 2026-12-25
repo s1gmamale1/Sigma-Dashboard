@@ -122,6 +122,28 @@ function asString(value: unknown): string | undefined {
 }
 
 /**
+ * A 2xx that is not JSON is not a Sigma response. An absent content-type is
+ * tolerated (unit-test mocks and some proxies omit it); a *present* one that
+ * is not `application/json` or a `+json` suffix type is rejected, so an HTML
+ * 200 from a proxy or SPA fallback can never be read as a successful call.
+ */
+function isJsonContentType(raw: string | null | undefined): boolean {
+  if (!raw) return true;
+  const type = raw.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (!type) return true;
+  return type === "application/json" || type.endsWith("+json");
+}
+
+function malformedResponse(status: number, detail: string, requestId?: string): ApiError {
+  return new ApiError("The server sent a response this app could not read.", {
+    status,
+    code: "malformed_response",
+    requestId,
+    rawDetail: detail,
+  });
+}
+
+/**
  * Accepts every error shape the platform can emit without crashing:
  * `{ error: { code, message, details } }`, `{ error: "text" }`, FastAPI's
  * `{ detail: "text" }` or `{ detail: [...] }`, or no body at all.
@@ -240,8 +262,10 @@ export async function apiFetch<T>(
   }
 
   let payload: unknown = null;
+  let parsed = false;
   try {
     payload = await response.json();
+    parsed = true;
   } catch {
     payload = null;
   }
@@ -252,12 +276,43 @@ export async function apiFetch<T>(
     asString(meta?.request_id) ?? response.headers?.get?.("x-request-id") ?? undefined;
 
   if (!response.ok) {
+    // Error bodies stay forgiving: any shape (or none) still yields an ApiError.
     throw parseError(response.status, payload, requestId);
   }
 
-  if (envelope && envelope.error) {
-    throw parseError(response.status, payload, requestId);
+  // Success is the strict path. Swallowing a parse failure here would turn an
+  // HTML 200 page, a truncated body or a non-envelope payload into a silent
+  // `{ data: null }` that callers read as "the request worked".
+  const contentType = response.headers?.get?.("content-type") ?? null;
+  if (!isJsonContentType(contentType)) {
+    throw malformedResponse(response.status, `Expected JSON, got "${contentType}".`, requestId);
+  }
+  if (!parsed) {
+    throw malformedResponse(response.status, "Response body was not valid JSON.", requestId);
+  }
+  if (!envelope) {
+    throw malformedResponse(
+      response.status,
+      "Response body was not a JSON object.",
+      requestId,
+    );
+  }
+  if (!("data" in envelope)) {
+    throw malformedResponse(
+      response.status,
+      'Response body is missing the "data" key of the { data, meta, error } envelope.',
+      requestId,
+    );
   }
 
-  return { data: (envelope ? envelope.data : null) as T, meta };
+  const { error } = envelope;
+  if (error) {
+    throw parseError(response.status, payload, requestId);
+  }
+  if (error !== null && error !== undefined) {
+    // Present but falsy (false, 0, ""): not a shape the contract allows.
+    throw malformedResponse(response.status, "Envelope `error` was neither null nor an error.", requestId);
+  }
+
+  return { data: envelope.data as T, meta };
 }
