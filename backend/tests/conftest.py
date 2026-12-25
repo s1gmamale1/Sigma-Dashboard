@@ -14,25 +14,124 @@ def _clear_dependency_overrides():
 
 
 # --------------------------------------------------------------------------- #
-# Shared Viper contract fixtures/helpers (used by test_viper_contract.py and
-# test_viper_allowlist.py).
+# Shared fixtures and helpers.
 # --------------------------------------------------------------------------- #
 
+from collections.abc import Iterator
 from datetime import date
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
-from sqlalchemy.orm import Session
+from sqlalchemy.engine import URL, Engine
+from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from backend.app import attendance_sheet, ratelimit
+from backend.app import db as app_db
 from backend.app.auth import create_access_token, hash_password
 from backend.app.bootstrap import seed_db
 from backend.app.config import Settings, get_settings
 from backend.app.db import Base, get_db
 from backend.app.main import create_app
 from backend.app.models import Person, User
+from backend.tests._pg_helper import (
+    make_engine,
+    migrate_to_head,
+    pg_url_from_env,
+    throwaway_database,
+    truncate_all,
+)
+
+# --------------------------------------------------------------------------- #
+# Database engine fixtures.
+#
+# By default every test gets its own in-memory SQLite database, which is what
+# keeps the suite fast. Set ``SIGMA_TEST_PG_URL`` and the same tests run against
+# a real PostgreSQL server instead: one throwaway database per pytest session,
+# built by ``alembic upgrade head`` (the production schema, named CHECK
+# constraints and all) and truncated between tests.
+#
+# See backend/tests/_pg_helper.py for why the configured URL is only ever a
+# maintenance connection and is never itself migrated, dropped or re-schema'd.
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture(scope="session")
+def pg_test_url() -> Iterator[URL | None]:
+    """The throwaway PostgreSQL database for this session, or None on SQLite."""
+    if pg_url_from_env() is None:
+        yield None
+        return
+    with throwaway_database() as url:
+        migrate_to_head(url)
+        yield url
+
+
+@pytest.fixture(scope="session")
+def pg_engine(pg_test_url: URL | None) -> Iterator[Engine | None]:
+    """One engine against the migrated throwaway database, or None on SQLite.
+
+    Session-scoped on purpose: ``upgrade head`` is far too slow to repeat per
+    test, so the schema is built once and the *data* is reset per test.
+    """
+    if pg_test_url is None:
+        yield None
+        return
+    engine = make_engine(pg_test_url)
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture
+def db_engine(pg_engine: Engine | None, monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
+    """An engine on an empty database for exactly one test.
+
+    PostgreSQL: the session's throwaway database, truncated before the test
+    runs. Truncating up front rather than afterwards means a test that fails
+    mid-transaction leaves its rows behind for inspection instead of taking the
+    cleanup down with it.
+
+    SQLite: a fresh in-memory database created from ``Base.metadata``.
+    ``StaticPool`` + ``check_same_thread=False`` keep the single in-memory
+    database visible to TestClient's worker thread.
+
+    ``backend.app.db.engine``/``SessionLocal`` are repointed at it as well.
+    Tests drive the app through ``app.dependency_overrides[get_db]``, which is
+    the only consumer of ``SessionLocal``, so this changes nothing today — it
+    just means a route or helper that ever reaches for the module-level engine
+    directly hits the test database instead of the app's default
+    ``sqlite:///./dashboard.db``.
+    """
+    if pg_engine is None:
+        engine = create_engine(
+            "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool,
+        )
+        Base.metadata.create_all(engine)
+    else:
+        truncate_all(pg_engine)
+        engine = pg_engine
+
+    monkeypatch.setattr(app_db, "engine", engine)
+    monkeypatch.setattr(
+        app_db,
+        "SessionLocal",
+        sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False),
+    )
+    try:
+        yield engine
+    finally:
+        # The shared PostgreSQL engine outlives the test; only SQLite's is ours.
+        if pg_engine is None:
+            engine.dispose()
+
+
+# --------------------------------------------------------------------------- #
+# Shared Viper contract fixtures/helpers (used by test_viper_contract.py and
+# test_viper_allowlist.py).
+# --------------------------------------------------------------------------- #
 
 # Synthetic credentials only; never read runtime configuration or credential files.
 VIPER_TOKEN = "synthetic-viper-contract-token"
@@ -60,17 +159,17 @@ ENDPOINTS = {
 
 
 @pytest.fixture
-def viper_client(monkeypatch):
+def viper_client(monkeypatch, db_engine):
+    # `database_url` stays a harmless placeholder even on the PostgreSQL run:
+    # nothing builds an engine from Settings at request time (`get_db` is
+    # overridden below), and keeping the real URL out of Settings keeps any
+    # credentials out of a failing test's `settings` repr.
     settings = Settings(
         _env_file=None, viper_token=VIPER_TOKEN, jwt_secret="synthetic-contract-jwt-key",
         database_url="sqlite://", sheet_sync_enabled=False, google_credentials_path=None,
         hq_control_creds_path="", session_cookie_secure=False, frontend_dist_path="/nonexistent-contract-frontend",
     )
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool,
-    )
-    Base.metadata.create_all(engine)
-    with Session(engine) as db:
+    with Session(db_engine) as db:
         seed_db(db)
         db.add(Person(**PERSON))
         for role in ("admin", "manager", "viewer"):
@@ -96,7 +195,6 @@ def viper_client(monkeypatch):
         finally:
             client.close()
             application.dependency_overrides.clear()
-    engine.dispose()
 
 
 def assert_envelope(response, status_code, *, message=None, code="HTTP_ERROR"):

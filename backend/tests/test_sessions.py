@@ -1,6 +1,13 @@
 """Server-side session auth (ADR 0003): cookie-only login, revocation, CSRF.
 
 Synthetic accounts only. The legacy bearer path is asserted unchanged alongside.
+
+Runs on in-memory SQLite by default and, with ``SIGMA_TEST_PG_URL`` set, on a
+throwaway PostgreSQL database migrated by ``alembic upgrade head`` — the schema
+production actually gets. The engine comes from the `db_engine` fixture in
+conftest; nothing else in this file is dialect-aware except
+``test_user_delete_works_with_sqlite_foreign_keys_enforced``, which is about a
+SQLite pragma and so builds its own SQLite engine on either run.
 """
 
 import os
@@ -47,10 +54,17 @@ def production_sessionmaker(engine) -> sessionmaker:
 
 
 @pytest.fixture
-def env():
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
-    Base.metadata.create_all(engine)
-    db = Session(engine)
+def env(db_engine):
+    """Synthetic accounts on an empty database.
+
+    `db_engine` (conftest) decides which database that is: in-memory SQLite by
+    default, the session's throwaway PostgreSQL database when
+    ``SIGMA_TEST_PG_URL`` is set. Every route and helper reaches the same
+    session through `get_db` — the app's only consumer of `SessionLocal`, which
+    `db_engine` repoints as well — so wiring the engine in here is enough to
+    move the whole file onto PostgreSQL.
+    """
+    db = Session(db_engine)
     db.add_all(
         [
             User(username="syn-admin", display_name="Syn Admin", password_hash=hash_password(PASSWORD), role="admin"),
@@ -378,7 +392,9 @@ def test_deleted_users_sessions_do_not_resolve_to_reused_user_id(env):
     db.expire_all()
     assert db.scalars(select(AuthSession).where(AuthSession.user_id == victim_id)).all() == []
 
-    # Simulate SQLite reusing the freed rowid for a new account.
+    # Re-create the account under the freed id: SQLite hands out a recycled
+    # rowid on its own, and on PostgreSQL the explicit id stages the same
+    # collision deliberately.
     db.add(
         User(
             id=victim_id,
