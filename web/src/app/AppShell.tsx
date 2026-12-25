@@ -1,0 +1,411 @@
+import { Fragment, useCallback, useEffect, useId, useRef, useState } from "react";
+import type { ReactNode } from "react";
+import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
+import {
+  ChevronUp,
+  CircleUser,
+  ClipboardCheck,
+  FolderKanban,
+  House,
+  LogOut,
+  Menu as MenuIcon,
+  Moon,
+  Settings,
+  Sun,
+  Users,
+} from "lucide-react";
+import type { LucideIcon } from "lucide-react";
+
+import { useTheme } from "./theme";
+
+export interface PrimaryNavItem {
+  to: string;
+  label: string;
+  icon: LucideIcon;
+  /** Only "/" needs exact matching, or it would stay current everywhere. */
+  end?: boolean;
+}
+
+/**
+ * The primary destinations, and only those. Admin is deliberately absent: it
+ * lives in the user menu in the sidebar footer, so the rail stays at four.
+ */
+export const PRIMARY_NAV_ITEMS: PrimaryNavItem[] = [
+  { to: "/", label: "Home", icon: House, end: true },
+  { to: "/projects", label: "Projects", icon: FolderKanban },
+  { to: "/reviews", label: "Reviews", icon: ClipboardCheck },
+  { to: "/team", label: "Team", icon: Users },
+];
+
+const CRUMB_LABELS: Record<string, string> = {
+  projects: "Projects",
+  reviews: "Reviews",
+  team: "Team",
+  admin: "Admin",
+};
+
+interface Crumb {
+  to: string;
+  label: string;
+}
+
+function useBreadcrumbs(): Crumb[] {
+  const { pathname } = useLocation();
+  const segments = pathname.split("/").filter(Boolean);
+  const crumbs: Crumb[] = [{ to: "/", label: "Sigma" }];
+
+  if (segments.length === 0) {
+    crumbs.push({ to: "/", label: "Home" });
+    return crumbs;
+  }
+
+  segments.forEach((segment, index) => {
+    crumbs.push({
+      to: `/${segments.slice(0, index + 1).join("/")}`,
+      label: CRUMB_LABELS[segment] ?? decodeURIComponent(segment),
+    });
+  });
+  return crumbs;
+}
+
+/** Light/Dark switch. The label names where a press goes, not where you are. */
+function ThemeToggle({ className, role }: { className?: string; role?: string }) {
+  const { resolvedTheme, toggleTheme } = useTheme();
+  const next = resolvedTheme === "dark" ? "light" : "dark";
+  const Icon = next === "dark" ? Moon : Sun;
+
+  return (
+    <button
+      type="button"
+      className={className}
+      role={role}
+      onClick={toggleTheme}
+      aria-label={`Switch to ${next} theme`}
+    >
+      <Icon size={16} aria-hidden="true" />
+      {next === "dark" ? "Dark" : "Light"}
+    </button>
+  );
+}
+
+/**
+ * Account menu. Admin, the theme switch and Sign out live here rather than in
+ * the primary rail, which keeps the rail to the four destinations.
+ */
+function UserMenu({ onNavigate }: { onNavigate?: () => void }) {
+  const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const triggerId = useId();
+  const panelId = useId();
+
+  const close = useCallback(
+    (returnFocus: boolean) => {
+      setOpen(false);
+      if (returnFocus) triggerRef.current?.focus();
+    },
+    [setOpen],
+  );
+
+  // Opening with the keyboard has to land somewhere, so the first item takes
+  // focus either way; Escape and an outside press put it back on the trigger.
+  useEffect(() => {
+    if (!open) return;
+    panelRef.current?.querySelector<HTMLElement>("[role='menuitem']")?.focus();
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") close(true);
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      if (!wrapRef.current?.contains(event.target as Node)) close(false);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("pointerdown", onPointerDown);
+    };
+  }, [open, close]);
+
+  const leave = () => {
+    setOpen(false);
+    onNavigate?.();
+  };
+
+  return (
+    <div className="usermenu" ref={wrapRef}>
+      <button
+        type="button"
+        id={triggerId}
+        ref={triggerRef}
+        className="usermenu__trigger"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-controls={open ? panelId : undefined}
+        onClick={() => setOpen((wasOpen) => !wasOpen)}
+      >
+        <span className="initials" aria-hidden="true">
+          <CircleUser size={18} strokeWidth={1.8} />
+        </span>
+        <span className="usermenu__who">
+          <span className="sub-title">Account</span>
+          <span className="micro">Signed-in name — MOCKED</span>
+        </span>
+        <ChevronUp className="chevron" size={16} aria-hidden="true" />
+      </button>
+
+      {open ? (
+        <div
+          className="usermenu__panel"
+          id={panelId}
+          ref={panelRef}
+          role="menu"
+          aria-labelledby={triggerId}
+        >
+          <Link
+            className="usermenu__item"
+            role="menuitem"
+            to="/admin"
+            onClick={leave}
+          >
+            <Settings size={16} strokeWidth={1.8} aria-hidden="true" />
+            Admin
+          </Link>
+          <ThemeToggle className="usermenu__item" role="menuitem" />
+          <span className="usermenu__sep" role="separator" />
+          <Link
+            className="usermenu__item"
+            role="menuitem"
+            to="/login"
+            onClick={leave}
+          >
+            <LogOut size={16} strokeWidth={1.8} aria-hidden="true" />
+            Sign out
+          </Link>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function PrimaryNav({ onNavigate }: { onNavigate?: () => void }) {
+  return (
+    <>
+      <span className="overline">Destinations</span>
+      {PRIMARY_NAV_ITEMS.map(({ to, label, icon: Icon, end }) => (
+        <NavLink key={to} className="navitem" to={to} end={end} onClick={onNavigate}>
+          <Icon size={18} strokeWidth={1.8} aria-hidden="true" />
+          {label}
+        </NavLink>
+      ))}
+    </>
+  );
+}
+
+export interface AppShellProps {
+  /**
+   * The narrow-width navigation trigger. The MobileMenu slot passes its own;
+   * without one the shell falls back to a plain Menu disclosure so Admin and
+   * Sign out are still reachable below 860px, where the sidebar is hidden.
+   */
+  mobileMenuTrigger?: ReactNode;
+}
+
+export function AppShell({ mobileMenuTrigger }: AppShellProps) {
+  const crumbs = useBreadcrumbs();
+  const { pathname } = useLocation();
+  const [fallbackNavOpen, setFallbackNavOpen] = useState(false);
+  const searchHintId = useId();
+
+  // A route change must not leave the compact panel hanging open.
+  useEffect(() => {
+    setFallbackNavOpen(false);
+  }, [pathname]);
+
+  return (
+    <>
+      <a className="skip-link" href="#main">
+        Skip to main content
+      </a>
+
+      <div className="frame">
+        <aside className="sidebar">
+          <div className="workspace">
+            <span className="overline">Workspace</span>
+            <strong>Sigma</strong>
+            <span className="support">Viper operations</span>
+          </div>
+
+          <nav className="navgroup" aria-label="Primary">
+            <PrimaryNav />
+          </nav>
+
+          <div className="sidebar__foot">
+            <UserMenu />
+          </div>
+        </aside>
+
+        <div>
+          <header className="topbar">
+            {mobileMenuTrigger ?? (
+              <button
+                type="button"
+                className="menu-button"
+                aria-expanded={fallbackNavOpen}
+                aria-controls="shell-fallback-nav"
+                onClick={() => setFallbackNavOpen((wasOpen) => !wasOpen)}
+              >
+                <MenuIcon size={18} strokeWidth={1.8} aria-hidden="true" />
+                Menu
+              </button>
+            )}
+
+            <nav className="topbar__crumbs" aria-label="Breadcrumb">
+              {crumbs.map((crumb, index) => (
+                <Fragment key={`${crumb.to}-${crumb.label}`}>
+                  {index > 0 ? <span aria-hidden="true">/</span> : null}
+                  {index === crumbs.length - 1 ? (
+                    <span aria-current="page">{crumb.label}</span>
+                  ) : (
+                    <Link to={crumb.to}>{crumb.label}</Link>
+                  )}
+                </Fragment>
+              ))}
+            </nav>
+
+            <span className="topbar__spacer" />
+
+            <form
+              className="topbar__search"
+              role="search"
+              onSubmit={(event) => event.preventDefault()}
+            >
+              <label className="sr-only" htmlFor="shell-search">
+                Search records
+              </label>
+              <input
+                className="field"
+                id="shell-search"
+                type="search"
+                placeholder="Search records… (MOCKED)"
+                aria-describedby={searchHintId}
+              />
+              <span className="sr-only" id={searchHintId}>
+                Search is not wired yet. Typing here does nothing until the
+                search API lands in a later wave.
+              </span>
+            </form>
+
+            <ThemeToggle className="action action--quiet action--small" />
+          </header>
+
+          {!mobileMenuTrigger && fallbackNavOpen ? (
+            <nav
+              className="shellnav"
+              id="shell-fallback-nav"
+              aria-label="Primary (compact)"
+            >
+              <PrimaryNav onNavigate={() => setFallbackNavOpen(false)} />
+              <span className="usermenu__sep" role="separator" />
+              <Link
+                className="usermenu__item"
+                to="/admin"
+                onClick={() => setFallbackNavOpen(false)}
+              >
+                <Settings size={16} strokeWidth={1.8} aria-hidden="true" />
+                Admin
+              </Link>
+              <Link
+                className="usermenu__item"
+                to="/login"
+                onClick={() => setFallbackNavOpen(false)}
+              >
+                <LogOut size={16} strokeWidth={1.8} aria-hidden="true" />
+                Sign out
+              </Link>
+            </nav>
+          ) : null}
+
+          <main className="workarea" id="main">
+            <Outlet />
+          </main>
+        </div>
+      </div>
+
+      {/* Docked to the bottom edge on every page: while the W2+ APIs are
+          pending, no screen should be mistaken for live data. */}
+      <div className="mock-badges" data-testid="mock-strip">
+        <span className="mock-badge">MOCKED</span>
+        <span className="sr-only">
+          Every screen in this build is a shell. No attendance, progress or
+          acceptance data is shown until the later-wave APIs land.
+        </span>
+      </div>
+    </>
+  );
+}
+
+/**
+ * The empty state every route uses while it waits on an API. Shared from here
+ * so the wording — and the promise that nothing is invented — cannot drift
+ * between pages.
+ */
+export function PendingSection({
+  title,
+  overline,
+  waits,
+  id,
+  as = "panel",
+}: {
+  title: string;
+  overline?: string;
+  /** Which wave fills this section, e.g. "the W2 attendance API". */
+  waits: string;
+  id?: string;
+  as?: "panel" | "record";
+}) {
+  const headingId = useId();
+  const head = (
+    <>
+      <div>
+        {overline ? <span className="overline">{overline}</span> : null}
+        <h2 className="section-title" id={headingId}>
+          {title}
+        </h2>
+      </div>
+      <span className="chip chip--mock">MOCKED</span>
+    </>
+  );
+  const body = (
+    <div className="empty">
+      <div className="empty__body">
+        <p className="sub-title">Nothing to show yet</p>
+        <p className="support">
+          This section stays empty until {waits} lands. No sample rows, counts or
+          percentages are shown here, so nothing on screen can be mistaken for
+          real data.
+        </p>
+      </div>
+    </div>
+  );
+
+  if (as === "record") {
+    return (
+      <section className="record" id={id} aria-labelledby={headingId}>
+        <div className="record__head">{head}</div>
+        {body}
+      </section>
+    );
+  }
+
+  return (
+    <section className="panel" id={id} aria-labelledby={headingId}>
+      <div className="panel__head">{head}</div>
+      <div className="panel__body panel__body--flush">{body}</div>
+    </section>
+  );
+}

@@ -1,0 +1,231 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { RouterProvider, createMemoryRouter } from "react-router-dom";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { PRIMARY_NAV_ITEMS } from "../app/AppShell";
+import { appRoutes } from "../app/router";
+import { THEME_STORAGE_KEY, ThemeProvider } from "../app/theme";
+
+/**
+ * The shell makes no network calls. The only Request built in these tests is
+ * the one the data router constructs for each navigation, and Node's undici
+ * Request rejects jsdom's AbortSignal as coming from a foreign realm — which
+ * would break every click-through assertion. A plain stand-in keeps real
+ * AbortController semantics while letting navigation through.
+ */
+class RouterRequest {
+  readonly url: string;
+  readonly method: string;
+  readonly signal?: AbortSignal;
+
+  constructor(
+    input: string | URL,
+    init: { method?: string; signal?: AbortSignal } = {},
+  ) {
+    this.url = String(input);
+    this.method = init.method ?? "GET";
+    this.signal = init.signal;
+  }
+}
+
+vi.stubGlobal("Request", RouterRequest);
+
+function renderRoute(path: string) {
+  const router = createMemoryRouter(appRoutes, { initialEntries: [path] });
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <RouterProvider router={router} />
+      </ThemeProvider>
+    </QueryClientProvider>,
+  );
+}
+
+/** Every route in the shell, plus the /login placeholder. */
+const ROUTE_HEADINGS: Array<[string, string]> = [
+  ["/", "Home"],
+  ["/projects", "Projects"],
+  ["/projects/demo", "Project overview"],
+  ["/reviews", "Reviews"],
+  ["/team", "Team"],
+  ["/admin", "Admin"],
+  ["/login", "Sign in"],
+];
+
+/** The routes that will one day hold data, and today must hold none. */
+const DATA_ROUTES = ["/", "/projects", "/projects/demo", "/reviews", "/team", "/admin"];
+
+beforeEach(() => {
+  window.localStorage.clear();
+  document.documentElement.removeAttribute("data-theme");
+});
+
+describe("routes", () => {
+  it.each(ROUTE_HEADINGS)("%s renders the %s heading", (path, heading) => {
+    renderRoute(path);
+    expect(
+      screen.getByRole("heading", { level: 1, name: heading }),
+    ).toBeInTheDocument();
+  });
+
+  it("marks the current primary destination", () => {
+    renderRoute("/team");
+    const primary = screen.getByRole("navigation", { name: "Primary" });
+    expect(within(primary).getByRole("link", { name: "Team" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(within(primary).getByRole("link", { name: "Home" })).not.toHaveAttribute(
+      "aria-current",
+    );
+  });
+
+  it("reaches the project record from the Projects page", async () => {
+    renderRoute("/projects");
+    await userEvent.click(
+      screen.getByRole("link", { name: /open the preview record/i }),
+    );
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Project overview" }),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("user menu", () => {
+  it("keeps the primary rail to the four destinations", () => {
+    renderRoute("/");
+    const primary = screen.getByRole("navigation", { name: "Primary" });
+    expect(
+      within(primary)
+        .getAllByRole("link")
+        .map((link) => link.textContent),
+    ).toEqual(PRIMARY_NAV_ITEMS.map((item) => item.label));
+    expect(within(primary).queryByRole("link", { name: "Admin" })).toBeNull();
+  });
+
+  it("holds Admin, the theme switch and Sign out", async () => {
+    renderRoute("/");
+    const trigger = screen.getByRole("button", { name: /account/i });
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("menu")).toBeNull();
+
+    await userEvent.click(trigger);
+
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    const menu = screen.getByRole("menu");
+    expect(within(menu).getByRole("menuitem", { name: "Admin" })).toHaveAttribute(
+      "href",
+      "/admin",
+    );
+    expect(
+      within(menu).getByRole("menuitem", { name: /switch to .* theme/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(menu).getByRole("menuitem", { name: /sign out/i }),
+    ).toHaveAttribute("href", "/login");
+  });
+
+  it("closes on Escape and gives focus back to the trigger", async () => {
+    renderRoute("/");
+    const trigger = screen.getByRole("button", { name: /account/i });
+    await userEvent.click(trigger);
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+
+    await userEvent.keyboard("{Escape}");
+
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(trigger).toHaveFocus();
+  });
+
+  it("navigates to Admin from the menu", async () => {
+    renderRoute("/");
+    await userEvent.click(screen.getByRole("button", { name: /account/i }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Admin" }));
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Admin" }),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("MOCKED status", () => {
+  it.each(DATA_ROUTES)("docks a visible MOCKED strip on %s", (path) => {
+    renderRoute(path);
+    const strip = screen.getByTestId("mock-strip");
+    expect(within(strip).getByText("MOCKED")).toBeVisible();
+  });
+
+  it("labels each pending section on screen", () => {
+    renderRoute("/team");
+    // Every section that waits on an API carries its own chip, not just the
+    // page-level strip.
+    expect(screen.getAllByText("MOCKED").length).toBeGreaterThan(1);
+  });
+});
+
+describe("empty states", () => {
+  it.each(DATA_ROUTES)("invents no rows or figures on %s", (path) => {
+    const { container } = renderRoute(path);
+
+    expect(container.querySelectorAll("table")).toHaveLength(0);
+    expect(screen.queryAllByRole("row")).toHaveLength(0);
+    expect(screen.queryAllByRole("listitem")).toHaveLength(0);
+
+    const text = container.textContent ?? "";
+    // "3 of 5 checked in", "43%" — the shapes an attendance, progress or
+    // acceptance figure would take if anything here were invented.
+    expect(text).not.toMatch(/\d+\s*of\s*\d+/);
+    expect(text).not.toMatch(/\d+\s*%/);
+    // And no progress meter fill, which is the same lie drawn instead of typed.
+    expect(container.querySelectorAll(".track")).toHaveLength(0);
+  });
+
+  it("says why each section is empty", () => {
+    renderRoute("/team");
+    const empties = screen.getAllByText(/stays empty until the W\d/);
+    expect(empties.length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Nothing to show yet").length).toBe(
+      empties.length,
+    );
+  });
+
+  it("keeps the reviews queue and detail pane honestly empty", () => {
+    renderRoute("/reviews");
+    expect(screen.getByText("No items in the queue")).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: /pick an item to decide on/i }),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("theme", () => {
+  it("switches data-theme between light and dark", async () => {
+    renderRoute("/");
+    expect(document.documentElement).toHaveAttribute("data-theme", "light");
+
+    await userEvent.click(
+      screen.getByRole("button", { name: /switch to dark theme/i }),
+    );
+    expect(document.documentElement).toHaveAttribute("data-theme", "dark");
+
+    await userEvent.click(
+      screen.getByRole("button", { name: /switch to light theme/i }),
+    );
+    expect(document.documentElement).toHaveAttribute("data-theme", "light");
+  });
+
+  it("stores the preference, and nothing else", async () => {
+    renderRoute("/");
+    await userEvent.click(
+      screen.getByRole("button", { name: /switch to dark theme/i }),
+    );
+
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("dark");
+    expect(window.localStorage.length).toBe(1);
+  });
+});
