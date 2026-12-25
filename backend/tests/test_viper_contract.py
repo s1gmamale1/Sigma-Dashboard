@@ -1,112 +1,16 @@
 """Pin Viper's public contract using real authentication and an isolated database."""
 
-from datetime import date
-
 import pytest
-from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
-from sqlalchemy.orm import Session
-from sqlalchemy.pool import StaticPool
 
-from backend.app import attendance_sheet
-from backend.app.auth import create_access_token
-from backend.app.bootstrap import seed_db
-from backend.app.config import Settings, get_settings
-from backend.app.db import Base, get_db
-from backend.app.main import create_app
-from backend.app.models import Person, User
-
-# Synthetic credentials only; never read runtime configuration or credential files.
-VIPER_TOKEN = "synthetic-viper-contract-token"
-WRONG_TOKEN = "synthetic-wrong-viper-token"
-IMPORT_PATH = "/api/v1/attendance/import-sheet"
-PERSON = {"slug": "contract-person", "display_name": "Contract Person"}
-ENDPOINTS = {
-    "/api/v1/viper/attendance": {"person": PERSON, "shift_date": "2026-06-01"},
-    "/api/v1/viper/report": {
-        "person": PERSON, "report_date": "2026-06-01", "summary": "Synthetic report",
-    },
-    "/api/v1/viper/evaluation": {
-        "person": PERSON, "period_start": "2026-06-01", "period_end": "2026-06-07",
-        "grade": "Good",
-    },
-    "/api/v1/viper/feedback": {
-        "person": PERSON, "feedback_date": "2026-06-01", "note": "Synthetic feedback",
-    },
-    "/api/v1/viper/goal": {"slug": "contract-goal", "title": "Synthetic goal"},
-    "/api/v1/viper/project-condition": {"topic_id": "3", "summary": "Synthetic condition"},
-    IMPORT_PATH: None,
-}
-
-
-@pytest.fixture
-def viper_client(monkeypatch):
-    settings = Settings(
-        _env_file=None, viper_token=VIPER_TOKEN, jwt_secret="synthetic-contract-jwt-key",
-        database_url="sqlite://", sheet_sync_enabled=False, google_credentials_path=None,
-        hq_control_creds_path="", frontend_dist_path="/nonexistent-contract-frontend",
-    )
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool,
-    )
-    Base.metadata.create_all(engine)
-    with Session(engine) as db:
-        seed_db(db)
-        db.add(Person(**PERSON))
-        for role in ("admin", "manager", "viewer"):
-            db.add(User(
-                username=role, display_name=role.title(), role=role,
-                password_hash="unused-in-token-contract-tests", active=True,
-                must_change_password=False,
-            ))
-        db.commit()
-        application = create_app()
-        application.dependency_overrides[get_settings] = lambda: settings
-        application.dependency_overrides[get_db] = lambda: (yield db)
-        # Mock only the external fetch: the real importer persists the rows and sync run.
-        monkeypatch.setattr(attendance_sheet, "_fetch_attendance_rows", lambda settings: [
-            attendance_sheet.SheetAttendanceRow(
-                PERSON["slug"], PERSON["display_name"], date(2026, 6, 1), "18:00", "", "On time",
-            ),
-        ])
-        client = TestClient(application)  # No lifespan: never initialize the runtime database.
-        try:
-            yield client, settings
-        finally:
-            client.close()
-            application.dependency_overrides.clear()
-    engine.dispose()
-
-
-def assert_envelope(response, status_code, *, message=None, code="HTTP_ERROR"):
-    assert response.status_code == status_code, response.text
-    assert response.headers["content-type"] == "application/json"
-    body = response.json()
-    assert type(body) is dict
-    assert set(body) == {"data", "meta", "error"}
-    assert type(body["meta"]) is dict
-    assert body["meta"] == {}
-    if status_code == 200:
-        assert type(body["data"]) is dict
-        assert body["error"] is None
-    else:
-        assert body["data"] is None
-        error = body["error"]
-        assert type(error) is dict
-        assert set(error) == {"code", "message", "details"}
-        assert type(error["code"]) is str
-        assert type(error["message"]) is str
-        assert type(error["details"]) is dict
-        assert error["code"] == code
-        assert error["message"] == message
-        if code != "VALIDATION_ERROR":
-            assert error["details"] == {}
-    return body
-
-
-def user_headers(settings, role):
-    token, _ = create_access_token(settings, role, role)
-    return {"Authorization": f"Bearer {token}"}
+from backend.tests.conftest import (
+    ENDPOINTS,
+    IMPORT_PATH,
+    VIPER_TOKEN,
+    WRONG_TOKEN,
+    assert_envelope,
+    cookie_login,
+    user_headers,
+)
 
 
 def test_contract_covers_every_registered_viper_endpoint(viper_client):
@@ -139,8 +43,8 @@ def test_viper_auth_and_response_envelope(viper_client, path, auth):
             assert data["topic_id"] == "3"
         else:
             assert type(data["id"]) is int
+        assert set(data) == DATA_KEYS[path]
         if path == IMPORT_PATH:
-            assert set(data) == {"id", "status", "started_at", "finished_at", "error_message"}
             assert data["status"] == "success"
             for field in ("started_at", "finished_at", "error_message"):
                 assert type(data[field]) is str
@@ -166,6 +70,7 @@ def test_viper_validation_error_envelope(viper_client, path):
         assert type(error["type"]) is str
         assert type(error["loc"]) is list
         assert type(error["msg"]) is str
+        assert set(error) == {"type", "loc", "msg", "input"}
 
 
 @pytest.mark.parametrize("role", ["admin", "manager", "viewer"])
@@ -197,3 +102,71 @@ def test_header_precedence_over_legacy_bearer(viper_client, path, header):
         assert_envelope(response, 401, message=message)
     else:
         assert_envelope(response, 200)
+
+
+# --------------------------------------------------------------------------- #
+# Review follow-ups: data key sets (finding 5), cookie auth on import-sheet (finding 3).
+# --------------------------------------------------------------------------- #
+
+DATA_KEYS = {
+    "/api/v1/viper/attendance": {
+        "chase_state", "check_in_at", "check_out_at", "id", "minutes_late", "notes",
+        "person", "shift_date", "status",
+    },
+    "/api/v1/viper/report": {"id"},
+    "/api/v1/viper/evaluation": {
+        "composite_score", "grade", "how", "id", "period_end", "period_start", "person",
+        "updated_at", "what", "why",
+    },
+    "/api/v1/viper/feedback": {
+        "created_at", "feedback_date", "grade_adjustment", "id", "note", "person", "source",
+    },
+    "/api/v1/viper/goal": {
+        "deadline", "id", "last_update_at", "latest_log", "next_nudge_at", "owner",
+        "progress_percent", "slug", "status", "title", "topic_id",
+    },
+    "/api/v1/viper/project-condition": {
+        "active", "last_activity_at", "logs", "open_items", "summary", "title", "topic_id",
+        "updated_at",
+    },
+    IMPORT_PATH: {"error_message", "finished_at", "id", "started_at", "status"},
+}
+
+
+def test_data_key_sets_are_pinned_for_every_endpoint():
+    assert set(DATA_KEYS) == set(ENDPOINTS)
+
+
+@pytest.mark.parametrize("role", ["admin", "manager"])
+def test_import_sheet_accepts_cookie_session_with_csrf(viper_client, role):
+    """Finding 3: a cookie session can trigger the dual-auth import, CSRF enforced."""
+    client, _ = viper_client
+    csrf = cookie_login(client, role)
+    assert_envelope(client.post(IMPORT_PATH), 403, message="CSRF token missing or invalid")
+    body = assert_envelope(client.post(IMPORT_PATH, headers={"X-CSRF-Token": csrf}), 200)
+    assert set(body["data"]) == DATA_KEYS[IMPORT_PATH]
+
+
+def test_import_sheet_cookie_session_viewer_is_read_only(viper_client):
+    client, _ = viper_client
+    csrf = cookie_login(client, "viewer")
+    assert_envelope(
+        client.post(IMPORT_PATH, headers={"X-CSRF-Token": csrf}), 403, message="This account is read-only",
+    )
+
+
+@pytest.mark.parametrize("csrf_sent", [False, True])
+def test_import_sheet_wrong_viper_header_wins_over_cookie_session(viper_client, csrf_sent):
+    """Finding 3 precedence: a presented wrong X-Viper-Token is refused even with a cookie session."""
+    client, _ = viper_client
+    csrf = cookie_login(client, "admin")
+    headers = {"X-Viper-Token": WRONG_TOKEN}
+    if csrf_sent:
+        headers["X-CSRF-Token"] = csrf
+    assert_envelope(client.post(IMPORT_PATH, headers=headers), 401, message="Invalid Viper token")
+
+
+def test_import_sheet_valid_viper_header_with_cookie_session_needs_no_csrf(viper_client):
+    client, _ = viper_client
+    cookie_login(client, "admin")
+    assert_envelope(client.post(IMPORT_PATH, headers={"X-Viper-Token": VIPER_TOKEN}), 200)

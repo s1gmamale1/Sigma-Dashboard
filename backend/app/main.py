@@ -72,7 +72,8 @@ Two schemes (see the **Authorize** button):
 - **AdminBearer** — `POST /auth/login` returns an `access_token`; send it as
   `Authorization: Bearer <token>` on every read/admin endpoint. Tokens expire (default 8h).
 - **ViperToken** — the ingest agent writes via `/viper/*` using the shared `X-Viper-Token`
-  header (a bearer of the same secret also works).
+  header (a bearer of the same secret also works). If X-Viper-Token is present,
+  it alone decides, even when wrong; the bearer is used only when the header is absent.
 
 ### Errors
 `401` missing/invalid credentials · `403` wrong subject · `404` not found ·

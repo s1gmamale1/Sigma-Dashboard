@@ -7,6 +7,7 @@ import bcrypt
 from jose import JWTError, jwt
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from starlette._utils import get_route_path
 
 from .config import Settings, get_settings
 from .db import get_db
@@ -147,13 +148,35 @@ def _is_viper_token(token: str | None, settings: Settings) -> bool:
     )
 
 
+def _route_path(request: Request) -> str | None:
+    """The matched route's path template, immune to root_path/mount prefixes.
+
+    FastAPI records the matched APIRoute in scope["route"] before solving
+    dependencies. If it is absent, fall back to the path the router matches on
+    (scope["path"] minus root_path); None means "cannot tell" and callers fail closed.
+    """
+    path = getattr(request.scope.get("route"), "path", None)
+    if path is not None:
+        return path
+    if "path" not in request.scope:
+        return None
+    return get_route_path(request.scope)
+
+
+def _viper_allowlisted(request: Request) -> bool:
+    """True only on the legacy Viper ingest surfaces (ADR 0003 decisions 8-9)."""
+    path = _route_path(request)
+    if path is None:
+        return False
+    return path.startswith("/api/v1/viper/") or path == "/api/v1/attendance/import-sheet"
+
+
 def _allowlisted_viper_token(
     request: Request,
     x_viper_token: str | None = Depends(viper_scheme),
 ) -> str | None:
-    """Keep both Viper auth dependencies confined to the ingest surfaces."""
-    path = request.url.path
-    if not (path.startswith("/api/v1/viper/") or path == "/api/v1/attendance/import-sheet"):
+    """Keep require_viper confined to the ingest surfaces (it has no user fallback)."""
+    if not _viper_allowlisted(request):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid Viper token")
     return x_viper_token
 
@@ -163,6 +186,11 @@ def require_viper(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     settings: Settings = Depends(get_settings),
 ) -> str:
+    """Accept the shared Viper secret from X-Viper-Token or, failing that, a bearer.
+
+    Precedence: when X-Viper-Token is present (even empty or wrong) it alone
+    decides; the bearer is consulted only when the header is absent or empty.
+    """
     token = x_viper_token or (credentials.credentials if credentials else None)
     if not _is_viper_token(token, settings):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid Viper token")
@@ -170,7 +198,7 @@ def require_viper(
 
 
 def require_edit_or_viper(
-    x_viper_token: str | None = Depends(_allowlisted_viper_token),
+    x_viper_token: str | None = Depends(viper_scheme),
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     settings: Settings = Depends(get_settings),
     db: Session = Depends(get_db),
@@ -182,11 +210,21 @@ def require_edit_or_viper(
     writes the HR sheet (via ``X-Viper-Token`` or a bearer of the same secret), while
     still permitting admins/managers to trigger it from the dashboard with their JWT.
     """
+    # The Viper credential (header, or a bearer of the same secret) is honored only on
+    # the allowlist. Off it, a *presented* Viper credential is refused, but the user
+    # branches (JWT, cookie session) keep working so this dependency stays reusable.
+    # request is None only on direct (non-DI) calls, which have no route to judge;
+    # keep their legacy behavior. Through FastAPI the Request is always injected.
+    allowlisted = request is None or _viper_allowlisted(request)
     # Same header-or-bearer resolution as require_viper, so the ingest agent is
     # recognized identically across /viper/* and this endpoint.
     token = x_viper_token or (credentials.credentials if credentials else None)
     if _is_viper_token(token, settings):
-        return "viper"
+        if allowlisted:
+            return "viper"
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid Viper token")
+    if not allowlisted and x_viper_token is not None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid Viper token")
     if x_viper_token is not None and credentials is None:
         # A Viper token was offered but didn't match — report that, not "Missing bearer token".
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid Viper token")
