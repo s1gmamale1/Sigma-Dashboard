@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A · Tokens — Sigma (Glass Console evolved) mockup (MOCKED)</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="app.css">
+<style>
+  /* Swatch-page-only layout. Both columns are rendered at once, so the page
+     itself stays in light mode and the dark column is a [data-theme="dark"]
+     subtree. */
+  .tok-wrap { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-4); align-items: start; }
+  .tok-panel { padding: var(--sp-4); border-radius: var(--r-card); background: var(--surface); color: var(--label); box-shadow: inset 0 1px 0 var(--glass-highlight), var(--shadow-1); }
+  .tok-panel[data-theme="dark"] { background: var(--bg); }
+  .tok-panel[data-theme="light"] { background: var(--bg); color: var(--label); }
+  .tok-group { margin: 0 0 var(--sp-5); }
+  .tok-group:last-child { margin-bottom: 0; }
+  .tok-row { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; gap: var(--sp-3); align-items: center; padding: 6px 0; border-bottom: 1px solid var(--separator); }
+  .tok-row:last-child { border-bottom: 0; }
+  .tok-chip { width: 44px; height: 28px; border-radius: 8px; box-shadow: inset 0 0 0 1px var(--separator); }
+  .tok-name { font-size: var(--fs-footnote); }
+  .tok-name code { font-size: var(--fs-footnote); }
+  .tok-name span { display: block; color: var(--label-secondary); font-size: var(--fs-caption); }
+  .tok-hex { font-size: var(--fs-footnote); font-variant-numeric: tabular-nums; color: var(--label-secondary); }
+  .tok-sample { padding: var(--sp-3); border-radius: var(--r-control); background: var(--surface); }
+  @media (max-width: 920px) { .tok-wrap { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div class="app-shell">
+  <main class="content" id="main">
+    <div class="view-head">
+      <div class="view-head__text">
+        <h1 class="title">Direction A tokens</h1>
+        <p class="view-subtitle">Glass Console evolved &mdash; primitives, semantic roles and the WCAG text substitutions, light and dark side by side. Static mockup; nothing is wired to an app.</p>
+      </div>
+      <div class="view-head__actions">
+        <a class="btn btn--ghost btn--compact" href="../index.html">Back to index</a>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom: 16px">
+      <h2 class="h2" style="margin-bottom: 8px">How to read this</h2>
+      <p class="muted" style="margin: 0">
+        Layer 1 is the primitive ramp (<code>--p-*</code>, <code>--s-*</code>). Layer 2 maps primitives onto semantic
+        roles (<code>--surface</code>, <code>--label-secondary</code>, <code>--accent-text</code>&hellip;). Layer 3 is geometry,
+        type and motion. Text roles already carry the substitutions documented in
+        <code>tuff-designs-glass-console/references/tokens-and-components.md</code> &sect;4; every ratio below was computed by
+        <code>checks/contrast.py</code>.
+      </p>
+    </div>
+
+    <div class="tok-wrap">
+
+      <!-- ===================== LIGHT ===================== -->
+      <section class="tok-panel" data-theme="light" aria-label="Light theme tokens">
+        <h2 class="h2" style="margin-bottom: 16px">Light</h2>
+
+        <div class="tok-group">
+          <span class="eyebrow">Surfaces</span>
+          <div class="tok-row"><span class="tok-chip" style="background:#f2f2f7"></span><span class="tok-name"><code>--bg</code><span>page wallpaper floor</span></span><span class="tok-hex">#F2F2F7</span></div>
+          <div class="tok-row"><span class="tok-chip" style="background:#ffffff"></span><span class="tok-name"><code>--surface</code><span>opaque card, 18px radius</span></span><span class="tok-hex">#FFFFFF</span></div>
+          <div class="tok-row"><span class="tok-chip" style="background:#f2f2f7"></span><span class="tok-name"><code>--surface-2</code><span>nested row / queue item</span></span><span class="tok-hex">#F2F2F7</span></div>
+          <div class="tok-row"><span class="tok-chip" style="background:rgba(255,255,255,.92)"></span><span class="tok-name"><code>--glass-fill</code><span>chrome only: topbar, bottom bar</span></span><span class="tok-hex">#FFF @ 92%</span></div>
+        </div>
+
+        <div class="tok-group">
+          <span class="eyebrow">Text</span>
+          <div class="tok-row"><span class="tok-chip" style="background:#000000"></span><span class="tok-name"><code>--label</code><span>21.00 on surface</span></span><span class="tok-hex">#000000</span></div>
+          <div class="tok-row"><span class="tok-chip" style="background:#5f5f66"></span><span class="tok-name"><code>--label-secondary</code><span>substitution &mdash; 6.33 (source 3.44)</span></span><span class="tok-hex">#5F5F66</span></div>
+          <div class="tok-row"><span class="tok-chip" style="background:#8a8a8e"></span><span class="tok-name"><code>--label-tertiary</code><span>non-text only</span></span><span class="tok-hex">#8A8A8E</span></div>
+        </div>
+
+        <div class="tok-group">
+          <span class="eyebrow">Accent</span>
+          <div class="tok-row"><span class="tok-chip" style="background:#007aff"></span><span class="tok-name"><code>--accent</code><span>indicators, dots, bars (non-text)</span></span><span class="tok-hex">#007AFF</span></div>
+          <div class="tok-row"><span class="tok-chip" style="background:#0062cc"></span><span class="tok-name"><code>--accent-text</code> / <code>--accent-fill</code><span>substitution &mdash; 5.80 both ways</span></span><span class="tok-hex">#0062CC</span></div>
+        </div>
+
+        <div class="tok-group">
+          <span class="eyebrow">Status (tint + substituted text)</span>
+          <div class="tok-row"><span class="tok-chip" style="background:#248a3d"></span><span class="tok-name"><code>--success</code> tint 14%<span>text <code>#1C6E31</code> &mdash; 5.31</span></span><span class="tok-hex">#248A3D</span></div>
+          <div class="tok-row"><span class="tok-chip" style="background:#b25000"></span><span class="tok-name"><code>--warning</code> tint 16%<span>text <code>#9A4500</code> &mdash; 5.20</span></span><span class="tok-hex">#B25000</span></div>
+          <div class="tok-row"><span class="tok-chip" style="background:#d70015"></span><span class="tok-name"><code>--danger</code> tint 14%<span>text <code>#CA0014</code> &mdash; 4.60</span></span><span class="tok-hex">#D70015</span></div>
+          <div class="tok-row"><span class="tok-chip" style="background:#8a8a8e"></span><span class="tok-name"><code>--border-control</code><span>substitution &mdash; 3.44 non-text</span></span><span class="tok-hex">#8A8A8E</span></div>
+        </div>
+
+        <div class="tok-group">
+          <span class="eyebrow">Rendered</span>
+          <div class="tok-sample">
+            <p style="margin: 0 0 8px">Body 17px on <code>--surface</code>. <span class="muted">Secondary 15px.</span> <a href="#main">Accent link</a>.</p>
+            <p style="margin: 0; display: flex; gap: 8px; flex-wrap: wrap">
+              <span class="pill pill--success">On time</span>
+              <span class="pill pill--warning">Needs chase</span>
+              <span class="pill pill--danger">No show</span>
+              <span class="pill">Neutral</span>
+              <span class="pill pill--unknown">Not connected</span>
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===================== DARK ===================== -->
+      <section class="tok-panel" data-theme="dark" aria-label="Dark theme tokens">
+        <h2 class="h2" style="margin-bottom: 16px">Dark</h2>
+
+        <div class="tok-group">
+          <span class="eyebrow">Surfaces</span>
+          <div class="tok-row"><span class="tok-chip" style="background:#08070d"></span><span class="tok-name"><code>--bg</code><span>velvet, never pure black</span></span><span class="tok-hex">#08070D</span></div>
+          <div class="tok-row"><span class="tok-chip" style="background:#1a1820"></span><span class="tok-name"><code>--surface</code><span>opaque card, 18px radius</span></span><span class="tok-hex">#1A1820</span></div>
+          <div class="tok-row"><span class="tok-chip" style="background:#262430"></span><span class="tok-name"><code>--surface-2</code><span>nested row / queue item</span></span><span class="tok-hex">#262430</span></div>
+          <div class="tok-row"><span class="tok-chip" style="background:rgba(28,28,30,.92)"></span><span class="tok-name"><code>--glass-fill</code><span>chrome only</span></span><span class="tok-hex">#1C1C1E @ 92%</span></div>
+        </div>
+
+        <div class="tok-group">
+          <span class="eyebrow">Text</span>
+          <div class="tok-row"><span class="tok-chip" style="background:#ffffff"></span><span class="tok-name"><code>--label</code><span>17.57 on surface</span></span><span class="tok-hex">#FFFFFF</span></div>
+          <div class="tok-row"><span class="tok-chip" style="background:#a9a9b4"></span><span class="tok-name"><code>--label-secondary</code><span>opaque substitution &mdash; 7.55</span></span><span class="tok-hex">#A9A9B4</span></div>
+          <div class="tok-row"><span class="tok-chip" style="background:#6e6e74"></span><span class="tok-name"><code>--label-tertiary</code><span>non-text only</span></span><span class="tok-hex">#6E6E74</span></div>
+        </div>
+
+        <div class="tok-group">
+          <span class="eyebrow">Accent</span>
+          <div class="tok-row"><span class="tok-chip" style="background:#0a84ff"></span><span class="tok-name"><code>--accent</code><span>indicators (non-text)</span></span><span class="tok-hex">#0A84FF</span></div>
+          <div class="tok-row"><span class="tok-chip" style="background:#4da3ff"></span><span class="tok-name"><code>--accent-text</code><span>substitution &mdash; 6.69</span></span><span class="tok-hex">#4DA3FF</span></div>
+          <div class="tok-row"><span class="tok-chip" style="background:#0a6fd6"></span><span class="tok-name"><code>--accent-fill</code><span>white on it &mdash; 4.93</span></span><span class="tok-hex">#0A6FD6</span></div>
+        </div>
+
+        <div class="tok-group">
+          <span class="eyebrow">Status (tint + substituted text)</span>
+          <div class="tok-row"><span class="tok-chip" style="background:#30d158"></span><span class="tok-name"><code>--success</code> tint 18%<span>text <code>#4FD971</code> &mdash; 6.87</span></span><span class="tok-hex">#30D158</span></div>
+          <div class="tok-row"><span class="tok-chip" style="background:#ff9f0a"></span><span class="tok-name"><code>--warning</code> tint 18%<span>text <code>#FFB340</code> &mdash; 7.02</span></span><span class="tok-hex">#FF9F0A</span></div>
+          <div class="tok-row"><span class="tok-chip" style="background:#ff453a"></span><span class="tok-name"><code>--danger</code> tint 18%<span>text <code>#FF6961</code> &mdash; 5.06</span></span><span class="tok-hex">#FF453A</span></div>
+          <div class="tok-row"><span class="tok-chip" style="background:#6e6e74"></span><span class="tok-name"><code>--border-control</code><span>substitution &mdash; 3.47 non-text</span></span><span class="tok-hex">#6E6E74</span></div>
+        </div>
+
+        <div class="tok-group">
+          <span class="eyebrow">Rendered</span>
+          <div class="tok-sample">
+            <p style="margin: 0 0 8px">Body 17px on <code>--surface</code>. <span class="muted">Secondary 15px.</span> <a href="#main">Accent link</a>.</p>
+            <p style="margin: 0; display: flex; gap: 8px; flex-wrap: wrap">
+              <span class="pill pill--success">On time</span>
+              <span class="pill pill--warning">Needs chase</span>
+              <span class="pill pill--danger">No show</span>
+              <span class="pill">Neutral</span>
+              <span class="pill pill--unknown">Not connected</span>
+            </p>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <div class="card" style="margin-top: 16px">
+      <h2 class="h2" style="margin-bottom: 12px">Brand ramp, geometry and type (theme-independent)</h2>
+      <div class="grid grid-2">
+        <div>
+          <span class="eyebrow">Sigma aurora &mdash; orb, wallpaper, progress, one gradient</span>
+          <div class="tok-row"><span class="tok-chip" style="background:#ff9a0f"></span><span class="tok-name"><code>--s-amber</code></span><span class="tok-hex">#FF9A0F</span></div>
+          <div class="tok-row"><span class="tok-chip" style="background:#ff646a"></span><span class="tok-name"><code>--s-coral</code></span><span class="tok-hex">#FF646A</span></div>
+          <div class="tok-row"><span class="tok-chip" style="background:#ef638a"></span><span class="tok-name"><code>--s-rose</code></span><span class="tok-hex">#EF638A</span></div>
+          <div class="tok-row"><span class="tok-chip" style="background:#bc82f3"></span><span class="tok-name"><code>--s-violet</code></span><span class="tok-hex">#BC82F3</span></div>
+          <div class="tok-row"><span class="tok-chip" style="background:#67a7ff"></span><span class="tok-name"><code>--s-azure</code></span><span class="tok-hex">#67A7FF</span></div>
+          <div class="tok-row"><span class="tok-chip" style="background:#08070d"></span><span class="tok-name"><code>--s-velvet</code></span><span class="tok-hex">#08070D</span></div>
+        </div>
+        <div>
+          <span class="eyebrow">Geometry, type, motion</span>
+          <div class="tok-row" style="grid-template-columns: minmax(0,1fr) auto"><span class="tok-name"><code>--r-card</code> / <code>--r-control</code> / <code>--r-tile</code> / <code>--r-pill</code></span><span class="tok-hex">18 / 12 / 20 / 999</span></div>
+          <div class="tok-row" style="grid-template-columns: minmax(0,1fr) auto"><span class="tok-name">8pt spacing <code>--sp-1 &hellip; --sp-7</code></span><span class="tok-hex">4 8 12 16 24 32 48</span></div>
+          <div class="tok-row" style="grid-template-columns: minmax(0,1fr) auto"><span class="tok-name">Large title / title / metric</span><span class="tok-hex">34/700 &middot; 22/600 &middot; 28/600</span></div>
+          <div class="tok-row" style="grid-template-columns: minmax(0,1fr) auto"><span class="tok-name">Body / subhead / footnote / caption</span><span class="tok-hex">17 &middot; 15 &middot; 13 &middot; 12</span></div>
+          <div class="tok-row" style="grid-template-columns: minmax(0,1fr) auto"><span class="tok-name">App max width &middot; gutter</span><span class="tok-hex">1320 &middot; 32</span></div>
+          <div class="tok-row" style="grid-template-columns: minmax(0,1fr) auto"><span class="tok-name">Springs <code>--dur-snappy</code> / <code>--dur-smooth</code></span><span class="tok-hex">280ms &middot; 400ms</span></div>
+        </div>
+      </div>
+    </div>
+  </main>
+</div>
+
+<div class="mock-badges" aria-hidden="true"><span class="mock-badge">MOCKED</span></div>
+</body>
+</html>

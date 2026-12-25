@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A · Home — Sigma (Glass Console evolved) mockup (MOCKED)</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="app.css">
+<script>
+  (function () {
+    var t = new URLSearchParams(location.search).get('theme');
+    if (t === 'dark' || t === 'light') document.documentElement.setAttribute('data-theme', t);
+  })();
+</script>
+</head>
+<body>
+<a class="sr-only" href="#main">Skip to main content</a>
+<div class="app-shell">
+
+  <header class="topbar glass">
+    <div class="topbar__brand">
+      <span class="sigma-orb" aria-hidden="true"></span>
+      <span class="topbar__brand-text">
+        <span class="eyebrow">Viper operations</span>
+        <strong>Sigma</strong>
+      </span>
+    </div>
+    <nav class="topbar__nav" aria-label="Primary">
+      <div class="segmented">
+        <a class="segmented__item" href="home.html" aria-current="page">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9.5 12 3l9 6.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1Z"/></svg>
+          Home
+        </a>
+        <a class="segmented__item" href="project-overview.html">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/><path d="M8 10v4"/><path d="M12 10v2"/><path d="M16 10v6"/></svg>
+          Projects
+        </a>
+        <a class="segmented__item" href="reviews.html">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="8" height="4" x="8" y="2" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="m9 14 2 2 4-4"/></svg>
+          Reviews
+        </a>
+        <a class="segmented__item" href="team.html">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          Team
+        </a>
+      </div>
+    </nav>
+    <div class="topbar__tools">
+      <button class="cmdk" type="button" aria-label="Search or run a command">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <span class="cmdk__label">Search or jump to&hellip;</span>
+        <span class="kbd">Ctrl K</span>
+      </button>
+      <button class="icon-button" type="button" aria-label="Switch to dark theme">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+      </button>
+      <button class="user-menu" type="button" aria-haspopup="menu" aria-expanded="false">
+        <span class="avatar" aria-hidden="true">PL</span>
+        <span class="user-menu__name">Placeholder Lead</span>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main class="content" id="main">
+    <nav class="breadcrumbs" aria-label="Breadcrumb">
+      <ol><li><span aria-current="page">Home</span></li></ol>
+    </nav>
+
+    <div class="view-head">
+      <div class="view-head__text">
+        <h1 class="title">Good evening, Placeholder Lead</h1>
+        <p class="view-subtitle">What needs you tonight &middot; shift of Thu 15 Jan 2026 &middot; every value on this page is placeholder sample data.</p>
+      </div>
+      <div class="view-head__actions">
+        <a class="btn btn--ghost btn--compact" href="team.html">Open tonight&rsquo;s roster</a>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="metric-row">
+        <div class="stat">
+          <span class="stat__icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="8" height="4" x="8" y="2" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="m9 14 2 2 4-4"/></svg></span>
+          <span class="stat__label">Reviews waiting for you</span>
+          <strong class="stat__value">3 <small>(sample)</small></strong>
+        </div>
+        <div class="stat">
+          <span class="stat__icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></span>
+          <span class="stat__label">My open tasks</span>
+          <strong class="stat__value">7 <small>(sample)</small></strong>
+        </div>
+        <div class="stat">
+          <span class="stat__icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg></span>
+          <span class="stat__label">At-risk milestones</span>
+          <strong class="stat__value">2 <small>(sample)</small></strong>
+        </div>
+        <div class="stat">
+          <span class="stat__icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 22h14a2 2 0 0 0 2-2V7l-5-5H6a2 2 0 0 0-2 2v3"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M5 12v5"/><path d="M5 20h.01"/></svg></span>
+          <span class="stat__label">Missing reports tonight</span>
+          <strong class="stat__value">2 <small>(sample)</small></strong>
+        </div>
+      </div>
+
+      <section class="card span-all" aria-labelledby="h-reviews">
+        <header class="section-header">
+          <div>
+            <span class="eyebrow">Needs a decision from you</span>
+            <h2 class="h2" id="h-reviews">Reviews waiting for you</h2>
+          </div>
+          <div class="section-header__actions">
+            <a class="btn btn--ghost btn--compact" href="reviews.html">Open the queue</a>
+          </div>
+        </header>
+        <div class="queue">
+          <a class="queue__item" href="reviews.html">
+            <span class="queue__top">
+              <span class="pill pill--accent">Task acceptance</span>
+              <span class="queue__title">Sample task: &ldquo;Placeholder deliverable 014&rdquo;</span>
+              <span class="queue__age">waiting 2d (sample)</span>
+            </span>
+            <span class="queue__meta">Demo Project Alpha &middot; submitted by Sample Person A &middot; 3 evidence items (sample)</span>
+          </a>
+          <a class="queue__item" href="reviews.html">
+            <span class="queue__top">
+              <span class="pill pill--warning">Document approval</span>
+              <span class="queue__title">Sample document: &ldquo;Example scope note r3&rdquo;</span>
+              <span class="queue__age">waiting 5d (sample)</span>
+            </span>
+            <span class="queue__meta">Example Service Beta &middot; raised by Demo Contributor &middot; revision 3 of 3 (sample)</span>
+          </a>
+          <a class="queue__item" href="reviews.html">
+            <span class="queue__top">
+              <span class="pill pill--danger">Scope change</span>
+              <span class="queue__title">Sample change: &ldquo;Add placeholder work item set B&rdquo;</span>
+              <span class="queue__age">waiting 9d (sample)</span>
+            </span>
+            <span class="queue__meta">Placeholder Platform Gamma &middot; raised by Placeholder Lead &middot; +4 scope items (sample)</span>
+          </a>
+        </div>
+      </section>
+
+      <div class="grid grid-2">
+        <section class="card" aria-labelledby="h-tonight">
+          <header class="section-header">
+            <div>
+              <span class="eyebrow">Shift snapshot</span>
+              <h2 class="h2" id="h-tonight">Tonight</h2>
+            </div>
+            <div class="section-header__actions">
+              <a class="btn btn--ghost btn--compact" href="team.html">Team &rsaquo; Tonight</a>
+            </div>
+          </header>
+          <div class="rows">
+            <div class="row">
+              <span class="avatar" aria-hidden="true">SA</span>
+              <span class="row__main"><strong>Sample Person A</strong><span class="muted num">in 21:02 &middot; out 06:00</span></span>
+              <span class="row__side"><span class="pill pill--success">On time</span></span>
+            </div>
+            <div class="row">
+              <span class="avatar" aria-hidden="true">SB</span>
+              <span class="row__main"><strong>Sample Person B</strong><span class="muted num">in 21:26 &middot; out 06:04</span></span>
+              <span class="row__side"><span class="pill pill--danger">15+ late</span><span class="pill pill--warning">Needs chase</span></span>
+            </div>
+            <div class="row">
+              <span class="avatar" aria-hidden="true">SC</span>
+              <span class="row__main"><strong>Sample Person C</strong><span class="muted num">in &mdash; (mock) &middot; out &mdash; (mock)</span></span>
+              <span class="row__side"><span class="pill pill--danger">No show</span></span>
+            </div>
+            <div class="row">
+              <span class="avatar" aria-hidden="true">SD</span>
+              <span class="row__main"><strong>Sample Person D</strong><span class="muted">no record yet (sample)</span></span>
+              <span class="row__side"><span class="pill pill--norecord">No record</span></span>
+            </div>
+          </div>
+        </section>
+
+        <section class="card" aria-labelledby="h-tasks">
+          <header class="section-header">
+            <div>
+              <span class="eyebrow">Assigned to you</span>
+              <h2 class="h2" id="h-tasks">My tasks</h2>
+            </div>
+          </header>
+          <div class="rows">
+            <div class="row">
+              <span class="chip">Alpha</span>
+              <span class="row__main"><strong>Sample task: placeholder item 021</strong><span class="muted">due in 2d (sample)</span></span>
+              <span class="row__side"><span class="pill pill--warning">In progress</span></span>
+            </div>
+            <div class="row">
+              <span class="chip">Beta</span>
+              <span class="row__main"><strong>Sample task: placeholder item 034</strong><span class="muted">due today (sample)</span></span>
+              <span class="row__side"><span class="pill pill--danger">Blocked</span></span>
+            </div>
+            <div class="row">
+              <span class="chip">Alpha</span>
+              <span class="row__main"><strong>Sample task: placeholder item 041</strong><span class="muted">submitted for review (sample)</span></span>
+              <span class="row__side"><span class="pill pill--accent">In review</span></span>
+            </div>
+            <div class="row">
+              <span class="chip">Gamma</span>
+              <span class="row__main"><strong>Sample task: placeholder item 052</strong><span class="muted">no due date (sample)</span></span>
+              <span class="row__side"><span class="pill">Not started</span></span>
+            </div>
+          </div>
+        </section>
+
+        <section class="card" aria-labelledby="h-milestones">
+          <header class="section-header">
+            <div>
+              <span class="eyebrow">Delivery risk</span>
+              <h2 class="h2" id="h-milestones">At-risk milestones</h2>
+            </div>
+          </header>
+          <div class="rows">
+            <div class="row" style="grid-template-columns: minmax(0,1fr)">
+              <span class="row__main">
+                <span class="queue__top"><strong>Demo Project Alpha &mdash; sample milestone 2</strong><span class="queue__age">due 28 Feb (sample)</span></span>
+                <span class="progress progress--warm" role="img" aria-label="8 of 19 scope items accepted (sample)"><span style="width: 42%"></span></span>
+                <span class="denominator">8 of 19 scope items accepted (sample)</span>
+              </span>
+            </div>
+            <div class="row" style="grid-template-columns: minmax(0,1fr)">
+              <span class="row__main">
+                <span class="queue__top"><strong>Example Service Beta &mdash; sample milestone 1</strong><span class="queue__age">due 14 Mar (sample)</span></span>
+                <span class="progress progress--warm" role="img" aria-label="3 of 16 scope items accepted (sample)"><span style="width: 19%"></span></span>
+                <span class="denominator">3 of 16 scope items accepted (sample)</span>
+              </span>
+            </div>
+          </div>
+        </section>
+
+        <section class="card" aria-labelledby="h-sync">
+          <header class="section-header">
+            <div>
+              <span class="eyebrow">Plumbing</span>
+              <h2 class="h2" id="h-sync">Sync health</h2>
+            </div>
+          </header>
+          <div class="rows">
+            <div class="row">
+              <span class="chip">HR sheet</span>
+              <span class="row__main"><strong>Attendance import</strong><span class="muted">last run &mdash; (mock)</span></span>
+              <span class="row__side"><span class="pill pill--success">Healthy</span></span>
+            </div>
+            <div class="row">
+              <span class="chip">Viper</span>
+              <span class="row__main"><strong>Agent write endpoint</strong><span class="muted">last write &mdash; (mock)</span></span>
+              <span class="row__side"><span class="pill pill--success">Healthy</span></span>
+            </div>
+            <div class="row">
+              <span class="chip">GitHub</span>
+              <span class="row__main"><strong>Repository evidence</strong><span class="muted">planned for a later wave</span></span>
+              <span class="row__side"><span class="pill pill--unknown">Not connected</span></span>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <section class="card span-all" aria-labelledby="h-usermenu">
+        <header class="section-header">
+          <div>
+            <span class="eyebrow">Mockup annotation</span>
+            <h2 class="h2" id="h-usermenu">Where Admin lives</h2>
+          </div>
+        </header>
+        <p class="muted" style="margin: 0 0 12px">Direction A keeps four primary destinations in the topbar. Admin is a utility destination, so it sits in the user menu opened from the avatar &mdash; shown here expanded because a static mockup cannot open it.</p>
+        <div class="rows" style="max-width: 320px">
+          <div class="row"><span class="chip">Menu</span><span class="row__main"><strong>Your profile</strong></span><span></span></div>
+          <div class="row"><span class="chip">Menu</span><span class="row__main"><strong>Admin</strong><span class="muted">Users &amp; roles, HR sheet sync, integrations, HQ fleet, audit log</span></span><span></span></div>
+          <div class="row"><span class="chip">Menu</span><span class="row__main"><strong>Theme: system / light / dark</strong></span><span></span></div>
+          <div class="row"><span class="chip">Menu</span><span class="row__main"><strong>Sign out</strong></span><span></span></div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <nav class="bottom-nav glass" aria-label="Primary (mobile)">
+    <a href="home.html" aria-current="page">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9.5 12 3l9 6.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1Z"/></svg>
+      Home
+    </a>
+    <a href="project-overview.html">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+      Projects
+    </a>
+    <a href="reviews.html">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="8" height="4" x="8" y="2" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="m9 14 2 2 4-4"/></svg>
+      Reviews
+    </a>
+    <a href="team.html">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/></svg>
+      Team
+    </a>
+    <a href="home.html#h-usermenu">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>
+      More
+    </a>
+  </nav>
+</div>
+
+<div class="mock-badges" aria-hidden="true"><span class="mock-badge">MOCKED</span></div>
+</body>
+</html>

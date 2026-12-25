@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Overflow check harness (MOCKED)</title>
+<style>
+  body { font: 13px/1.5 system-ui, sans-serif; margin: 16px; }
+  #frame { width: 390px; height: 844px; border: 0; position: absolute; left: -10000px; top: 0; }
+  table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { padding: 2px 10px; text-align: left; border-bottom: 1px solid #ddd; }
+  .fail { color: #b00020; font-weight: 700; }
+  .pass { color: #0a6b3d; font-weight: 700; }
+</style>
+</head>
+<body>
+<h1>390x844 horizontal overflow check</h1>
+<p>Loads each mockup page in a 390px-wide iframe and reports
+<code>documentElement.scrollWidth</code>. PASS means <code>scrollWidth &lt;= 390</code>.
+Run with: <code>google-chrome --headless=new --allow-file-access-from-files
+--virtual-time-budget=20000 --dump-dom file://.../checks/overflow.html</code></p>
+<iframe id="frame" title="page under test"></iframe>
+<table id="out"><thead><tr><th>page</th><th>scrollWidth</th><th>clientWidth</th><th>widest offender</th><th>result</th></tr></thead><tbody></tbody></table>
+<p id="summary">running&hellip;</p>
+<script>
+const PAGES = [
+  'before/home.html', 'before/project-overview.html', 'before/reviews.html', 'before/team.html',
+  'a/home.html', 'a/project-overview.html', 'a/reviews.html', 'a/team.html', 'a/tokens.html',
+  'b/home.html', 'b/project-overview.html', 'b/reviews.html', 'b/team.html',
+  'b/components.html', 'b/tokens.html',
+  'index.html'
+];
+const THEMES = ['light', 'dark'];
+const frame = document.getElementById('frame');
+const tbody = document.querySelector('#out tbody');
+
+function describe(el) {
+  if (!el) return '-';
+  let s = el.tagName.toLowerCase();
+  if (el.id) s += '#' + el.id;
+  if (el.className && typeof el.className === 'string') s += '.' + el.className.trim().split(/\s+/).join('.');
+  return s.slice(0, 70);
+}
+
+// The widest element whose right edge passes the 390px line, ignoring anything
+// inside a deliberately scrollable container (legacy nav strip, wide tables).
+function offender(doc) {
+  let worst = null, worstRight = 390.5;
+  const all = doc.body ? doc.body.querySelectorAll('*') : [];
+  for (const el of all) {
+    const cs = doc.defaultView.getComputedStyle(el);
+    if (cs.position === 'fixed' || cs.visibility === 'hidden' || cs.display === 'none') continue;
+    let scrollParent = false;
+    for (let p = el.parentElement; p; p = p.parentElement) {
+      const pcs = doc.defaultView.getComputedStyle(p);
+      if (pcs.overflowX === 'auto' || pcs.overflowX === 'scroll' || pcs.overflowX === 'hidden') { scrollParent = true; break; }
+    }
+    if (scrollParent) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) continue;
+    if (r.right > worstRight) { worstRight = r.right; worst = el; }
+  }
+  return worst ? describe(worst) + ' @right=' + Math.round(worstRight) : '-';
+}
+
+let fails = 0, done = 0, total = 0;
+
+function run(i) {
+  if (i >= total) {
+    document.getElementById('summary').textContent =
+      'CHECKED ' + total + ' page/theme combinations — ' + fails + ' FAIL(s)';
+    document.title = fails ? 'OVERFLOW-FAILS=' + fails : 'OVERFLOW-OK';
+    return;
+  }
+  const page = PAGES[Math.floor(i / THEMES.length)];
+  const theme = THEMES[i % THEMES.length];
+  frame.onload = function () {
+    let sw = -1, cw = -1, off = '(unreadable)';
+    try {
+      const doc = frame.contentDocument;
+      sw = doc.documentElement.scrollWidth;
+      cw = doc.documentElement.clientWidth;
+      off = sw > cw ? offender(doc) : '-';
+    } catch (e) { off = 'error: ' + e.message; }
+    const ok = sw > 0 && sw <= 390;
+    if (!ok) fails++;
+    const tr = document.createElement('tr');
+    tr.innerHTML = '<td>' + page + ' ?theme=' + theme + '</td><td>' + sw + '</td><td>' + cw +
+      '</td><td>' + off + '</td><td class="' + (ok ? 'pass' : 'fail') + '">' +
+      (ok ? 'PASS' : 'FAIL') + '</td>';
+    tbody.appendChild(tr);
+    setTimeout(function () { run(i + 1); }, 60);
+  };
+  frame.onerror = function () { setTimeout(function () { run(i + 1); }, 60); };
+  frame.src = '../' + page + '?theme=' + theme;
+}
+
+total = PAGES.length * THEMES.length;
+run(0);
+</script>
+</body>
+</html>

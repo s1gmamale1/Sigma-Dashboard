@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sigma Dashboard — W0 design mockups (MOCKED)</title>
+<link rel="stylesheet" href="b/tokens.css">
+<link rel="stylesheet" href="b/app.css">
+<style>
+  /* Index-only layout. The index is dressed in Direction B's tokens because
+     B is the default W1 target; that is a label, not a vote. */
+  .lede { max-width: 78ch; }
+  .vtable th, .vtable td { vertical-align: top; }
+  /* .linkset sits on a <td>, so it must NOT be display:flex — that would take
+     the cell out of the table layout and collapse every column into one. */
+  .linkset a { display: inline-block; margin-inline-end: var(--sp-3); white-space: nowrap; }
+  .linkset a:last-child { margin-inline-end: 0; }
+  .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: var(--sp-4); }
+  .shot { display: grid; gap: var(--sp-2); min-width: 0; }
+  .shot a { display: block; border: 1px solid var(--divider); border-radius: var(--r-field); overflow: hidden; background: var(--surface-wash); }
+  .shot img { display: block; width: 100%; height: auto; }
+  .shot--narrow { max-width: 180px; }
+  .shot figcaption { font-size: var(--fs-micro); line-height: var(--lh-micro); color: var(--secondary); overflow-wrap: anywhere; }
+  .key { display: grid; gap: var(--sp-2); margin: 0; }
+  .key > div { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: var(--sp-3); }
+  .key dt { font-weight: 700; }
+  .key dd { margin: 0; }
+  @media (max-width: 860px) { .key > div { grid-template-columns: minmax(0, 1fr); gap: 2px; } }
+</style>
+<script>
+  (function () {
+    var t = new URLSearchParams(location.search).get('theme');
+    if (t === 'dark' || t === 'light') document.documentElement.setAttribute('data-theme', t);
+  })();
+</script>
+</head>
+<body>
+<a class="sr-only" href="#main">Skip to main content</a>
+<div class="frame" style="grid-template-columns: minmax(0, 1fr)">
+  <div>
+    <header class="topbar">
+      <nav class="topbar__crumbs" aria-label="Breadcrumb">
+        <span aria-current="page">Sigma Dashboard &middot; W0 design mockups</span>
+      </nav>
+      <span class="topbar__spacer"></span>
+      <a class="action action--quiet action--small" href="index.html?theme=light">Light</a>
+      <a class="action action--quiet action--small" href="index.html?theme=dark">Dark</a>
+    </header>
+
+    <main class="workarea" id="main">
+      <div class="page-head">
+        <div class="page-head__text">
+          <h1 class="page-title">Sigma Dashboard &mdash; W0 design mockups</h1>
+          <p class="support lede" style="margin: 0">
+            Static HTML and CSS. No build step, no framework, no network assets, no backend.
+            Everything on every page is <strong>Mocked</strong>: fake placeholder people, projects
+            and counts. Nothing here is built, and no number reflects real attendance, progress or
+            acceptance. Written up in <a href="README.md">README.md</a>.
+          </p>
+        </div>
+      </div>
+
+      <section class="record" aria-labelledby="i-key">
+        <div class="record__head">
+          <div>
+            <span class="overline">Three variants of the same four screens</span>
+            <h2 class="section-title" id="i-key">What you are looking at</h2>
+          </div>
+        </div>
+        <dl class="key">
+          <div>
+            <dt>before/</dt>
+            <dd class="support"><strong>Reconstruction</strong> of the legacy look, built from the legacy CSS and component source. Two of the four screens did not exist in legacy; each page says on it what it reconstructs.</dd>
+          </div>
+          <div>
+            <dt>a/</dt>
+            <dd class="support"><strong>Direction A &mdash; Glass Console evolved.</strong> A credible alternative: the Glass Console visual language kept, the information architecture rebuilt.</dd>
+          </div>
+          <div>
+            <dt>b/</dt>
+            <dd class="support">
+              <strong>Direction B &mdash; Paper Desk.</strong>
+              <span class="chip chip--attn" style="margin-inline-start: 4px"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m12 3 9 16H3Z"/></svg>Default (W1 target), pending Leo override</span>
+              A different navigation model, type scale, density and composition &mdash; not a recolour of A.
+            </dd>
+          </div>
+        </dl>
+      </section>
+
+      <!-- ===================== PAGES ================================== -->
+      <section class="panel" aria-labelledby="i-pages">
+        <div class="panel__head">
+          <div>
+            <span class="overline">Open any page directly &middot; <code>?theme=</code> switches the palette</span>
+            <h2 class="section-title" id="i-pages">Pages</h2>
+          </div>
+        </div>
+        <div class="panel__body panel__body--flush">
+          <div class="table-wrap">
+            <table class="vtable">
+              <caption class="sr-only">Every mockup page, by screen and variant, in light and dark.</caption>
+              <thead>
+                <tr><th scope="col">Screen</th><th scope="col">before (reconstruction)</th><th scope="col">A &mdash; Glass Console</th><th scope="col">B &mdash; Paper Desk (default)</th></tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">Home</th>
+                  <td class="linkset"><a href="before/home.html?theme=light">light</a><a href="before/home.html?theme=dark">dark</a></td>
+                  <td class="linkset"><a href="a/home.html?theme=light">light</a><a href="a/home.html?theme=dark">dark</a></td>
+                  <td class="linkset"><a href="b/home.html?theme=light">light</a><a href="b/home.html?theme=dark">dark</a></td>
+                </tr>
+                <tr>
+                  <th scope="row">Project overview</th>
+                  <td class="linkset"><a href="before/project-overview.html?theme=light">light</a><a href="before/project-overview.html?theme=dark">dark</a></td>
+                  <td class="linkset"><a href="a/project-overview.html?theme=light">light</a><a href="a/project-overview.html?theme=dark">dark</a></td>
+                  <td class="linkset"><a href="b/project-overview.html?theme=light">light</a><a href="b/project-overview.html?theme=dark">dark</a></td>
+                </tr>
+                <tr>
+                  <th scope="row">Reviews</th>
+                  <td class="linkset"><a href="before/reviews.html?theme=light">light</a><a href="before/reviews.html?theme=dark">dark</a></td>
+                  <td class="linkset"><a href="a/reviews.html?theme=light">light</a><a href="a/reviews.html?theme=dark">dark</a></td>
+                  <td class="linkset"><a href="b/reviews.html?theme=light">light</a><a href="b/reviews.html?theme=dark">dark</a></td>
+                </tr>
+                <tr>
+                  <th scope="row">Team</th>
+                  <td class="linkset"><a href="before/team.html?theme=light">light</a><a href="before/team.html?theme=dark">dark</a></td>
+                  <td class="linkset"><a href="a/team.html?theme=light">light</a><a href="a/team.html?theme=dark">dark</a></td>
+                  <td class="linkset"><a href="b/team.html?theme=light">light</a><a href="b/team.html?theme=dark">dark</a></td>
+                </tr>
+                <tr>
+                  <th scope="row">Tokens</th>
+                  <td class="support">reuses the legacy tokens as-is</td>
+                  <td class="linkset"><a href="a/tokens.html">swatches</a><a href="a/tokens.md">tokens.md</a></td>
+                  <td class="linkset"><a href="b/tokens.html">swatches</a><a href="b/tokens.md">tokens.md</a></td>
+                </tr>
+                <tr>
+                  <th scope="row">Component states</th>
+                  <td class="support">&mdash;</td>
+                  <td class="support">&mdash;</td>
+                  <td class="linkset"><a href="b/components.html?theme=light">light</a><a href="b/components.html?theme=dark">dark</a></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===================== GALLERY: B ============================= -->
+      <section class="record" aria-labelledby="g-b">
+        <div class="record__head">
+          <div>
+            <span class="overline">Default W1 target &middot; 1440&times;900</span>
+            <h2 class="section-title" id="g-b">Direction B &mdash; Paper Desk</h2>
+          </div>
+          <span class="support">light / dark</span>
+        </div>
+        <div class="gallery">
+          <figure class="shot" style="margin: 0"><a href="screenshots/b-home-1440x900-light.png"><img src="screenshots/b-home-1440x900-light.png" alt="Direction B Home at 1440 by 900, light" loading="lazy"></a><figcaption>b-home-1440x900-light.png</figcaption></figure>
+          <figure class="shot" style="margin: 0"><a href="screenshots/b-home-1440x900-dark.png"><img src="screenshots/b-home-1440x900-dark.png" alt="Direction B Home at 1440 by 900, dark" loading="lazy"></a><figcaption>b-home-1440x900-dark.png</figcaption></figure>
+          <figure class="shot" style="margin: 0"><a href="screenshots/b-project-overview-1440x900-light.png"><img src="screenshots/b-project-overview-1440x900-light.png" alt="Direction B project overview at 1440 by 900, light" loading="lazy"></a><figcaption>b-project-overview-1440x900-light.png</figcaption></figure>
+          <figure class="shot" style="margin: 0"><a href="screenshots/b-project-overview-1440x900-dark.png"><img src="screenshots/b-project-overview-1440x900-dark.png" alt="Direction B project overview at 1440 by 900, dark" loading="lazy"></a><figcaption>b-project-overview-1440x900-dark.png</figcaption></figure>
+          <figure class="shot" style="margin: 0"><a href="screenshots/b-reviews-1440x900-light.png"><img src="screenshots/b-reviews-1440x900-light.png" alt="Direction B Reviews at 1440 by 900, light" loading="lazy"></a><figcaption>b-reviews-1440x900-light.png</figcaption></figure>
+          <figure class="shot" style="margin: 0"><a href="screenshots/b-reviews-1440x900-dark.png"><img src="screenshots/b-reviews-1440x900-dark.png" alt="Direction B Reviews at 1440 by 900, dark" loading="lazy"></a><figcaption>b-reviews-1440x900-dark.png</figcaption></figure>
+          <figure class="shot" style="margin: 0"><a href="screenshots/b-team-1440x900-light.png"><img src="screenshots/b-team-1440x900-light.png" alt="Direction B Team at 1440 by 900, light" loading="lazy"></a><figcaption>b-team-1440x900-light.png</figcaption></figure>
+          <figure class="shot" style="margin: 0"><a href="screenshots/b-team-1440x900-dark.png"><img src="screenshots/b-team-1440x900-dark.png" alt="Direction B Team at 1440 by 900, dark" loading="lazy"></a><figcaption>b-team-1440x900-dark.png</figcaption></figure>
+          <figure class="shot" style="margin: 0"><a href="screenshots/b-components-1440x900-light.png"><img src="screenshots/b-components-1440x900-light.png" alt="Direction B component state sheet at 1440 by 900, light" loading="lazy"></a><figcaption>b-components-1440x900-light.png</figcaption></figure>
+          <figure class="shot" style="margin: 0"><a href="screenshots/b-components-1440x900-dark.png"><img src="screenshots/b-components-1440x900-dark.png" alt="Direction B component state sheet at 1440 by 900, dark" loading="lazy"></a><figcaption>b-components-1440x900-dark.png</figcaption></figure>
+          <figure class="shot" style="margin: 0"><a href="screenshots/b-tokens-1440x900.png"><img src="screenshots/b-tokens-1440x900.png" alt="Direction B token swatches at 1440 by 900, light" loading="lazy"></a><figcaption>b-tokens-1440x900.png</figcaption></figure>
+          <figure class="shot" style="margin: 0"><a href="screenshots/b-tokens-1440x900-dark.png"><img src="screenshots/b-tokens-1440x900-dark.png" alt="Direction B token swatches at 1440 by 900, dark" loading="lazy"></a><figcaption>b-tokens-1440x900-dark.png</figcaption></figure>
+        </div>
+
+        <h3 class="sub-title" style="margin: 20px 0 12px">390&times;844</h3>
+        <div class="gallery">
+          <figure class="shot shot--narrow" style="margin: 0"><a href="screenshots/b-home-390x844-light.png"><img src="screenshots/b-home-390x844-light.png" alt="Direction B Home at 390 by 844, light" loading="lazy"></a><figcaption>b-home-390x844-light.png</figcaption></figure>
+          <figure class="shot shot--narrow" style="margin: 0"><a href="screenshots/b-home-390x844-dark.png"><img src="screenshots/b-home-390x844-dark.png" alt="Direction B Home at 390 by 844, dark" loading="lazy"></a><figcaption>b-home-390x844-dark.png</figcaption></figure>
+          <figure class="shot shot--narrow" style="margin: 0"><a href="screenshots/b-project-overview-390x844-light.png"><img src="screenshots/b-project-overview-390x844-light.png" alt="Direction B project overview at 390 by 844, light" loading="lazy"></a><figcaption>b-project-overview-390x844-light.png</figcaption></figure>
+          <figure class="shot shot--narrow" style="margin: 0"><a href="screenshots/b-project-overview-390x844-dark.png"><img src="screenshots/b-project-overview-390x844-dark.png" alt="Direction B project overview at 390 by 844, dark" loading="lazy"></a><figcaption>b-project-overview-390x844-dark.png</figcaption></figure>
+          <figure class="shot shot--narrow" style="margin: 0"><a href="screenshots/b-reviews-390x844-light.png"><img src="screenshots/b-reviews-390x844-light.png" alt="Direction B Reviews at 390 by 844, light" loading="lazy"></a><figcaption>b-reviews-390x844-light.png</figcaption></figure>
+          <figure class="shot shot--narrow" style="margin: 0"><a href="screenshots/b-reviews-390x844-dark.png"><img src="screenshots/b-reviews-390x844-dark.png" alt="Direction B Reviews at 390 by 844, dark" loading="lazy"></a><figcaption>b-reviews-390x844-dark.png</figcaption></figure>
+          <figure class="shot shot--narrow" style="margin: 0"><a href="screenshots/b-team-390x844-light.png"><img src="screenshots/b-team-390x844-light.png" alt="Direction B Team at 390 by 844, light" loading="lazy"></a><figcaption>b-team-390x844-light.png</figcaption></figure>
+          <figure class="shot shot--narrow" style="margin: 0"><a href="screenshots/b-team-390x844-dark.png"><img src="screenshots/b-team-390x844-dark.png" alt="Direction B Team at 390 by 844, dark" loading="lazy"></a><figcaption>b-team-390x844-dark.png</figcaption></figure>
+          <figure class="shot shot--narrow" style="margin: 0"><a href="screenshots/b-components-390x844-light.png"><img src="screenshots/b-components-390x844-light.png" alt="Direction B component state sheet at 390 by 844, light" loading="lazy"></a><figcaption>b-components-390x844-light.png</figcaption></figure>
+          <figure class="shot shot--narrow" style="margin: 0"><a href="screenshots/b-tokens-390x844-light.png"><img src="screenshots/b-tokens-390x844-light.png" alt="Direction B token swatches at 390 by 844, light" loading="lazy"></a><figcaption>b-tokens-390x844-light.png</figcaption></figure>
+        </div>
+      </section>
+
+      <!-- ===================== GALLERY: A ============================= -->
+      <section class="record" aria-labelledby="g-a">
+        <div class="record__head">
+          <div>
+            <span class="overline">Alternative &middot; 1440&times;900 and 390&times;844</span>
+            <h2 class="section-title" id="g-a">Direction A &mdash; Glass Console evolved</h2>
+          </div>
+        </div>
+        <div class="gallery">
+          <figure class="shot" style="margin: 0"><a href="screenshots/a-home-1440x900-light.png"><img src="screenshots/a-home-1440x900-light.png" alt="Direction A Home at 1440 by 900, light" loading="lazy"></a><figcaption>a-home-1440x900-light.png</figcaption></figure>
+          <figure class="shot" style="margin: 0"><a href="screenshots/a-home-1440x900-dark.png"><img src="screenshots/a-home-1440x900-dark.png" alt="Direction A Home at 1440 by 900, dark" loading="lazy"></a><figcaption>a-home-1440x900-dark.png</figcaption></figure>
+          <figure class="shot" style="margin: 0"><a href="screenshots/a-project-overview-1440x900-light.png"><img src="screenshots/a-project-overview-1440x900-light.png" alt="Direction A project overview at 1440 by 900, light" loading="lazy"></a><figcaption>a-project-overview-1440x900-light.png</figcaption></figure>
+          <figure class="shot" style="margin: 0"><a href="screenshots/a-project-overview-1440x900-dark.png"><img src="screenshots/a-project-overview-1440x900-dark.png" alt="Direction A project overview at 1440 by 900, dark" loading="lazy"></a><figcaption>a-project-overview-1440x900-dark.png</figcaption></figure>
+          <figure class="shot" style="margin: 0"><a href="screenshots/a-reviews-1440x900-light.png"><img src="screenshots/a-reviews-1440x900-light.png" alt="Direction A Reviews at 1440 by 900, light" loading="lazy"></a><figcaption>a-reviews-1440x900-light.png</figcaption></figure>
+          <figure class="shot" style="margin: 0"><a href="screenshots/a-reviews-1440x900-dark.png"><img src="screenshots/a-reviews-1440x900-dark.png" alt="Direction A Reviews at 1440 by 900, dark" loading="lazy"></a><figcaption>a-reviews-1440x900-dark.png</figcaption></figure>
+          <figure class="shot" style="margin: 0"><a href="screenshots/a-team-1440x900-light.png"><img src="screenshots/a-team-1440x900-light.png" alt="Direction A Team at 1440 by 900, light" loading="lazy"></a><figcaption>a-team-1440x900-light.png</figcaption></figure>
+          <figure class="shot" style="margin: 0"><a href="screenshots/a-team-1440x900-dark.png"><img src="screenshots/a-team-1440x900-dark.png" alt="Direction A Team at 1440 by 900, dark" loading="lazy"></a><figcaption>a-team-1440x900-dark.png</figcaption></figure>
+          <figure class="shot" style="margin: 0"><a href="screenshots/a-tokens-1440x900.png"><img src="screenshots/a-tokens-1440x900.png" alt="Direction A token swatches at 1440 by 900, light" loading="lazy"></a><figcaption>a-tokens-1440x900.png</figcaption></figure>
+          <figure class="shot" style="margin: 0"><a href="screenshots/a-tokens-1440x900-dark.png"><img src="screenshots/a-tokens-1440x900-dark.png" alt="Direction A token swatches at 1440 by 900, dark" loading="lazy"></a><figcaption>a-tokens-1440x900-dark.png</figcaption></figure>
+        </div>
+        <h3 class="sub-title" style="margin: 20px 0 12px">390&times;844</h3>
+        <div class="gallery">
+          <figure class="shot shot--narrow" style="margin: 0"><a href="screenshots/a-home-390x844-light.png"><img src="screenshots/a-home-390x844-light.png" alt="Direction A Home at 390 by 844, light" loading="lazy"></a><figcaption>a-home-390x844-light.png</figcaption></figure>
+          <figure class="shot shot--narrow" style="margin: 0"><a href="screenshots/a-home-390x844-dark.png"><img src="screenshots/a-home-390x844-dark.png" alt="Direction A Home at 390 by 844, dark" loading="lazy"></a><figcaption>a-home-390x844-dark.png</figcaption></figure>
+          <figure class="shot shot--narrow" style="margin: 0"><a href="screenshots/a-project-overview-390x844-light.png"><img src="screenshots/a-project-overview-390x844-light.png" alt="Direction A project overview at 390 by 844, light" loading="lazy"></a><figcaption>a-project-overview-390x844-light.png</figcaption></figure>
+          <figure class="shot shot--narrow" style="margin: 0"><a href="screenshots/a-project-overview-390x844-dark.png"><img src="screenshots/a-project-overview-390x844-dark.png" alt="Direction A project overview at 390 by 844, dark" loading="lazy"></a><figcaption>a-project-overview-390x844-dark.png</figcaption></figure>
+          <figure class="shot shot--narrow" style="margin: 0"><a href="screenshots/a-reviews-390x844-light.png"><img src="screenshots/a-reviews-390x844-light.png" alt="Direction A Reviews at 390 by 844, light" loading="lazy"></a><figcaption>a-reviews-390x844-light.png</figcaption></figure>
+          <figure class="shot shot--narrow" style="margin: 0"><a href="screenshots/a-reviews-390x844-dark.png"><img src="screenshots/a-reviews-390x844-dark.png" alt="Direction A Reviews at 390 by 844, dark" loading="lazy"></a><figcaption>a-reviews-390x844-dark.png</figcaption></figure>
+          <figure class="shot shot--narrow" style="margin: 0"><a href="screenshots/a-team-390x844-light.png"><img src="screenshots/a-team-390x844-light.png" alt="Direction A Team at 390 by 844, light" loading="lazy"></a><figcaption>a-team-390x844-light.png</figcaption></figure>
+          <figure class="shot shot--narrow" style="margin: 0"><a href="screenshots/a-team-390x844-dark.png"><img src="screenshots/a-team-390x844-dark.png" alt="Direction A Team at 390 by 844, dark" loading="lazy"></a><figcaption>a-team-390x844-dark.png</figcaption></figure>
+        </div>
+      </section>
+
+      <!-- ===================== GALLERY: before ======================== -->
+      <section class="record" aria-labelledby="g-before">
+        <div class="record__head">
+          <div>
+            <span class="overline">Reconstruction of the legacy look &middot; 1440&times;900 and 390&times;844</span>
+            <h2 class="section-title" id="g-before">before</h2>
+          </div>
+        </div>
+        <div class="gallery">
+          <figure class="shot" style="margin: 0"><a href="screenshots/before-home-1440x900-light.png"><img src="screenshots/before-home-1440x900-light.png" alt="Legacy Home reconstruction at 1440 by 900, light" loading="lazy"></a><figcaption>before-home-1440x900-light.png</figcaption></figure>
+          <figure class="shot" style="margin: 0"><a href="screenshots/before-home-1440x900-dark.png"><img src="screenshots/before-home-1440x900-dark.png" alt="Legacy Home reconstruction at 1440 by 900, dark" loading="lazy"></a><figcaption>before-home-1440x900-dark.png</figcaption></figure>
+          <figure class="shot" style="margin: 0"><a href="screenshots/before-project-overview-1440x900-light.png"><img src="screenshots/before-project-overview-1440x900-light.png" alt="Legacy Projects reconstruction at 1440 by 900, light" loading="lazy"></a><figcaption>before-project-overview-1440x900-light.png</figcaption></figure>
+          <figure class="shot" style="margin: 0"><a href="screenshots/before-project-overview-1440x900-dark.png"><img src="screenshots/before-project-overview-1440x900-dark.png" alt="Legacy Projects reconstruction at 1440 by 900, dark" loading="lazy"></a><figcaption>before-project-overview-1440x900-dark.png</figcaption></figure>
+          <figure class="shot" style="margin: 0"><a href="screenshots/before-reviews-1440x900-light.png"><img src="screenshots/before-reviews-1440x900-light.png" alt="Legacy Performance reconstruction at 1440 by 900, light" loading="lazy"></a><figcaption>before-reviews-1440x900-light.png</figcaption></figure>
+          <figure class="shot" style="margin: 0"><a href="screenshots/before-reviews-1440x900-dark.png"><img src="screenshots/before-reviews-1440x900-dark.png" alt="Legacy Performance reconstruction at 1440 by 900, dark" loading="lazy"></a><figcaption>before-reviews-1440x900-dark.png</figcaption></figure>
+          <figure class="shot" style="margin: 0"><a href="screenshots/before-team-1440x900-light.png"><img src="screenshots/before-team-1440x900-light.png" alt="Legacy Attendance reconstruction at 1440 by 900, light" loading="lazy"></a><figcaption>before-team-1440x900-light.png</figcaption></figure>
+          <figure class="shot" style="margin: 0"><a href="screenshots/before-team-1440x900-dark.png"><img src="screenshots/before-team-1440x900-dark.png" alt="Legacy Attendance reconstruction at 1440 by 900, dark" loading="lazy"></a><figcaption>before-team-1440x900-dark.png</figcaption></figure>
+        </div>
+        <h3 class="sub-title" style="margin: 20px 0 12px">390&times;844</h3>
+        <div class="gallery">
+          <figure class="shot shot--narrow" style="margin: 0"><a href="screenshots/before-home-390x844-light.png"><img src="screenshots/before-home-390x844-light.png" alt="Legacy Home reconstruction at 390 by 844, light" loading="lazy"></a><figcaption>before-home-390x844-light.png</figcaption></figure>
+          <figure class="shot shot--narrow" style="margin: 0"><a href="screenshots/before-home-390x844-dark.png"><img src="screenshots/before-home-390x844-dark.png" alt="Legacy Home reconstruction at 390 by 844, dark" loading="lazy"></a><figcaption>before-home-390x844-dark.png</figcaption></figure>
+          <figure class="shot shot--narrow" style="margin: 0"><a href="screenshots/before-project-overview-390x844-light.png"><img src="screenshots/before-project-overview-390x844-light.png" alt="Legacy Projects reconstruction at 390 by 844, light" loading="lazy"></a><figcaption>before-project-overview-390x844-light.png</figcaption></figure>
+          <figure class="shot shot--narrow" style="margin: 0"><a href="screenshots/before-project-overview-390x844-dark.png"><img src="screenshots/before-project-overview-390x844-dark.png" alt="Legacy Projects reconstruction at 390 by 844, dark" loading="lazy"></a><figcaption>before-project-overview-390x844-dark.png</figcaption></figure>
+          <figure class="shot shot--narrow" style="margin: 0"><a href="screenshots/before-reviews-390x844-light.png"><img src="screenshots/before-reviews-390x844-light.png" alt="Legacy Performance reconstruction at 390 by 844, light" loading="lazy"></a><figcaption>before-reviews-390x844-light.png</figcaption></figure>
+          <figure class="shot shot--narrow" style="margin: 0"><a href="screenshots/before-reviews-390x844-dark.png"><img src="screenshots/before-reviews-390x844-dark.png" alt="Legacy Performance reconstruction at 390 by 844, dark" loading="lazy"></a><figcaption>before-reviews-390x844-dark.png</figcaption></figure>
+          <figure class="shot shot--narrow" style="margin: 0"><a href="screenshots/before-team-390x844-light.png"><img src="screenshots/before-team-390x844-light.png" alt="Legacy Attendance reconstruction at 390 by 844, light" loading="lazy"></a><figcaption>before-team-390x844-light.png</figcaption></figure>
+          <figure class="shot shot--narrow" style="margin: 0"><a href="screenshots/before-team-390x844-dark.png"><img src="screenshots/before-team-390x844-dark.png" alt="Legacy Attendance reconstruction at 390 by 844, dark" loading="lazy"></a><figcaption>before-team-390x844-dark.png</figcaption></figure>
+        </div>
+      </section>
+
+      <!-- ===================== CHECKS ================================= -->
+      <section class="record" aria-labelledby="i-checks">
+        <div class="record__head">
+          <div>
+            <span class="overline">Reproducible from this folder</span>
+            <h2 class="section-title" id="i-checks">Checks</h2>
+          </div>
+        </div>
+        <div class="rowlist">
+          <div class="rowline">
+            <span class="tag">a11y</span>
+            <span class="rowline__main"><span class="sub-title"><code>checks/contrast.py</code></span><span class="micro">WCAG 2.x ratios for every A and B token pair. <code>python3 checks/contrast.py</code> &mdash; exits non-zero on any failure.</span></span>
+            <span class="chip chip--ok"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>0 fails</span>
+          </div>
+          <div class="rowline">
+            <span class="tag">layout</span>
+            <span class="rowline__main"><span class="sub-title"><a href="checks/overflow.html">checks/overflow.html</a></span><span class="micro">Loads every page in a 390px iframe and reports <code>scrollWidth</code>. Open it in a browser, or dump it headless.</span></span>
+            <span class="chip chip--ok"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>0 fails</span>
+          </div>
+          <div class="rowline">
+            <span class="tag">shots</span>
+            <span class="rowline__main"><span class="sub-title"><code>checks/shoot.sh</code></span><span class="micro">Regenerates every PNG in <code>screenshots/</code> with <code>--force-prefers-reduced-motion</code> and <code>--virtual-time-budget=3000</code>.</span></span>
+            <span class="chip chip--ok"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>57 PNGs</span>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<div class="mock-badges" aria-hidden="true"><span class="mock-badge">MOCKED</span></div>
+</body>
+</html>

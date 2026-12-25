@@ -1,0 +1,181 @@
+/* before/mock.css — MOCKUP-ONLY additions. Not part of the legacy source.
+   The nine files in before/css/ are byte-identical copies of
+   frontend/src/styles/{tokens,base,components,decor}.css and
+   frontend/src/styles/views/{overview,projects,attendance,users,performance}.css.
+   This file adds only: (1) the MOCKED / RECONSTRUCTION labels, (2) a
+   [data-theme="dark"] block that mirrors the legacy prefers-color-scheme dark
+   block so ?theme=dark can be screenshotted, (3) static stand-ins for the two
+   things legacy computed in JS (segmented indicator offset, chart bar heights). */
+
+/* 1. Labels ------------------------------------------------------------- */
+/* Docked to the bottom edge as a tab rather than floating in the corner, so
+   it only ever covers the sliver the viewport already cuts. */
+.mock-badges {
+  position: fixed;
+  right: 24px;
+  bottom: 0;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0;
+  pointer-events: none;
+}
+.mock-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 8px 8px 0 0;
+  font-size: var(--type-footnote);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #ffffff;
+  background: #6b1d8a;
+  box-shadow: var(--shadow-float);
+}
+.mock-badge--recon {
+  background: #8a4b00;
+}
+
+/* Inline banner that states what this page reconstructs. */
+.recon-banner {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 4px;
+  padding: var(--sp-3) var(--sp-4);
+  border-radius: var(--r-control);
+  border-left: 4px solid #8a4b00;
+  background: var(--surface);
+  box-shadow: var(--shadow-1);
+  font-size: var(--type-subhead);
+}
+.recon-banner strong {
+  font-weight: 600;
+}
+.recon-banner span {
+  color: var(--label-secondary);
+}
+
+/* 2. Dark theme by attribute (mirrors the legacy @media dark block) ------- */
+[data-theme="dark"] {
+  color-scheme: dark;
+  --label: #ffffff;
+  --label-secondary: rgba(235, 235, 245, 0.6);
+  --label-tertiary: rgba(235, 235, 245, 0.3);
+  --label-quaternary: rgba(235, 235, 245, 0.18);
+  --bg: #08070d;
+  --surface: #1a1820;
+  --surface-2: #262430;
+  --fill: rgba(120, 120, 128, 0.36);
+  --fill-2: rgba(118, 118, 128, 0.24);
+  --separator: rgba(84, 84, 88, 0.6);
+  --accent: #0a84ff;
+  --success: #30d158;
+  --warning: #ff9f0a;
+  --danger: #ff453a;
+  --teal: #4fb3a6;
+  --glass-fill: rgba(28, 28, 30, 0.92);
+  --glass-highlight: rgba(255, 255, 255, 0.1);
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.3), 0 4px 16px rgba(0, 0, 0, 0.4);
+  --shadow-float: 0 8px 32px rgba(0, 0, 0, 0.55);
+}
+
+/* 3. Narrow-width containment (mockup-only, legacy look unchanged) -------
+   The legacy app was never checked at 390. Three things pushed the document
+   past the viewport there, and all three are fixed here rather than in the
+   copied legacy files:
+
+   a) `.view-grid` collapses to `grid-template-columns: 1fr` at <=920, and a
+      `1fr` track still has an auto (min-content) floor. The reconstruction
+      banners quote source paths such as
+      `frontend/src/components/ProjectConditionView.tsx`, which do not break,
+      so the floor grew to 511px and the whole document scrolled sideways.
+      Giving the grid children `min-width: 0` and letting the quoted paths
+      break anywhere removes the floor.
+   b) `.section-header` and `.projects-toolbar` were nowrap flex rows, so the
+      "New project" button hung off the right edge of the Projects card.
+   c) Long status-pill rows had nowhere to wrap to.
+
+   The 9-tab icon-only nav is deliberately NOT changed: `.topbar__nav` already
+   scrolls on its own axis in the legacy CSS, so the squashed nav at 390 stays
+   as an authentic legacy trait without touching the document width. */
+@media (max-width: 920px) {
+  .view-grid > *,
+  .stack > *,
+  .card,
+  .topic-grid > * { min-width: 0; }
+
+  .recon-banner { min-width: 0; }
+  .recon-banner code,
+  .recon-banner span { overflow-wrap: anywhere; }
+
+  .section-header { flex-wrap: wrap; }
+  .section-header__actions { flex-wrap: wrap; min-width: 0; }
+  .projects-toolbar { display: flex; flex-wrap: wrap; gap: var(--sp-2); min-width: 0; }
+  .projects-toolbar > button { flex: 0 1 auto; }
+
+  .topic-card__head,
+  .roster-row,
+  .perf-row__head { flex-wrap: wrap; }
+
+  .pill { max-width: 100%; }
+
+  /* Tables keep their own scroll axis instead of widening the document. */
+  .table-wrap, .table-scroll, .history-matrix { overflow-x: auto; }
+  table { min-width: 0; }
+}
+
+/* 4. MOCKED / RECONSTRUCTION labels at narrow widths ---------------------
+   A floating corner badge sat on top of card text at 390. Below 920 the two
+   labels dock into a thin opaque strip along the bottom edge of the viewport
+   and `.app-shell` reserves that height, so the labels stay visible in every
+   screenshot without covering anything at rest. */
+@media (max-width: 920px) {
+  .app-shell { padding-bottom: 44px; }
+  .mock-badges {
+    left: 0;
+    right: 0;
+    bottom: 0;
+    flex-direction: row;
+    justify-content: flex-end;
+    gap: 6px;
+    padding: 5px 12px;
+    background: var(--surface);
+    border-top: 1px solid var(--separator);
+  }
+  .mock-badge { height: 22px; border-radius: var(--r-pill); box-shadow: none; }
+}
+
+/* 5. Static stand-in for JS-computed geometry ---------------------------- */
+/* SegmentedControl measured the active tab with a ResizeObserver; icon-only
+   tabs are a fixed 44px wide with 2px gaps inside 4px padding, so the
+   indicator width is a constant here and each page sets its own translateX.
+   Entrance animations (.tile, .view-enter, .chart .bar) are left exactly as
+   legacy has them; screenshots are taken with Chrome's
+   --force-prefers-reduced-motion so the legacy reduced-motion rules land every
+   animation on its final frame. */
+.segmented__indicator {
+  width: 44px;
+}
+
+/* 6. Narrow topbar ------------------------------------------------------
+   At a true 390px viewport the legacy two-column mobile topbar gives the
+   date stepper ~291px and leaves the icon nav a 23px sliver, so the tabs
+   disappear. Legacy scrolls that nav on its own axis, but a 23px window
+   shows none of it. Below 560px the mock stacks the icon nav on its own
+   row above the date stepper so every legacy tab stays visible. The
+   document still does not scroll sideways. */
+@media (max-width: 560px) {
+  .topbar {
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: stretch;
+    border-radius: var(--r-card, 22px);
+    row-gap: var(--sp-2);
+  }
+  .topbar__nav { width: 100%; justify-content: flex-start; }
+  .topbar__nav .segmented { width: 100%; justify-content: space-between; }
+  .topbar__nav .segmented__item { width: 32px; min-width: 32px; }
+  .topbar__actions { justify-content: flex-start; flex-wrap: wrap; }
+}

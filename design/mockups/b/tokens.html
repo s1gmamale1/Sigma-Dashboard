@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>B · Tokens — Sigma (Paper Desk) mockup (MOCKED)</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="app.css">
+<style>
+  /* Swatch-page-only layout. Both themes render at once, so the page itself
+     stays light and the dark column is a [data-theme="dark"] subtree. */
+  .tok-wrap { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-5); align-items: start; }
+  .tok-panel {
+    min-width: 0; padding: var(--sp-5);
+    border: 1px solid var(--divider); border-radius: var(--r-record);
+    background: var(--surface); color: var(--ink);
+  }
+  .tok-panel[data-theme="dark"] { background: var(--canvas); border-color: var(--divider); }
+  .tok-panel[data-theme="light"] { background: var(--canvas); border-color: var(--divider); }
+  .tok-group { margin: 0 0 var(--sp-6); }
+  .tok-group:last-child { margin-bottom: 0; }
+  .tok-row {
+    display: grid; grid-template-columns: 44px minmax(0, 1fr) auto;
+    gap: var(--sp-3); align-items: center;
+    padding: 5px 0; border-block-end: 1px solid var(--divider);
+  }
+  .tok-row:last-child { border-block-end: 0; }
+  .tok-sw { width: 44px; height: 26px; border-radius: var(--r-chip); box-shadow: inset 0 0 0 1px var(--divider); }
+  .tok-name { font-size: var(--fs-support); line-height: var(--lh-support); min-width: 0; }
+  .tok-name code { font-size: var(--fs-support); overflow-wrap: anywhere; }
+  .tok-name span { display: block; color: var(--secondary); font-size: var(--fs-micro); }
+  .tok-hex { font-size: var(--fs-micro); font-variant-numeric: tabular-nums; color: var(--secondary); white-space: nowrap; }
+  .tok-demo { padding: var(--sp-3); border: 1px dashed var(--divider); border-radius: var(--r-field); background: var(--canvas); }
+  .tok-panel[data-theme="dark"] .tok-demo { background: var(--surface); }
+  .ruler { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--sp-3); }
+  .ruler > div { display: grid; gap: var(--sp-1); justify-items: center; }
+  .ruler i { display: block; background: var(--link); height: 20px; border-radius: 2px; }
+  .radii { display: flex; flex-wrap: wrap; gap: var(--sp-3); }
+  .radii > div { display: grid; gap: var(--sp-1); justify-items: center; }
+  .radii b { display: grid; place-items: center; width: 84px; height: 56px; background: var(--surface-wash); box-shadow: inset 0 0 0 1px var(--field-edge); font-size: var(--fs-micro); }
+  .elev { display: flex; flex-wrap: wrap; gap: var(--sp-5); }
+  .elev > div { display: grid; gap: var(--sp-2); justify-items: center; }
+  .elev b { display: grid; place-items: center; width: 120px; height: 64px; border-radius: var(--r-record); background: var(--surface); border: 1px solid var(--divider); font-size: var(--fs-micro); font-weight: 600; }
+  .mo { display: grid; gap: var(--sp-3); }
+  .mo__track { position: relative; height: 26px; border-radius: var(--r-chip); background: var(--surface-wash); overflow: hidden; }
+  .mo__dot { position: absolute; inset-block: 5px; inline-size: 16px; border-radius: var(--r-chip); background: var(--link); animation: slide 1.6s var(--ease) infinite alternate; }
+  .mo__dot--exit { animation-timing-function: var(--ease-exit); }
+  @keyframes slide { from { inset-inline-start: 4px; } to { inset-inline-start: calc(100% - 20px); } }
+  @media (prefers-reduced-motion: reduce) { .mo__dot { animation: none; inset-inline-start: 4px; } }
+  @media (max-width: 860px) { .tok-wrap { grid-template-columns: minmax(0, 1fr); } }
+</style>
+<script>
+  (function () {
+    var t = new URLSearchParams(location.search).get('theme');
+    if (t === 'dark' || t === 'light') document.documentElement.setAttribute('data-theme', t);
+  })();
+</script>
+</head>
+<body>
+<a class="sr-only" href="#main">Skip to main content</a>
+<div class="frame" style="grid-template-columns: minmax(0, 1fr)">
+  <div>
+    <header class="topbar">
+      <nav class="topbar__crumbs" aria-label="Breadcrumb">
+        <a href="../index.html">Mockups</a><span aria-hidden="true">/</span>
+        <a href="home.html">Direction B</a><span aria-hidden="true">/</span>
+        <span aria-current="page">Tokens</span>
+      </nav>
+      <span class="topbar__spacer"></span>
+      <a class="action action--quiet action--small" href="components.html">Component states</a>
+    </header>
+
+    <main class="workarea" id="main">
+      <div class="page-head">
+        <div class="page-head__text">
+          <h1 class="page-title">Direction B tokens</h1>
+          <p class="support" style="margin: 0; max-width: 80ch">
+            Tuff Designs <strong>Paper Desk</strong>, Paper Red colorway with its dark mode. Colour,
+            type, spacing, radius, elevation, motion and focus &mdash; light and dark side by side.
+            Written up in <a href="tokens.md">tokens.md</a>; every ratio quoted here was computed by
+            <code>checks/contrast.py</code>. Static mockup; nothing is wired to an app.
+          </p>
+        </div>
+        <div class="page-head__actions">
+          <a class="action action--quiet action--small" href="../index.html">Back to index</a>
+        </div>
+      </div>
+
+      <section class="record" aria-labelledby="t-how">
+        <h2 class="section-title" id="t-how" style="margin-block-end: 8px">Three layers</h2>
+        <p class="support" style="margin: 0; max-width: 80ch">
+          <strong>1 Primitive</strong> &mdash; a named ramp (<code>--p-*</code>), no meaning.
+          <strong>2 Semantic</strong> &mdash; the role a value plays (<code>--surface</code>,
+          <code>--secondary</code>, <code>--link</code>, <code>--attention</code>); components only
+          ever reference these. <strong>3 Component</strong> &mdash; geometry, type, spacing,
+          elevation and motion. Light is the default; dark comes from
+          <code>[data-theme="dark"]</code> with a <code>prefers-color-scheme</code> fallback scoped
+          so an explicit light choice always wins.
+        </p>
+      </section>
+
+      <!-- ===================== COLOUR ================================= -->
+      <h2 class="section-title">Colour</h2>
+      <div class="tok-wrap">
+
+        <section class="tok-panel" data-theme="light" aria-label="Light theme colour tokens">
+          <h3 class="section-title" style="margin-block-end: 16px">Light</h3>
+
+          <div class="tok-group">
+            <span class="overline">Surfaces</span>
+            <div class="tok-row"><span class="tok-sw" style="background:#fbfcff"></span><span class="tok-name"><code>--canvas</code><span>page floor</span></span><span class="tok-hex">#FBFCFF</span></div>
+            <div class="tok-row"><span class="tok-sw" style="background:#ffffff"></span><span class="tok-name"><code>--surface</code><span>records, tables, every data surface</span></span><span class="tok-hex">#FFFFFF</span></div>
+            <div class="tok-row"><span class="tok-sw" style="background:#eef0f6"></span><span class="tok-name"><code>--surface-wash</code><span>hover, table head, chip ground</span></span><span class="tok-hex">#EEF0F6</span></div>
+            <div class="tok-row"><span class="tok-sw" style="background:#fde7ea"></span><span class="tok-name"><code>--selected</code><span>selected row wash</span></span><span class="tok-hex">#FDE7EA</span></div>
+            <div class="tok-row"><span class="tok-sw" style="background:rgba(251,252,255,.92)"></span><span class="tok-name"><code>--chrome-glass</code><span>header + sidebar only</span></span><span class="tok-hex">#FBFCFF 92%</span></div>
+          </div>
+
+          <div class="tok-group">
+            <span class="overline">Text</span>
+            <div class="tok-row"><span class="tok-sw" style="background:#151922"></span><span class="tok-name"><code>--ink</code><span>primary &mdash; 17.6:1 on surface</span></span><span class="tok-hex">#151922</span></div>
+            <div class="tok-row"><span class="tok-sw" style="background:#4b5160"></span><span class="tok-name"><code>--secondary</code><span>supporting &mdash; 7.9:1 on surface</span></span><span class="tok-hex">#4B5160</span></div>
+            <div class="tok-row"><span class="tok-sw" style="background:#d0021a"></span><span class="tok-name"><code>--link</code><span>links, current nav &mdash; 5.7:1</span></span><span class="tok-hex">#D0021A</span></div>
+          </div>
+
+          <div class="tok-group">
+            <span class="overline">Action</span>
+            <div class="tok-row"><span class="tok-sw" style="background:#ec031d"></span><span class="tok-name"><code>--action</code><span>prominent fill, white label 4.6:1</span></span><span class="tok-hex">#EC031D</span></div>
+            <div class="tok-row"><span class="tok-sw" style="background:#d0021a"></span><span class="tok-name"><code>--action-hover</code></span><span class="tok-hex">#D0021A</span></div>
+            <div class="tok-row"><span class="tok-sw" style="background:#b00218"></span><span class="tok-name"><code>--action-pressed</code></span><span class="tok-hex">#B00218</span></div>
+            <div class="tok-row"><span class="tok-sw" style="background:#8a90a0"></span><span class="tok-name"><code>--field-edge</code><span>control boundary &mdash; 3.2:1, non-text</span></span><span class="tok-hex">#8A90A0</span></div>
+            <div class="tok-row"><span class="tok-sw" style="background:#e4e8f2"></span><span class="tok-name"><code>--divider</code><span>decorative rule</span></span><span class="tok-hex">#E4E8F2</span></div>
+            <div class="tok-row"><span class="tok-sw" style="background:#d0021a"></span><span class="tok-name"><code>--focus</code><span>2px ring, 2px offset</span></span><span class="tok-hex">#D0021A</span></div>
+          </div>
+
+          <div class="tok-group">
+            <span class="overline">Status</span>
+            <div class="tok-row"><span class="tok-sw" style="background:#ecfdf3; box-shadow: inset 0 0 0 1px #067647"></span><span class="tok-name"><code>--success</code> on <code>--success-bg</code><span>5.4:1</span></span><span class="tok-hex">#067647 / #ECFDF3</span></div>
+            <div class="tok-row"><span class="tok-sw" style="background:#fffbeb; box-shadow: inset 0 0 0 1px #92400e"></span><span class="tok-name"><code>--attention</code> on <code>--attention-bg</code><span>6.8:1</span></span><span class="tok-hex">#92400E / #FFFBEB</span></div>
+            <div class="tok-row"><span class="tok-sw" style="background:#fef2f2; box-shadow: inset 0 0 0 1px #b91c1c"></span><span class="tok-name"><code>--error</code> on <code>--error-bg</code><span>5.9:1</span></span><span class="tok-hex">#B91C1C / #FEF2F2</span></div>
+            <div class="tok-row"><span class="tok-sw" style="background:#eef0f6; box-shadow: inset 0 0 0 1px #4b5160"></span><span class="tok-name"><code>--neutral</code> on <code>--neutral-bg</code><span>7.0:1</span></span><span class="tok-hex">#4B5160 / #EEF0F6</span></div>
+          </div>
+
+          <div class="tok-demo">
+            <span class="overline">In place</span>
+            <p style="margin: 4px 0 8px">Ink on surface, <span class="support">supporting text</span>, <a href="tokens.html">a link</a>.</p>
+            <div class="filters">
+              <span class="chip chip--ok"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Accepted</span>
+              <span class="chip chip--attn"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m12 3 9 16H3Z"/></svg>Waiting</span>
+              <span class="chip chip--err"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>Blocked</span>
+              <span class="chip chip--open"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>No record</span>
+            </div>
+            <div class="filters" style="margin-block-start: 8px">
+              <button class="action action--small" type="button">Accept</button>
+              <button class="action action--quiet action--small" type="button">Return</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="tok-panel" data-theme="dark" aria-label="Dark theme colour tokens">
+          <h3 class="section-title" style="margin-block-end: 16px">Dark</h3>
+
+          <div class="tok-group">
+            <span class="overline">Surfaces</span>
+            <div class="tok-row"><span class="tok-sw" style="background:#140d17"></span><span class="tok-name"><code>--canvas</code><span>velvet page floor</span></span><span class="tok-hex">#140D17</span></div>
+            <div class="tok-row"><span class="tok-sw" style="background:#1d1322"></span><span class="tok-name"><code>--surface</code><span>records, tables</span></span><span class="tok-hex">#1D1322</span></div>
+            <div class="tok-row"><span class="tok-sw" style="background:#2a1f31"></span><span class="tok-name"><code>--surface-wash</code></span><span class="tok-hex">#2A1F31</span></div>
+            <div class="tok-row"><span class="tok-sw" style="background:#3b1520"></span><span class="tok-name"><code>--selected</code></span><span class="tok-hex">#3B1520</span></div>
+            <div class="tok-row"><span class="tok-sw" style="background:rgba(29,19,34,.88)"></span><span class="tok-name"><code>--chrome-glass</code></span><span class="tok-hex">#1D1322 88%</span></div>
+          </div>
+
+          <div class="tok-group">
+            <span class="overline">Text</span>
+            <div class="tok-row"><span class="tok-sw" style="background:#f7f4fa"></span><span class="tok-name"><code>--ink</code><span>primary &mdash; 16.5:1 on surface</span></span><span class="tok-hex">#F7F4FA</span></div>
+            <div class="tok-row"><span class="tok-sw" style="background:#b9b0c2"></span><span class="tok-name"><code>--secondary</code><span>supporting &mdash; 8.6:1</span></span><span class="tok-hex">#B9B0C2</span></div>
+            <div class="tok-row"><span class="tok-sw" style="background:#ff6b7a"></span><span class="tok-name"><code>--link</code><span>coral &mdash; 6.5:1</span></span><span class="tok-hex">#FF6B7A</span></div>
+          </div>
+
+          <div class="tok-group">
+            <span class="overline">Action</span>
+            <div class="tok-row"><span class="tok-sw" style="background:#ec031d"></span><span class="tok-name"><code>--action</code><span>same red, white label 4.6:1</span></span><span class="tok-hex">#EC031D</span></div>
+            <div class="tok-row"><span class="tok-sw" style="background:#d0021a"></span><span class="tok-name"><code>--action-hover</code> / <code>--action-pressed</code></span><span class="tok-hex">#D0021A</span></div>
+            <div class="tok-row"><span class="tok-sw" style="background:#6e6479"></span><span class="tok-name"><code>--field-edge</code><span>3.2:1, non-text</span></span><span class="tok-hex">#6E6479</span></div>
+            <div class="tok-row"><span class="tok-sw" style="background:#3a2d43"></span><span class="tok-name"><code>--divider</code></span><span class="tok-hex">#3A2D43</span></div>
+            <div class="tok-row"><span class="tok-sw" style="background:#ffffff"></span><span class="tok-name"><code>--focus</code><span>white ring on velvet</span></span><span class="tok-hex">#FFFFFF</span></div>
+          </div>
+
+          <div class="tok-group">
+            <span class="overline">Status</span>
+            <div class="tok-row"><span class="tok-sw" style="background:#0e2a1c; box-shadow: inset 0 0 0 1px #75e0a7"></span><span class="tok-name"><code>--success</code> on <code>--success-bg</code><span>9.5:1</span></span><span class="tok-hex">#75E0A7 / #0E2A1C</span></div>
+            <div class="tok-row"><span class="tok-sw" style="background:#422f0d; box-shadow: inset 0 0 0 1px #fcd34d"></span><span class="tok-name"><code>--attention</code> on <code>--attention-bg</code><span>8.9:1</span></span><span class="tok-hex">#FCD34D / #422F0D</span></div>
+            <div class="tok-row"><span class="tok-sw" style="background:#451a1a; box-shadow: inset 0 0 0 1px #fca5a5"></span><span class="tok-name"><code>--error</code> on <code>--error-bg</code><span>7.8:1</span></span><span class="tok-hex">#FCA5A5 / #451A1A</span></div>
+            <div class="tok-row"><span class="tok-sw" style="background:#2a1f31; box-shadow: inset 0 0 0 1px #b9b0c2"></span><span class="tok-name"><code>--neutral</code> on <code>--neutral-bg</code><span>7.5:1</span></span><span class="tok-hex">#B9B0C2 / #2A1F31</span></div>
+          </div>
+
+          <div class="tok-demo">
+            <span class="overline">In place</span>
+            <p style="margin: 4px 0 8px">Ink on surface, <span class="support">supporting text</span>, <a href="tokens.html?theme=dark">a link</a>.</p>
+            <div class="filters">
+              <span class="chip chip--ok"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Accepted</span>
+              <span class="chip chip--attn"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m12 3 9 16H3Z"/></svg>Waiting</span>
+              <span class="chip chip--err"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>Blocked</span>
+              <span class="chip chip--open"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>No record</span>
+            </div>
+            <div class="filters" style="margin-block-start: 8px">
+              <button class="action action--small" type="button">Accept</button>
+              <button class="action action--quiet action--small" type="button">Return</button>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- ===================== TYPE =================================== -->
+      <section class="record" aria-labelledby="t-type">
+        <div class="record__head">
+          <div>
+            <span class="overline">System stack &middot; denser than Direction A on purpose</span>
+            <h2 class="section-title" id="t-type">Type scale</h2>
+          </div>
+        </div>
+        <div class="rowlist">
+          <div class="rowline"><span class="tag">28/36</span><span class="rowline__main"><span class="page-title">Page title</span><span class="micro"><code>--fs-page-title</code> 700, -0.01em &mdash; 24/30 below 860</span></span><span class="micro">one per view</span></div>
+          <div class="rowline"><span class="tag">24/30</span><span class="rowline__main"><span class="figure-block"><span class="figure num">12 of 28</span></span><span class="micro"><code>--fs-figure</code> 700 tabular &mdash; always with its denominator</span></span><span class="micro">figures</span></div>
+          <div class="rowline"><span class="tag">18/24</span><span class="rowline__main"><span class="section-title">Section title</span><span class="micro"><code>--fs-section</code> 600</span></span><span class="micro">panel heads</span></div>
+          <div class="rowline"><span class="tag">14/20</span><span class="rowline__main"><span class="sub-title">Body and sub-title</span><span class="micro"><code>--fs-body</code> 400 / 600</span></span><span class="micro">rows, tables</span></div>
+          <div class="rowline"><span class="tag">13/18</span><span class="rowline__main"><span class="support">Supporting text carries metadata, denominators and captions.</span><span class="micro"><code>--fs-support</code> 400</span></span><span class="micro">metadata</span></div>
+          <div class="rowline"><span class="tag">12/16</span><span class="rowline__main"><span class="micro">Micro text and chips.</span><span class="overline">Overline 700 caps +0.06em</span></span><span class="micro">chips, overlines</span></div>
+        </div>
+      </section>
+
+      <!-- ===================== SPACE / RADIUS ========================= -->
+      <div class="cols-2">
+        <section class="record" aria-labelledby="t-space">
+          <div class="record__head">
+            <div><span class="overline">4pt base</span><h2 class="section-title" id="t-space">Spacing</h2></div>
+          </div>
+          <div class="ruler">
+            <div><i style="width:4px"></i><span class="micro">1<br>4</span></div>
+            <div><i style="width:8px"></i><span class="micro">2<br>8</span></div>
+            <div><i style="width:12px"></i><span class="micro">3<br>12</span></div>
+            <div><i style="width:16px"></i><span class="micro">4<br>16</span></div>
+            <div><i style="width:20px"></i><span class="micro">5<br>20</span></div>
+            <div><i style="width:28px"></i><span class="micro">6<br>28</span></div>
+            <div><i style="width:40px"></i><span class="micro">7<br>40</span></div>
+          </div>
+          <p class="support" style="margin: 16px 0 0">
+            <code>--sp-5</code> (20) is the record padding and the gap between surfaces;
+            <code>--sp-3</code> (12) is the gap inside a row. Sidebar 256, work area max 1192.
+          </p>
+        </section>
+
+        <section class="record" aria-labelledby="t-radius">
+          <div class="record__head">
+            <div><span class="overline">Radius says what a thing is</span><h2 class="section-title" id="t-radius">Radius</h2></div>
+          </div>
+          <div class="radii">
+            <div><b style="border-radius:20px">20</b><span class="micro"><code>--r-record</code></span></div>
+            <div><b style="border-radius:12px">12</b><span class="micro"><code>--r-action</code></span></div>
+            <div><b style="border-radius:10px">10</b><span class="micro"><code>--r-field</code></span></div>
+            <div><b style="border-radius:6px">6</b><span class="micro"><code>--r-chip</code></span></div>
+            <div><b style="border-radius:999px">pill</b><span class="micro"><code>--r-pill</code></span></div>
+          </div>
+          <p class="support" style="margin: 16px 0 0">
+            The pill is reserved for the one prominent action in a view. A status chip is a 6px
+            rectangle, never a capsule &mdash; that is what keeps it from reading as a button.
+          </p>
+        </section>
+      </div>
+
+      <!-- ===================== ELEVATION / MOTION ===================== -->
+      <div class="cols-2">
+        <section class="record" aria-labelledby="t-elev">
+          <div class="record__head">
+            <div><span class="overline">Paper is flat; three steps is the whole ladder</span><h2 class="section-title" id="t-elev">Elevation</h2></div>
+          </div>
+          <div class="elev">
+            <div><b>e-0</b><span class="micro">records, panels</span></div>
+            <div><b class="is-raised" style="box-shadow: var(--e-1)">e-1</b><span class="micro">sticky chrome</span></div>
+            <div><b style="box-shadow: var(--e-2)">e-2</b><span class="micro">menus, popovers</span></div>
+          </div>
+          <p class="support" style="margin: 16px 0 0">
+            A record is told apart by its 1px <code>--divider</code>, not by a shadow. In dark mode
+            the light shadow disappears, so e-1 and e-2 switch to a deeper black.
+          </p>
+        </section>
+
+        <section class="record" aria-labelledby="t-motion">
+          <div class="record__head">
+            <div><span class="overline">Two durations, two easings</span><h2 class="section-title" id="t-motion">Motion</h2></div>
+          </div>
+          <div class="mo">
+            <div>
+              <span class="micro"><code>--dur-fast</code> 120ms &middot; <code>--ease</code> cubic-bezier(.2,.6,.2,1) &mdash; a state flip the pointer caused</span>
+              <div class="mo__track"><span class="mo__dot" style="animation-duration: 1.2s"></span></div>
+            </div>
+            <div>
+              <span class="micro"><code>--dur-base</code> 200ms &middot; <code>--ease-exit</code> cubic-bezier(.4,0,1,1) &mdash; entering or leaving</span>
+              <div class="mo__track"><span class="mo__dot mo__dot--exit" style="animation-duration: 2s"></span></div>
+            </div>
+          </div>
+          <p class="support" style="margin: 16px 0 0">
+            <code>--motion-slide</code> 6px is the whole travel budget for an entering row; records
+            never scale. Under <code>prefers-reduced-motion</code> the tokens themselves collapse to
+            <code>0.01ms</code> and <code>0px</code>, so every component stops at once rather than
+            each one opting out. These two bars are static in the screenshots for that reason.
+          </p>
+        </section>
+      </div>
+
+      <!-- ===================== FOCUS ================================== -->
+      <section class="record" aria-labelledby="t-focus">
+        <div class="record__head">
+          <div><span class="overline">One ring, everywhere</span><h2 class="section-title" id="t-focus">Focus</h2></div>
+        </div>
+        <div class="cols-2">
+          <div class="tok-demo" data-theme="light" style="background: var(--canvas); color: var(--ink)">
+            <span class="overline">Light &mdash; 2px #D0021A, 2px offset</span>
+            <div class="filters" style="margin-block-start: 8px">
+              <button class="action is-focus" type="button">Primary</button>
+              <button class="action action--quiet is-focus" type="button">Quiet</button>
+              <input class="field is-focus" type="text" value="Field" style="max-inline-size: 140px">
+            </div>
+          </div>
+          <div class="tok-demo" data-theme="dark" style="background: var(--canvas); color: var(--ink)">
+            <span class="overline">Dark &mdash; 2px #FFFFFF, 2px offset</span>
+            <div class="filters" style="margin-block-start: 8px">
+              <button class="action is-focus" type="button">Primary</button>
+              <button class="action action--quiet is-focus" type="button">Quiet</button>
+              <input class="field is-focus" type="text" value="Field" style="max-inline-size: 140px">
+            </div>
+          </div>
+        </div>
+        <p class="support" style="margin: 16px 0 0">
+          <code>--focus-width</code> 2px, <code>--focus-offset</code> 2px,
+          <code>--focus-ring</code> composes the two. Rows and nav items use a negative offset so
+          the ring sits inside the row. Under <code>forced-colors</code> it becomes
+          <code>Highlight</code>.
+        </p>
+      </section>
+    </main>
+  </div>
+</div>
+
+<div class="mock-badges" aria-hidden="true"><span class="mock-badge">MOCKED</span></div>
+</body>
+</html>

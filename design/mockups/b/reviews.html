@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>B · Reviews — Sigma (Paper Desk) mockup (MOCKED)</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="app.css">
+<script>
+  (function () {
+    var t = new URLSearchParams(location.search).get('theme');
+    if (t === 'dark' || t === 'light') document.documentElement.setAttribute('data-theme', t);
+  })();
+</script>
+</head>
+<body>
+<a class="sr-only" href="#main">Skip to main content</a>
+<div class="frame">
+
+  <aside class="sidebar">
+    <div class="workspace">
+      <span class="overline">Workspace</span>
+      <strong>Sigma</strong>
+      <span class="support">Viper operations</span>
+    </div>
+
+    <nav class="navgroup" aria-label="Primary">
+      <span class="overline">Destinations</span>
+      <a class="navitem" href="home.html">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9.5 12 3l9 6.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1Z"/></svg>
+        Home
+      </a>
+      <a class="navitem" href="project-overview.html">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+        Projects <span class="count">4</span>
+      </a>
+      <a class="navitem" href="reviews.html" aria-current="page">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="8" height="4" x="8" y="2" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="m9 14 2 2 4-4"/></svg>
+        Reviews <span class="count">3</span>
+      </a>
+      <a class="navitem" href="team.html">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/></svg>
+        Team
+      </a>
+      <a class="navitem" href="home.html#admin">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/></svg>
+        Admin
+      </a>
+    </nav>
+
+    <nav class="navgroup" aria-label="Projects">
+      <span class="overline">Projects</span>
+      <a class="navitem" href="project-overview.html">Demo Project Alpha</a>
+      <a class="navitem" href="project-overview.html">Example Service Beta</a>
+      <a class="navitem" href="project-overview.html">Placeholder Platform Gamma</a>
+      <a class="navitem" href="project-overview.html">Sample Tool Delta</a>
+    </nav>
+
+    <div class="sidebar__foot">
+      <div class="who">
+        <span class="initials" aria-hidden="true">PL</span>
+        <span><span class="sub-title">Placeholder Lead</span><br><span class="micro">Manager (sample)</span></span>
+      </div>
+      <button class="action action--link" type="button">Theme: light / dark</button>
+      <a class="action action--link" href="home.html">Sign out</a>
+    </div>
+  </aside>
+
+  <div>
+    <header class="topbar">
+      <button class="menu-button" type="button" aria-expanded="false" aria-label="Open navigation menu">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        Menu
+      </button>
+      <nav class="topbar__crumbs" aria-label="Breadcrumb">
+        <a href="home.html">Sigma</a><span aria-hidden="true">/</span><span aria-current="page">Reviews</span>
+      </nav>
+      <span class="topbar__spacer"></span>
+      <label class="sr-only" for="q">Search records</label>
+      <input class="field" id="q" type="search" placeholder="Search records&hellip;">
+      <button class="action action--quiet action--small" type="button">Dark</button>
+    </header>
+
+    <main class="workarea" id="main">
+      <div class="page-head">
+        <div class="page-head__text">
+          <h1 class="page-title">Reviews</h1>
+          <p class="support" style="margin: 0">
+            Everything waiting on a human decision. 6 open, oldest 9 days. All rows are placeholder sample data.
+          </p>
+        </div>
+        <div class="page-head__actions">
+          <button class="action action--quiet action--small" type="button">Export list</button>
+          <button class="action" type="button">Accept selected</button>
+        </div>
+      </div>
+
+      <form class="filters" role="search" aria-label="Filter the review queue" onsubmit="return false">
+        <label for="f-kind">Kind
+          <select class="field" id="f-kind"><option>All kinds</option><option>Task acceptance</option><option>Document approval</option><option>Scope change</option></select>
+        </label>
+        <label for="f-proj">Project
+          <select class="field" id="f-proj"><option>All projects</option><option>Demo Project Alpha</option><option>Example Service Beta</option></select>
+        </label>
+        <label for="f-age">Age
+          <select class="field" id="f-age"><option>Any age</option><option>Over 3 days</option><option>Over 7 days</option></select>
+        </label>
+        <label for="f-mine" class="filters"><input type="checkbox" id="f-mine" checked> Assigned to me</label>
+      </form>
+
+      <!-- ===== Dense queue + detail pane =============================== -->
+      <div class="split">
+
+        <div class="split__list">
+          <div class="split__head">
+            <span class="overline" style="margin: 0">Queue &middot; 6 open &middot; oldest first</span>
+            <span class="micro num">1 selected</span>
+          </div>
+          <div role="list">
+            <a class="qrow" href="reviews.html" aria-current="true" role="listitem">
+              <span class="qrow__title">Add placeholder work item set B</span>
+              <span class="support num">9d</span>
+              <span class="qrow__meta">
+                <span class="chip chip--err"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>Scope change</span>
+                <span class="tag">Gamma</span>
+                <span class="micro">Placeholder Lead</span>
+              </span>
+            </a>
+            <a class="qrow" href="reviews.html" role="listitem">
+              <span class="qrow__title">Example scope note, revision 3</span>
+              <span class="support num">5d</span>
+              <span class="qrow__meta">
+                <span class="chip chip--attn"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m12 3 9 16H3Z"/></svg>Document</span>
+                <span class="tag">Beta</span>
+                <span class="micro">Demo Contributor</span>
+              </span>
+            </a>
+            <a class="qrow" href="reviews.html" role="listitem">
+              <span class="qrow__title">Placeholder deliverable 014</span>
+              <span class="support num">2d</span>
+              <span class="qrow__meta">
+                <span class="chip"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>Task</span>
+                <span class="tag">Alpha</span>
+                <span class="micro">Sample Person A</span>
+              </span>
+            </a>
+            <a class="qrow" href="reviews.html" role="listitem">
+              <span class="qrow__title">Placeholder deliverable 011</span>
+              <span class="support num">2d</span>
+              <span class="qrow__meta">
+                <span class="chip"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>Task</span>
+                <span class="tag">Alpha</span>
+                <span class="micro">Sample Person C</span>
+              </span>
+            </a>
+            <a class="qrow" href="reviews.html" role="listitem">
+              <span class="qrow__title">Sample handbook page, revision 1</span>
+              <span class="support num">1d</span>
+              <span class="qrow__meta">
+                <span class="chip chip--attn"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m12 3 9 16H3Z"/></svg>Document</span>
+                <span class="tag">Delta</span>
+                <span class="micro">Sample Person B</span>
+              </span>
+            </a>
+            <a class="qrow" href="reviews.html" role="listitem">
+              <span class="qrow__title">Placeholder deliverable 017</span>
+              <span class="support num">4h</span>
+              <span class="qrow__meta">
+                <span class="chip"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>Task</span>
+                <span class="tag">Beta</span>
+                <span class="micro">Sample Person A</span>
+              </span>
+            </a>
+          </div>
+        </div>
+
+        <!-- ===== Detail for the selected row ========================== -->
+        <article class="split__detail" aria-labelledby="h-detail">
+          <div class="identity" style="margin-block-end: 20px">
+            <div class="identity__text">
+              <span class="overline">Scope change &middot; REV-0006 (sample) &middot; waiting 9 days</span>
+              <h2 class="section-title" id="h-detail" style="font-size: 22px; line-height: 28px">Add placeholder work item set B</h2>
+              <div class="identity__chips">
+                <span class="chip chip--err"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>Needs a decision</span>
+                <span class="tag">Placeholder Platform Gamma</span>
+                <span class="tag">Raised by Placeholder Lead</span>
+              </div>
+            </div>
+          </div>
+
+          <dl class="facts" style="margin-block-end: 20px">
+            <div><dt>What changes</dt><dd>+4 scope items, 0 removed (sample)</dd></div>
+            <div><dt>Scope after</dt><dd class="num">13 items, up from 9</dd></div>
+            <div><dt>Accepted so far</dt><dd class="num">0 of 9 &mdash; none of the existing scope is accepted yet</dd></div>
+            <div><dt>Milestone effect</dt><dd>Sample milestone 3 target would move (sample)</dd></div>
+            <div><dt>Raised</dt><dd>&mdash; (mock) &middot; last comment &mdash; (mock)</dd></div>
+          </dl>
+
+          <section aria-labelledby="h-evid" style="margin-block-end: 20px">
+            <h3 class="sub-title" id="h-evid" style="margin-block-end: 8px">Evidence attached</h3>
+            <div class="rowlist">
+              <div class="rowline">
+                <span class="tag">Doc</span>
+                <span class="rowline__main"><span class="sub-title">Placeholder rationale note</span><span class="micro">2 pages &middot; sample file</span></span>
+                <button class="action action--link" type="button">Open</button>
+              </div>
+              <div class="rowline">
+                <span class="tag">List</span>
+                <span class="rowline__main"><span class="sub-title">The 4 proposed items</span><span class="micro">placeholder titles only</span></span>
+                <button class="action action--link" type="button">Open</button>
+              </div>
+              <div class="rowline">
+                <span class="tag">Repo</span>
+                <span class="rowline__main"><span class="sub-title">Repository evidence</span><span class="micro">planned for a later wave</span></span>
+                <span class="chip chip--open"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>Not connected</span>
+              </div>
+            </div>
+          </section>
+
+          <section aria-labelledby="h-dec">
+            <h3 class="sub-title" id="h-dec" style="margin-block-end: 8px">Your decision</h3>
+            <div class="field-row" style="margin-block-end: 12px">
+              <label for="note">Reason (recorded with the decision)</label>
+              <textarea class="field" id="note" rows="3" style="width: 100%" placeholder="Why you accepted, returned or rejected this&hellip;"></textarea>
+            </div>
+            <div class="page-head__actions">
+              <button class="action" type="button">Accept scope change</button>
+              <button class="action action--quiet" type="button">Return for rework</button>
+              <button class="action action--quiet" type="button">Reject</button>
+            </div>
+            <p class="micro" style="margin: 12px 0 0">
+              A decision is final and is written to the record&rsquo;s history with your name and reason.
+              Nothing on this mockup submits anything.
+            </p>
+          </section>
+        </article>
+      </div>
+
+      <!-- ===== Recently decided ======================================= -->
+      <section class="panel" aria-labelledby="h-done">
+        <div class="panel__head">
+          <div>
+            <span class="overline">Last 4 decisions &middot; sample</span>
+            <h2 class="section-title" id="h-done">Recently decided</h2>
+          </div>
+          <button class="action action--quiet action--small" type="button">See all</button>
+        </div>
+        <div class="panel__body panel__body--flush">
+          <div class="table-wrap">
+            <table>
+              <caption class="sr-only">Sample decided reviews. Placeholder data.</caption>
+              <thead>
+                <tr><th scope="col">Item</th><th scope="col">Kind</th><th scope="col">Project</th><th scope="col">Decided by</th><th scope="col">Outcome</th></tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">Placeholder item 012</th>
+                  <td class="support">Task acceptance</td>
+                  <td class="support">Demo Project Alpha</td>
+                  <td class="support">Placeholder Lead</td>
+                  <td><span class="chip chip--ok"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Accepted</span></td>
+                </tr>
+                <tr>
+                  <th scope="row">Placeholder item 019</th>
+                  <td class="support">Task acceptance</td>
+                  <td class="support">Demo Project Alpha</td>
+                  <td class="support">Placeholder Lead</td>
+                  <td><span class="chip chip--attn"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m12 3 9 16H3Z"/></svg>Returned</span></td>
+                </tr>
+                <tr>
+                  <th scope="row">Example scope note, revision 2</th>
+                  <td class="support">Document approval</td>
+                  <td class="support">Example Service Beta</td>
+                  <td class="support">Placeholder Lead</td>
+                  <td><span class="chip chip--attn"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m12 3 9 16H3Z"/></svg>Returned</span></td>
+                </tr>
+                <tr>
+                  <th scope="row">Placeholder item 008</th>
+                  <td class="support">Task acceptance</td>
+                  <td class="support">Demo Project Alpha</td>
+                  <td class="support">Sample Person A</td>
+                  <td><span class="chip chip--ok"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Accepted</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<div class="mock-badges" aria-hidden="true"><span class="mock-badge">MOCKED</span></div>
+</body>
+</html>
