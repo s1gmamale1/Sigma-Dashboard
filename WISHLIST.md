@@ -284,3 +284,80 @@ _(raw ideas land here; promote to ROADMAP.md once scoped into a phase)_
   throws nothing. Effort: S.
 - 🧪 **[low] `ProjectConditionView.tsx:15-25` `relativeTime` buckets + null/NaN guards**. Effort: S.
 - 🧪 **[low] `Avatar.tsx` empty-name → `"?"` not crash; `StatusPill.tsx:23-29` unknown-enum fallback**. Effort: S.
+
+---
+
+## 🔁 Sigma rebuild + redesign: Wave 0 carry-over (2026-12-25)
+
+> Appended in Wave 0 (planning lock). Nothing below is built for the rebuild. Every item is **Spec-only**
+> for the new platform until a wave builds it and Raphael passes it.
+> Sources: the rebuild plan (Dec 25, 2026), `docs/platform/*` on `docs/platform-status-2026-11-17`,
+> and the still-open legacy findings above (struck-through and ✅ items were not carried).
+> Wave numbers follow the plan's W1 to W9 table; ROADMAP.md is the authority once it lands.
+> Legacy code stays untouched on :8001 until cutover, so legacy fixes are not promised here.
+
+### 🚫 Deferred by design (rebuild)
+
+- 🚫 **[spec-only] command palette (cmdk)** — optional, deferred until screens justify it; a visible
+  search entry ships instead and the palette is never the only path to an action.
+- 🚫 **[spec-only] Tailwind CSS / shadcn/ui** — left out by default; plain CSS custom properties are the one
+  token source, Radix primitives dressed in Glass Console recipes.
+- 🚫 **[spec-only] React major upgrade** — React stays on the legacy major in W1 so a framework upgrade is
+  not mixed into the foundation. Revisit after W1.
+- 🚫 **[spec-only] Redis / external queue** — jobs use a DB-backed job table with one worker, leases,
+  retries and de-duplication. Add Redis only when a measured need appears.
+- 🚫 **[spec-only] auto-accept of work from evidence** — acceptance stays human. GitHub evidence and merged
+  PRs never accept a task unless Leo approves an auditable auto-accept policy (W8 territory).
+- 🚫 **[spec-only] Viper token beyond legacy endpoints** — `X-Viper-Token` stays allowlisted to named legacy
+  Viper endpoints and never grants platform access; scoped service clients replace shared secrets later (W8).
+- 🚫 **[spec-only] HQ fleet write actions** — legacy HQ control actions stay 403/501 pending Leo sign-off
+  (carried from the 2026-06-23 HQ section); the rebuild keeps HQ read-only under Administration
+  unless Leo decides otherwise.
+
+### ✨ Future enhancements (rebuild)
+
+- ✨ **[spec-only] scoped service clients + MCP** for milestone edits and document uploads — per-project
+  scopes, audit, never a shared admin secret, no shell-control endpoint (W8).
+- ✨ **[spec-only] evidence-driven readiness / progress indicators** — activity, readiness and accepted
+  progress stay three separate measures (W8).
+- ✨ **[spec-only] project icons with server-side upload validation** — decode, validate, re-encode, serve
+  after authorization; the lost build had a validation gap (W5).
+
+### 🔬 Open legacy findings carried into the rebuild
+
+_(legacy status: still open on `main` 108b38f; rebuild status: Spec-only)_
+
+**Retired by a planned rebuild design (verify when the wave lands):**
+
+- 🔐 **[high] JWT in `localStorage`, 8h** → server-side sessions, HttpOnly cookie, CSRF, same-origin (W1).
+- ⚙️ **[high] no migrations** → Alembic on disposable PostgreSQL in CI, upgrade + downgrade (W1).
+- 🧪 **[medium] no coverage tooling** → wire backend and frontend coverage into the new CI (W1).
+- 🐞 **[high] naive check-in datetime crashes dashboard import** → migration transform makes every check-in /
+  check-out tz-aware with an explicit shift timezone; new importers must localize naive input (W2).
+- 🧹 **[medium] `openapi.d.ts` dead vs hand-written `types.ts`** → OpenAPI generated, typed client
+  drift-checked in CI (W1).
+
+**Carry as rebuild acceptance checks (the new code must not reintroduce them):**
+
+- 🐞 **[medium] goal log append not idempotent** — platform writes take Idempotency-Key; legacy-compatible
+  goal-log path needs a dedupe rule too.
+- ⚙️ **[medium] dashboard-import bypasses the attendance import lock** — the rebuilt sheet sync (W3) runs as
+  one job type through the single worker, so every import path is serialized.
+- 🧹 **[low] Google client rebuilt every sync run** — cache only immutable parts (discovery doc), never a shared
+  mutable `Credentials` object (the PR #6 revert reason).
+- 🧹 **[low] dashboard importer ignores explicit `late`/`on_time`/`no_show`** — honor or reject loudly; decide
+  before W2 migration rules are written.
+- 🧹 **[low] `_slug` keeps consecutive separators** — roster slugs depend on it; any change needs a migration
+  plan, not a drive-by.
+- 🐞 **[medium] dead `"excused"` status branch** — keep the attendance status set closed in the new schema.
+- 🧹 **[low] unbounded text fields** (summary/what/how/why/note) — set max lengths in the new schema.
+- 🧹 **[low] `composite_score` and report assignments fetched but never rendered** — decide display or drop
+  during the W3 Performance/Reports redesign.
+- ⚙️ **[low/note] HQ adapter items** — SigmaLink worker dedup, hardcoded 2s socket timeout, heartbeat =
+  fetch time, file-vs-live precedence doc, transient notification noise. Only relevant if Leo keeps HQ.
+
+**Parked test gaps to re-map onto the rebuilt surfaces:** legacy auth paths (login happy/wrong/expired/disabled),
+rate-limit window, role × area permission matrix, grace-minute 15/16 boundary, sheet preview/import route wiring
+and error paths, core read-route tests, lifespan sync gating, optimistic chase-state rollback, expired-session
+logout, SSE assistant stream parsing, destructive-action guards, date helpers, chart NaN clamping, unknown-status
+pill fallback. The legacy file:line references above stay valid for the legacy app only.
