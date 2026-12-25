@@ -9,8 +9,9 @@
 
 ## Context
 
-The legacy dashboard is the live product. It runs as a macOS launchd service labelled
-`com.sigma.dashboard`, serving uvicorn on port 8001
+The legacy dashboard is the designated production product (configured to run as a macOS launchd
+service labelled `com.sigma.dashboard`, serving uvicorn on port 8001; its Mac host is currently
+offline pending hosting decision 1)
 (`config/com.sigma.dashboard.plist:7`, `:10-18`), and the same process serves both the
 API and the built SPA from one origin (`backend/app/main.py:162-167`,
 `docs/API.md:6-7`). On startup it validates runtime secrets, bootstraps the database and
@@ -103,8 +104,9 @@ this ADR closes.
   (`WISHLIST.md:199-207`).
 - The cutover is a single coordinated event, so its window must be scheduled with Leo rather than
   absorbed into a wave.
-- Hosting the parallel environment needs **open decision 1** (hosting and budget; the legacy Mac is
-  offline) before W9 — and before any earlier rehearsal that needs a real environment.
+- Hosting the parallel environment needs **open decision 1** (hosting and budget, since the legacy
+  Mac host is currently offline) before W9 — and before any earlier rehearsal that needs a real
+  environment.
 
 ## Follow-ups
 
