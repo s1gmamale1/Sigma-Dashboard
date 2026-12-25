@@ -21,15 +21,32 @@ fallback to the app's `sqlite:///./dashboard.db` default, so a forgotten env var
 exits nonzero instead of quietly writing sample rows into a developer's SQLite
 file. Mirrors `backend/migrations/env.py`.
 
+The URL must also name a database: `postgresql://user@host:5432` with no
+`/dbname` connects to the server's *default* database, which is as much of an
+accident as seeding a forgotten target. Rejected before anything is imported.
+
+No error here ever contains the URL — a connection string carries a password,
+and this script's output lands in CI logs. Messages quote the parsed driver name
+and nothing else; see `_fail`.
+
 Idempotent: every row is looked up by its natural key (person slug, goal slug,
 or the unique (person, date) pair) before insert, so running it twice changes
 nothing and creates no duplicates.
+
+Matching a person by slug alone is not enough, though. A slug is a natural key
+the *app* also mints (`services.ensure_person`, the Viper ingest), so a real
+person can end up owning `sample-person-02`. Attaching synthetic attendance,
+reports and goals to that row would write fake records against a real human, so
+every seed slug already present is first checked against the exact row this
+script would have created, and a mismatch aborts the whole run before the first
+insert. See `seed`.
 
 This script does NOT create the schema. Run `alembic -c backend/alembic.ini
 upgrade head` first.
 """
 
 import os
+import re
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -43,6 +60,14 @@ ENV_VAR = "SIGMA_DATABASE_URL"
 _PG_DRIVER = "postgresql+psycopg://"
 _PG_ALIASES = ("postgresql://", "postgres://")  # plain + Heroku-style alias
 
+# Every password seen while resolving the target, in both its decoded form and
+# exactly as it was spelled in the URL (a `%40` stays `%40` in anything that
+# echoes the raw string). Used only to scrub it back out of foreign messages.
+_SECRETS: set[str] = set()
+
+# `scheme://user:password@host` — the password as written, before unquoting.
+_RAW_PASSWORD_RE = re.compile(r"://[^/@]*?:([^@/]+)@")
+
 
 def _normalize(url: str) -> str:
     for prefix in _PG_ALIASES:
@@ -51,19 +76,32 @@ def _normalize(url: str) -> str:
     return url
 
 
-def _scheme(url: str) -> str:
-    return url.split("://", 1)[0].lower()
+def _remember_secret(url: str) -> None:
+    from sqlalchemy.engine import make_url
 
-
-def _is_postgres(url: str) -> bool:
-    scheme = _scheme(url)
-    return scheme in ("postgres", "postgresql") or scheme.startswith("postgresql+")
+    for secret in _RAW_PASSWORD_RE.findall(url):
+        _SECRETS.add(secret)
+    try:
+        password = make_url(url).password
+    except Exception:  # noqa: BLE001 — unparsable; the regex above is all we get
+        return
+    if password:
+        _SECRETS.add(str(password))
 
 
 def _fail(message: str) -> None:
-    """Clear error, nonzero exit, no fallback."""
+    """Clear error, nonzero exit, no fallback.
+
+    Every message goes out through here, and every message is scrubbed of the
+    passwords seen while resolving the target — including the ones this module
+    did not write (a psycopg connection error, say). ``from None`` keeps the
+    original exception off the chain, so a leaky ``__context__`` cannot be
+    printed either.
+    """
+    for secret in _SECRETS:
+        message = message.replace(secret, "***")
     print(f"seed_sample: {message}", file=sys.stderr)
-    raise SystemExit(2)
+    raise SystemExit(2) from None
 
 
 def _require_postgres_url() -> None:
@@ -77,9 +115,10 @@ def _require_postgres_url() -> None:
     normalized URL into the environment also makes it outrank ``.env`` in
     pydantic-settings' precedence order.
 
-    Only the URL *scheme* is ever echoed, never the URL itself.
+    Only the parsed *driver name* is ever echoed, never the URL itself.
     """
     from dotenv import dotenv_values  # a hard dependency of pydantic-settings
+    from sqlalchemy.engine import make_url
 
     # ".env" is cwd-relative on purpose: that is exactly the file `Settings`
     # resolves, so this reads the same configuration the app would.
@@ -90,11 +129,34 @@ def _require_postgres_url() -> None:
             " (postgresql://… or postgresql+psycopg://…); there is no default and"
             " the app's sqlite fallback is never seeded."
         )
-    if not _is_postgres(url):
+    _remember_secret(url)
+
+    try:
+        parsed = make_url(url)
+    except Exception:  # noqa: BLE001 — see below
+        # ArgumentError embeds the string it failed on, on some SQLAlchemy
+        # versions. Nothing from it is re-raised, chained or echoed.
+        _fail(
+            f"{ENV_VAR} is not a parsable database URL. Its value is withheld"
+            " from this message because it may contain a password; the expected"
+            " form is postgresql+psycopg://user:password@host:port/dbname."
+        )
+    # get_backend_name() drops the driver: postgresql+psycopg -> postgresql.
+    if parsed.get_backend_name() not in ("postgres", "postgresql"):
         _fail(
             f"{ENV_VAR} must be a PostgreSQL URL (postgresql:// ,"
-            f" postgresql+psycopg:// or postgres://), not {_scheme(url)}://."
+            f" postgresql+psycopg:// or postgres://), not {parsed.drivername}://."
         )
+    if not (parsed.database or "").strip():
+        _fail(
+            f"{ENV_VAR} names no database. A {parsed.drivername}:// URL with no"
+            " /dbname connects to the server's default database, which is not"
+            " something a seed script may pick by accident — name the database"
+            " explicitly (…@host:5432/sigma, or …@/sigma?host=/tmp over a unix"
+            " socket)."
+        )
+    # Normalized by prefix swap, not by re-rendering the parsed URL: whatever
+    # quoting the operator wrote is handed to the driver byte for byte.
     os.environ[ENV_VAR] = _normalize(url)
 
 
@@ -103,6 +165,7 @@ _require_postgres_url()
 # Imported after _require_postgres_url() on purpose — see its docstring.
 # (scripts/create_user.py does the same sys.path-then-import dance.)
 from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from backend.app.db import engine
@@ -141,19 +204,81 @@ def _utc(day: date) -> datetime:
     return datetime(day.year, day.month, day.day, 18, 0, 0, tzinfo=timezone.utc)
 
 
+class SeedCollisionError(RuntimeError):
+    """A row already owns a seed slug but is not this script's own synthetic row.
+
+    Raised before the first insert, so the transaction it aborts has nothing in
+    it to roll back.
+    """
+
+
+def _mismatched_fields(person: Person, display_name: str, sort_order: int) -> list[str]:
+    """Which columns of ``person`` differ from the row the seed would create.
+
+    Only the *names* are returned, never the values: the whole point of this
+    check is that the row may belong to a real person, and this message goes to
+    stderr and into CI logs. The slug is enough to find the row.
+
+    All three non-key columns count. ``sort_order`` is included because nothing
+    in the app ever updates it (``services.ensure_person`` assigns ``max + 1``
+    at creation and no route writes it afterwards), so a seed slug carrying a
+    different sort_order was created by something other than this script.
+    """
+    return [
+        field
+        for field, actual, expected in (
+            ("display_name", person.display_name, display_name),
+            ("active", person.active, True),
+            ("sort_order", person.sort_order, sort_order),
+        )
+        if actual != expected
+    ]
+
+
 def seed(db: Session) -> dict[str, int]:
-    """Insert anything missing. Returns a per-entity count of rows created."""
+    """Insert anything missing. Returns a per-entity count of rows created.
+
+    Raises :class:`SeedCollisionError` — having written nothing — if any seed
+    slug is held by a row this script did not create.
+    """
     created = {"people": 0, "attendance": 0, "reports": 0, "goals": 0}
 
+    # Pass 1 — proof, no writes. Resolve every seed slug and require that
+    # anything already holding one is byte-for-byte the row this script creates.
+    # A slug is a key the app mints too, so `sample-person-02` can be a real
+    # person; reusing that row (what this script used to do) would hang
+    # synthetic attendance, a synthetic report and a synthetic goal off a real
+    # human's record. Every slug is checked before the first db.add() so an
+    # abort cannot leave a partial cohort behind.
     people: dict[str, Person] = {}
+    collisions: list[str] = []
     for slug, display_name, sort_order in PEOPLE:
         person = db.scalar(select(Person).where(Person.slug == slug))
         if person is None:
-            person = Person(
-                slug=slug, display_name=display_name, active=True, sort_order=sort_order
-            )
-            db.add(person)
-            created["people"] += 1
+            continue
+        mismatched = _mismatched_fields(person, display_name, sort_order)
+        if mismatched:
+            differs = "differs" if len(mismatched) == 1 else "differ"
+            collisions.append(f"{slug} ({', '.join(mismatched)} {differs})")
+        else:
+            people[slug] = person
+    if collisions:
+        raise SeedCollisionError(
+            f"refusing to seed: {len(collisions)} slug(s) are already held by"
+            f" row(s) this script did not create — {'; '.join(collisions)}."
+            f" Attaching {LABEL} to a real person would write fake attendance,"
+            " reports and goals against their record. Nothing was written."
+            " Rename or remove the conflicting people, or seed a different"
+            " database."
+        )
+
+    # Pass 2 — writes.
+    for slug, display_name, sort_order in PEOPLE:
+        if slug in people:
+            continue
+        person = Person(slug=slug, display_name=display_name, active=True, sort_order=sort_order)
+        db.add(person)
+        created["people"] += 1
         people[slug] = person
     # Flush so the new people have ids for the foreign keys below.
     db.flush()
@@ -227,15 +352,29 @@ def seed(db: Session) -> dict[str, int]:
 
 
 def main() -> None:
-    with Session(engine) as db:
-        created = seed(db)
-        db.commit()
-        totals = {
-            "people": db.scalar(select(func.count()).select_from(Person)),
-            "attendance": db.scalar(select(func.count()).select_from(AttendanceRecord)),
-            "reports": db.scalar(select(func.count()).select_from(Report)),
-            "goals": db.scalar(select(func.count()).select_from(Goal)),
-        }
+    try:
+        with Session(engine) as db:
+            try:
+                created = seed(db)
+            except SeedCollisionError:
+                # Nothing is pending (seed() checks before it adds); rolled back
+                # explicitly anyway so "nothing was written" is not a claim that
+                # depends on reading seed()'s internals.
+                db.rollback()
+                raise
+            db.commit()
+            totals = {
+                "people": db.scalar(select(func.count()).select_from(Person)),
+                "attendance": db.scalar(select(func.count()).select_from(AttendanceRecord)),
+                "reports": db.scalar(select(func.count()).select_from(Report)),
+                "goals": db.scalar(select(func.count()).select_from(Goal)),
+            }
+    except SeedCollisionError as exc:
+        _fail(str(exc))
+    except SQLAlchemyError as exc:
+        # Driver and SQLAlchemy errors can quote the connection string; _fail
+        # scrubs the password back out and drops the exception chain.
+        _fail(f"database error: {type(exc).__name__}: {exc}")
 
     print(f"seeded {LABEL} (every row is fake; safe to delete)")
     for entity, count in created.items():

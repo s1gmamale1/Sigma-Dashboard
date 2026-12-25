@@ -1,4 +1,4 @@
-from sqlalchemy import select, text
+from sqlalchemy import inspect, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
@@ -94,10 +94,46 @@ def migrate_report_rating(target: Engine) -> None:
         conn.execute(text("DROP TABLE reports_old"))
 
 
+_NOT_MIGRATED = (
+    "database schema is not under Alembic control: {reason}. On PostgreSQL the"
+    " schema is owned by Alembic, not by the app — run `cd backend && alembic"
+    " upgrade head` before starting the API."
+)
+
+
+def require_alembic_applied(target: Engine) -> None:
+    """Refuse to boot against a PostgreSQL database Alembic has not stamped.
+
+    ``create_all`` issues ``CREATE TABLE IF NOT EXISTS``, so booting the API
+    against a virgin PostgreSQL database used to *succeed*: the app built the
+    schema from the models, Alembic never ran, and ``alembic_version`` stayed
+    empty. The database then looks correct and is not — it is missing every
+    named CHECK, ``ON DELETE`` rule and ``timestamptz`` the baseline carries but
+    the SQLite-shaped ``create_all`` path does not, and the next ``alembic
+    upgrade head`` would try to create tables that already exist.
+
+    Both halves matter: the table can exist with no revision row (a downgraded
+    or half-initialised database), which is just as unmigrated as no table.
+    """
+    if not inspect(target).has_table("alembic_version"):
+        raise RuntimeError(_NOT_MIGRATED.format(reason="there is no alembic_version table"))
+    with target.connect() as conn:
+        revision = conn.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).scalar()
+    if not revision:
+        raise RuntimeError(_NOT_MIGRATED.format(reason="alembic_version holds no revision"))
+
+
 def init_db() -> None:
-    migrate_off_day(engine)
-    migrate_report_rating(engine)
-    Base.metadata.create_all(bind=engine)
+    if engine.dialect.name == "sqlite":
+        # The legacy :8001 deployment's SQLite file has no migration history —
+        # its schema is still owned by create_all plus the two rebuilds above.
+        migrate_off_day(engine)
+        migrate_report_rating(engine)
+        Base.metadata.create_all(bind=engine)
+    else:
+        # Everything else (i.e. PostgreSQL) is Alembic's. Deliberately *no*
+        # create_all: see require_alembic_applied.
+        require_alembic_applied(engine)
     with Session(engine) as db:
         seed_db(db)
         seed_users(db, get_settings())

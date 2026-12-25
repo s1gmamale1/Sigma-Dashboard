@@ -18,26 +18,66 @@ Anything missing or non-PostgreSQL aborts the run. If (1) and (2) both name a
 database and they disagree, that is reported as a conflicting configuration
 instead of letting the ambient env var quietly win.
 
+The URL must also *name a database*. ``postgresql://user@host:5432`` connects to
+the server's default database (usually the role's own name), so a URL with no
+``/dbname`` would migrate whatever that happens to be — the same accident as
+migrating an implicit target, one slash later.
+
 A bare ``postgresql://`` URL is rewritten to ``postgresql+psycopg://``: this
 repo pins psycopg 3, not psycopg2, and CI/compose snippets habitually hand out
 the bare scheme, which SQLAlchemy would otherwise resolve to the missing
 psycopg2 driver.
+
+**No error raised here ever contains the URL.** A connection string carries a
+password, and alembic prints its errors to the console and the log. Messages
+quote the parsed *driver name* and nothing else; the URL is parsed through
+``make_url`` with its ``ArgumentError`` swallowed (that exception embeds the
+string it failed on), and any message that comes from a driver instead of from
+here is run through :func:`_redact` first.
 """
 
 from __future__ import annotations
 
 import os
+import re
 from logging.config import fileConfig
 
 from alembic import context
 from alembic import util as alembic_util
 from sqlalchemy import engine_from_config, pool
+from sqlalchemy.engine import URL, make_url
 
 ENV_VAR = "SIGMA_DATABASE_URL"
 
 # What SQLAlchemy needs, and the spellings that get rewritten to it.
 _PG_DRIVER = "postgresql+psycopg://"
 _PG_ALIASES = ("postgresql://", "postgres://")  # plain + Heroku-style alias
+
+# Every password seen while resolving the target, in both its decoded form and
+# exactly as it was spelled in the URL (a `%40` stays `%40` in anything that
+# echoes the raw string). Used only to scrub it back out of foreign messages.
+_SECRETS: set[str] = set()
+
+# `scheme://user:password@host` — the password as written, before unquoting.
+_RAW_PASSWORD_RE = re.compile(r"://[^/@]*?:([^@/]+)@")
+
+
+def _remember_secret(url: str) -> None:
+    for secret in _RAW_PASSWORD_RE.findall(url):
+        _SECRETS.add(secret)
+    try:
+        password = make_url(url).password
+    except Exception:  # noqa: BLE001 — unparsable; the regex above is all we get
+        return
+    if password:
+        _SECRETS.add(str(password))
+
+
+def _redact(message: str) -> str:
+    """Strip known passwords out of a message this module did not write."""
+    for secret in _SECRETS:
+        message = message.replace(secret, "***")
+    return message
 
 
 def _normalize(url: str) -> str:
@@ -47,13 +87,26 @@ def _normalize(url: str) -> str:
     return url
 
 
-def _scheme(url: str) -> str:
-    return url.split("://", 1)[0].lower()
+def _parse(url: str) -> URL:
+    """``make_url``, but its failure can never reach a log.
+
+    ``ArgumentError`` is raised with the offending string in its message on some
+    SQLAlchemy versions, so a typo in a URL that carries a password would print
+    the password. Nothing from the original exception is re-raised or chained.
+    """
+    try:
+        return make_url(url)
+    except Exception:  # noqa: BLE001 — see docstring
+        raise alembic_util.CommandError(
+            f"{ENV_VAR} is not a parsable database URL. Its value is withheld"
+            " from this message because it may contain a password; the expected"
+            " form is postgresql+psycopg://user:password@host:port/dbname."
+        ) from None
 
 
-def _is_postgres(url: str) -> bool:
-    scheme = _scheme(url)
-    return scheme in ("postgres", "postgresql") or scheme.startswith("postgresql+")
+def _is_postgres(parsed: URL) -> bool:
+    # get_backend_name() drops the driver: postgresql+psycopg -> postgresql.
+    return parsed.get_backend_name() in ("postgres", "postgresql")
 
 
 def _dotenv_url() -> str | None:
@@ -75,11 +128,14 @@ def _dotenv_url() -> str | None:
 def _resolve_url() -> str:
     """Return the explicit PostgreSQL URL to migrate, or abort.
 
-    Error messages quote only the URL *scheme*, never the URL, so a password in
-    a connection string never reaches the log.
+    Error messages quote only the parsed *driver name*, never the URL, so a
+    password in a connection string never reaches the log.
     """
     env_url = os.environ.get(ENV_VAR) or None
     configured = config.get_main_option("sqlalchemy.url", None) or None
+    for candidate in (env_url, configured):
+        if candidate:
+            _remember_secret(candidate)
 
     if configured and env_url and _normalize(configured) != _normalize(env_url):
         raise alembic_util.CommandError(
@@ -95,12 +151,25 @@ def _resolve_url() -> str:
             " (postgresql://… or postgresql+psycopg://…) before running alembic."
             " There is no default; the app's sqlite fallback is never migrated."
         )
-    if not _is_postgres(url):
+    _remember_secret(url)  # may have come from .env, which is not scanned above
+
+    parsed = _parse(url)
+    if not _is_postgres(parsed):
         raise alembic_util.CommandError(
             f"{ENV_VAR} must be a PostgreSQL URL (postgresql:// ,"
-            f" postgresql+psycopg:// or postgres://), not {_scheme(url)}://."
+            f" postgresql+psycopg:// or postgres://), not {parsed.drivername}://."
             " This schema is PostgreSQL-only; refusing to migrate it."
         )
+    if not (parsed.database or "").strip():
+        raise alembic_util.CommandError(
+            f"{ENV_VAR} names no database. A {parsed.drivername}:// URL with no"
+            " /dbname connects to the server's default database, which is not"
+            " something a migration may pick by accident — name the database"
+            " explicitly (…@host:5432/sigma, or …@/sigma?host=/tmp over a unix"
+            " socket)."
+        )
+    # Normalized by prefix swap, not by re-rendering the parsed URL: whatever
+    # quoting the operator wrote is handed to the driver byte for byte.
     return _normalize(url)
 
 
@@ -152,9 +221,30 @@ def run_migrations_offline() -> None:
 def run_migrations_online() -> None:
     section = config.get_section(config.config_ini_section, {})
     section["sqlalchemy.url"] = get_url()
-    connectable = engine_from_config(section, prefix="sqlalchemy.", poolclass=pool.NullPool)
 
-    with connectable.connect() as connection:
+    # Engine construction and the first connect() are the two places a *driver*
+    # gets to write the message, and drivers are not careful about the URL. Both
+    # are rewritten through _redact() and re-raised with `from None`, so neither
+    # the message nor a chained traceback can carry the password. Running the
+    # migrations themselves is deliberately left outside: a failing migration
+    # should surface its own error, unmolested.
+    try:
+        connectable = engine_from_config(section, prefix="sqlalchemy.", poolclass=pool.NullPool)
+    except Exception as exc:  # noqa: BLE001 — any driver error must be scrubbed
+        raise alembic_util.CommandError(
+            f"could not build an engine for {ENV_VAR}:"
+            f" {type(exc).__name__}: {_redact(str(exc))}"
+        ) from None
+    try:
+        connection_ctx = connectable.connect()
+    except Exception as exc:  # noqa: BLE001 — any driver error must be scrubbed
+        connectable.dispose()
+        raise alembic_util.CommandError(
+            f"could not connect to the database named by {ENV_VAR}:"
+            f" {type(exc).__name__}: {_redact(str(exc))}"
+        ) from None
+
+    with connection_ctx as connection:
         context.configure(connection=connection, **CONTEXT_OPTS)
         with context.begin_transaction():
             context.run_migrations()

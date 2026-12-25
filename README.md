@@ -143,14 +143,54 @@ SIGMA_TEST_PG_URL="postgresql+psycopg://postgres@/postgres?host=/tmp&port=55432"
   pytest -q backend/tests/test_alembic_baseline.py
 ```
 
+#### Starting the API on PostgreSQL
+
+`alembic upgrade head` must have run first — on any non-SQLite database the app refuses to boot
+until `alembic_version` holds a revision, and it never builds the schema itself
+(`backend/app/bootstrap.py`). Booting first used to "work": `create_all` would quietly build a
+schema from the models, skipping every named CHECK, `ON DELETE` rule and `timestamptz` the Alembic
+baseline carries, and leave `alembic_version` empty.
+
+```bash
+# required
+export SIGMA_DATABASE_URL="postgresql+psycopg://postgres@/sigma?host=/tmp&port=55432"
+export SIGMA_ADMIN_USERNAME="admin"          # first admin, created only while `users` is empty
+export SIGMA_ADMIN_PASSWORD="<your-dev-password>"
+export SIGMA_JWT_SECRET="$(openssl rand -hex 32)"    # >=16 chars, not `change-me…`
+export SIGMA_VIPER_TOKEN="$(openssl rand -hex 32)"   # >=16 chars, not `change-me…`
+
+# local plain-HTTP dev only: session cookies are Secure-only by default, so a
+# browser on http://127.0.0.1 would drop them and every login would fail.
+export SIGMA_SESSION_COOKIE_SECURE=false
+
+cd backend && alembic upgrade head && cd ..   # or: alembic -c backend/alembic.ini upgrade head
+uvicorn backend.app.main:app --host 127.0.0.1 --port 8002
+```
+
+Use the explicit `postgresql+psycopg://` form for `SIGMA_DATABASE_URL` here: the app's
+`backend/app/db.py` calls `create_engine` at import time, so a bare `postgresql://` dies with
+`ModuleNotFoundError: psycopg2` before any normalization can run. (Only `env.py` and
+`seed_sample.py` rewrite the scheme for you, and only because they run before that import.)
+`SIGMA_JWT_SECRET` and `SIGMA_VIPER_TOKEN` default to `change-me…` placeholders that pass their
+`min_length=16` check; `validate_runtime_secrets` rejects anything starting with `change-me` at
+startup, so both must be set explicitly. Port 8002 keeps the rebuild clear of the legacy :8001 app.
+
 **Both tools require an explicit PostgreSQL URL.** `migrations/env.py` and `scripts/seed_sample.py`
 accept `postgresql://`, `postgresql+psycopg://` or `postgres://` (all normalized to
 `postgresql+psycopg://`, since this repo pins psycopg 3) from `SIGMA_DATABASE_URL` or `.env`.
-Anything missing or non-PostgreSQL is a clear error and a nonzero exit — neither tool ever falls
-back to the app's `sqlite:///./dashboard.db` default, so a forgotten env var can't quietly migrate
-or seed a developer's SQLite file. For the same reason, `env.py` aborts when `alembic.ini`'s
-`sqlalchemy.url` is set programmatically *and* `SIGMA_DATABASE_URL` names a different database,
-rather than letting the ambient variable win.
+Anything missing, unparsable or non-PostgreSQL is a clear error and a nonzero exit — neither tool
+ever falls back to the app's `sqlite:///./dashboard.db` default, so a forgotten env var can't
+quietly migrate or seed a developer's SQLite file. A URL that names **no database**
+(`postgresql://user@host:5432`, a trailing `/`, or a socket URL with an empty path) is refused for
+the same reason: it would silently target the server's default database. For the same reason again,
+`env.py` aborts when `alembic.ini`'s `sqlalchemy.url` is set programmatically *and*
+`SIGMA_DATABASE_URL` names a different database, rather than letting the ambient variable win.
+
+**No error from either tool contains the URL.** Messages quote the parsed driver name
+(`mysql://`, `sqlite://`) and nothing else, URLs are parsed through `make_url` with its
+`ArgumentError` swallowed because that exception embeds the string it failed on, and driver
+messages (connection failures) are scrubbed of the password before they are printed. A password in
+`SIGMA_DATABASE_URL` therefore never reaches a console or a CI log.
 
 The seed is exactly 4 obviously-fake people, 12 attendance records, 1 report and 1 goal. It
 contains no real names, emails or IDs, and it creates **no user accounts**: the first `admin` is
@@ -158,3 +198,9 @@ bootstrapped from `SIGMA_ADMIN_USERNAME` + `SIGMA_ADMIN_PASSWORD` (or `SIGMA_ADM
 on the first API start, and that bootstrap only runs while the `users` table is empty — a seeded
 account would leave the deployment with zero admins. Add further accounts with
 `scripts/create_user.py` or the admin Users UI.
+
+Reruns are a no-op, but the seed does more than look up its slugs: a person slug is a key the app
+mints too (`services.ensure_person`, the Viper ingest), so if `sample-person-02` is already held by
+a row whose `display_name`, `active` or `sort_order` differs from the one the script creates, the
+whole run aborts before its first insert rather than hanging synthetic attendance, a synthetic
+report and a synthetic goal off a real person's record.
