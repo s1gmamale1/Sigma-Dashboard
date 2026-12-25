@@ -1,0 +1,234 @@
+/**
+ * Direction B "Paper Desk" login screen.
+ *
+ * A single record card on the paper canvas: page title, two labelled fields,
+ * one prominent action, and a status banner that speaks plainly about what went
+ * wrong without repeating anything the server said about its internals.
+ */
+import { useId, useState, type CSSProperties, type FormEvent } from "react";
+import { useNavigate } from "react-router-dom";
+
+import { ApiError } from "../lib/api";
+import { useAuth } from "../lib/auth";
+
+const MESSAGES = {
+  rateLimited: "Too many attempts — please wait a minute before trying again.",
+  disabled: "This account is disabled. Contact an administrator.",
+  invalid: "Invalid username or password.",
+  generic: "Something went wrong. Please try again.",
+} as const;
+
+/**
+ * Map a failure onto user-facing copy. Server text is only ever *matched*
+ * against, never shown, so internal details cannot leak into the banner.
+ */
+function messageForError(error: unknown): string {
+  if (!(error instanceof ApiError)) return MESSAGES.generic;
+
+  if (error.status === 429) return MESSAGES.rateLimited;
+
+  if (error.status === 403) {
+    const haystack = `${error.message} ${error.rawDetail ?? ""}`.toLowerCase();
+    if (haystack.includes("account is disabled")) return MESSAGES.disabled;
+  }
+
+  if (error.status === 401) return MESSAGES.invalid;
+
+  return MESSAGES.generic;
+}
+
+/* Paper Desk roles, applied inline so the screen is correct on its own. The
+   component classes (.record/.field/.action) still carry the shared geometry. */
+const styles: Record<string, CSSProperties> = {
+  page: {
+    minBlockSize: "100dvh",
+    display: "grid",
+    placeItems: "center",
+    padding: "var(--sp-5, 20px)",
+    background: "var(--canvas)",
+    color: "var(--ink)",
+  },
+  card: {
+    inlineSize: "min(420px, 100%)",
+    display: "grid",
+    gap: "var(--sp-4, 16px)",
+    borderRadius: "var(--r-record)",
+    background: "var(--surface)",
+  },
+  title: { margin: 0, fontSize: "var(--fs-page-title, 28px)", lineHeight: "var(--lh-page-title, 36px)" },
+  lede: { margin: 0, color: "var(--secondary)", fontSize: "var(--fs-support, 13px)" },
+  form: { display: "grid", gap: "var(--sp-4, 16px)" },
+  fieldRow: { display: "grid", gap: "var(--sp-1, 4px)" },
+  label: { fontSize: "var(--fs-support, 13px)", fontWeight: 600 },
+  input: { borderRadius: "var(--r-field)" },
+  submit: { inlineSize: "100%", borderRadius: "var(--r-action)" },
+  status: {
+    display: "grid",
+    gap: "var(--sp-1, 4px)",
+    padding: "var(--sp-3, 12px) var(--sp-4, 16px)",
+    borderRadius: "var(--r-action)",
+    border: "1px solid var(--error)",
+    background: "var(--error-bg)",
+    color: "var(--error)",
+    fontSize: "var(--fs-support, 13px)",
+  },
+  note: {
+    margin: 0,
+    paddingBlockStart: "var(--sp-4, 16px)",
+    borderBlockStart: "1px solid var(--divider)",
+    color: "var(--secondary)",
+    fontSize: "var(--fs-micro, 12px)",
+    lineHeight: "var(--lh-micro, 16px)",
+  },
+  mocked: {
+    display: "grid",
+    gap: "var(--sp-2, 8px)",
+    padding: "var(--sp-3, 12px) var(--sp-4, 16px)",
+    borderRadius: "var(--r-action)",
+    border: "1px solid var(--attention)",
+    background: "var(--attention-bg)",
+    color: "var(--attention)",
+    fontSize: "var(--fs-support, 13px)",
+  },
+  badge: {
+    justifySelf: "start",
+    padding: "2px 8px",
+    borderRadius: "var(--r-chip, 6px)",
+    background: "var(--attention)",
+    color: "var(--on-action)",
+    fontSize: "var(--fs-micro, 12px)",
+    fontWeight: 700,
+    letterSpacing: "0.04em",
+  },
+};
+
+export default function LoginPage() {
+  const navigate = useNavigate();
+  const { login, loginAsMockedPreview, isMocked } = useAuth();
+
+  const usernameId = useId();
+  const passwordId = useId();
+  const errorId = useId();
+
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (submitting) return;
+
+    setError(null);
+    setSubmitting(true);
+    try {
+      await login(username, password);
+      navigate("/", { replace: true });
+    } catch (caught) {
+      setError(messageForError(caught));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  function handlePreview() {
+    loginAsMockedPreview();
+    navigate("/", { replace: true });
+  }
+
+  return (
+    <main style={styles.page}>
+      <div className="record" style={styles.card}>
+        <header style={{ display: "grid", gap: "var(--sp-1, 4px)" }}>
+          <h1 style={styles.title}>Sign in to Sigma</h1>
+          <p style={styles.lede}>Use your Sigma platform account.</p>
+        </header>
+
+        {error ? (
+          <p className="status" role="alert" id={errorId} style={styles.status}>
+            {error}
+          </p>
+        ) : null}
+
+        <form style={styles.form} onSubmit={handleSubmit} noValidate>
+          <div style={styles.fieldRow}>
+            <label htmlFor={usernameId} style={styles.label}>
+              Username
+            </label>
+            <input
+              id={usernameId}
+              className="field"
+              style={styles.input}
+              name="username"
+              type="text"
+              autoComplete="username"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              required
+              value={username}
+              onChange={(event) => setUsername(event.target.value)}
+              aria-invalid={error ? true : undefined}
+              aria-describedby={error ? errorId : undefined}
+              disabled={submitting}
+            />
+          </div>
+
+          <div style={styles.fieldRow}>
+            <label htmlFor={passwordId} style={styles.label}>
+              Password
+            </label>
+            <input
+              id={passwordId}
+              className="field"
+              style={styles.input}
+              name="password"
+              type="password"
+              autoComplete="current-password"
+              required
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              aria-invalid={error ? true : undefined}
+              aria-describedby={error ? errorId : undefined}
+              disabled={submitting}
+            />
+          </div>
+
+          <button
+            type="submit"
+            className="action"
+            style={styles.submit}
+            disabled={submitting}
+            aria-busy={submitting}
+          >
+            {submitting ? "Signing in…" : "Sign in"}
+          </button>
+        </form>
+
+        {isMocked ? (
+          <div style={styles.mocked}>
+            <span style={styles.badge}>MOCKED</span>
+            <span>
+              The Sigma API is not reachable from this browser, so nothing here is real
+              data. Preview mode signs in no one and changes nothing on the server.
+            </span>
+            <button
+              type="button"
+              className="action action--quiet"
+              onClick={handlePreview}
+            >
+              Continue in preview (MOCKED)
+            </button>
+          </div>
+        ) : null}
+
+        <p style={styles.note}>
+          ADR 0003: Sigma keeps your session in a server-side record referenced by an
+          HttpOnly cookie. Writes are CSRF-protected with the{" "}
+          <code>X-CSRF-Token</code> header, and no access token is ever written to
+          browser storage.
+        </p>
+      </div>
+    </main>
+  );
+}

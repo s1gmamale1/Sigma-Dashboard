@@ -1,0 +1,258 @@
+/**
+ * Transport for the Sigma platform API.
+ *
+ * ADR 0003: browsers authenticate with a server-side session carried in an
+ * HttpOnly `sigma_session` cookie. Nothing here reads or writes localStorage or
+ * sessionStorage, and no Authorization header ever leaves this module — an
+ * unusable bearer header is answered with 401 by the backend, so we strip it.
+ * State-changing verbs carry `X-CSRF-Token`, read from the JS-readable
+ * `sigma_csrf` cookie and falling back to the token login handed us in memory.
+ */
+import type { ApiEnvelope, ApiMeta } from "./types";
+
+/** Cookie the backend sets alongside the HttpOnly session cookie. */
+export const CSRF_COOKIE_NAME = "sigma_csrf";
+/** Header the backend expects on every state-changing request. */
+export const CSRF_HEADER_NAME = "X-CSRF-Token";
+
+const UNSAFE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly requestId?: string;
+  readonly details?: Record<string, unknown>;
+  /** Raw FastAPI `detail` string, when the response used that shape. */
+  readonly rawDetail?: string;
+
+  constructor(
+    message: string,
+    init: {
+      status: number;
+      code: string;
+      requestId?: string;
+      details?: Record<string, unknown>;
+      rawDetail?: string;
+    },
+  ) {
+    super(message);
+    this.name = "ApiError";
+    this.status = init.status;
+    this.code = init.code;
+    this.requestId = init.requestId;
+    this.details = init.details;
+    this.rawDetail = init.rawDetail;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* CSRF token                                                                  */
+/* -------------------------------------------------------------------------- */
+
+let inMemoryCsrfToken: string | null = null;
+
+/** Store the `csrf_token` returned by login. Memory only — never storage. */
+export function setCsrfToken(token: string | null): void {
+  inMemoryCsrfToken = token && token.length > 0 ? token : null;
+}
+
+export function getCsrfToken(): string | null {
+  return inMemoryCsrfToken;
+}
+
+/**
+ * Read `sigma_csrf` out of a cookie string, defaulting to `document.cookie`.
+ * Returns null when the cookie is absent or empty.
+ */
+export function readCsrfCookie(cookieString?: string): string | null {
+  const raw =
+    cookieString ?? (typeof document === "undefined" ? "" : document.cookie);
+  if (!raw) return null;
+
+  for (const part of raw.split(";")) {
+    const separator = part.indexOf("=");
+    if (separator === -1) continue;
+    const name = part.slice(0, separator).trim();
+    if (name !== CSRF_COOKIE_NAME) continue;
+    const value = part.slice(separator + 1).trim();
+    if (!value) return null;
+    try {
+      return decodeURIComponent(value) || null;
+    } catch {
+      return value;
+    }
+  }
+  return null;
+}
+
+/** Cookie first (the server may have rotated it), in-memory login token next. */
+function resolveCsrfToken(): string | null {
+  return readCsrfCookie() ?? getCsrfToken();
+}
+
+/* -------------------------------------------------------------------------- */
+/* Error parsing                                                               */
+/* -------------------------------------------------------------------------- */
+
+const CODE_BY_STATUS: Record<number, string> = {
+  0: "network_error",
+  400: "bad_request",
+  401: "unauthenticated",
+  403: "forbidden",
+  404: "not_found",
+  409: "conflict",
+  422: "unprocessable_entity",
+  429: "rate_limited",
+  500: "server_error",
+  502: "bad_gateway",
+  503: "service_unavailable",
+  504: "gateway_timeout",
+};
+
+function codeForStatus(status: number): string {
+  return CODE_BY_STATUS[status] ?? (status >= 500 ? "server_error" : "api_error");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+/**
+ * Accepts every error shape the platform can emit without crashing:
+ * `{ error: { code, message, details } }`, `{ error: "text" }`, FastAPI's
+ * `{ detail: "text" }` or `{ detail: [...] }`, or no body at all.
+ */
+function parseError(status: number, payload: unknown, requestId?: string): ApiError {
+  let code = codeForStatus(status);
+  let message = "";
+  let details: Record<string, unknown> | undefined;
+  let rawDetail: string | undefined;
+
+  if (isRecord(payload)) {
+    const { error, detail, message: topMessage } = payload;
+
+    if (isRecord(error)) {
+      code = asString(error.code) ?? code;
+      message = asString(error.message) ?? message;
+      if (isRecord(error.details)) details = error.details;
+    } else if (typeof error === "string" && error.length > 0) {
+      message = error;
+    }
+
+    if (typeof detail === "string" && detail.length > 0) {
+      rawDetail = detail;
+      if (!message) message = detail;
+    } else if (Array.isArray(detail)) {
+      // FastAPI validation errors: keep the structure, not a crashy join.
+      details = details ?? { detail };
+      if (!message) message = "Request validation failed.";
+    } else if (isRecord(detail)) {
+      details = details ?? detail;
+      rawDetail = asString(detail.message);
+      if (!message) message = rawDetail ?? message;
+    }
+
+    if (!message) message = asString(topMessage) ?? "";
+  }
+
+  if (!message) message = `Request failed with status ${status}.`;
+
+  return new ApiError(message, { status, code, requestId, details, rawDetail });
+}
+
+/* -------------------------------------------------------------------------- */
+/* Headers                                                                     */
+/* -------------------------------------------------------------------------- */
+
+function toHeaderRecord(init?: HeadersInit): Record<string, string> {
+  const record: Record<string, string> = {};
+  if (!init) return record;
+  new Headers(init).forEach((value, key) => {
+    record[key] = value;
+  });
+  return record;
+}
+
+/** Delete any Authorization header regardless of casing. ADR 0003: cookie only. */
+function stripAuthorization(headers: Record<string, string>): void {
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === "authorization") delete headers[key];
+  }
+}
+
+function hasHeader(headers: Record<string, string>, name: string): boolean {
+  const wanted = name.toLowerCase();
+  return Object.keys(headers).some((key) => key.toLowerCase() === wanted);
+}
+
+/* -------------------------------------------------------------------------- */
+/* apiFetch                                                                    */
+/* -------------------------------------------------------------------------- */
+
+export interface ApiFetchOptions extends RequestInit {
+  /** Skip the CSRF header on a write (used only for endpoints that forbid it). */
+  skipCsrf?: boolean;
+}
+
+export async function apiFetch<T>(
+  path: string,
+  options: ApiFetchOptions = {},
+): Promise<{ data: T; meta: ApiMeta | null }> {
+  const { skipCsrf = false, headers: headersInit, method, ...rest } = options;
+
+  const verb = (method ?? "GET").toUpperCase();
+  const headers = toHeaderRecord(headersInit);
+  stripAuthorization(headers);
+
+  if (!hasHeader(headers, "accept")) headers.Accept = "application/json";
+  if (rest.body !== undefined && rest.body !== null && !hasHeader(headers, "content-type")) {
+    headers["Content-Type"] = "application/json";
+  }
+
+  if (UNSAFE_METHODS.has(verb) && !skipCsrf) {
+    const token = resolveCsrfToken();
+    if (token) headers[CSRF_HEADER_NAME] = token;
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      ...rest,
+      method: verb,
+      headers,
+      // ADR 0003: the session cookie is the credential, so always send it.
+      credentials: "include",
+    });
+  } catch (cause) {
+    throw new ApiError(
+      "Could not reach the Sigma API.",
+      { status: 0, code: "network_error", rawDetail: cause instanceof Error ? cause.message : undefined },
+    );
+  }
+
+  let payload: unknown = null;
+  try {
+    payload = await response.json();
+  } catch {
+    payload = null;
+  }
+
+  const envelope = isRecord(payload) ? (payload as unknown as ApiEnvelope<T>) : null;
+  const meta = envelope && isRecord(envelope.meta) ? (envelope.meta as ApiMeta) : null;
+  const requestId =
+    asString(meta?.request_id) ?? response.headers?.get?.("x-request-id") ?? undefined;
+
+  if (!response.ok) {
+    throw parseError(response.status, payload, requestId);
+  }
+
+  if (envelope && envelope.error) {
+    throw parseError(response.status, payload, requestId);
+  }
+
+  return { data: (envelope ? envelope.data : null) as T, meta };
+}
