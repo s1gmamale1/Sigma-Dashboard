@@ -1,0 +1,246 @@
+"""Server-side session auth (ADR 0003): cookie-only login, revocation, CSRF.
+
+Synthetic accounts only. The legacy bearer path is asserted unchanged alongside.
+"""
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
+
+from backend.app import ratelimit
+from backend.app.auth import hash_password
+from backend.app.config import Settings, get_settings
+from backend.app.db import Base, get_db
+from backend.app.main import app
+from backend.app.models import Person, User
+
+PASSWORD = "synthetic-password-1"
+
+
+def make_settings(**overrides) -> Settings:
+    values = {
+        "jwt_secret": "unit-test-jwt-secret-0123456789",
+        "viper_token": "unit-test-viper-token-0123456789",
+        "session_cookie_secure": False,
+    }
+    values.update(overrides)
+    return Settings(**values)
+
+
+@pytest.fixture
+def env():
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    db = Session(engine)
+    db.add_all(
+        [
+            User(username="syn-admin", display_name="Syn Admin", password_hash=hash_password(PASSWORD), role="admin"),
+            User(username="syn-manager", display_name="Syn Manager", password_hash=hash_password(PASSWORD), role="manager"),
+            User(username="syn-off", display_name="Syn Off", password_hash=hash_password(PASSWORD), role="viewer", active=False),
+            User(username="syn-temp", display_name="Syn Temp", password_hash=hash_password(PASSWORD), role="viewer", must_change_password=True),
+            Person(slug="syn-person", display_name="Syn Person", active=True, sort_order=1),
+        ]
+    )
+    db.commit()
+    settings = make_settings()
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_settings] = lambda: settings
+    ratelimit.reset()
+    client = TestClient(app)
+    yield client, db, settings
+    db.close()
+
+
+def login(client: TestClient, username: str = "syn-admin", password: str = PASSWORD):
+    return client.post("/api/v1/platform/auth/login", json={"username": username, "password": password})
+
+
+def csrf(resp) -> dict:
+    return {"X-CSRF-Token": resp.json()["data"]["csrf_token"]}
+
+
+def cookie_header(resp, name: str) -> str:
+    for raw in resp.headers.get_list("set-cookie"):
+        if raw.startswith(name + "="):
+            return raw
+    raise AssertionError(f"no {name} cookie in {resp.headers.get_list('set-cookie')}")
+
+
+def test_session_login_sets_httponly_cookie_and_returns_no_token(env):
+    client, _, _ = env
+    resp = login(client)
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert set(body) == {"data", "meta", "error"}
+    assert body["error"] is None
+    assert "access_token" not in body["data"]
+    assert body["data"]["username"] == "syn-admin"
+    assert body["data"]["csrf_token"]
+    session_cookie = cookie_header(resp, "sigma_session").lower()
+    assert "httponly" in session_cookie
+    assert "samesite=lax" in session_cookie
+    assert "path=/" in session_cookie
+    csrf_cookie = cookie_header(resp, "sigma_csrf").lower()
+    assert "httponly" not in csrf_cookie
+
+
+def test_session_cookie_secure_flag_default_on_and_configurable(env):
+    client, _, _ = env
+    app.dependency_overrides[get_settings] = lambda: make_settings(session_cookie_secure=True)
+    assert "secure" in cookie_header(login(client), "sigma_session").lower()
+    app.dependency_overrides[get_settings] = lambda: make_settings(session_cookie_samesite="strict")
+    assert "samesite=strict" in cookie_header(login(client), "sigma_session").lower()
+
+
+def test_session_login_rejects_bad_password_and_disabled_account(env):
+    client, _, _ = env
+    bad = login(client, password="wrong")
+    assert bad.status_code == 401
+    assert bad.json()["data"] is None
+    assert bad.json()["error"]["code"] == "HTTP_ERROR"
+    assert "sigma_session" not in bad.cookies
+    off = login(client, username="syn-off")
+    assert off.status_code == 401
+
+
+def test_session_id_is_stored_hashed(env):
+    from backend.app.models import AuthSession
+
+    client, db, _ = env
+    login(client)
+    raw = client.cookies.get("sigma_session")
+    rows = list(db.scalars(select(AuthSession)))
+    assert len(rows) == 1
+    assert rows[0].token_hash != raw
+    assert raw not in rows[0].token_hash
+    assert rows[0].expires_at is not None
+
+
+def test_cookie_authenticates_session_and_legacy_read(env):
+    client, _, _ = env
+    login(client)
+    me = client.get("/api/v1/platform/auth/session")
+    assert me.status_code == 200
+    assert me.json()["data"]["username"] == "syn-admin"
+    legacy = client.get("/api/v1/auth/me")
+    assert legacy.status_code == 200
+    assert legacy.json()["data"]["username"] == "syn-admin"
+    assert client.get("/api/v1/attendance/today").status_code == 200
+
+
+def test_missing_or_unknown_cookie_is_401(env):
+    client, _, _ = env
+    assert client.get("/api/v1/platform/auth/session").status_code == 401
+    client.cookies.set("sigma_session", "not-a-real-session")
+    resp = client.get("/api/v1/platform/auth/session")
+    assert resp.status_code == 401
+    assert resp.json()["data"] is None
+
+
+def test_logout_revokes_session_server_side(env):
+    client, _, _ = env
+    resp = login(client)
+    raw = client.cookies.get("sigma_session")
+    out = client.post("/api/v1/platform/auth/logout", headers=csrf(resp))
+    assert out.status_code == 200, out.text
+    client.cookies.set("sigma_session", raw)  # replay the revoked cookie
+    assert client.get("/api/v1/platform/auth/session").status_code == 401
+    assert client.get("/api/v1/auth/me").status_code == 401
+
+
+def test_expired_session_is_rejected(env):
+    from datetime import timedelta
+
+    from backend.app.db import utc_now
+    from backend.app.models import AuthSession
+
+    client, db, _ = env
+    login(client)
+    row = db.scalar(select(AuthSession))
+    row.expires_at = utc_now() - timedelta(minutes=1)
+    db.commit()
+    assert client.get("/api/v1/platform/auth/session").status_code == 401
+
+
+def test_session_rechecks_active_flag(env):
+    client, db, _ = env
+    login(client)
+    user = db.scalar(select(User).where(User.username == "syn-admin"))
+    user.active = False
+    db.commit()
+    resp = client.get("/api/v1/platform/auth/session")
+    assert resp.status_code == 403
+    assert resp.json()["error"]["message"] == "Account is disabled"
+
+
+def test_csrf_required_on_cookie_authenticated_writes(env):
+    client, _, _ = env
+    resp = login(client, username="syn-manager")
+    # Logout without / with wrong CSRF token is refused and the session survives.
+    assert client.post("/api/v1/platform/auth/logout").status_code == 403
+    assert client.post("/api/v1/platform/auth/logout", headers={"X-CSRF-Token": "wrong"}).status_code == 403
+    assert client.get("/api/v1/platform/auth/session").status_code == 200
+    # Legacy write route via cookie: CSRF enforced there too.
+    created = client.post(
+        "/api/v1/viper/attendance",
+        headers={"X-Viper-Token": "unit-test-viper-token-0123456789"},
+        json={"person": {"slug": "syn-person", "display_name": "Syn Person"}, "shift_date": "2026-06-01"},
+    )
+    assert created.status_code == 200, created.text
+    record_id = created.json()["data"]["id"]
+    path = f"/api/v1/attendance/{record_id}/chase-state"
+    refused = client.patch(path, json={"chase_state": "needs_chase"})
+    assert refused.status_code == 403
+    ok = client.patch(path, json={"chase_state": "needs_chase"}, headers=csrf(resp))
+    assert ok.status_code == 200, ok.text
+
+
+def test_csrf_not_required_for_bearer_writes(env):
+    client, _, _ = env
+    legacy = client.post("/api/v1/auth/login", json={"username": "syn-manager", "password": PASSWORD})
+    token = legacy.json()["data"]["access_token"]
+    login(client, username="syn-manager")  # cookie also present; bearer decides
+    created = client.post(
+        "/api/v1/viper/attendance",
+        headers={"X-Viper-Token": "unit-test-viper-token-0123456789"},
+        json={"person": {"slug": "syn-person", "display_name": "Syn Person"}, "shift_date": "2026-06-02"},
+    )
+    record_id = created.json()["data"]["id"]
+    resp = client.patch(
+        f"/api/v1/attendance/{record_id}/chase-state",
+        json={"chase_state": "chased"},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert resp.status_code == 200, resp.text
+
+
+def test_legacy_bearer_login_unchanged(env):
+    client, _, _ = env
+    resp = client.post("/api/v1/auth/login", json={"username": "syn-admin", "password": PASSWORD})
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert set(data) == {"access_token", "token_type", "expires_at", "username", "display_name", "role", "must_change_password"}
+    assert "sigma_session" not in resp.cookies
+    me = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {data['access_token']}"})
+    assert me.status_code == 200
+    assert client.get("/api/v1/auth/me", headers={"Authorization": "Bearer nope"}).status_code == 401
+
+
+def test_temp_password_gate_applies_to_sessions(env):
+    client, _, _ = env
+    resp = login(client, username="syn-temp")
+    assert resp.status_code == 200
+    assert resp.json()["data"]["must_change_password"] is True
+    gated = client.get("/api/v1/attendance/today")
+    assert gated.status_code == 403
+    assert "PASSWORD_CHANGE_REQUIRED" in gated.json()["error"]["message"]
+    assert client.get("/api/v1/auth/me").status_code == 200
+
+
+def test_session_login_is_rate_limited(env):
+    client, _, _ = env
+    for _ in range(5):
+        assert login(client, password="wrong").status_code == 401
+    assert login(client, password="wrong").status_code == 429

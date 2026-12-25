@@ -1,7 +1,7 @@
 import secrets
 from datetime import datetime, timedelta, timezone
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 import bcrypt
 from jose import JWTError, jwt
@@ -12,6 +12,7 @@ from .config import Settings, get_settings
 from .db import get_db
 from .models import User
 from .permissions import can_write
+from .platform.sessions import CSRF_HEADER, SESSION_COOKIE, UNSAFE_METHODS, csrf_matches, lookup_session, touch_session
 
 bearer_scheme = HTTPBearer(auto_error=False, description="User JWT from POST /api/v1/auth/login")
 viper_scheme = APIKeyHeader(
@@ -58,6 +59,7 @@ def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     settings: Settings = Depends(get_settings),
     db: Session = Depends(get_db),
+    request: Request = None,  # type: ignore[assignment]  # injected by FastAPI; optional for direct calls
 ) -> User:
     """Resolve the authenticated user from the bearer JWT.
 
@@ -66,6 +68,10 @@ def get_current_user(
     `/auth/me` and `/auth/change-password` work while a password change is pending.
     """
     if credentials is None:
+        # No Authorization header: fall back to the server-side session cookie (ADR 0003).
+        # A present Authorization header always decides, exactly as before.
+        if request is not None and request.cookies.get(SESSION_COOKIE):
+            return _user_from_session_cookie(request, db)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
     try:
         payload = jwt.decode(
@@ -81,6 +87,22 @@ def get_current_user(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
     if not user.active:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is disabled")
+    return user
+
+
+def _user_from_session_cookie(request: Request, db: Session) -> User:
+    """Resolve the user from the session cookie; enforce CSRF on state-changing requests."""
+    row = lookup_session(db, request.cookies.get(SESSION_COOKIE))
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid session")
+    user = db.get(User, row.user_id)
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid session")
+    if not user.active:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is disabled")
+    if request.method.upper() in UNSAFE_METHODS and not csrf_matches(row, request.headers.get(CSRF_HEADER)):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="CSRF token missing or invalid")
+    touch_session(db, row)
     return user
 
 
@@ -137,6 +159,7 @@ def require_edit_or_viper(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     settings: Settings = Depends(get_settings),
     db: Session = Depends(get_db),
+    request: Request = None,  # type: ignore[assignment]
 ) -> str:
     """Allow either the Viper ingest token OR an edit-capable user (admin/manager).
 
@@ -154,5 +177,5 @@ def require_edit_or_viper(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid Viper token")
     # Otherwise fall back to an edit-capable JWT user (require_edit raises 401/403 as needed),
     # reusing the one edit gate so this endpoint can never drift from the others.
-    user = get_current_user(credentials=credentials, settings=settings, db=db)
+    user = get_current_user(credentials=credentials, settings=settings, db=db, request=request)
     return require_edit(user).username

@@ -1,0 +1,112 @@
+"""Cookie-only browser login (ADR 0003), alongside the legacy bearer login.
+
+`POST /api/v1/auth/login` is unchanged and still returns a JWT for the legacy app
+on :8001. These endpoints never put a token in the response body.
+"""
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from .. import ratelimit
+from ..auth import check_password, get_current_user
+from ..config import Settings, get_settings
+from ..db import get_db, utc_now
+from ..models import User
+from ..permissions import permissions_for
+from ..routes import ok
+from ..schemas import Envelope, LoginRequest
+from .sessions import (
+    CSRF_COOKIE,
+    SESSION_COOKIE,
+    issue_session,
+    lookup_session,
+    revoke_session,
+)
+
+router = APIRouter(prefix="/api/v1/platform/auth", tags=["Platform auth"])
+
+
+def _user_payload(user: User) -> dict:
+    return {
+        "username": user.username,
+        "display_name": user.display_name,
+        "role": user.role,
+        "permissions": permissions_for(user.role),
+        "must_change_password": user.must_change_password,
+    }
+
+
+def _set_cookie(response: Response, name: str, value: str, settings: Settings, *, httponly: bool) -> None:
+    response.set_cookie(
+        name,
+        value,
+        max_age=settings.session_minutes * 60,
+        path="/",
+        secure=settings.session_cookie_secure,
+        httponly=httponly,
+        samesite=settings.session_cookie_samesite,
+    )
+
+
+def _clear_cookies(response: Response, settings: Settings) -> None:
+    for name, httponly in ((SESSION_COOKIE, True), (CSRF_COOKIE, False)):
+        response.delete_cookie(
+            name,
+            path="/",
+            secure=settings.session_cookie_secure,
+            httponly=httponly,
+            samesite=settings.session_cookie_samesite,
+        )
+
+
+@router.post("/login", response_model=Envelope)
+def session_login(
+    payload: LoginRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> Envelope:
+    """Sign in and start a server-side session carried by an HttpOnly cookie."""
+    client_key = request.client.host if request.client else "unknown"
+    if not ratelimit.allow(client_key):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many login attempts — try again in a minute",
+        )
+    user = db.scalar(select(User).where(User.username == payload.username))
+    if user is None or not user.active or not check_password(payload.password, user.password_hash):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid username or password")
+    user.last_login_at = utc_now()
+    raw_session, raw_csrf, _ = issue_session(db, user, settings)
+    _set_cookie(response, SESSION_COOKIE, raw_session, settings, httponly=True)
+    _set_cookie(response, CSRF_COOKIE, raw_csrf, settings, httponly=False)
+    return ok({**_user_payload(user), "csrf_token": raw_csrf})
+
+
+@router.get("/session", response_model=Envelope)
+def current_session(user: User = Depends(get_current_user)) -> Envelope:
+    """The signed-in user for the current session (or bearer, as on `/auth/me`)."""
+    return ok(_user_payload(user))
+
+
+@router.post("/logout", response_model=Envelope)
+def session_logout(
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    _: User = Depends(get_current_user),
+) -> Envelope:
+    """Revoke the current session server-side and clear the cookies.
+
+    Cookie-authenticated calls must carry `X-CSRF-Token` (enforced in
+    `get_current_user`). A bearer-authenticated caller has no session to revoke;
+    the cookies are still cleared.
+    """
+    row = lookup_session(db, request.cookies.get(SESSION_COOKIE))
+    if row is not None and request.headers.get("authorization") is None:
+        revoke_session(db, row)
+    _clear_cookies(response, settings)
+    return ok({"logged_out": True})

@@ -1,4 +1,5 @@
 from functools import lru_cache
+from typing import Literal
 from pathlib import Path
 
 from pydantic import Field
@@ -16,6 +17,10 @@ class Settings(BaseSettings):
     admin_password: str | None = None
     admin_password_hash: str | None = None
     viper_token: str = Field(default="change-me-viper-token", min_length=16)
+    # Server-side browser sessions (ADR 0003). Secure stays on unless local plain-HTTP dev turns it off.
+    session_cookie_secure: bool = True
+    session_cookie_samesite: Literal["lax", "strict"] = "lax"
+    session_minutes: int = Field(default=480, ge=1)
     google_credentials_path: str | None = None
     google_sheet_id: str | None = None
     google_sheet_name: str = "HR Department"

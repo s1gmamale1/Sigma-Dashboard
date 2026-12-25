@@ -159,6 +159,9 @@ def create_app() -> FastAPI:
     from .hq.actions import router as hq_actions_router
     app.include_router(hq_actions_router)
 
+    from .platform.routes import router as platform_auth_router
+    app.include_router(platform_auth_router)
+
     dist = Path(settings.frontend_dist_path)
     if dist.exists():
         assets = dist / "assets"
