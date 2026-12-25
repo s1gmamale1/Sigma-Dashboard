@@ -1,0 +1,475 @@
+#!/usr/bin/env node
+/* global window, document */
+/* ============================================================================
+   Rendered contrast + overflow check (Direction B "Paper Desk").
+
+   Drives the built SPA in real Chrome through playwright-core, injects
+   axe-core and runs the WCAG AA `color-contrast` rule against every
+   route x viewport x theme. It also asserts the three things the W0 QA gate
+   cares about beyond colour:
+
+     - zero horizontal overflow (scrollWidth <= clientWidth),
+     - at 390x844 the page scrolls to the bottom cleanly, with the mobile menu
+       both closed and open,
+     - zero console.error and zero uncaught page errors (the SPA's expected
+       session probe against a stopped platform API is filtered out; real JS
+       and React errors are not).
+
+   Usage:
+     node scripts/contrast-check.mjs [--url <baseUrl>] [--out <dir>]
+
+   With no --url it spawns `npx vite preview --host 127.0.0.1 --port 4175`
+   from web/, waits until it answers, and kills it on exit. That needs a build:
+   run `npm run build` first.
+
+   Exit code: 0 when everything is clean, 1 when anything failed.
+   ========================================================================== */
+
+import { spawn } from "node:child_process";
+import { access, mkdir, writeFile } from "node:fs/promises";
+import { get } from "node:http";
+import path from "node:path";
+import process from "node:process";
+import { fileURLToPath } from "node:url";
+
+import axe from "axe-core";
+import { chromium } from "playwright-core";
+
+const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const CHROME_PATH = "/usr/bin/google-chrome";
+const PREVIEW_PORT = 4175;
+const PREVIEW_URL = `http://127.0.0.1:${PREVIEW_PORT}`;
+const THEME_STORAGE_KEY = "sigma-ui-theme";
+const DEFAULT_OUT = "/workspace/qa-receipts/sigma-w1-fe";
+
+const ROUTES = [
+  { name: "home", path: "/" },
+  { name: "projects", path: "/projects" },
+  { name: "project-overview", path: "/projects/demo" },
+  { name: "reviews", path: "/reviews" },
+  { name: "team", path: "/team" },
+  { name: "admin", path: "/admin" },
+  { name: "login", path: "/login" },
+];
+
+const VIEWPORTS = [
+  { width: 1440, height: 900 },
+  { width: 390, height: 844 },
+];
+
+const THEMES = ["light", "dark"];
+
+/* The SPA probes the session endpoint on boot. With no platform API running
+   that is an expected 404 / connection refusal, not a UI defect. Everything
+   else -- including React warnings and thrown errors -- still counts. */
+const EXPECTED_NOISE = [
+  /\/api\/v1\/platform\/auth\/me/,
+  /net::ERR_CONNECTION_REFUSED.*\/api\//,
+  /Failed to load resource.*\/api\//,
+  /the server responded with a status of 404.*\/api\//,
+  /ECONNREFUSED/,
+];
+
+function isExpectedNoise(text) {
+  return EXPECTED_NOISE.some((pattern) => pattern.test(text));
+}
+
+function parseArgs(argv) {
+  const args = { url: null, out: DEFAULT_OUT };
+  for (let i = 0; i < argv.length; i += 1) {
+    const flag = argv[i];
+    if (flag === "--url") {
+      args.url = argv[i + 1];
+      i += 1;
+    } else if (flag === "--out") {
+      args.out = argv[i + 1];
+      i += 1;
+    } else if (flag === "--help" || flag === "-h") {
+      args.help = true;
+    } else {
+      throw new Error(`Unknown argument: ${flag}`);
+    }
+  }
+  if (args.url === undefined || args.out === undefined) {
+    throw new Error("--url and --out each need a value");
+  }
+  return args;
+}
+
+function probe(url) {
+  return new Promise((resolve) => {
+    const request = get(url, (response) => {
+      response.resume();
+      resolve(typeof response.statusCode === "number" && response.statusCode < 500);
+    });
+    request.on("error", () => resolve(false));
+    request.setTimeout(2000, () => {
+      request.destroy();
+      resolve(false);
+    });
+  });
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function waitForServer(url, timeoutMs = 60000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await probe(url)) return true;
+    await sleep(500);
+  }
+  return false;
+}
+
+async function startPreview() {
+  try {
+    await access(path.join(WEB_ROOT, "dist", "index.html"));
+  } catch {
+    throw new Error(
+      "web/dist/index.html is missing. Run `npm run build` first, or pass --url for an already running server.",
+    );
+  }
+
+  const child = spawn(
+    "npx",
+    ["vite", "preview", "--host", "127.0.0.1", "--port", String(PREVIEW_PORT)],
+    { cwd: WEB_ROOT, stdio: ["ignore", "pipe", "pipe"] },
+  );
+  let log = "";
+  child.stdout.on("data", (chunk) => {
+    log += String(chunk);
+  });
+  child.stderr.on("data", (chunk) => {
+    log += String(chunk);
+  });
+
+  const stop = () => {
+    if (!child.killed) child.kill("SIGTERM");
+  };
+  process.on("exit", stop);
+  process.on("SIGINT", () => {
+    stop();
+    process.exit(130);
+  });
+  process.on("SIGTERM", () => {
+    stop();
+    process.exit(143);
+  });
+
+  const ready = await waitForServer(PREVIEW_URL);
+  if (!ready) {
+    stop();
+    throw new Error(`vite preview did not come up on ${PREVIEW_URL}.\n${log}`);
+  }
+  return { baseUrl: PREVIEW_URL, stop };
+}
+
+const AXE_OPTIONS = {
+  runOnly: { type: "rule", values: ["color-contrast"] },
+  resultTypes: ["violations"],
+};
+
+async function runAxe(page) {
+  await page.addScriptTag({ content: axe.source });
+  const violations = await page.evaluate(async (options) => {
+    const results = await window.axe.run(document, options);
+    return results.violations.map((violation) => ({
+      id: violation.id,
+      impact: violation.impact,
+      help: violation.help,
+      helpUrl: violation.helpUrl,
+      nodes: violation.nodes.map((node) => ({
+        target: node.target,
+        html: node.html.slice(0, 240),
+        summary: node.failureSummary,
+        contrastRatio: node.any?.[0]?.data?.contrastRatio ?? null,
+        fgColor: node.any?.[0]?.data?.fgColor ?? null,
+        bgColor: node.any?.[0]?.data?.bgColor ?? null,
+        expected: node.any?.[0]?.data?.expectedContrastRatio ?? null,
+      })),
+    }));
+  }, AXE_OPTIONS);
+  return violations;
+}
+
+function metrics(page) {
+  return page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    clientWidth: document.documentElement.clientWidth,
+    scrollHeight: document.documentElement.scrollHeight,
+    clientHeight: document.documentElement.clientHeight,
+  }));
+}
+
+async function scrollToBottom(page) {
+  try {
+    const result = await page.evaluate(() => {
+      window.scrollTo(0, document.documentElement.scrollHeight);
+      return {
+        scrollY: window.scrollY,
+        scrollHeight: document.documentElement.scrollHeight,
+        clientHeight: document.documentElement.clientHeight,
+      };
+    });
+    const clean = result.scrollHeight >= result.clientHeight;
+    return { ok: clean, ...result, error: clean ? null : "scrollHeight < clientHeight" };
+  } catch (error) {
+    return { ok: false, error: String(error && error.message ? error.message : error) };
+  }
+}
+
+async function checkCase({ browser, baseUrl, outDir, route, viewport, theme, menuOpen = false }) {
+  const label = `${route.name}-${viewport.width}x${viewport.height}-${theme}${menuOpen ? "-menu-open" : ""}`;
+  const record = {
+    name: label,
+    route: route.path,
+    viewport: `${viewport.width}x${viewport.height}`,
+    theme,
+    menuOpen,
+    themeOk: false,
+    contrastViolations: [],
+    horizontalOverflow: null,
+    scroll: null,
+    consoleErrors: [],
+    pageErrors: [],
+    ignoredConsole: [],
+    screenshot: null,
+    failures: [],
+  };
+
+  const context = await browser.newContext({
+    viewport: { width: viewport.width, height: viewport.height },
+    deviceScaleFactor: 1,
+    reducedMotion: "reduce",
+  });
+  /* Runs before any page script on every navigation, so the app reads the
+     theme on first paint rather than flipping after hydration. */
+  await context.addInitScript(
+    ([key, value]) => {
+      try {
+        window.localStorage.setItem(key, value);
+      } catch {
+        /* about:blank has no accessible storage; the real origin does. */
+      }
+    },
+    [THEME_STORAGE_KEY, theme],
+  );
+
+  const page = await context.newPage();
+  page.on("console", (message) => {
+    if (message.type() !== "error") return;
+    const text = message.text();
+    if (isExpectedNoise(text)) {
+      record.ignoredConsole.push(text.slice(0, 240));
+      return;
+    }
+    record.consoleErrors.push(text.slice(0, 500));
+  });
+  page.on("pageerror", (error) => {
+    const text = `${error.name}: ${error.message}`;
+    if (isExpectedNoise(text)) {
+      record.ignoredConsole.push(text.slice(0, 240));
+      return;
+    }
+    record.pageErrors.push(text.slice(0, 500));
+  });
+
+  try {
+    const target = new URL(route.path, baseUrl).toString();
+    const response = await page.goto(target, { waitUntil: "domcontentloaded", timeout: 30000 });
+    record.status = response ? response.status() : null;
+    await page.waitForLoadState("load");
+    await page.waitForTimeout(400);
+
+    const appliedTheme = await page.evaluate(() =>
+      document.documentElement.getAttribute("data-theme"),
+    );
+    record.appliedTheme = appliedTheme;
+    record.themeOk = appliedTheme === theme;
+    if (!record.themeOk) {
+      record.failures.push(`documentElement data-theme is "${appliedTheme}", expected "${theme}"`);
+    }
+
+    if (menuOpen) {
+      const triggerCount = await page.locator(".menu-button").count();
+      if (triggerCount === 0) {
+        record.failures.push("no .menu-button in the top bar at this viewport");
+      } else {
+        await page.locator(".menu-button").first().click();
+        const dialog = page.locator('[role="dialog"]').first();
+        await dialog.waitFor({ state: "visible", timeout: 5000 });
+        record.dialogVisible = await dialog.isVisible();
+        record.dialogModal = (await dialog.getAttribute("aria-modal")) === "true";
+        if (!record.dialogVisible) record.failures.push("[role=dialog] did not become visible");
+        if (!record.dialogModal) record.failures.push("[role=dialog] is not aria-modal=true");
+        await page.waitForTimeout(250);
+      }
+    }
+
+    record.contrastViolations = await runAxe(page);
+    if (record.contrastViolations.length > 0) {
+      const nodes = record.contrastViolations.reduce((sum, v) => sum + v.nodes.length, 0);
+      record.failures.push(`${nodes} color-contrast violation node(s)`);
+    }
+
+    const box = await metrics(page);
+    record.horizontalOverflow = {
+      scrollWidth: box.scrollWidth,
+      clientWidth: box.clientWidth,
+      ok: box.scrollWidth <= box.clientWidth,
+    };
+    if (!record.horizontalOverflow.ok) {
+      record.failures.push(
+        `horizontal overflow: scrollWidth ${box.scrollWidth} > clientWidth ${box.clientWidth}`,
+      );
+    }
+
+    const shotName = `b-${label}.png`;
+    const shotPath = path.join(outDir, "screenshots", shotName);
+    await page.screenshot({ path: shotPath });
+    record.screenshot = shotPath;
+
+    if (viewport.height === 844 && viewport.width === 390) {
+      record.scroll = await scrollToBottom(page);
+      if (!record.scroll.ok) {
+        record.failures.push(`scroll to bottom failed: ${record.scroll.error}`);
+      }
+      const afterScroll = await metrics(page);
+      if (afterScroll.scrollWidth > afterScroll.clientWidth) {
+        record.failures.push(
+          `horizontal overflow after scrolling: ${afterScroll.scrollWidth} > ${afterScroll.clientWidth}`,
+        );
+      }
+    }
+  } catch (error) {
+    record.failures.push(`check threw: ${String(error && error.message ? error.message : error)}`);
+  } finally {
+    await context.close();
+  }
+
+  if (record.consoleErrors.length > 0) {
+    record.failures.push(`${record.consoleErrors.length} console.error`);
+  }
+  if (record.pageErrors.length > 0) {
+    record.failures.push(`${record.pageErrors.length} uncaught page error(s)`);
+  }
+  record.ok = record.failures.length === 0;
+  return record;
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  if (args.help) {
+    process.stdout.write(
+      "Usage: node scripts/contrast-check.mjs [--url <baseUrl>] [--out <dir>]\n",
+    );
+    return 0;
+  }
+
+  const outDir = path.resolve(args.out);
+  await mkdir(path.join(outDir, "screenshots"), { recursive: true });
+
+  let baseUrl = args.url;
+  let stopPreview = null;
+  if (!baseUrl) {
+    const preview = await startPreview();
+    baseUrl = preview.baseUrl;
+    stopPreview = preview.stop;
+  } else if (!(await waitForServer(baseUrl, 15000))) {
+    throw new Error(`No server answering at ${baseUrl}`);
+  }
+
+  const browser = await chromium.launch({
+    executablePath: CHROME_PATH,
+    args: [
+      "--no-sandbox",
+      "--disable-dev-shm-usage",
+      "--force-prefers-reduced-motion",
+      "--hide-scrollbars",
+    ],
+  });
+
+  const cases = [];
+  try {
+    for (const viewport of VIEWPORTS) {
+      for (const theme of THEMES) {
+        for (const route of ROUTES) {
+          const record = await checkCase({ browser, baseUrl, outDir, route, viewport, theme });
+          cases.push(record);
+          process.stdout.write(`${record.ok ? "PASS" : "FAIL"}  ${record.name}\n`);
+          for (const failure of record.failures) process.stdout.write(`        - ${failure}\n`);
+        }
+      }
+    }
+
+    /* The QA gate case: home at 390x844 with the drawer open, in both themes. */
+    for (const theme of THEMES) {
+      const record = await checkCase({
+        browser,
+        baseUrl,
+        outDir,
+        route: ROUTES[0],
+        viewport: VIEWPORTS[1],
+        theme,
+        menuOpen: true,
+      });
+      cases.push(record);
+      process.stdout.write(`${record.ok ? "PASS" : "FAIL"}  ${record.name}\n`);
+      for (const failure of record.failures) process.stdout.write(`        - ${failure}\n`);
+    }
+  } finally {
+    await browser.close();
+    if (stopPreview) stopPreview();
+  }
+
+  const summary = {
+    cases: cases.length,
+    passed: cases.filter((c) => c.ok).length,
+    failed: cases.filter((c) => !c.ok).length,
+    contrastViolationNodes: cases.reduce(
+      (sum, c) => sum + c.contrastViolations.reduce((n, v) => n + v.nodes.length, 0),
+      0,
+    ),
+    horizontalOverflowFailures: cases.filter((c) => c.horizontalOverflow && !c.horizontalOverflow.ok)
+      .length,
+    scrollFailures: cases.filter((c) => c.scroll && !c.scroll.ok).length,
+    consoleErrors: cases.reduce((sum, c) => sum + c.consoleErrors.length, 0),
+    pageErrors: cases.reduce((sum, c) => sum + c.pageErrors.length, 0),
+    themeMismatches: cases.filter((c) => !c.themeOk).length,
+  };
+
+  const report = {
+    generatedAt: new Date().toISOString(),
+    baseUrl,
+    direction: "B (Paper Desk)",
+    axeVersion: axe.version,
+    rule: "color-contrast (WCAG 2 AA)",
+    chromeExecutable: CHROME_PATH,
+    routes: ROUTES,
+    viewports: VIEWPORTS.map((v) => `${v.width}x${v.height}`),
+    themes: THEMES,
+    summary,
+    cases,
+  };
+
+  const reportPath = path.join(outDir, "contrast-report.json");
+  await writeFile(reportPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+
+  process.stdout.write(
+    `\n${summary.passed}/${summary.cases} cases clean. Report: ${reportPath}\n` +
+      `contrast nodes: ${summary.contrastViolationNodes}, overflow: ${summary.horizontalOverflowFailures}, ` +
+      `scroll: ${summary.scrollFailures}, console.error: ${summary.consoleErrors}, ` +
+      `pageerror: ${summary.pageErrors}, theme mismatch: ${summary.themeMismatches}\n`,
+  );
+
+  return summary.failed === 0 ? 0 : 1;
+}
+
+main()
+  .then((code) => {
+    process.exitCode = code;
+  })
+  .catch((error) => {
+    process.stderr.write(`contrast-check failed: ${error && error.stack ? error.stack : error}\n`);
+    process.exitCode = 1;
+  });

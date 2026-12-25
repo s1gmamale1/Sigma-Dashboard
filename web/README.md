@@ -1,0 +1,135 @@
+# Sigma Dashboard — web client (Vite + React + TypeScript)
+
+The rebuilt Sigma operations UI. Visual direction is **Direction B, "Paper Desk"**
+(`design/mockups/b/`): persistent left sidebar on desktop, a focus-trapping
+drawer at narrow widths, dense 14/20 type, flat record surfaces, and light/dark
+driven by one `data-theme` attribute on `<html>`.
+
+This app is new and runs alongside the legacy app; **the legacy deployment on
+`:8001` is left untouched (ADR 0004)**. Nothing here reads or writes it.
+
+---
+
+## Prerequisites
+
+| Need | Version | Used for |
+| --- | --- | --- |
+| Node.js | 20 or newer | Vite 6, Vitest 3 |
+| npm | 10+ (ships with Node 20) | install / scripts |
+| Google Chrome | any current build at `/usr/bin/google-chrome` | `npm run check:contrast` only |
+
+The platform API is optional for UI work: with no backend running the app still
+renders (auth falls back to its mocked state) and the contrast gate still
+passes, because the expected `/api/v1/platform/auth/me` failure is filtered out
+of the error assertions.
+
+## Install
+
+```bash
+cd web
+npm install
+```
+
+## Run
+
+```bash
+# Dev server with HMR — http://127.0.0.1:5174   (NOT :8001, which is the legacy app)
+npm run dev
+
+# Production build, then serve the build — http://127.0.0.1:4174
+npm run build && npm run preview
+```
+
+Both servers bind `0.0.0.0` so a remote box can be reached over the network;
+use the `127.0.0.1` URLs above locally.
+
+## How `/api` is proxied
+
+The client never hardcodes an API host. Every request goes to a **same-origin**
+`/api/...` path, and the dev and preview servers forward that prefix to the
+platform API:
+
+```
+browser → http://127.0.0.1:5174/api/v1/...   (dev)
+          http://127.0.0.1:4174/api/v1/...   (preview)
+              └─ vite proxy ─→ $VITE_API_TARGET/api/v1/...
+```
+
+- Default target: `http://127.0.0.1:8002` (`vite.config.ts`).
+- Override per run: `VITE_API_TARGET=http://127.0.0.1:9000 npm run dev`.
+- `changeOrigin` is **off**, so the API sees the original `Host` header and
+  cookie/CSRF handling behaves exactly as it will behind the production
+  same-origin reverse proxy.
+- In production there is no Vite proxy: the reverse proxy serves the built
+  assets and `/api` from one origin, which is what keeps session cookies
+  first-party.
+- Legacy `:8001` is never a target. Per ADR 0004 it stays live and unmodified
+  until cutover.
+
+## Verification
+
+Run all four from `web/`:
+
+```bash
+npm run typecheck     # tsc --noEmit
+npm run lint          # eslint src scripts
+npm test              # vitest run (jsdom; a11y behaviour of the mobile menu)
+npm run check:contrast # real Chrome: axe color-contrast + overflow + scroll
+```
+
+`check:contrast` drives a real browser (`playwright-core` against the system
+Chrome at `/usr/bin/google-chrome`, with `axe-core` injected into each page)
+over `/`, `/projects`, `/projects/demo`, `/reviews`, `/team`, `/admin` and
+`/login` at **1440x900** and **390x844**, in **light and dark**, plus `/` at
+390x844 in both themes with the mobile menu open. The theme is set through
+`localStorage["sigma-ui-theme"]` before navigation and then verified against
+`documentElement[data-theme]`, so a case can never silently test the wrong
+theme. For each case it asserts:
+
+- zero axe `color-contrast` violations (WCAG AA),
+- `documentElement.scrollWidth <= clientWidth` (no horizontal overflow),
+- at 390x844, a clean scroll to the bottom (`scrollHeight >= clientHeight`),
+- zero `console.error` and zero uncaught page errors — the expected
+  `/api/v1/platform/auth/me` 404 / connection refusal with no backend running is
+  filtered out by name; real JS and React errors are not.
+
+It writes `<out>/contrast-report.json` plus
+`<out>/screenshots/b-<route>-<W>x<H>-<theme>.png` (and
+`b-home-390x844-<theme>-menu-open.png`), defaulting `<out>` to
+`/workspace/qa-receipts/sigma-w1-fe`, and exits **1** on any contrast violation,
+horizontal overflow, scroll failure, console error or page error — **0** when
+clean.
+
+```bash
+# Against an already running server instead of auto-spawning vite preview:
+node scripts/contrast-check.mjs --url http://127.0.0.1:4174 --out ./qa-out
+```
+
+With no `--url` the script spawns `npx vite preview --host 127.0.0.1 --port 4175`
+from `web/` itself and kills it on exit, so run `npm run build` first.
+
+## Built vs Mocked — Wave 1
+
+| Area | Status | Notes |
+| --- | --- | --- |
+| Vite + React + TS scaffold, `/api` proxy, typecheck/lint/test wiring | **Built** | `vite.config.ts`, `eslint.config.js`, `tsconfig.json` |
+| Direction B tokens + app shell CSS (sidebar, top bar, records) | **Built** | ported from `design/mockups/b/` by the `wave1/fe-shell` slot; the drawer consumes those semantic roles (`--surface`, `--ink`, `--secondary`, `--divider`, `--selected`, `--action`, `--focus`, `--e-2`) and adds no colours of its own |
+| Mobile navigation drawer (`src/app/MobileMenu.tsx`, `src/app/mobile-menu.css`) | **Built** | focus move-in, Tab/Shift+Tab trap, Escape/backdrop/link close, focus return; `role="dialog" aria-modal="true"`; drawer scrolls itself and never locks `body` overflow (QA gate #5) |
+| Rendered contrast + overflow gate (`scripts/contrast-check.mjs`) | **Built** | axe-core in real Chrome, 7 routes x 2 viewports x 2 themes + menu-open |
+| Unit tests for the drawer (`src/test/mobile-menu.test.tsx`) | **Built** | Vitest + Testing Library, 11 cases |
+| Login screen and session plumbing | **Built** | owned by the `wave1/fe-login` slot; status as reported by that slot, not verified from this branch |
+| Auth user, role and `mustChangePassword` state | **Mocked** | served from the mocked auth fallback until the platform API lands |
+| Projects / reviews / team / admin page data | **Mocked** | clearly fake placeholder rows, labelled on screen with a `MOCKED` badge |
+| Attendance, progress and acceptance figures | **Mocked** | never inferred — no real numbers are displayed anywhere yet |
+| Viper endpoints (`X-Viper-Token`, `{data, meta, error}`) | **Spec-only** | backend lane owns the contract; the client does not call them yet |
+
+Any screen showing mocked data renders a visible `MOCKED` badge, so a
+screenshot can never be mistaken for real operations data. The drawer shows one
+too when it is handed `isMocked`.
+
+**Provenance.** Only the drawer, its tests and the contrast script were built
+and verified on this branch (`wave1/fe-mobile-contrast`) — `npm run typecheck`,
+`npm run lint` and `npm test` all pass here. The other rows describe the W1
+frontend as a whole and arrive from the sibling W1 slots; a full green
+`npm run check:contrast` needs those routes present, so it can only be run once
+the W1 frontend branches are merged.
