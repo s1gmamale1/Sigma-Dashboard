@@ -244,3 +244,174 @@ def test_session_login_is_rate_limited(env):
     for _ in range(5):
         assert login(client, password="wrong").status_code == 401
     assert login(client, password="wrong").status_code == 429
+
+# --------------------------------------------------------------------------- #
+# Review fixes: sessions must not outlive their user; unusable Authorization
+# headers must not fall back to the cookie.
+# --------------------------------------------------------------------------- #
+
+
+def admin_bearer(client: TestClient) -> dict:
+    resp = client.post("/api/v1/auth/login", json={"username": "syn-admin", "password": PASSWORD})
+    assert resp.status_code == 200, resp.text
+    return {"Authorization": f"Bearer {resp.json()['data']['access_token']}"}
+
+
+def test_deleted_users_sessions_do_not_resolve_to_reused_user_id(env):
+    from backend.app.models import AuthSession
+
+    client, db, _ = env
+    headers = admin_bearer(client)
+    victim = db.scalar(select(User).where(User.username == "syn-manager"))
+    victim_id = victim.id
+    resp = login(client, username="syn-manager")
+    assert resp.status_code == 200
+    raw = client.cookies.get("sigma_session")
+    client.cookies.clear()
+
+    deleted = client.delete(f"/api/v1/users/{victim_id}", headers=headers)
+    assert deleted.status_code == 200, deleted.text
+    db.expire_all()
+    assert db.scalars(select(AuthSession).where(AuthSession.user_id == victim_id)).all() == []
+
+    # Simulate SQLite reusing the freed rowid for a new account.
+    db.add(
+        User(
+            id=victim_id,
+            username="syn-replacement",
+            display_name="Syn Replacement",
+            password_hash=hash_password(PASSWORD),
+            role="admin",
+        )
+    )
+    db.commit()
+    client.cookies.set("sigma_session", raw)
+    replay = client.get("/api/v1/platform/auth/session")
+    assert replay.status_code == 401, replay.text
+    assert client.get("/api/v1/auth/me").status_code == 401
+
+
+def test_user_delete_works_with_sqlite_foreign_keys_enforced():
+    from sqlalchemy import event, text
+
+    from backend.app.models import AuthSession
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+
+    @event.listens_for(engine, "connect")
+    def _fk_on(dbapi_conn, _record):
+        dbapi_conn.execute("PRAGMA foreign_keys=ON")
+
+    Base.metadata.create_all(engine)
+    db = Session(engine)
+    assert db.execute(text("PRAGMA foreign_keys")).scalar() == 1
+    db.add_all(
+        [
+            User(username="syn-admin", display_name="Syn Admin", password_hash=hash_password(PASSWORD), role="admin"),
+            User(username="syn-manager", display_name="Syn Manager", password_hash=hash_password(PASSWORD), role="manager"),
+        ]
+    )
+    db.commit()
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_settings] = lambda: make_settings()
+    ratelimit.reset()
+    try:
+        client = TestClient(app, raise_server_exceptions=False)
+        headers = admin_bearer(client)
+        victim = db.scalar(select(User).where(User.username == "syn-manager"))
+        victim_id = victim.id
+        assert login(client, username="syn-manager").status_code == 200
+        client.cookies.clear()
+        deleted = client.delete(f"/api/v1/users/{victim_id}", headers=headers)
+        assert deleted.status_code == 200, deleted.text
+        db.expire_all()
+        assert db.get(User, victim_id) is None
+        assert db.scalars(select(AuthSession).where(AuthSession.user_id == victim_id)).all() == []
+    finally:
+        db.close()
+
+
+def test_auth_sessions_fk_declares_ondelete_cascade():
+    from backend.app.models import AuthSession
+
+    fks = list(AuthSession.__table__.c.user_id.foreign_keys)
+    assert len(fks) == 1
+    assert (fks[0].ondelete or "").upper() == "CASCADE"
+
+
+UNUSABLE_AUTH = ["", "Bearer", "Bearer ", "Basic x"]
+
+
+async def _call_with_raw_authorization(path: str, method: str, raw_auth: str, cookies: dict, headers: dict):
+    """Send an Authorization header exactly as given (including empty) over ASGI."""
+    import httpx
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver", cookies=cookies) as ac:
+        hdrs = [(b"authorization", raw_auth.encode("latin-1"))] + [
+            (k.lower().encode(), v.encode()) for k, v in headers.items()
+        ]
+        return await ac.request(method, path, headers=hdrs)
+
+
+def raw_call(path: str, method: str, raw_auth: str, cookies: dict, headers: dict | None = None):
+    import asyncio
+
+    return asyncio.run(_call_with_raw_authorization(path, method, raw_auth, cookies, headers or {}))
+
+
+@pytest.mark.parametrize("raw_auth", UNUSABLE_AUTH)
+def test_unusable_authorization_header_does_not_fall_back_to_cookie(env, raw_auth):
+    client, _, _ = env
+    assert login(client).status_code == 200
+    raw = client.cookies.get("sigma_session")
+    resp = raw_call("/api/v1/platform/auth/session", "GET", raw_auth, {"sigma_session": raw})
+    assert resp.status_code == 401, (raw_auth, resp.status_code, resp.text)
+    legacy = raw_call("/api/v1/auth/me", "GET", raw_auth, {"sigma_session": raw})
+    assert legacy.status_code == 401, (raw_auth, legacy.status_code, legacy.text)
+
+
+@pytest.mark.parametrize("raw_auth", UNUSABLE_AUTH)
+def test_logout_with_unusable_authorization_header_is_rejected(env, raw_auth):
+    client, _, _ = env
+    resp = login(client)
+    raw = client.cookies.get("sigma_session")
+    token = resp.json()["data"]["csrf_token"]
+    out = raw_call(
+        "/api/v1/platform/auth/logout", "POST", raw_auth, {"sigma_session": raw}, {"X-CSRF-Token": token}
+    )
+    assert out.status_code == 401, (raw_auth, out.status_code, out.text)
+    # Rejected logout must not pretend to sign out: the session is untouched and still revocable.
+    client.cookies.clear()
+    client.cookies.set("sigma_session", raw)
+    assert client.get("/api/v1/platform/auth/session").status_code == 200
+    ok_out = client.post("/api/v1/platform/auth/logout", headers={"X-CSRF-Token": token})
+    assert ok_out.status_code == 200
+    client.cookies.clear()
+    client.cookies.set("sigma_session", raw)
+    assert client.get("/api/v1/platform/auth/session").status_code == 401
+
+
+def test_logout_revokes_cookie_session_even_when_cookie_authenticated(env):
+    client, _, _ = env
+    resp = login(client)
+    raw = client.cookies.get("sigma_session")
+    out = client.post("/api/v1/platform/auth/logout", headers=csrf(resp))
+    assert out.status_code == 200
+    client.cookies.clear()
+    client.cookies.set("sigma_session", raw)
+    assert client.get("/api/v1/platform/auth/session").status_code == 401
+
+
+def test_bearer_logout_does_not_revoke_unrelated_cookie_session(env):
+    client, _, _ = env
+    login(client, username="syn-manager")
+    raw = client.cookies.get("sigma_session")
+    headers = admin_bearer(client)
+    out = client.post("/api/v1/platform/auth/logout", headers=headers)
+    assert out.status_code == 200, out.text
+    client.cookies.clear()
+    client.cookies.set("sigma_session", raw)
+    me = client.get("/api/v1/platform/auth/session")
+    assert me.status_code == 200
+    assert me.json()["data"]["username"] == "syn-manager"

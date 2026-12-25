@@ -102,11 +102,13 @@ def session_logout(
     """Revoke the current session server-side and clear the cookies.
 
     Cookie-authenticated calls must carry `X-CSRF-Token` (enforced in
-    `get_current_user`). A bearer-authenticated caller has no session to revoke;
-    the cookies are still cleared.
+    `get_current_user`). A bearer-authenticated caller does not revoke the cookie
+    session that may ride along; the cookies are still cleared.
     """
     row = lookup_session(db, request.cookies.get(SESSION_COOKIE))
-    if row is not None and request.headers.get("authorization") is None:
+    # Revoke based on how this request was actually authenticated (set by
+    # get_current_user), not on the raw headers.
+    if row is not None and getattr(request.state, "session_cookie_auth", False):
         revoke_session(db, row)
     _clear_cookies(response, settings)
     return ok({"logged_out": True})

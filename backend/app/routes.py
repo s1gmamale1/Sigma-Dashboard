@@ -3,7 +3,7 @@ import logging
 from datetime import date, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from . import ratelimit
@@ -25,6 +25,7 @@ from .google_sheets import GoogleSheetError, get_sheet_preview, import_google_sh
 from .permissions import permissions_for
 from .models import (
     Assignment,
+    AuthSession,
     AttendanceRecord,
     AuditLog,
     Evaluation,
@@ -1129,6 +1130,9 @@ def delete_user(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="You cannot delete your own account")
     if user.role == "admin" and user.active and _active_admin_count(db) <= 1:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot delete the last active admin")
+    # Sessions must not outlive their user: SQLite does not enforce the FK by default,
+    # and a reused user id would otherwise let an old cookie resolve to a new account.
+    db.execute(delete(AuthSession).where(AuthSession.user_id == user.id))
     db.delete(user)
     _audit(db, admin.username, "delete_user", f"user:{user.username}")
     db.commit()

@@ -68,8 +68,11 @@ def get_current_user(
     `/auth/me` and `/auth/change-password` work while a password change is pending.
     """
     if credentials is None:
+        # No usable bearer credentials. A present Authorization header still decides:
+        # an empty, bare "Bearer" or non-Bearer value is rejected, never downgraded to the cookie.
+        if request is not None and "authorization" in request.headers:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
         # No Authorization header: fall back to the server-side session cookie (ADR 0003).
-        # A present Authorization header always decides, exactly as before.
         if request is not None and request.cookies.get(SESSION_COOKIE):
             return _user_from_session_cookie(request, db)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
@@ -103,6 +106,7 @@ def _user_from_session_cookie(request: Request, db: Session) -> User:
     if request.method.upper() in UNSAFE_METHODS and not csrf_matches(row, request.headers.get(CSRF_HEADER)):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="CSRF token missing or invalid")
     touch_session(db, row)
+    request.state.session_cookie_auth = True
     return user
 
 
