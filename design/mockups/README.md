@@ -90,7 +90,7 @@ design/mockups/
 │   ├── contrast.py             WCAG 2.x ratios for every A and B token pair
 │   ├── overflow.html           390px horizontal-overflow harness
 │   └── shoot.sh                regenerates every screenshot
-└── screenshots/                57 PNGs, listed below
+└── screenshots/                58 PNGs, listed below
 ```
 
 ## Tokens
@@ -142,7 +142,7 @@ exact — header `X-Viper-Token`, envelope `{data, meta, error}`.
 
 ## Screenshots
 
-57 PNGs in [`screenshots/`](screenshots/), named
+58 PNGs in [`screenshots/`](screenshots/), named
 `<variant>-<screen>-<W>x<H>-<theme>.png`. Regenerate with `bash checks/shoot.sh`.
 
 | Set | Files | Sizes |
