@@ -83,6 +83,7 @@ def session_login(
     # as long as a wrong password and the response time doesn't reveal which accounts exist.
     password_ok = check_password(payload.password, user.password_hash if user else _DUMMY_HASH)
     if user is None or not user.active or not password_ok:
+        ratelimit.record_failure(client_key)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid username or password")
     user.last_login_at = utc_now()
     raw_session, raw_csrf, _ = issue_session(db, user, settings)

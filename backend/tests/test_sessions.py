@@ -245,6 +245,93 @@ def test_session_login_is_rate_limited(env):
         assert login(client, password="wrong").status_code == 401
     assert login(client, password="wrong").status_code == 429
 
+
+# --------------------------------------------------------------------------- #
+# W2 hardening: the failure budget is spent by failures only, and the window
+# state is pruned so it cannot grow without bound.
+# --------------------------------------------------------------------------- #
+
+
+def test_valid_logins_never_consume_the_rate_limit_budget(env):
+    """A busy user signing in repeatedly must never be locked out of their own account."""
+    client, _, _ = env
+    for attempt in range(12):
+        client.cookies.clear()
+        resp = login(client)
+        assert resp.status_code == 200, (attempt, resp.status_code, resp.text)
+    # The budget is still untouched: five failures are needed before the 429.
+    for _ in range(5):
+        assert login(client, password="wrong").status_code == 401
+    assert login(client, password="wrong").status_code == 429
+
+
+def test_rate_limit_block_applies_to_valid_credentials_too(env):
+    """Once the window budget is gone, the lockout holds even for the right password."""
+    client, _, _ = env
+    for _ in range(5):
+        assert login(client, password="wrong").status_code == 401
+    assert login(client).status_code == 429
+
+
+class _FakeClock:
+    """Stand-in for the `time` module inside ratelimit, with a hand-cranked monotonic."""
+
+    def __init__(self, start: float = 1_000.0) -> None:
+        self.now = start
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+def test_rate_limit_prunes_expired_entries_and_empty_keys(monkeypatch):
+    clock = _FakeClock()
+    monkeypatch.setattr(ratelimit, "time", clock)
+    ratelimit.reset()
+    try:
+        for _ in range(ratelimit.MAX_ATTEMPTS):
+            ratelimit.record_failure("198.51.100.1")
+        assert ratelimit.allow("198.51.100.1") is False
+        assert set(ratelimit._failures) == {"198.51.100.1"}
+
+        # Past the window the stale timestamps — and the now-empty client key — are gone,
+        # so a long-lived process does not accumulate one deque per IP ever seen.
+        clock.now += ratelimit.WINDOW_SECONDS + 1
+        assert ratelimit.allow("198.51.100.1") is True
+        assert ratelimit._failures == {}
+
+        # A failure from an unrelated client also sweeps other clients' expired keys.
+        ratelimit.record_failure("198.51.100.2")
+        clock.now += ratelimit.WINDOW_SECONDS + 1
+        ratelimit.record_failure("198.51.100.3")
+        assert set(ratelimit._failures) == {"198.51.100.3"}
+    finally:
+        ratelimit.reset()
+
+
+# --------------------------------------------------------------------------- #
+# W2 hardening: 422 bodies must never echo what was submitted.
+# --------------------------------------------------------------------------- #
+
+SENTINEL_SECRET = "synthetic-sentinel-secret-9f3a2b"
+
+
+def test_validation_error_never_echoes_submitted_input(env):
+    client, _, _ = env
+    resp = client.post(
+        "/api/v1/platform/auth/login",
+        json={"password": SENTINEL_SECRET, "passphrase": SENTINEL_SECRET},
+    )
+    assert resp.status_code == 422, resp.text
+    assert SENTINEL_SECRET not in resp.text
+    body = resp.json()
+    assert set(body) == {"data", "meta", "error"}
+    assert body["data"] is None
+    assert body["error"]["code"] == "VALIDATION_ERROR"
+    errors = body["error"]["details"]["errors"]
+    assert type(errors) is list and errors
+    for error in errors:
+        assert set(error) == {"type", "loc", "msg"}
+
 # --------------------------------------------------------------------------- #
 # Review fixes: sessions must not outlive their user; unusable Authorization
 # headers must not fall back to the cookie.
@@ -337,6 +424,131 @@ def test_auth_sessions_fk_declares_ondelete_cascade():
     fks = list(AuthSession.__table__.c.user_id.foreign_keys)
     assert len(fks) == 1
     assert (fks[0].ondelete or "").upper() == "CASCADE"
+
+
+# --------------------------------------------------------------------------- #
+# W2 hardening: a password change or admin reset kills every session that was
+# issued against the old password.
+# --------------------------------------------------------------------------- #
+
+NEW_PASSWORD = "synthetic-password-2"
+
+
+def _assert_session_dead(client: TestClient, raw: str) -> None:
+    client.cookies.clear()
+    client.cookies.set("sigma_session", raw)
+    assert client.get("/api/v1/platform/auth/session").status_code == 401
+    assert client.get("/api/v1/auth/me").status_code == 401
+    assert client.get("/api/v1/attendance/today").status_code == 401
+
+
+def test_self_password_change_revokes_every_session(env):
+    from backend.app.models import AuthSession
+
+    client, db, _ = env
+    login(client, username="syn-manager")
+    stale = client.cookies.get("sigma_session")
+    client.cookies.clear()
+    current_login = login(client, username="syn-manager")
+    current = client.cookies.get("sigma_session")
+
+    changed = client.post(
+        "/api/v1/auth/change-password",
+        json={"current_password": PASSWORD, "new_password": NEW_PASSWORD},
+        headers=csrf(current_login),
+    )
+    assert changed.status_code == 200, changed.text
+
+    db.expire_all()
+    user = db.scalar(select(User).where(User.username == "syn-manager"))
+    rows = list(db.scalars(select(AuthSession).where(AuthSession.user_id == user.id)))
+    assert len(rows) == 2
+    assert all(row.revoked_at is not None for row in rows)
+    for raw in (stale, current):
+        _assert_session_dead(client, raw)
+
+    # The new password still works and issues a usable session.
+    client.cookies.clear()
+    assert login(client, username="syn-manager", password=NEW_PASSWORD).status_code == 200
+    assert client.get("/api/v1/platform/auth/session").status_code == 200
+
+
+def test_self_password_change_leaves_other_users_sessions_alone(env):
+    client, db, _ = env
+    login(client, username="syn-admin")
+    admin_raw = client.cookies.get("sigma_session")
+    client.cookies.clear()
+    manager_login = login(client, username="syn-manager")
+    changed = client.post(
+        "/api/v1/auth/change-password",
+        json={"current_password": PASSWORD, "new_password": NEW_PASSWORD},
+        headers=csrf(manager_login),
+    )
+    assert changed.status_code == 200, changed.text
+    client.cookies.clear()
+    client.cookies.set("sigma_session", admin_raw)
+    me = client.get("/api/v1/platform/auth/session")
+    assert me.status_code == 200
+    assert me.json()["data"]["username"] == "syn-admin"
+
+
+def test_failed_self_password_change_keeps_sessions_alive(env):
+    client, _, _ = env
+    resp = login(client, username="syn-manager")
+    raw = client.cookies.get("sigma_session")
+    refused = client.post(
+        "/api/v1/auth/change-password",
+        json={"current_password": "wrong", "new_password": NEW_PASSWORD},
+        headers=csrf(resp),
+    )
+    assert refused.status_code == 400
+    client.cookies.clear()
+    client.cookies.set("sigma_session", raw)
+    assert client.get("/api/v1/platform/auth/session").status_code == 200
+
+
+def test_admin_password_reset_revokes_every_session_of_that_user(env):
+    from backend.app.models import AuthSession
+
+    client, db, _ = env
+    victim_id = db.scalar(select(User).where(User.username == "syn-manager")).id
+    login(client, username="syn-manager")
+    stale = client.cookies.get("sigma_session")
+    client.cookies.clear()
+    login(client, username="syn-manager")
+    other = client.cookies.get("sigma_session")
+    client.cookies.clear()
+
+    headers = admin_bearer(client)
+    reset = client.post(
+        f"/api/v1/users/{victim_id}/reset-password",
+        json={"temp_password": NEW_PASSWORD},
+        headers=headers,
+    )
+    assert reset.status_code == 200, reset.text
+
+    db.expire_all()
+    rows = list(db.scalars(select(AuthSession).where(AuthSession.user_id == victim_id)))
+    assert len(rows) == 2
+    assert all(row.revoked_at is not None for row in rows)
+    for raw in (stale, other):
+        _assert_session_dead(client, raw)
+
+
+def test_admin_password_reset_does_not_revoke_the_admins_own_session(env):
+    client, db, _ = env
+    victim_id = db.scalar(select(User).where(User.username == "syn-manager")).id
+    admin_login = login(client, username="syn-admin")
+    admin_raw = client.cookies.get("sigma_session")
+    reset = client.post(
+        f"/api/v1/users/{victim_id}/reset-password",
+        json={"temp_password": NEW_PASSWORD},
+        headers=csrf(admin_login),
+    )
+    assert reset.status_code == 200, reset.text
+    client.cookies.clear()
+    client.cookies.set("sigma_session", admin_raw)
+    assert client.get("/api/v1/platform/auth/session").status_code == 200
 
 
 UNUSABLE_AUTH = ["", "Bearer", "Bearer ", "Basic x"]

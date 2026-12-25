@@ -70,7 +70,9 @@ def test_viper_validation_error_envelope(viper_client, path):
         assert type(error["type"]) is str
         assert type(error["loc"]) is list
         assert type(error["msg"]) is str
-        assert set(error) == {"type", "loc", "msg", "input"}
+        # No "input" (nor "ctx"/"url"): validation details must never echo the submitted
+        # payload back to the caller — a malformed login would otherwise reflect passwords.
+        assert set(error) == {"type", "loc", "msg"}
 
 
 @pytest.mark.parametrize("role", ["admin", "manager", "viewer"])

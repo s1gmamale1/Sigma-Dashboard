@@ -23,6 +23,7 @@ from .config import Settings, get_settings
 from .db import get_db, utc_now
 from .google_sheets import GoogleSheetError, get_sheet_preview, import_google_sheet_dashboard_data
 from .permissions import permissions_for
+from .platform.sessions import revoke_user_sessions
 from .models import (
     Assignment,
     AuthSession,
@@ -209,6 +210,7 @@ def login(
         )
     user = db.scalar(select(User).where(User.username == payload.username))
     if user is None or not user.active or not check_password(payload.password, user.password_hash):
+        ratelimit.record_failure(client_key)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid username or password")
     user.last_login_at = utc_now()
     db.commit()
@@ -999,7 +1001,10 @@ def change_password(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Current password is incorrect")
     user.password_hash = _hash_or_422(payload.new_password)
     user.must_change_password = False
-    _audit(db, user.username, "change_password", f"user:{user.username}")
+    # Same transaction as the password write: a changed password must not leave any
+    # session issued against the old one usable (this one included — sign in again).
+    revoked = revoke_user_sessions(db, user.id)
+    _audit(db, user.username, "change_password", f"user:{user.username}", {"sessions_revoked": revoked})
     db.commit()
     db.refresh(user)
     return ok(me_out(user))
@@ -1103,7 +1108,10 @@ def reset_user_password(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="user not found")
     user.password_hash = _hash_or_422(payload.temp_password)
     user.must_change_password = payload.must_change_password
-    _audit(db, admin.username, "reset_password", f"user:{user.username}")
+    # An admin reset is also used to lock out a compromised account, so it must take
+    # that user's live sessions down with the old password, in the same transaction.
+    revoked = revoke_user_sessions(db, user.id)
+    _audit(db, admin.username, "reset_password", f"user:{user.username}", {"sessions_revoked": revoked})
     db.commit()
     db.refresh(user)
     return ok(user_out(user))

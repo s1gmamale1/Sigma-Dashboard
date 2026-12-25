@@ -14,7 +14,7 @@ import hashlib
 import secrets
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from ..config import Settings
@@ -75,6 +75,21 @@ def csrf_matches(row: AuthSession, presented: str | None) -> bool:
 def revoke_session(db: Session, row: AuthSession) -> None:
     row.revoked_at = utc_now()
     db.commit()
+
+
+def revoke_user_sessions(db: Session, user_id: int) -> int:
+    """Revoke every live session of a user; returns how many rows were revoked.
+
+    Stamps `revoked_at` like logout does, so the audit trail keeps the rows. Does
+    **not** commit: callers run it inside their own transaction (a password change
+    and the revocation of the sessions it invalidates must land together).
+    """
+    result = db.execute(
+        update(AuthSession)
+        .where(AuthSession.user_id == user_id, AuthSession.revoked_at.is_(None))
+        .values(revoked_at=utc_now())
+    )
+    return result.rowcount or 0
 
 
 def touch_session(db: Session, row: AuthSession) -> None:

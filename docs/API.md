@@ -171,3 +171,14 @@ the agent does **not** double-write to the API.
 | `404` | `HTTP_ERROR` | Resource not found (e.g. unknown attendance `record_id`). |
 | `422` | `VALIDATION_ERROR` | Request/query validation failed; field errors in `error.details.errors`. |
 | `400` | `HTTP_ERROR` | Google Sheet could not be read/imported. |
+
+Each entry in `error.details.errors` carries exactly `type`, `loc` and `msg`. The submitted
+value is deliberately **not** included (pydantic's `input`/`ctx` are stripped), so a malformed
+login never reflects a password back to the caller.
+
+Changing your own password (`POST /auth/change-password`) or an admin reset
+(`POST /users/{user_id}/reset-password`) revokes **every** session of that user in the same
+transaction — the caller's own session included on a self-change — so each one must sign in again.
+
+Login rate limit: 5 **failed** attempts per client per 60s; the 6th is `429` (valid credentials
+included, until the window passes). Successful logins never spend the budget.
