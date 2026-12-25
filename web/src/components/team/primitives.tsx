@@ -18,9 +18,14 @@ export function MockChip() {
   return <span className="chip chip--mock">MOCKED</span>;
 }
 
-/** Names the endpoint a section is waiting on, so "empty" has a reason. */
-export function AwaitsChip({ path }: { path: string }) {
-  return <span className="chip chip--open path">awaits {path}</span>;
+/**
+ * Names what a section is waiting on, so "empty" has a reason. The label is
+ * deliberately contract-neutral prose ("W2 attendance API"), never a URL: the
+ * backend lanes own the paths, and printing an invented one would be the first
+ * fabricated fact on a page whose whole promise is that it invents nothing.
+ */
+export function AwaitsChip({ awaits }: { awaits: string }) {
+  return <span className="chip chip--open team-awaits">awaits {awaits}</span>;
 }
 
 /** The em dash that stands in for a figure. Never a number, never a zero. */
@@ -69,13 +74,13 @@ export function AttendanceLegend() {
 export function RecordPanel({
   title,
   subtitle,
-  path,
+  awaits,
   children,
 }: {
   title: string;
   subtitle?: string;
-  /** The endpoint this panel waits on, shown beside the MOCKED chip. */
-  path?: string;
+  /** What this panel waits on, in prose, shown beside the MOCKED chip. */
+  awaits?: string;
   children: ReactNode;
 }) {
   const headingId = useId();
@@ -90,7 +95,7 @@ export function RecordPanel({
         </div>
         <div className="team-record__chips">
           <MockChip />
-          {path ? <AwaitsChip path={path} /> : null}
+          {awaits ? <AwaitsChip awaits={awaits} /> : null}
         </div>
       </div>
       {children}
@@ -113,6 +118,10 @@ export interface Column {
  * would be free to wrap letter-by-letter. Each cell is `nowrap` inside an
  * `overflow-x: auto` scroller, so the headers stay on one line at every width
  * and the page itself never scrolls sideways.
+ *
+ * The scroller itself is a named, focusable region: a keyboard-only user has
+ * to be able to reach it and pan it with the arrow keys, which a plain
+ * `overflow-x: auto` div never allows (WCAG 2.1.1).
  */
 export function ColumnHeaderRow({
   columns,
@@ -125,7 +134,12 @@ export function ColumnHeaderRow({
   label: string;
 }) {
   return (
-    <div className="team-scroll">
+    <div
+      className="team-scroll"
+      role="region"
+      aria-label="Column headers"
+      tabIndex={0}
+    >
       <div
         className={`team-head-row team-head-row--${variant}`}
         role="group"
@@ -147,15 +161,16 @@ export function ColumnHeaderRow({
 }
 
 /**
- * The honest empty state. It says what is missing, why, which endpoint fills
- * it, and — explicitly — that nothing has been invented in the meantime.
+ * The honest empty state. It says what is missing, why, what has to land
+ * before it fills, and — explicitly — that nothing has been invented in the
+ * meantime.
  */
 export function HonestEmpty({
   icon,
   title,
   body,
   note,
-  path,
+  awaits,
   tight,
 }: {
   icon: ReactNode;
@@ -163,7 +178,8 @@ export function HonestEmpty({
   body: string;
   /** An extra line, e.g. which chase filter is currently narrowing the view. */
   note?: string;
-  path?: string;
+  /** What this section waits on, in prose. Never an invented endpoint path. */
+  awaits?: string;
   tight?: boolean;
 }) {
   return (
@@ -176,10 +192,10 @@ export function HonestEmpty({
         <p className="support">{body}</p>
         {note ? <p className="support">{note}</p> : null}
       </div>
-      {path ? (
+      {awaits ? (
         <div className="team-empty__tags">
           <MockChip />
-          <AwaitsChip path={path} />
+          <AwaitsChip awaits={awaits} />
         </div>
       ) : null}
     </div>

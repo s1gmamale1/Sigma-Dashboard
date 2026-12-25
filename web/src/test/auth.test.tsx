@@ -61,17 +61,25 @@ const SESSION_OK = () => jsonResponse(200, { data: ADMIN, meta: null, error: nul
 const SESSION_401 = () => jsonResponse(401, { detail: "Not authenticated" });
 const LOGOUT_OK = () =>
   jsonResponse(200, { data: { logged_out: true }, meta: { request_id: "req-logout" }, error: null });
+const LOGIN_OK = () =>
+  jsonResponse(200, { data: { ...ADMIN, csrf_token: "csrf-fresh" }, meta: null, error: null });
 
 let sessionHandler: () => Response | Promise<Response> = SESSION_OK;
 let logoutHandler: () => Response | Promise<Response> = LOGOUT_OK;
+let loginHandler: () => Response | Promise<Response> = LOGIN_OK;
 
 const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = String(input);
   const method = (init?.method ?? "GET").toUpperCase();
   if (url.includes("/auth/session")) return sessionHandler();
   if (url.includes("/auth/logout") && method === "POST") return logoutHandler();
+  if (url.includes("/auth/login") && method === "POST") return loginHandler();
   return jsonResponse(404, { detail: "Not found" });
 });
+
+/** How many times GET /session has been asked, so a revalidation is provable. */
+const sessionCalls = () =>
+  fetchMock.mock.calls.filter(([input]) => String(input).includes("/auth/session")).length;
 
 let auth!: AuthContextValue;
 
@@ -108,6 +116,17 @@ async function mountSignedIn() {
   expect(screen.getByTestId("csrf")).toHaveTextContent("cookie-token");
 }
 
+/** Mount the provider signed out, so a login can be raced from a clean slate. */
+async function mountSignedOut() {
+  sessionHandler = SESSION_401;
+  render(
+    <AuthProvider>
+      <Probe />
+    </AuthProvider>,
+  );
+  await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("unauthenticated"));
+}
+
 const statusText = () => screen.getByTestId("status").textContent;
 const userText = () => screen.getByTestId("user").textContent;
 const csrfText = () => screen.getByTestId("csrf").textContent;
@@ -116,6 +135,7 @@ beforeEach(() => {
   fetchMock.mockClear();
   sessionHandler = SESSION_OK;
   logoutHandler = LOGOUT_OK;
+  loginHandler = LOGIN_OK;
   vi.stubGlobal("fetch", fetchMock);
   clearCookies();
   setCsrfToken(null);
@@ -211,6 +231,10 @@ describe("logout response validation", () => {
       "a 200 text/plain body",
       () => jsonResponse(200, "logged out", { "content-type": "text/plain" }),
     ],
+    [
+      "a 200 that omits the explicit error: null",
+      () => jsonResponse(200, { data: { logged_out: true } }),
+    ],
   ])("throws and keeps the user signed in when logout answers %s", async (_label, handler) => {
     await mountSignedIn();
     logoutHandler = handler;
@@ -225,6 +249,27 @@ describe("logout response validation", () => {
 
     expect(caught).toBeInstanceOf(ApiError);
     // The server session may still be live, so the UI must not claim success.
+    expect(statusText()).toBe("authenticated");
+    expect(userText()).toBe("synth_admin");
+  });
+
+  it('rejects {"data":{"logged_out":true}} with no explicit "error": null', async () => {
+    await mountSignedIn();
+    // The contract is `{ data, meta, error }`. A body that omits `error`
+    // entirely is not a Sigma success envelope, however plausible `data` looks,
+    // so the transport must refuse it rather than read it as a logout.
+    logoutHandler = () => jsonResponse(200, { data: { logged_out: true } });
+
+    let caught: unknown;
+    await act(async () => {
+      caught = await auth.logout().then(
+        () => null,
+        (error: unknown) => error,
+      );
+    });
+
+    expect(caught).toBeInstanceOf(ApiError);
+    expect((caught as ApiError).code).toBe("malformed_response");
     expect(statusText()).toBe("authenticated");
     expect(userText()).toBe("synth_admin");
   });
@@ -310,4 +355,158 @@ describe("bfcache restore", () => {
     expect(statusText()).toBe("authenticated");
     expect(fetchMock.mock.calls.length).toBe(callsBefore);
   });
+});
+
+describe("a revalidation deferred behind a mutation", () => {
+  it.each([
+    ["a 500", () => jsonResponse(500, { detail: "Logout exploded" })],
+    [
+      "a malformed 200",
+      () => jsonResponse(200, { data: { logged_out: false }, meta: null, error: null }),
+    ],
+    [
+      "a 200 with no explicit error: null",
+      () => jsonResponse(200, { data: { logged_out: true } }),
+    ],
+  ])(
+    "settles out of the loading gate when the logout it waited on fails with %s",
+    async (_label, handler) => {
+      await mountSignedIn();
+
+      // POST /logout is pending...
+      const pendingLogout = deferred<Response>();
+      logoutHandler = () => pendingLogout.promise;
+      let logoutDone!: Promise<unknown>;
+      act(() => {
+        logoutDone = auth.logout().then(
+          () => null,
+          (error: unknown) => error,
+        );
+      });
+
+      // ...and the page comes back from the bfcache while it is in flight. The
+      // restored view drops behind the gate; the probe is deferred, not raced.
+      act(() => {
+        firePageShow(true);
+      });
+      expect(statusText()).toBe("loading");
+      const callsBefore = sessionCalls();
+
+      // The logout then fails, so it writes no state of its own. Without the
+      // deferred probe the UI would sit in "loading" forever.
+      let caught: unknown;
+      await act(async () => {
+        pendingLogout.resolve(handler());
+        caught = await logoutDone;
+      });
+
+      expect(caught).toBeInstanceOf(ApiError);
+      await waitFor(() => expect(statusText()).toBe("authenticated"));
+      expect(userText()).toBe("synth_admin");
+      // The gate was closed by a fresh server answer, not by a guess.
+      expect(sessionCalls()).toBe(callsBefore + 1);
+    },
+  );
+
+  it("ends signed out when the deferred probe finds the session gone", async () => {
+    await mountSignedIn();
+
+    const pendingLogout = deferred<Response>();
+    logoutHandler = () => pendingLogout.promise;
+    let logoutDone!: Promise<unknown>;
+    act(() => {
+      logoutDone = auth.logout().then(
+        () => null,
+        (error: unknown) => error,
+      );
+    });
+
+    act(() => {
+      firePageShow(true);
+    });
+    expect(statusText()).toBe("loading");
+
+    // The POST failed but the session died anyway (a proxy ate the response).
+    sessionHandler = SESSION_401;
+    await act(async () => {
+      pendingLogout.resolve(jsonResponse(500, { detail: "Logout exploded" }));
+      await logoutDone;
+    });
+
+    await waitFor(() => expect(statusText()).toBe("unauthenticated"));
+    expect(userText()).toBe("none");
+    expect(csrfText()).toBe("none");
+  });
+
+  it("keeps a successful login that a bfcache restore raced, without a second probe", async () => {
+    await mountSignedOut();
+
+    // POST /login is pending when the page is restored from the bfcache.
+    const pendingLogin = deferred<Response>();
+    loginHandler = () => pendingLogin.promise;
+    let loginDone!: Promise<unknown>;
+    act(() => {
+      loginDone = auth.login("synth_admin", "pw");
+    });
+
+    act(() => {
+      firePageShow(true);
+    });
+    expect(statusText()).toBe("loading");
+    const callsBefore = sessionCalls();
+
+    await act(async () => {
+      pendingLogin.resolve(LOGIN_OK());
+      await loginDone;
+    });
+
+    // The restore must not have lapped the pending login: its 200 *is* a fresh
+    // server answer, so it is kept rather than silently discarded, and no
+    // second GET /session is needed to confirm it.
+    await waitFor(() => expect(statusText()).toBe("authenticated"));
+    expect(userText()).toBe("synth_admin");
+    expect(csrfText()).toBe("csrf-fresh");
+    expect(sessionCalls()).toBe(callsBefore);
+  });
+});
+
+describe("overlapping logout and login", () => {
+  it.each([
+    ["signs out when the session cookie did not survive", SESSION_401, "unauthenticated", "none"],
+    ["stays signed in when the session cookie survived", SESSION_OK, "authenticated", "synth_admin"],
+  ])(
+    "revalidates against GET /session and %s",
+    async (_label, handler, expectedStatus, expectedUser) => {
+      await mountSignedIn();
+
+      // POST /logout is pending...
+      const pendingLogout = deferred<Response>();
+      logoutHandler = () => pendingLogout.promise;
+      let logoutDone!: Promise<void>;
+      act(() => {
+        logoutDone = auth.logout();
+      });
+
+      // ...and a *newer* login completes while it is still in flight.
+      await act(async () => {
+        await auth.login("synth_admin", "pw");
+      });
+      expect(statusText()).toBe("authenticated");
+
+      const callsBefore = sessionCalls();
+      sessionHandler = handler;
+
+      // The late logout lands. It must not trust the authenticated state it
+      // finds (the server may have ended the session the login just minted),
+      // and it must not blindly clear it either: only the cookie knows.
+      await act(async () => {
+        pendingLogout.resolve(LOGOUT_OK());
+        await logoutDone;
+      });
+
+      expect(sessionCalls()).toBe(callsBefore + 1);
+      await waitFor(() => expect(statusText()).toBe(expectedStatus));
+      expect(userText()).toBe(expectedUser);
+    },
+  );
 });

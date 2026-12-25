@@ -59,7 +59,7 @@ export function ReportsView() {
         <RecordPanel
           title="Per-shift Reports"
           subtitle="One row per person per shift · reviewed by QA leads"
-          path="/w2/reports"
+          awaits="W2 reports API"
         >
           <ColumnHeaderRow
             columns={REPORT_COLUMNS}
@@ -69,8 +69,8 @@ export function ReportsView() {
           <HonestEmpty
             icon={<FileText size={20} strokeWidth={1.8} />}
             title="No shift reports yet — awaits the W2 reports API"
-            body="Submitted reports appear here once the reports endpoint returns rows. No sample reports, ratings or summaries are fabricated."
-            path="/w2/reports"
+            body="Submitted reports appear here once the W2 reports API returns rows. No sample reports, ratings or summaries are fabricated."
+            awaits="W2 reports API"
           />
         </RecordPanel>
 
@@ -89,7 +89,7 @@ export function ReportsView() {
             tight
             icon={<BarChart3 size={20} strokeWidth={1.8} />}
             title="No rollup yet"
-            body="Submitted count, average rating and pending review all derive from the reports endpoint once it returns rows. Nothing above is counted, averaged or estimated in the meantime."
+            body="Submitted count, average rating and pending review all derive from the W2 reports API once it returns rows. Nothing above is counted, averaged or estimated in the meantime."
           />
         </RecordPanel>
       </div>

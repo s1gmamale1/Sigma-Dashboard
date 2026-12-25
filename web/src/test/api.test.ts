@@ -367,6 +367,33 @@ describe("apiFetch malformed 2xx responses", () => {
     expect(error.code).toBe("malformed_response");
   });
 
+  it('rejects {"data":{"logged_out":true}} — a 2xx that omits "error" entirely', async () => {
+    fetchMock.mockResolvedValue(
+      jsonResponse(200, { data: { logged_out: true } }, { "content-type": "application/json" }),
+    );
+
+    const error = await apiFetch("/api/v1/platform/auth/logout", { method: "POST" }).catch(
+      (caught) => caught,
+    );
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.code).toBe("malformed_response");
+    expect(error.status).toBe(200);
+  });
+
+  it.each([
+    ["omits error", { data: { ok: true }, meta: null }],
+    ["sends error: undefined", { data: { ok: true }, meta: null, error: undefined }],
+    ["sends error: false", { data: { ok: true }, meta: null, error: false }],
+    ["sends error: 0", { data: { ok: true }, meta: null, error: 0 }],
+    ["sends error: ''", { data: { ok: true }, meta: null, error: "" }],
+  ])("throws for a 200 whose envelope %s", async (_label, body) => {
+    fetchMock.mockResolvedValue(jsonResponse(200, body));
+    const error = await apiFetch("/api/v1/platform/auth/session").catch((caught) => caught);
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.code).toBe("malformed_response");
+  });
+
   it("accepts a 200 with no content-type header but a valid envelope", async () => {
     fetchMock.mockResolvedValue(jsonResponse(200, { data: { ok: true }, error: null }));
     const result = await apiFetch<{ ok: boolean }>("/api/v1/platform/auth/session");

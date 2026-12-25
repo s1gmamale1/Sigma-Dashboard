@@ -42,19 +42,31 @@ const PREVIEW_URL = `http://127.0.0.1:${PREVIEW_PORT}`;
 const THEME_STORAGE_KEY = "sigma-ui-theme";
 const DEFAULT_OUT = "/workspace/qa-receipts/sigma-w1-fe";
 
+/* Each Team section is its own case: the four tabs are deep-linkable through
+   ?tab=, they render different column strips, and only one panel is mounted at
+   a time — so a single /team case would leave three sections unchecked.
+   ?tab=tonight is the default section, which is why plain /team is not repeated. */
 const ROUTES = [
   { name: "home", path: "/" },
   { name: "projects", path: "/projects" },
   { name: "project-overview", path: "/projects/demo" },
   { name: "reviews", path: "/reviews" },
-  { name: "team", path: "/team" },
+  { name: "team-tonight", path: "/team?tab=tonight" },
+  { name: "team-history", path: "/team?tab=history" },
+  { name: "team-reports", path: "/team?tab=reports" },
+  { name: "team-performance", path: "/team?tab=performance" },
   { name: "admin", path: "/admin" },
   { name: "login", path: "/login" },
 ];
 
+/* The two desktop widths the lane checks (1440x900 and 1280x800) plus the
+   phone. 1280 is the one that catches a column strip or a two-column record
+   rail that only just fits at 1440. */
+const MOBILE_VIEWPORT = { width: 390, height: 844 };
 const VIEWPORTS = [
   { width: 1440, height: 900 },
-  { width: 390, height: 844 },
+  { width: 1280, height: 800 },
+  MOBILE_VIEWPORT,
 ];
 
 const THEMES = ["light", "dark"];
@@ -323,13 +335,16 @@ async function checkCase({ browser, baseUrl, outDir, route, viewport, theme, men
   });
 
   try {
-    const target = new URL(route.path, baseUrl).toString();
-    const response = await page.goto(target, { waitUntil: "domcontentloaded", timeout: 30000 });
+    const target = new URL(route.path, baseUrl);
+    const response = await page.goto(target.toString(), { waitUntil: "domcontentloaded", timeout: 30000 });
     record.status = response ? response.status() : null;
     await page.waitForLoadState("load");
     await page.waitForTimeout(400);
-    record.finalPath = new URL(page.url()).pathname;
-    const expectedPath = route.path;
+    /* Compared with the query string, not just the pathname: a Team case is
+       only on the section it asked for if ?tab= survived the navigation. */
+    const landed = new URL(page.url());
+    record.finalPath = `${landed.pathname}${landed.search}`;
+    const expectedPath = `${target.pathname}${target.search}`;
     if (record.finalPath !== expectedPath) {
       record.failures.push(`landed on ${record.finalPath}, expected ${expectedPath}`);
     }
@@ -466,13 +481,31 @@ async function main() {
         baseUrl,
         outDir,
         route: ROUTES[0],
-        viewport: VIEWPORTS[1],
+        viewport: MOBILE_VIEWPORT,
         theme,
         menuOpen: true,
       });
       cases.push(record);
       process.stdout.write(`${record.ok ? "PASS" : "FAIL"}  ${record.name}\n`);
       for (const failure of record.failures) process.stdout.write(`        - ${failure}\n`);
+    }
+
+    /* W2 gate: each Team section at 390x844 with the drawer open, both themes. */
+    for (const theme of THEMES) {
+      for (const route of ROUTES.filter((r) => r.name.startsWith("team-"))) {
+        const record = await checkCase({
+          browser,
+          baseUrl,
+          outDir,
+          route,
+          viewport: MOBILE_VIEWPORT,
+          theme,
+          menuOpen: true,
+        });
+        cases.push(record);
+        process.stdout.write(`${record.ok ? "PASS" : "FAIL"}  ${record.name}\n`);
+        for (const failure of record.failures) process.stdout.write(`        - ${failure}\n`);
+      }
     }
   } finally {
     await browser.close();

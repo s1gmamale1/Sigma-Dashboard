@@ -122,6 +122,22 @@ describe("Team sections", () => {
     );
   });
 
+  it("puts the panel in the tab order, since a section can hold no control", async () => {
+    await renderTeamReady();
+    expect(screen.getByRole("tabpanel")).toHaveAttribute("tabindex", "0");
+  });
+
+  it.each(["tonight", "history", "reports"])(
+    "gives the %s column strip a focusable, named scroll region",
+    async (tab) => {
+      await renderTeamReady(`/team?tab=${tab}`);
+
+      const region = screen.getByRole("region", { name: "Column headers" });
+      expect(region).toHaveAttribute("tabindex", "0");
+      expect(region).toHaveClass("team-scroll");
+    },
+  );
+
   it("falls back to Tonight when ?tab= is unknown", async () => {
     await renderTeamReady("/team?tab=not-a-section");
     expect(screen.getByRole("tab", { name: "Tonight" })).toHaveAttribute(
@@ -373,6 +389,24 @@ describe("Reports", () => {
     const text = container.textContent ?? "";
     expect(text).not.toMatch(/\d+\s*of\s*\d+/);
     expect(text).not.toMatch(/\d+\s*%/);
+  });
+});
+
+describe("awaits chips", () => {
+  /** The honest label each section shows, and nothing resembling a URL. */
+  it.each([
+    ["tonight", "awaits W2 attendance API"],
+    ["history", "awaits reconciled W2 legacy import"],
+    ["reports", "awaits W2 reports API"],
+  ])("labels the %s section %s, never an invented endpoint path", async (tab, label) => {
+    const { container } = await renderTeamReady(`/team?tab=${tab}`);
+
+    expect(screen.getAllByText(label).length).toBeGreaterThan(0);
+
+    // The backend lanes own the paths: this page must not print one it made up.
+    const text = container.textContent ?? "";
+    expect(text).not.toMatch(/\/w2\//);
+    expect(text).not.toMatch(/awaits\s+\//);
   });
 });
 

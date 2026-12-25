@@ -65,6 +65,14 @@
   min-inline-size: 0;
   animation: team-panel-in var(--dur-base) var(--ease) both;
 }
+/* The panel is in the tab order (a section can hold no focusable element at
+   all), so Tab has to show where it landed. The ring is drawn outside the
+   panel edge, clear of the toolbar and record cards inside it. */
+.team-panel:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-offset);
+  border-radius: var(--r-record);
+}
 @keyframes team-panel-in {
   from {
     opacity: 0;
@@ -290,6 +298,13 @@
   border-block: 1px solid var(--divider);
   background: var(--surface-wash);
 }
+/* The strip is a focusable region, so a keyboard-only user can reach it and
+   pan it with the arrow keys. The offset is pulled inward: an outward ring on
+   an `overflow-x: auto` box is clipped by the record card's own radius. */
+.team-scroll:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: calc(var(--focus-offset) * -1);
+}
 .team-head-row {
   display: grid;
   gap: var(--sp-3);
@@ -380,9 +395,9 @@
   gap: var(--sp-2);
   min-inline-size: 0;
 }
-/* An endpoint path is one unbreakable string; without this it sets a
-   min-content floor and widens the page at 390. */
-.team-empty__tags .path {
+/* The label is prose and wraps at its spaces, but a long clause still must not
+   set a min-content floor that widens the page at 390. */
+.team-empty__tags .team-awaits {
   overflow-wrap: anywhere;
 }
 

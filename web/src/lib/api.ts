@@ -309,9 +309,16 @@ export async function apiFetch<T>(
   if (error) {
     throw parseError(response.status, payload, requestId);
   }
-  if (error !== null && error !== undefined) {
-    // Present but falsy (false, 0, ""): not a shape the contract allows.
-    throw malformedResponse(response.status, "Envelope `error` was neither null nor an error.", requestId);
+  if (!("error" in envelope) || error !== null) {
+    // The contract is `{ data, meta, error }` with an explicit `error: null` on
+    // success. A missing key is not "no error": it is a body this app cannot
+    // tell apart from a partial write or a non-Sigma 200, and a present-but-
+    // falsy value (false, 0, "") is not a shape the contract allows either.
+    throw malformedResponse(
+      response.status,
+      'Response body is missing an explicit "error": null on the { data, meta, error } envelope.',
+      requestId,
+    );
   }
 
   return { data: envelope.data as T, meta };

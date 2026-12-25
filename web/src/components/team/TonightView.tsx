@@ -101,7 +101,7 @@ export function TonightView() {
       <RecordPanel
         title="Team Tonight — Roster & Chase State"
         subtitle="Overnight shift · rows arrive once the W2 attendance API reconciles"
-        path="/w2/attendance"
+        awaits="W2 attendance API"
       >
         <ColumnHeaderRow
           columns={TONIGHT_COLUMNS}
@@ -113,7 +113,7 @@ export function TonightView() {
           title="No roster data yet — awaits the W2 attendance API"
           body="Roster rows appear here after the W2 legacy import reconciles and the attendance API lands. No sample names, check-in times or chase counts are shown."
           note={filterNote}
-          path="/w2/attendance"
+          awaits="W2 attendance API"
         />
       </RecordPanel>
     </>

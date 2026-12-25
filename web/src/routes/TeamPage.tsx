@@ -53,14 +53,19 @@ export default function TeamPage() {
       <TeamTabs active={active} onSelect={selectTab} />
 
       {/* One panel at a time. The unselected sections are unmounted rather
-          than hidden, so nothing off-screen can be read out or tabbed into. */}
+          than hidden, so nothing off-screen can be read out or tabbed into.
+
+          tabIndex=0, not -1: the panel is the only way a keyboard user reaches
+          a section whose content is static (Tonight's empty roster has no
+          focusable element at all), so Tab has to land on it. It gets its own
+          :focus-visible ring in team.css. */}
       <div
         className="team-panel"
         role="tabpanel"
         key={active}
         id={teamPanelId(active)}
         aria-labelledby={teamTabId(active)}
-        tabIndex={-1}
+        tabIndex={0}
       >
         {active === "tonight" ? <TonightView /> : null}
         {active === "history" ? <AttendanceHistoryView /> : null}

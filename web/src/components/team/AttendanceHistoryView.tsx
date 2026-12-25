@@ -66,7 +66,7 @@ export function AttendanceHistoryView() {
       <RecordPanel
         title="Attendance History Grid"
         subtitle="Person × shift-day matrix · trailing shift window"
-        path="/w2/attendance/history"
+        awaits="reconciled W2 legacy import"
       >
         <ColumnHeaderRow
           columns={HISTORY_COLUMNS}
@@ -77,7 +77,7 @@ export function AttendanceHistoryView() {
           icon={<CalendarRange size={20} strokeWidth={1.8} />}
           title="No attendance history yet — awaits the reconciled W2 legacy import"
           body="The Person × Shift-day grid populates once the W2 legacy import reconciles. No sample dates, people or status cells are invented here."
-          path="/w2/attendance/history"
+          awaits="reconciled W2 legacy import"
         />
       </RecordPanel>
     </>
