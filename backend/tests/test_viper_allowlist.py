@@ -216,3 +216,59 @@ def test_edit_or_viper_off_allowlist_refuses_presented_viper_credentials(viper_c
     ):
         r = client.post(OFF_ALLOWLIST_PROBE, headers=headers)
         assert_envelope(r, 401, message="Invalid Viper token")
+
+
+# --------------------------------------------------------------------------- #
+# A *blank* X-Viper-Token is a presented credential, not an absent one.
+# FastAPI's APIKeyHeader(auto_error=False) collapses "" to None, which would let a
+# blank header fall through to the bearer token or the cookie session.
+# --------------------------------------------------------------------------- #
+
+BLANK = ["", "   "]
+
+
+@pytest.mark.parametrize("blank", BLANK)
+def test_blank_viper_header_never_falls_through_to_bearer(viper_client, blank):
+    """A blank Viper header plus a valid user JWT is 401 — on and off the allowlist."""
+    client, settings = viper_client
+    _probe(client, OFF_ALLOWLIST_PROBE, require_edit_or_viper)
+    for path in (IMPORT_PATH, OFF_ALLOWLIST_PROBE):
+        r = client.post(path, headers={"X-Viper-Token": blank, **user_headers(settings, "admin")})
+        assert_envelope(r, 401, message="Invalid Viper token")
+
+
+@pytest.mark.parametrize("blank", BLANK)
+def test_blank_viper_header_never_falls_through_to_cookie(viper_client, blank):
+    """…and never to the cookie session either, CSRF token or not."""
+    client, _ = viper_client
+    csrf = cookie_login(client, "admin")
+    for headers in ({}, {"X-CSRF-Token": csrf}):
+        r = client.post(IMPORT_PATH, headers={"X-Viper-Token": blank, **headers})
+        assert_envelope(r, 401, message="Invalid Viper token")
+
+
+@pytest.mark.parametrize("blank", BLANK)
+def test_blank_viper_header_rejected_on_viper_routes(viper_client, blank):
+    """require_viper refuses a blank header on /api/v1/viper/*, bearer or not."""
+    client, settings = viper_client
+    for path, payload in ENDPOINTS.items():
+        if path == IMPORT_PATH:
+            continue
+        for extra in (
+            {},
+            {"Authorization": f"Bearer {VIPER_TOKEN}"},
+            user_headers(settings, "admin"),
+        ):
+            r = client.post(path, headers={"X-Viper-Token": blank, **extra}, json=payload)
+            assert_envelope(r, 401, message="Invalid Viper token")
+
+
+@pytest.mark.parametrize("blank", BLANK)
+def test_blank_viper_header_rejected_with_viper_bearer_on_import(viper_client, blank):
+    """The blank header decides even when the bearer carries the real Viper secret."""
+    client, _ = viper_client
+    r = client.post(
+        IMPORT_PATH,
+        headers={"X-Viper-Token": blank, "Authorization": f"Bearer {VIPER_TOKEN}"},
+    )
+    assert_envelope(r, 401, message="Invalid Viper token")
