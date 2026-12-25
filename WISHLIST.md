@@ -391,5 +391,8 @@ pill fallback. The legacy file:line references above stay valid for the legacy a
   legacy `backend/app/**` and `scripts/**`. Widen the CI selection as legacy modules are touched or retired.
 - 🧹 **[low] Legacy `frontend/` lint step skips with a notice** — `eslint` isn't installed or configured in the legacy
   SPA. The new `web/` app gets real lint in W1, and legacy lint is retired at cutover rather than retrofitted.
-- 🧹 **[med] Legacy `frontend/` `npm ci` reports 12 advisories (1 critical, 8 high)** — these were already there
-  before W1. Triage at cutover, or sooner if one is reachable at runtime.
+- 🧹 **[med] Legacy `frontend/` npm advisories, triaged 2026-12-25** — the full tree has 12 (1 critical `vite`;
+  high `brace-expansion`, `js-yaml`, `nanoid`, `parse5`, `postcss`, `source-map-js`, `undici`, `zod`; 3 moderate).
+  `npm audit --omit=dev` shows exactly **one shipped** advisory: `zod` (high, fix available). The rest are build- or
+  dev-only. Legacy stays byte-frozen until cutover (:8001 rule), so the `zod` bump waits for Leo's call or cutover.
+  `web/` must carry zero high or critical advisories on shipped dependencies.
