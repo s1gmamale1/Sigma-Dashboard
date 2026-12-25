@@ -361,3 +361,40 @@ rate-limit window, role × area permission matrix, grace-minute 15/16 boundary, 
 and error paths, core read-route tests, lifespan sync gating, optimistic chase-state rollback, expired-session
 logout, SSE assistant stream parsing, destructive-action guards, date helpers, chart NaN clamping, unknown-status
 pill fallback. The legacy file:line references above stay valid for the legacy app only.
+
+---
+
+## 🔁 Wave 1 corrections to the Wave 0 carry-over (2026-12-25)
+
+> Append-only corrections from the Wave 0 gate on PR #10 (Raphael light gate Important #7, sigma
+> second-look Minors at WISHLIST:310 and :338). The Wave 0 lines above stay as written; these lines win.
+
+- ✏️ **[correction] "Glass Console recipes" (Wave 0 deferral: Tailwind / shadcn)** — Direction B, the full
+  Tuff Designs redesign, is the default W1 target per Leo's EXECUTE (Dec 25). Radix primitives are dressed in
+  the **selected direction's** component recipes (B's token system and states sheet). Glass Console recipes
+  apply only if Leo overrides to A, which is a token swap. Plain CSS custom properties stay the one token source.
+- ✏️ **[correction] auto-accept "(W8 territory)"** — ROADMAP keeps an auto-accept policy out of W8. It is
+  separately designed future scope that needs Leo's explicit approval of an auditable policy. Acceptance stays
+  human in every wave through W9.
+- ✏️ **[correction] typed client "(W1)"** — W1 ships only the OpenAPI drift check in CI. Generating and adopting
+  the typed client is a W4 deliverable per ROADMAP. `openapi.d.ts` drift stays open until then.
+
+### 🧹 Parked from Wave 0 mockups
+
+- 🧹 **[low] Mocked — Direction A bottom nav overlaps content at the fold at 390×844** — the page still scrolls
+  past it. A is the alternate, not the default; fix only if Leo overrides to A or it's cheap in W1
+  (Michelangelo's nit, Raphael light gate Important #2).
+
+### 🧰 W1 CI scoping (2026-12-25)
+
+- 🧹 **[med] CI ruff runs error-level rules only (`E9,F63,F7,F82`)** — the full ruleset reports 155 findings in
+  legacy `backend/app/**` and `scripts/**`. Widen the CI selection as legacy modules are touched or retired.
+- 🧹 **[low] Legacy `frontend/` lint step skips with a notice** — `eslint` isn't installed or configured in the legacy
+  SPA. The new `web/` app gets real lint in W1, and legacy lint is retired at cutover rather than retrofitted.
+- 🧹 **[med] Legacy `frontend/` npm advisories, triaged 2026-12-25** — the full tree has 12 (1 critical `vite`;
+  high `brace-expansion`, `js-yaml`, `nanoid`, `parse5`, `postcss`, `source-map-js`, `undici`, `zod`; 3 moderate).
+  `npm audit --omit=dev` shows exactly **one shipped** advisory: `zod` (high, fix available). The rest are build- or
+  dev-only. Legacy stays byte-frozen until cutover (:8001 rule), so the `zod` bump waits for Leo's call or cutover.
+  `web/` must carry zero high or critical advisories on shipped dependencies.
+  Jorvis call (2026-12-25): **hold until cutover**. The legacy app is only reachable internally until then,
+  and the `zod` fix is due at cutover. If Raphael rates it Critical for legacy, it goes to Jorvis, then Leo.

@@ -9,3 +9,6 @@ google-auth==2.40.3
 pytest==8.4.1
 httpx==0.28.1
 websockets==14.1
+ruff==0.17.8
+alembic==1.20.1
+psycopg[binary]==3.3.11

@@ -394,9 +394,10 @@ tbody th[scope="row"] { font: inherit; font-weight: 600; text-transform: none; l
   .user-menu__name { display: none; }
   .user-menu { padding: 0; background: none; }
 
-  /* 136px of tail clearance: 44px mock strip + 60px bottom bar + breathing
-     room, so the end of the document never sits under the fixed chrome. */
-  .content { width: calc(100% - var(--sp-4) * 2); padding: var(--sp-4) 0 136px; }
+  /* 180px of tail clearance: 44px mock strip + 64px bottom bar + breathing
+     room, plus scroll-padding-bottom so focused/scrolled content clears the fixed bottom nav. */
+  html { scroll-padding-bottom: 120px; }
+  .content { width: calc(100% - var(--sp-4) * 2); padding: var(--sp-4) 0 180px; }
   .grid-2, .grid-3, .split { grid-template-columns: 1fr; }
   .metric-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .facts > div { grid-template-columns: 1fr; gap: 2px; }

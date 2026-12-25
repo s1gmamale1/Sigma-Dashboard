@@ -26,6 +26,12 @@
   .tok-sample { padding: var(--sp-3); border-radius: var(--r-control); background: var(--surface); }
   @media (max-width: 920px) { .tok-wrap { grid-template-columns: 1fr; } }
 </style>
+<script>
+  (function () {
+    var t = new URLSearchParams(location.search).get('theme');
+    if (t === 'dark' || t === 'light') document.documentElement.setAttribute('data-theme', t);
+  })();
+</script>
 </head>
 <body>
 <div class="app-shell">

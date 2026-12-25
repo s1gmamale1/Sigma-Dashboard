@@ -14,7 +14,14 @@ def migrate_off_day(target: Engine) -> None:
     """SQLite can't ALTER a CHECK constraint. If attendance_records predates the
     off_day status, rebuild it once (rename → drop named indexes → recreate from
     metadata → copy rows → drop old). Idempotent: no-ops when the DDL already
-    mentions off_day or the table doesn't exist yet."""
+    mentions off_day or the table doesn't exist yet.
+
+    Legacy SQLite-only: it reads ``sqlite_master``, which does not exist on
+    PostgreSQL. The PostgreSQL schema is owned by Alembic (the baseline already
+    ships the off_day CHECK), so on any other dialect this is a no-op rather
+    than a crash at startup."""
+    if target.dialect.name != "sqlite":
+        return
     with target.connect() as conn:
         ddl = conn.execute(
             text("SELECT sql FROM sqlite_master WHERE type='table' AND name='attendance_records'")
@@ -49,7 +56,13 @@ def migrate_report_rating(target: Engine) -> None:
     """The daily-report score moved from the 1–4 band int to a 0–100 percent
     (Abdul, 2026-06-12). Rebuild reports once if its CHECK still caps at 4,
     scaling legacy band ints ×25 (4→100, 3→75, 2→50, 1→25) so every historical
-    row lands in the same leaderboard band under the new thresholds. Idempotent."""
+    row lands in the same leaderboard band under the new thresholds. Idempotent.
+
+    Legacy SQLite-only, for the same reason as ``migrate_off_day``: it inspects
+    ``sqlite_master``. On PostgreSQL the 0–100 CHECK comes from the Alembic
+    baseline, so this returns immediately."""
+    if target.dialect.name != "sqlite":
+        return
     with target.connect() as conn:
         ddl = conn.execute(
             text("SELECT sql FROM sqlite_master WHERE type='table' AND name='reports'")

@@ -3,7 +3,7 @@
   "info": {
     "title": "Sigma Dashboard",
     "summary": "Internal ops dashboard API for the Viper-tracked team.",
-    "description": "The internal API behind the **Sigma Dashboard** \u2014 attendance, daily reports &\nperformance, goals, and project condition for the Viper-tracked team.\n\n### Conventions\n- **Base path:** every endpoint lives under `/api/v1`.\n- **Envelope:** every response is `{ \"data\": <payload|null>, \"meta\": {\u2026}, \"error\": <null|{code,message,details}> }`.\n  On success `error` is `null`; on failure `data` is `null` and the HTTP status is non-2xx.\n- **Time:** datetimes are ISO-8601 with offset; dates are `YYYY-MM-DD` (the shift day, Asia/Tashkent).\n\n### Authentication\nTwo schemes (see the **Authorize** button):\n- **AdminBearer** \u2014 `POST /auth/login` returns an `access_token`; send it as\n  `Authorization: Bearer <token>` on every read/admin endpoint. Tokens expire (default 8h).\n- **ViperToken** \u2014 the ingest agent writes via `/viper/*` using the shared `X-Viper-Token`\n  header (a bearer of the same secret also works).\n\n### Errors\n`401` missing/invalid credentials \u00b7 `403` wrong subject \u00b7 `404` not found \u00b7\n`422` validation (details in `error.details.errors`). All errors use the envelope above.\n",
+    "description": "The internal API behind the **Sigma Dashboard** \u2014 attendance, daily reports &\nperformance, goals, and project condition for the Viper-tracked team.\n\n### Conventions\n- **Base path:** every endpoint lives under `/api/v1`.\n- **Envelope:** every response is `{ \"data\": <payload|null>, \"meta\": {\u2026}, \"error\": <null|{code,message,details}> }`.\n  On success `error` is `null`; on failure `data` is `null` and the HTTP status is non-2xx.\n- **Time:** datetimes are ISO-8601 with offset; dates are `YYYY-MM-DD` (the shift day, Asia/Tashkent).\n\n### Authentication\nTwo schemes (see the **Authorize** button):\n- **AdminBearer** \u2014 `POST /auth/login` returns an `access_token`; send it as\n  `Authorization: Bearer <token>` on every read/admin endpoint. Tokens expire (default 8h).\n- **ViperToken** \u2014 the ingest agent writes via `/viper/*` using the shared `X-Viper-Token`\n  header (a bearer of the same secret also works). If X-Viper-Token is present,\n  it alone decides, even when wrong; the bearer is used only when the header is absent.\n\n### Errors\n`401` missing/invalid credentials \u00b7 `403` wrong subject \u00b7 `404` not found \u00b7\n`422` validation (details in `error.details.errors`). All errors use the envelope above.\n",
     "contact": {
       "name": "Sigma Dashboard (internal)"
     },
@@ -2575,13 +2575,39 @@
         ]
       }
     },
+    "/api/v1/hq/actions": {
+      "get": {
+        "tags": [
+          "HQ"
+        ],
+        "summary": "HQ action capabilities + gate status",
+        "description": "Read-only: what actions exist and whether the gate is open. No secrets.",
+        "operationId": "hq_actions_status_api_v1_hq_actions_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/hq/actions/{action}": {
       "post": {
         "tags": [
           "HQ"
         ],
-        "summary": "Control action (disabled in MVP)",
-        "description": "Always refuses in the MVP. Order: feature-flag gate \u2192 sign-off gate \u2192 501.",
+        "summary": "Submit a signed HQ control action (dry-run by default)",
         "operationId": "hq_action_api_v1_hq_actions__action__post",
         "security": [
           {
@@ -2599,23 +2625,70 @@
             }
           }
         ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ActionRequest"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "null",
-                  "title": "Response Hq Action Api V1 Hq Actions  Action  Post"
+                  "$ref": "#/components/schemas/Envelope"
                 }
               }
             }
           },
           "403": {
-            "description": "Actions disabled, or sign-off header missing."
+            "description": "Disabled, no secret, missing/invalid signoff, or destructive-not-allowed."
           },
-          "501": {
-            "description": "Action recognized but not implemented (read-only MVP)."
+          "404": {
+            "description": "Unknown action."
+          },
+          "422": {
+            "description": "Missing required target fields."
+          },
+          "502": {
+            "description": "Action forwarded but the control socket failed."
+          }
+        }
+      }
+    },
+    "/api/v1/platform/auth/login": {
+      "post": {
+        "tags": [
+          "Platform auth"
+        ],
+        "summary": "Session Login",
+        "description": "Sign in and start a server-side session carried by an HttpOnly cookie.",
+        "operationId": "session_login_api_v1_platform_auth_login_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
           },
           "422": {
             "description": "Validation Error",
@@ -2628,6 +2701,60 @@
             }
           }
         }
+      }
+    },
+    "/api/v1/platform/auth/session": {
+      "get": {
+        "tags": [
+          "Platform auth"
+        ],
+        "summary": "Current Session",
+        "description": "The signed-in user for the current session (or bearer, as on `/auth/me`).",
+        "operationId": "current_session_api_v1_platform_auth_session_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/platform/auth/logout": {
+      "post": {
+        "tags": [
+          "Platform auth"
+        ],
+        "summary": "Session Logout",
+        "description": "Revoke the current session server-side and clear the cookies.\n\nCookie-authenticated calls must carry `X-CSRF-Token` (enforced in\n`get_current_user`). A bearer-authenticated caller does not revoke the cookie\nsession that may ride along; the cookies are still cleared.",
+        "operationId": "session_logout_api_v1_platform_auth_logout_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
       }
     }
   },
@@ -2652,6 +2779,22 @@
           "run_id"
         ],
         "title": "AbortRequest"
+      },
+      "ActionRequest": {
+        "properties": {
+          "target": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Target"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "title": "Dry Run",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "ActionRequest"
       },
       "AttendanceCell": {
         "properties": {

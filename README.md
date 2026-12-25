@@ -99,3 +99,57 @@ No Show / Absent) map straight to the dashboard; the Arrival time only sets the 
 detail. There are no charges. `POST /api/v1/attendance/import-sheet` runs the same pull on
 demand. Run the service with a **single** worker so only one scheduler fires (the import is
 idempotent regardless).
+
+### Platform session settings (W1, optional)
+
+The cookie-session login at `/api/v1/platform/auth/*` (ADR 0003) reads three optional settings:
+
+```env
+SIGMA_SESSION_COOKIE_SECURE=true     # default true; set false for plain-HTTP local dev
+SIGMA_SESSION_COOKIE_SAMESITE=lax    # lax (default) or strict
+SIGMA_SESSION_MINUTES=480            # session lifetime, default 480
+```
+
+The SPA and API must be served from one origin for the `SameSite` cookie to work. The legacy
+bearer login at `/api/v1/auth/login` is unchanged.
+
+### PostgreSQL, migrations and sample data (W1)
+
+The rebuild runs on PostgreSQL 17. The schema comes from Alembic (`backend/migrations/`), and its
+baseline is built from the models, not from a legacy database. The legacy :8001 app keeps its
+SQLite file and is not touched.
+
+```bash
+# throwaway local Postgres 17 (Debian/Ubuntu: apt install postgresql-17)
+P=/usr/lib/postgresql/17/bin
+$P/initdb -D /tmp/sigma-pg -A trust -U postgres
+$P/pg_ctl -D /tmp/sigma-pg -o "-p 55432 -k /tmp" -l /tmp/sigma-pg.log start
+psql -h /tmp -p 55432 -U postgres -c "create database sigma"
+
+export SIGMA_DATABASE_URL="postgresql+psycopg://postgres@/sigma?host=/tmp&port=55432"
+alembic -c backend/alembic.ini upgrade head     # create the schema
+alembic -c backend/alembic.ini check            # must print: No new upgrade operations detected.
+python scripts/seed_sample.py                   # synthetic sample data only; rerun is a no-op
+
+# migration round-trip test. SIGMA_TEST_PG_URL is a *server* connection: the test
+# creates its own sigma_alembic_test_<uuid> database and drops it afterwards. It
+# never drops the database you name, and never touches a schema inside it.
+SIGMA_TEST_PG_URL="postgresql+psycopg://postgres@/postgres?host=/tmp&port=55432" \
+  pytest -q backend/tests/test_alembic_baseline.py
+```
+
+**Both tools require an explicit PostgreSQL URL.** `migrations/env.py` and `scripts/seed_sample.py`
+accept `postgresql://`, `postgresql+psycopg://` or `postgres://` (all normalized to
+`postgresql+psycopg://`, since this repo pins psycopg 3) from `SIGMA_DATABASE_URL` or `.env`.
+Anything missing or non-PostgreSQL is a clear error and a nonzero exit — neither tool ever falls
+back to the app's `sqlite:///./dashboard.db` default, so a forgotten env var can't quietly migrate
+or seed a developer's SQLite file. For the same reason, `env.py` aborts when `alembic.ini`'s
+`sqlalchemy.url` is set programmatically *and* `SIGMA_DATABASE_URL` names a different database,
+rather than letting the ambient variable win.
+
+The seed is exactly 4 obviously-fake people, 12 attendance records, 1 report and 1 goal. It
+contains no real names, emails or IDs, and it creates **no user accounts**: the first `admin` is
+bootstrapped from `SIGMA_ADMIN_USERNAME` + `SIGMA_ADMIN_PASSWORD` (or `SIGMA_ADMIN_PASSWORD_HASH`)
+on the first API start, and that bootstrap only runs while the `users` table is empty — a seeded
+account would leave the deployment with zero admins. Add further accounts with
+`scripts/create_user.py` or the admin Users UI.

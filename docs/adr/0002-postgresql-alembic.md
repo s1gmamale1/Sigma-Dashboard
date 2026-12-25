@@ -32,10 +32,11 @@ SQLite adapter first. That split is unresolved and is Leo's call.
 
 1. **PostgreSQL is the database for the platform domain, server-side sessions and the job table.**
    Sessions in particular must be revocable server-side (ADR 0003), which needs a real store.
-2. **Alembic is the only schema-change mechanism.** A baseline migration captures the legacy schema
-   as it actually exists — generated from a read-only snapshot of the live database, not only from
-   the models, because hand-rolled rebuilds have reshaped it
-   (`backend/app/bootstrap.py:13-81`). `create_all` is retired for the new stack.
+2. **Alembic is the only schema-change mechanism.** In W1 the baseline migration is authored from the
+   current models and proven on synthetic sample data; W1 does not wait on a legacy DB copy.
+   Because hand-rolled rebuilds have reshaped the live schema (`backend/app/bootstrap.py:13-81`),
+   the baseline is then reconciled against a read-only snapshot of the live database as a separate
+   step once the copy arrives (decision 9, W2). Any drift found there lands as a new migration. `create_all` is retired for the new stack.
 3. **CI runs `alembic upgrade head` and `downgrade` against a disposable PostgreSQL instance** on
    every PR, alongside a synthetic seed. This repo is public, so seeds are synthetic only.
 4. **Jobs live in a DB-backed job table** with leases, retries and de-duplication. No Redis unless a
@@ -92,7 +93,7 @@ migration wave, Option B makes it an adapter-boundary wave.
 
 - PostgreSQL is new operational surface: it needs hosting, backups and a restore drill. Hosting and
   budget are **open decision 1** and the legacy Mac is offline.
-- A baseline generated from a live snapshot requires **access to a legacy DB copy** — **open
+- Reconciling the baseline against a live snapshot requires **access to a legacy DB copy** — **open
   decision 9**. Without it, W2 cannot rehearse, and no amount of synthetic data substitutes.
 - Until the consolidation sub-decision lands, W2's deliverables are provisional.
 - The legacy process keeps its SQLite engine path until cutover (ADR 0004), so both configurations
@@ -102,9 +103,10 @@ migration wave, Option B makes it an adapter-boundary wave.
 
 - **Leo:** decide option A or B (decision 2), and grant access to a legacy DB copy (decision 9).
 - W1 (Donatello): Alembic baseline + `upgrade`/`downgrade` on disposable PostgreSQL in CI; a test
-  diffing models against the snapshot-derived baseline.
+  diffing the models against the baseline. The snapshot diff follows in W2.
 - W1 (Donatello): job table with leases, retries and de-duplication.
 - W2: reconciliation tooling — counts, checksums, ids/FKs/nulls/statuses, sampled rows — and a
   repeatable rehearsal.
 - W9: measured migration rehearsal and restore drill; the real migration stops for Leo.
-- Supersede this ADR with a follow-up once the sub-decision is answered; do not edit this text.
+- Supersede this ADR with a follow-up once the sub-decision is answered. (Amended in W1 while still
+  Proposed: the baseline source moved from the snapshot to the models, per Jorvis, Dec 25 2026.)

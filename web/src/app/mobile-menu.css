@@ -1,0 +1,278 @@
+/* ============================================================================
+   Mobile navigation — Direction B "Paper Desk" component layer.
+
+   Built on the Direction B semantic roles only (--surface, --ink, --secondary,
+   --divider, --selected, --action, --focus, --e-2 and the spacing / radius /
+   motion scales from design/mockups/b/tokens.css). No new colour decisions.
+
+   QA gate #5: nothing here touches `html`/`body` overflow. The drawer owns its
+   own vertical scroll, so at 390x844 the page still scrolls to the bottom with
+   the menu both open and closed, and nothing is ever wider than the viewport.
+   ========================================================================== */
+
+/* ---- Trigger ------------------------------------------------------------ */
+/* Visible on narrow viewports only; above the Direction B 860px breakpoint the
+   persistent sidebar carries navigation instead. */
+.menu-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2, 8px);
+  min-block-size: 40px;
+  padding: var(--sp-2, 8px) var(--sp-3, 12px);
+  border: 1px solid var(--field-edge, #8a90a0);
+  border-radius: var(--r-action, 12px);
+  background: var(--surface, #ffffff);
+  color: var(--ink, #151922);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.menu-button:hover {
+  background: var(--surface-wash, #eef0f6);
+}
+
+.menu-button:focus-visible {
+  outline: var(--focus-width, 2px) solid var(--focus, #d0021a);
+  outline-offset: var(--focus-offset, 2px);
+}
+
+@media (min-width: 861px) {
+  .menu-button {
+    display: none;
+  }
+}
+
+/* ---- Overlay ------------------------------------------------------------ */
+.mobile-menu__backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  background: rgba(21, 25, 34, 0.55);
+  animation: mobile-menu-fade var(--dur-base, 200ms) var(--ease, cubic-bezier(0.2, 0.6, 0.2, 1));
+}
+
+[data-theme="dark"] .mobile-menu__backdrop {
+  background: rgba(0, 0, 0, 0.66);
+}
+
+.mobile-menu__drawer {
+  position: fixed;
+  inset-block: 0;
+  inset-inline-end: 0;
+  z-index: 71;
+  box-sizing: border-box;
+  /* A percentage, not vw: for a fixed element the containing block is the
+     viewport minus any classic scrollbar, so this can never overflow. */
+  inline-size: min(320px, 86%);
+  max-inline-size: 100%;
+  /* The drawer scrolls, the document never gets locked. */
+  max-block-size: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4, 16px);
+  padding: var(--sp-4, 16px) var(--sp-3, 12px) var(--sp-5, 20px);
+  border-inline-start: 1px solid var(--divider, #e4e8f2);
+  background: var(--surface, #ffffff);
+  color: var(--ink, #151922);
+  box-shadow: var(--e-2, 0 6px 16px rgba(21, 25, 34, 0.1));
+  animation: mobile-menu-slide var(--dur-base, 200ms) var(--ease, cubic-bezier(0.2, 0.6, 0.2, 1));
+}
+
+@keyframes mobile-menu-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes mobile-menu-slide {
+  from {
+    transform: translateX(8px);
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mobile-menu__backdrop,
+  .mobile-menu__drawer {
+    animation: none;
+  }
+}
+
+/* ---- Drawer head -------------------------------------------------------- */
+.mobile-menu__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-3, 12px);
+  padding: 0 var(--sp-3, 12px) var(--sp-3, 12px);
+  border-block-end: 1px solid var(--divider, #e4e8f2);
+}
+
+.mobile-menu__workspace {
+  display: grid;
+  gap: 2px;
+  min-inline-size: 0;
+}
+
+.mobile-menu__workspace strong {
+  font-size: var(--fs-section, 18px);
+  line-height: var(--lh-section, 24px);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.mobile-menu__support {
+  display: block;
+  font-size: var(--fs-micro, 12px);
+  line-height: var(--lh-micro, 16px);
+  color: var(--secondary, #4b5160);
+  overflow-wrap: anywhere;
+}
+
+.mobile-menu__close {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1, 4px);
+  flex: none;
+  min-block-size: 32px;
+  padding: var(--sp-1, 4px) var(--sp-3, 12px);
+  border: 1px solid var(--divider, #e4e8f2);
+  border-radius: var(--r-action, 12px);
+  background: var(--surface, #ffffff);
+  color: var(--ink, #151922);
+  font-size: var(--fs-support, 13px);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.mobile-menu__close:hover {
+  background: var(--surface-wash, #eef0f6);
+}
+
+/* ---- Groups ------------------------------------------------------------- */
+.mobile-menu__group {
+  display: grid;
+  gap: 2px;
+  align-content: start;
+  min-inline-size: 0;
+}
+
+.mobile-menu__overline {
+  display: block;
+  padding: 0 var(--sp-3, 12px) var(--sp-1, 4px);
+  font-size: var(--fs-micro, 12px);
+  line-height: var(--lh-micro, 16px);
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--secondary, #4b5160);
+}
+
+/* One row shape for links and in-drawer buttons alike. */
+.mobile-menu__item {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  box-sizing: border-box;
+  inline-size: 100%;
+  min-inline-size: 0;
+  min-block-size: 44px;
+  padding: var(--sp-2, 8px) var(--sp-3, 12px);
+  border: 0;
+  border-inline-start: 3px solid transparent;
+  border-radius: var(--r-action, 12px);
+  background: none;
+  color: var(--ink, #151922);
+  font: inherit;
+  font-weight: 500;
+  text-align: start;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  transition: background var(--dur-fast, 120ms) var(--ease, cubic-bezier(0.2, 0.6, 0.2, 1));
+}
+
+.mobile-menu__item:hover {
+  background: var(--surface-wash, #eef0f6);
+}
+
+.mobile-menu__item[aria-current] {
+  border-inline-start-color: var(--action, #ec031d);
+  background: var(--selected, #fde7ea);
+  font-weight: 700;
+}
+
+.mobile-menu__drawer :focus-visible {
+  outline: var(--focus-width, 2px) solid var(--focus, #d0021a);
+  outline-offset: var(--focus-offset, 2px);
+}
+
+.mobile-menu__who {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2, 8px);
+  margin: 0;
+  padding: var(--sp-2, 8px) var(--sp-3, 12px);
+  min-inline-size: 0;
+}
+
+.mobile-menu__initials {
+  display: grid;
+  place-items: center;
+  flex: none;
+  inline-size: 28px;
+  block-size: 28px;
+  border-radius: var(--r-field, 10px);
+  background: var(--surface-wash, #eef0f6);
+  color: var(--secondary, #4b5160);
+  font-size: var(--fs-micro, 12px);
+  font-weight: 700;
+}
+
+.mobile-menu__whotext {
+  display: grid;
+  gap: 2px;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.mobile-menu__signedout {
+  margin: 0;
+  padding: var(--sp-2, 8px) var(--sp-3, 12px);
+}
+
+/* ---- MOCKED badge ------------------------------------------------------- */
+/* Same plum / white pair as the docked strip in design/mockups/b/app.css, so
+   the drawer reads as mocked at a glance without inventing a new colour. */
+.mobile-menu__mocked {
+  align-self: flex-start;
+  margin: auto 0 0;
+  margin-inline: var(--sp-3, 12px);
+  padding: 2px var(--sp-2, 8px);
+  border-radius: var(--r-chip, 6px);
+  background: #3f1d52;
+  color: #ffffff;
+  font-size: var(--fs-micro, 12px);
+  line-height: var(--lh-micro, 16px);
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+
+@media (forced-colors: active) {
+  .mobile-menu__drawer {
+    border-inline-start: 1px solid CanvasText;
+  }
+
+  .mobile-menu__item[aria-current] {
+    border-inline-start-color: Highlight;
+  }
+
+  .mobile-menu__drawer :focus-visible {
+    outline-color: Highlight;
+  }
+}

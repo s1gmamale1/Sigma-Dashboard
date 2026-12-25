@@ -72,7 +72,8 @@ Two schemes (see the **Authorize** button):
 - **AdminBearer** — `POST /auth/login` returns an `access_token`; send it as
   `Authorization: Bearer <token>` on every read/admin endpoint. Tokens expire (default 8h).
 - **ViperToken** — the ingest agent writes via `/viper/*` using the shared `X-Viper-Token`
-  header (a bearer of the same secret also works).
+  header (a bearer of the same secret also works). If X-Viper-Token is present,
+  it alone decides, even when wrong; the bearer is used only when the header is absent.
 
 ### Errors
 `401` missing/invalid credentials · `403` wrong subject · `404` not found ·
@@ -158,6 +159,19 @@ def create_app() -> FastAPI:
 
     from .hq.actions import router as hq_actions_router
     app.include_router(hq_actions_router)
+
+    from .platform.routes import router as platform_auth_router
+    app.include_router(platform_auth_router)
+
+    @app.middleware("http")
+    async def _no_store_platform_auth(request, call_next):
+        # Session/login/logout responses (including 401/403/429) must never be
+        # cached, so Back after logout cannot replay an authenticated response.
+        response = await call_next(request)
+        if request.url.path.startswith(platform_auth_router.prefix):
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["Pragma"] = "no-cache"
+        return response
 
     dist = Path(settings.frontend_dist_path)
     if dist.exists():

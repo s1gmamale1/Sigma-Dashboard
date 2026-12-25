@@ -1,0 +1,111 @@
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
+import type { ReactNode } from "react";
+
+import type { ResolvedTheme, ThemePreference } from "../lib/types";
+
+/**
+ * The only thing this app keeps in localStorage. It holds a UI preference and
+ * nothing else — session and CSRF material stay with the auth layer, never
+ * here.
+ */
+export const THEME_STORAGE_KEY = "sigma-ui-theme";
+
+interface ThemeContextValue {
+  /** What the person chose: follow the OS, or pin one theme. */
+  preference: ThemePreference;
+  /** What is actually painted right now. */
+  resolvedTheme: ResolvedTheme;
+  setPreference: (preference: ThemePreference) => void;
+  /** Pin the opposite of what is painted right now. */
+  toggleTheme: () => void;
+}
+
+const ThemeContext = createContext<ThemeContextValue | null>(null);
+
+const DARK_QUERY = "(prefers-color-scheme: dark)";
+
+function isPreference(value: unknown): value is ThemePreference {
+  return value === "system" || value === "light" || value === "dark";
+}
+
+function readStoredPreference(): ThemePreference {
+  try {
+    const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
+    return isPreference(stored) ? stored : "system";
+  } catch {
+    // Storage can be blocked (private mode, embedded contexts). Falling back to
+    // the OS preference is the right answer, not an error worth surfacing.
+    return "system";
+  }
+}
+
+/** jsdom and SSR have no matchMedia; light is the sheet's default. */
+function readSystemTheme(): ResolvedTheme {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return "light";
+  }
+  return window.matchMedia(DARK_QUERY).matches ? "dark" : "light";
+}
+
+export function ThemeProvider({ children }: { children: ReactNode }) {
+  const [preference, setPreferenceState] =
+    useState<ThemePreference>(readStoredPreference);
+  const [systemTheme, setSystemTheme] = useState<ResolvedTheme>(readSystemTheme);
+
+  // Keep following the OS for as long as the preference is "system".
+  useEffect(() => {
+    if (typeof window.matchMedia !== "function") return;
+    const query = window.matchMedia(DARK_QUERY);
+    // jsdom's MediaQueryList is a stub without the event target methods.
+    if (typeof query.addEventListener !== "function") return;
+    const onChange = (event: MediaQueryListEvent) => {
+      setSystemTheme(event.matches ? "dark" : "light");
+    };
+    query.addEventListener("change", onChange);
+    return () => query.removeEventListener("change", onChange);
+  }, []);
+
+  const resolvedTheme: ResolvedTheme =
+    preference === "system" ? systemTheme : preference;
+
+  // tokens.css keys dark off [data-theme="dark"] on the root, with a
+  // prefers-color-scheme fallback for the first paint before React mounts.
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", resolvedTheme);
+  }, [resolvedTheme]);
+
+  const setPreference = useCallback((next: ThemePreference) => {
+    setPreferenceState(next);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch {
+      // Same as above: a blocked store costs the preference, not the session.
+    }
+  }, []);
+
+  const toggleTheme = useCallback(() => {
+    setPreference(resolvedTheme === "dark" ? "light" : "dark");
+  }, [resolvedTheme, setPreference]);
+
+  const value = useMemo<ThemeContextValue>(
+    () => ({ preference, resolvedTheme, setPreference, toggleTheme }),
+    [preference, resolvedTheme, setPreference, toggleTheme],
+  );
+
+  return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;
+}
+
+export function useTheme(): ThemeContextValue {
+  const context = useContext(ThemeContext);
+  if (!context) {
+    throw new Error("useTheme must be used inside <ThemeProvider>");
+  }
+  return context;
+}

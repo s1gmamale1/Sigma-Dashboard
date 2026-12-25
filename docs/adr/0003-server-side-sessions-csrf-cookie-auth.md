@@ -126,10 +126,11 @@ where the XSS exposure lives. The fix for one is not the fix for the other.
 
 **Positive**
 
-- The high/P1 `localStorage` finding (`WISHLIST.md:77-78`) is closed by design, not
-  mitigated.
-- Sessions become revocable: disabling an account or forcing a sign-out works immediately, which the
-  current `exp`-bound token cannot do.
+- The high/P1 `localStorage` finding (`WISHLIST.md:77-78`) is planned to be closed by
+  design, not mitigated.
+- Sessions become revocable. Legacy already re-checks `active` on every request, so disabling an
+  account works today; the gap the current `exp`-bound token leaves is revoking one session or forcing
+  a sign-out.
 - CSRF, rate limiting and same-origin are decided once in W1 instead of per feature.
 - `If-Match`/412 plus `Idempotency-Key` give every later wave — delivery, documents, automation —
   the same safe-retry and conflict semantics.
