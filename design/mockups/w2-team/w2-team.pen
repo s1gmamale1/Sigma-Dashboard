@@ -1,0 +1,4270 @@
+{
+  "version": "2.26",
+  "children": [
+    {
+      "type": "page",
+      "id": "page",
+      "name": "Page 1",
+      "children": [
+        {
+          "type": "frame",
+          "id": "gpG4A",
+          "x": 0,
+          "y": 0,
+          "name": "team-tonight",
+          "clip": true,
+          "width": 1440,
+          "height": 900,
+          "fill": "$canvas",
+          "children": [
+            {
+              "type": "frame",
+              "id": "z3jeuG",
+              "name": "Sidebar",
+              "width": 256,
+              "height": "fill_container",
+              "fill": "$surface",
+              "stroke": "$divider",
+              "strokeWidth": {
+                "right": 1
+              },
+              "layout": "vertical",
+              "gap": 4,
+              "padding": [
+                20,
+                16,
+                24,
+                16
+              ],
+              "children": [
+                {
+                  "type": "frame",
+                  "id": "giClU",
+                  "name": "Brand",
+                  "width": "fill_container",
+                  "gap": 10,
+                  "padding": [
+                    8,
+                    8,
+                    20,
+                    8
+                  ],
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "rectangle",
+                      "cornerRadius": 6,
+                      "id": "rhDcb",
+                      "name": "Brand Dot",
+                      "fill": "$action-red",
+                      "width": 22,
+                      "height": 22
+                    },
+                    {
+                      "type": "text",
+                      "id": "PgJ1o",
+                      "name": "Brand Name",
+                      "fill": "$ink",
+                      "content": "Sigma",
+                      "fontFamily": "$font",
+                      "fontSize": 18,
+                      "fontWeight": "700",
+                      "letterSpacing": -0.2
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "cGcby",
+                  "name": "Nav Home",
+                  "width": "fill_container",
+                  "fill": "#ffffff",
+                  "cornerRadius": 10,
+                  "gap": 10,
+                  "padding": [
+                    9,
+                    12
+                  ],
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "icon",
+                      "id": "LJaQK",
+                      "name": "Home Icon",
+                      "width": 18,
+                      "height": 18,
+                      "icon": "house",
+                      "library": "lucide",
+                      "fill": "$ink-2"
+                    },
+                    {
+                      "type": "text",
+                      "id": "urt6s",
+                      "name": "Home Label",
+                      "fill": "$ink",
+                      "content": "Home",
+                      "fontFamily": "$font",
+                      "fontSize": 14,
+                      "fontWeight": "500"
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "KzC1t",
+                  "name": "Nav Projects",
+                  "width": "fill_container",
+                  "fill": "#ffffff",
+                  "cornerRadius": 10,
+                  "gap": 10,
+                  "padding": [
+                    9,
+                    12
+                  ],
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "icon",
+                      "id": "I9HmY",
+                      "name": "Projects Icon",
+                      "width": 18,
+                      "height": 18,
+                      "icon": "folder",
+                      "library": "lucide",
+                      "fill": "$ink-2"
+                    },
+                    {
+                      "type": "text",
+                      "id": "IG2fY",
+                      "name": "Projects Label",
+                      "fill": "$ink",
+                      "content": "Projects",
+                      "fontFamily": "$font",
+                      "fontSize": 14,
+                      "fontWeight": "500"
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "Et4aw",
+                  "name": "Nav Reviews",
+                  "width": "fill_container",
+                  "fill": "#ffffff",
+                  "cornerRadius": 10,
+                  "gap": 10,
+                  "padding": [
+                    9,
+                    12
+                  ],
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "icon",
+                      "id": "gegQb",
+                      "name": "Reviews Icon",
+                      "width": 18,
+                      "height": 18,
+                      "icon": "clipboard-check",
+                      "library": "lucide",
+                      "fill": "$ink-2"
+                    },
+                    {
+                      "type": "text",
+                      "id": "qvhjw",
+                      "name": "Reviews Label",
+                      "fill": "$ink",
+                      "content": "Reviews",
+                      "fontFamily": "$font",
+                      "fontSize": 14,
+                      "fontWeight": "500"
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "F9v2Qe",
+                  "name": "Nav Team",
+                  "width": "fill_container",
+                  "fill": "$selected-wash",
+                  "cornerRadius": 10,
+                  "gap": 10,
+                  "padding": [
+                    9,
+                    12
+                  ],
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "icon",
+                      "id": "s538dP",
+                      "name": "Team Icon",
+                      "width": 18,
+                      "height": 18,
+                      "icon": "users",
+                      "library": "lucide",
+                      "fill": "$red-ink"
+                    },
+                    {
+                      "type": "text",
+                      "id": "CI2aM",
+                      "name": "Team Label",
+                      "fill": "$red-ink",
+                      "content": "Team",
+                      "fontFamily": "$font",
+                      "fontSize": 14,
+                      "fontWeight": "600"
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "PBoJ8",
+                  "name": "Nav Admin",
+                  "width": "fill_container",
+                  "fill": "#ffffff",
+                  "cornerRadius": 10,
+                  "gap": 10,
+                  "padding": [
+                    9,
+                    12
+                  ],
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "icon",
+                      "id": "NgnZV",
+                      "name": "Admin Icon",
+                      "width": 18,
+                      "height": 18,
+                      "icon": "settings",
+                      "library": "lucide",
+                      "fill": "$ink-2"
+                    },
+                    {
+                      "type": "text",
+                      "id": "oLm47",
+                      "name": "Admin Label",
+                      "fill": "$ink",
+                      "content": "Admin",
+                      "fontFamily": "$font",
+                      "fontSize": 14,
+                      "fontWeight": "500"
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "q15Dxv",
+                  "name": "Spacer",
+                  "width": "fill_container",
+                  "height": "fill_container"
+                },
+                {
+                  "type": "frame",
+                  "id": "vRPGq",
+                  "name": "User Row",
+                  "width": "fill_container",
+                  "cornerRadius": 10,
+                  "gap": 10,
+                  "padding": 8,
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "ellipse",
+                      "id": "JuHrN",
+                      "name": "Avatar",
+                      "fill": "$surface-wash",
+                      "width": 28,
+                      "height": 28
+                    },
+                    {
+                      "type": "frame",
+                      "id": "uSjfR",
+                      "name": "User Col",
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "LxTxG",
+                          "name": "User Name",
+                          "fill": "$ink",
+                          "content": "QA Operator",
+                          "fontFamily": "$font",
+                          "fontSize": 13,
+                          "fontWeight": "600"
+                        },
+                        {
+                          "type": "text",
+                          "id": "RMhBR",
+                          "name": "User Role",
+                          "fill": "$ink-2",
+                          "content": "W2 import pending",
+                          "fontFamily": "$font",
+                          "fontSize": 12,
+                          "fontWeight": "normal"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "frame",
+              "id": "EfYxP",
+              "name": "Main",
+              "width": "fill_container",
+              "height": "fill_container",
+              "fill": "$canvas",
+              "layout": "vertical",
+              "gap": 24,
+              "padding": [
+                32,
+                40,
+                40,
+                40
+              ],
+              "children": [
+                {
+                  "type": "frame",
+                  "id": "SCwjG",
+                  "name": "Inner",
+                  "width": "fill_container",
+                  "height": "fill_container",
+                  "layout": "vertical",
+                  "gap": 20,
+                  "children": [
+                    {
+                      "type": "frame",
+                      "id": "LR7z2",
+                      "name": "Header",
+                      "width": "fill_container",
+                      "layout": "vertical",
+                      "gap": 8,
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "mlW6m",
+                          "name": "Header Row",
+                          "width": "fill_container",
+                          "gap": 12,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "nalhD",
+                              "name": "Page Title",
+                              "fill": "$ink",
+                              "content": "Team",
+                              "lineHeight": 1.286,
+                              "fontFamily": "$font",
+                              "fontSize": 28,
+                              "fontWeight": "700",
+                              "letterSpacing": -0.4
+                            },
+                            {
+                              "type": "frame",
+                              "id": "gUBt4",
+                              "name": "Header MOCKED Chip",
+                              "fill": "$selected-wash",
+                              "cornerRadius": 6,
+                              "padding": [
+                                3,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "SZ7xU",
+                                  "name": "Header MOCKED Chip Label",
+                                  "fill": "$red-ink",
+                                  "content": "MOCKED",
+                                  "lineHeight": 1.33,
+                                  "fontFamily": "$font",
+                                  "fontSize": 12,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "type": "text",
+                          "id": "o34Ks",
+                          "name": "Header Support",
+                          "fill": "$ink-2",
+                          "textGrowth": "fixed-width",
+                          "width": "fill_container",
+                          "content": "Roster, tonight's attendance, history and reports — honest empty states until the W2 legacy import reconciles.",
+                          "lineHeight": 1.429,
+                          "fontFamily": "$font",
+                          "fontSize": 14,
+                          "fontWeight": "normal"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "X97w4V",
+                      "name": "Section Tabs",
+                      "width": "fill_container",
+                      "stroke": "$divider",
+                      "strokeWidth": {
+                        "bottom": 1
+                      },
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "WJAu8",
+                          "name": "Tab Tonight",
+                          "layout": "vertical",
+                          "gap": 8,
+                          "padding": [
+                            10,
+                            14,
+                            12,
+                            14
+                          ],
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "H8Ovyp",
+                              "name": "Tonight Text",
+                              "fill": "$red-ink",
+                              "content": "Tonight",
+                              "fontFamily": "$font",
+                              "fontSize": 14,
+                              "fontWeight": "600"
+                            },
+                            {
+                              "type": "rectangle",
+                              "id": "IuQJH",
+                              "name": "Tonight Underline",
+                              "fill": "$action-red",
+                              "width": "fill_container",
+                              "height": 2
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "izSMS",
+                          "name": "Tab Attendance history",
+                          "layout": "vertical",
+                          "gap": 8,
+                          "padding": [
+                            10,
+                            14,
+                            12,
+                            14
+                          ],
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "T67fu",
+                              "name": "Attendance history Text",
+                              "fill": "$ink-2",
+                              "content": "Attendance history",
+                              "fontFamily": "$font",
+                              "fontSize": 14,
+                              "fontWeight": "500"
+                            },
+                            {
+                              "type": "rectangle",
+                              "id": "lQl0O",
+                              "name": "Attendance history Underline",
+                              "fill": "#ffffff00",
+                              "width": "fill_container",
+                              "height": 2
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "o6OMy",
+                          "name": "Tab Reports",
+                          "layout": "vertical",
+                          "gap": 8,
+                          "padding": [
+                            10,
+                            14,
+                            12,
+                            14
+                          ],
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "Yd0Is",
+                              "name": "Reports Text",
+                              "fill": "$ink-2",
+                              "content": "Reports",
+                              "fontFamily": "$font",
+                              "fontSize": 14,
+                              "fontWeight": "500"
+                            },
+                            {
+                              "type": "rectangle",
+                              "id": "gmkv5",
+                              "name": "Reports Underline",
+                              "fill": "#ffffff00",
+                              "width": "fill_container",
+                              "height": 2
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "GAfcd",
+                          "name": "Tab Performance",
+                          "layout": "vertical",
+                          "gap": 8,
+                          "padding": [
+                            10,
+                            14,
+                            12,
+                            14
+                          ],
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "C7LwN",
+                              "name": "Performance Text",
+                              "fill": "$ink-2",
+                              "content": "Performance",
+                              "fontFamily": "$font",
+                              "fontSize": 14,
+                              "fontWeight": "500"
+                            },
+                            {
+                              "type": "rectangle",
+                              "id": "j98NP",
+                              "name": "Performance Underline",
+                              "fill": "#ffffff00",
+                              "width": "fill_container",
+                              "height": 2
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "oNk0a",
+                      "name": "Shift Filter Toolbar",
+                      "width": "fill_container",
+                      "fill": "$surface",
+                      "cornerRadius": 20,
+                      "stroke": "$divider",
+                      "strokeWidth": 1,
+                      "layout": "vertical",
+                      "gap": 12,
+                      "padding": [
+                        16,
+                        18
+                      ],
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "ScieY",
+                          "name": "Toolbar Row 1",
+                          "width": "fill_container",
+                          "gap": 12,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "t8iW8",
+                              "name": "Shift Pill",
+                              "fill": "$canvas",
+                              "cornerRadius": 999,
+                              "stroke": "$divider",
+                              "strokeWidth": 1,
+                              "gap": 8,
+                              "padding": [
+                                6,
+                                12
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "icon",
+                                  "id": "vV6Ao",
+                                  "name": "Clock Icon",
+                                  "width": 14,
+                                  "height": 14,
+                                  "icon": "clock-3",
+                                  "library": "lucide",
+                                  "fill": "$ink-2"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "fBqg6",
+                                  "name": "Shift Pill Text",
+                                  "fill": "$ink",
+                                  "content": "Shift 18:00–03:00 (overnight)",
+                                  "fontFamily": "$font",
+                                  "fontSize": 13,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "Q1D5oG",
+                              "name": "Row1 Spacer",
+                              "width": "fill_container",
+                              "height": 1
+                            },
+                            {
+                              "type": "text",
+                              "id": "TerfH",
+                              "name": "Filter Label",
+                              "fill": "$ink-2",
+                              "content": "Chase state:",
+                              "fontFamily": "$font",
+                              "fontSize": 12,
+                              "fontWeight": "500"
+                            },
+                            {
+                              "type": "frame",
+                              "id": "Suv3s",
+                              "name": "Filter Chips",
+                              "gap": 6,
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "frame",
+                                  "id": "iRL4z",
+                                  "name": "Filter All",
+                                  "fill": "$ink",
+                                  "cornerRadius": 999,
+                                  "stroke": "$ink",
+                                  "strokeWidth": 1,
+                                  "padding": [
+                                    5,
+                                    10
+                                  ],
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "text",
+                                      "id": "Y2BRZ",
+                                      "name": "All Text",
+                                      "fill": "#ffffff",
+                                      "content": "All",
+                                      "fontFamily": "$font",
+                                      "fontSize": 12,
+                                      "fontWeight": "500"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "cUHbS",
+                                  "name": "Filter Needs chase",
+                                  "fill": "$surface",
+                                  "cornerRadius": 999,
+                                  "stroke": "$divider",
+                                  "strokeWidth": 1,
+                                  "padding": [
+                                    5,
+                                    10
+                                  ],
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "text",
+                                      "id": "E1VqWS",
+                                      "name": "Needs chase Text",
+                                      "fill": "$ink-2",
+                                      "content": "Needs chase",
+                                      "fontFamily": "$font",
+                                      "fontSize": 12,
+                                      "fontWeight": "500"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "z9n4Xh",
+                                  "name": "Filter Chased",
+                                  "fill": "$surface",
+                                  "cornerRadius": 999,
+                                  "stroke": "$divider",
+                                  "strokeWidth": 1,
+                                  "padding": [
+                                    5,
+                                    10
+                                  ],
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "text",
+                                      "id": "uKnft",
+                                      "name": "Chased Text",
+                                      "fill": "$ink-2",
+                                      "content": "Chased",
+                                      "fontFamily": "$font",
+                                      "fontSize": 12,
+                                      "fontWeight": "500"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "k8udt",
+                                  "name": "Filter Resolved",
+                                  "fill": "$surface",
+                                  "cornerRadius": 999,
+                                  "stroke": "$divider",
+                                  "strokeWidth": 1,
+                                  "padding": [
+                                    5,
+                                    10
+                                  ],
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "text",
+                                      "id": "utf1k",
+                                      "name": "Resolved Text",
+                                      "fill": "$ink-2",
+                                      "content": "Resolved",
+                                      "fontFamily": "$font",
+                                      "fontSize": 12,
+                                      "fontWeight": "500"
+                                    }
+                                  ]
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "fCZ2T",
+                          "name": "Legend Row",
+                          "width": "fill_container",
+                          "gap": 10,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "G3rAHM",
+                              "name": "Legend Label",
+                              "fill": "$ink-2",
+                              "content": "Attendance:",
+                              "fontFamily": "$font",
+                              "fontSize": 12,
+                              "fontWeight": "500"
+                            },
+                            {
+                              "type": "frame",
+                              "id": "t7r7ci",
+                              "name": "Legend On time",
+                              "fill": "$ok-bg",
+                              "cornerRadius": 6,
+                              "padding": [
+                                3,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "xJOPN",
+                                  "name": "Legend On time Label",
+                                  "fill": "$ok-text",
+                                  "content": "On time",
+                                  "lineHeight": 1.33,
+                                  "fontFamily": "$font",
+                                  "fontSize": 12,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "YcxE9",
+                              "name": "Legend Late",
+                              "fill": "$warn-bg",
+                              "cornerRadius": 6,
+                              "padding": [
+                                3,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "mdu4U",
+                                  "name": "Legend Late Label",
+                                  "fill": "$warn-text",
+                                  "content": "Late",
+                                  "lineHeight": 1.33,
+                                  "fontFamily": "$font",
+                                  "fontSize": 12,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "hXrnm",
+                              "name": "Legend Late 15+",
+                              "fill": "$warn-bg",
+                              "cornerRadius": 6,
+                              "padding": [
+                                3,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "EfHRT",
+                                  "name": "Legend Late 15+ Label",
+                                  "fill": "$warn-text",
+                                  "content": "Late 15+",
+                                  "lineHeight": 1.33,
+                                  "fontFamily": "$font",
+                                  "fontSize": 12,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "jygEm",
+                              "name": "Legend No show",
+                              "fill": "$err-bg",
+                              "cornerRadius": 6,
+                              "padding": [
+                                3,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "YhZj3",
+                                  "name": "Legend No show Label",
+                                  "fill": "$err-text",
+                                  "content": "No show",
+                                  "lineHeight": 1.33,
+                                  "fontFamily": "$font",
+                                  "fontSize": 12,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "E1Soq",
+                              "name": "Legend Absent",
+                              "fill": "$err-bg",
+                              "cornerRadius": 6,
+                              "padding": [
+                                3,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "rDELN",
+                                  "name": "Legend Absent Label",
+                                  "fill": "$err-text",
+                                  "content": "Absent",
+                                  "lineHeight": 1.33,
+                                  "fontFamily": "$font",
+                                  "fontSize": 12,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "O1nQs3",
+                              "name": "Legend Off day",
+                              "fill": "$neutral-bg",
+                              "cornerRadius": 6,
+                              "padding": [
+                                3,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "q0JEEX",
+                                  "name": "Legend Off day Label",
+                                  "fill": "$neutral-text",
+                                  "content": "Off day",
+                                  "lineHeight": 1.33,
+                                  "fontFamily": "$font",
+                                  "fontSize": 12,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "kaaFa",
+                      "name": "Summary Row",
+                      "width": "fill_container",
+                      "gap": 16,
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "COyJ1",
+                          "name": "Summary Scheduled",
+                          "width": "fill_container",
+                          "fill": "$surface",
+                          "cornerRadius": 12,
+                          "stroke": "$divider",
+                          "strokeWidth": 1,
+                          "layout": "vertical",
+                          "gap": 10,
+                          "padding": [
+                            16,
+                            18
+                          ],
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "XQwEi",
+                              "name": "Top Row Scheduled",
+                              "width": "fill_container",
+                              "gap": 8,
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "gFYA5",
+                                  "name": "Scheduled Label",
+                                  "fill": "$ink-2",
+                                  "content": "Scheduled",
+                                  "fontFamily": "$font",
+                                  "fontSize": 13,
+                                  "fontWeight": "500"
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "b8RpE",
+                                  "name": "Spacer Scheduled",
+                                  "width": "fill_container",
+                                  "height": 1
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "lXdAV",
+                                  "name": "Scheduled Chip",
+                                  "fill": "$selected-wash",
+                                  "cornerRadius": 6,
+                                  "padding": [
+                                    3,
+                                    8
+                                  ],
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "text",
+                                      "id": "fY09F",
+                                      "name": "Scheduled Chip Label",
+                                      "fill": "$red-ink",
+                                      "content": "MOCKED",
+                                      "lineHeight": 1.33,
+                                      "fontFamily": "$font",
+                                      "fontSize": 12,
+                                      "fontWeight": "500"
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            {
+                              "type": "text",
+                              "id": "EuIwv",
+                              "name": "Scheduled Value",
+                              "fill": "$ink",
+                              "content": "—",
+                              "lineHeight": 1.125,
+                              "fontFamily": "$font",
+                              "fontSize": 32,
+                              "fontWeight": "700"
+                            },
+                            {
+                              "type": "text",
+                              "id": "Ws3qQ",
+                              "name": "Scheduled Sub",
+                              "fill": "$ink-2",
+                              "content": "Awaits W2 attendance API",
+                              "fontFamily": "$font",
+                              "fontSize": 12,
+                              "fontWeight": "normal"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "qLWkl",
+                          "name": "Summary Checked in",
+                          "width": "fill_container",
+                          "fill": "$surface",
+                          "cornerRadius": 12,
+                          "stroke": "$divider",
+                          "strokeWidth": 1,
+                          "layout": "vertical",
+                          "gap": 10,
+                          "padding": [
+                            16,
+                            18
+                          ],
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "CbfQ7",
+                              "name": "Top Row Checked in",
+                              "width": "fill_container",
+                              "gap": 8,
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "UpWWB",
+                                  "name": "Checked in Label",
+                                  "fill": "$ink-2",
+                                  "content": "Checked in",
+                                  "fontFamily": "$font",
+                                  "fontSize": 13,
+                                  "fontWeight": "500"
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "rS4Xl",
+                                  "name": "Spacer Checked in",
+                                  "width": "fill_container",
+                                  "height": 1
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "wvVva",
+                                  "name": "Checked in Chip",
+                                  "fill": "$selected-wash",
+                                  "cornerRadius": 6,
+                                  "padding": [
+                                    3,
+                                    8
+                                  ],
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "text",
+                                      "id": "DdMGY",
+                                      "name": "Checked in Chip Label",
+                                      "fill": "$red-ink",
+                                      "content": "MOCKED",
+                                      "lineHeight": 1.33,
+                                      "fontFamily": "$font",
+                                      "fontSize": 12,
+                                      "fontWeight": "500"
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            {
+                              "type": "text",
+                              "id": "X7NOu8",
+                              "name": "Checked in Value",
+                              "fill": "$ink",
+                              "content": "—",
+                              "lineHeight": 1.125,
+                              "fontFamily": "$font",
+                              "fontSize": 32,
+                              "fontWeight": "700"
+                            },
+                            {
+                              "type": "text",
+                              "id": "R5zPDm",
+                              "name": "Checked in Sub",
+                              "fill": "$ink-2",
+                              "content": "Awaits W2 attendance API",
+                              "fontFamily": "$font",
+                              "fontSize": 12,
+                              "fontWeight": "normal"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "RI41A",
+                          "name": "Summary Late / Late 15+",
+                          "width": "fill_container",
+                          "fill": "$surface",
+                          "cornerRadius": 12,
+                          "stroke": "$divider",
+                          "strokeWidth": 1,
+                          "layout": "vertical",
+                          "gap": 10,
+                          "padding": [
+                            16,
+                            18
+                          ],
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "vrsPG",
+                              "name": "Top Row Late / Late 15+",
+                              "width": "fill_container",
+                              "gap": 8,
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "k2RwfE",
+                                  "name": "Late / Late 15+ Label",
+                                  "fill": "$ink-2",
+                                  "content": "Late / Late 15+",
+                                  "fontFamily": "$font",
+                                  "fontSize": 13,
+                                  "fontWeight": "500"
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "iFdfd",
+                                  "name": "Spacer Late / Late 15+",
+                                  "width": "fill_container",
+                                  "height": 1
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "mvYwx",
+                                  "name": "Late / Late 15+ Chip",
+                                  "fill": "$selected-wash",
+                                  "cornerRadius": 6,
+                                  "padding": [
+                                    3,
+                                    8
+                                  ],
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "text",
+                                      "id": "BV5dn",
+                                      "name": "Late / Late 15+ Chip Label",
+                                      "fill": "$red-ink",
+                                      "content": "MOCKED",
+                                      "lineHeight": 1.33,
+                                      "fontFamily": "$font",
+                                      "fontSize": 12,
+                                      "fontWeight": "500"
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            {
+                              "type": "text",
+                              "id": "mvc0t",
+                              "name": "Late / Late 15+ Value",
+                              "fill": "$ink",
+                              "content": "—",
+                              "lineHeight": 1.125,
+                              "fontFamily": "$font",
+                              "fontSize": 32,
+                              "fontWeight": "700"
+                            },
+                            {
+                              "type": "text",
+                              "id": "h1L7H",
+                              "name": "Late / Late 15+ Sub",
+                              "fill": "$ink-2",
+                              "content": "Awaits W2 attendance API",
+                              "fontFamily": "$font",
+                              "fontSize": 12,
+                              "fontWeight": "normal"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "jIDKj",
+                          "name": "Summary Needs chase",
+                          "width": "fill_container",
+                          "fill": "$surface",
+                          "cornerRadius": 12,
+                          "stroke": "$divider",
+                          "strokeWidth": 1,
+                          "layout": "vertical",
+                          "gap": 10,
+                          "padding": [
+                            16,
+                            18
+                          ],
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "Z1dqt",
+                              "name": "Top Row Needs chase",
+                              "width": "fill_container",
+                              "gap": 8,
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "op32e",
+                                  "name": "Needs chase Label",
+                                  "fill": "$ink-2",
+                                  "content": "Needs chase",
+                                  "fontFamily": "$font",
+                                  "fontSize": 13,
+                                  "fontWeight": "500"
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "xF5K4",
+                                  "name": "Spacer Needs chase",
+                                  "width": "fill_container",
+                                  "height": 1
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "jTiKU",
+                                  "name": "Needs chase Chip",
+                                  "fill": "$selected-wash",
+                                  "cornerRadius": 6,
+                                  "padding": [
+                                    3,
+                                    8
+                                  ],
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "text",
+                                      "id": "CYpYN",
+                                      "name": "Needs chase Chip Label",
+                                      "fill": "$red-ink",
+                                      "content": "MOCKED",
+                                      "lineHeight": 1.33,
+                                      "fontFamily": "$font",
+                                      "fontSize": 12,
+                                      "fontWeight": "500"
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            {
+                              "type": "text",
+                              "id": "lyyE3",
+                              "name": "Needs chase Value",
+                              "fill": "$ink",
+                              "content": "—",
+                              "lineHeight": 1.125,
+                              "fontFamily": "$font",
+                              "fontSize": 32,
+                              "fontWeight": "700"
+                            },
+                            {
+                              "type": "text",
+                              "id": "cWg1q",
+                              "name": "Needs chase Sub",
+                              "fill": "$ink-2",
+                              "content": "Awaits W2 attendance API",
+                              "fontFamily": "$font",
+                              "fontSize": 12,
+                              "fontWeight": "normal"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "ZLWui",
+                      "name": "Roster Panel",
+                      "clip": true,
+                      "width": "fill_container",
+                      "height": "fill_container",
+                      "fill": "$surface",
+                      "cornerRadius": 20,
+                      "stroke": "$divider",
+                      "strokeWidth": 1,
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "ewSwc",
+                          "name": "Panel Header",
+                          "width": "fill_container",
+                          "stroke": "$divider",
+                          "strokeWidth": {
+                            "bottom": 1
+                          },
+                          "gap": 12,
+                          "padding": [
+                            18,
+                            20
+                          ],
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "zsMka",
+                              "name": "Header Left",
+                              "layout": "vertical",
+                              "gap": 2,
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "Mbz5C",
+                                  "name": "Panel Title",
+                                  "fill": "$ink",
+                                  "content": "Team Tonight — Roster & Chase State",
+                                  "fontFamily": "$font",
+                                  "fontSize": 18,
+                                  "fontWeight": "600"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "lm423",
+                                  "name": "Panel Sub",
+                                  "fill": "$ink-2",
+                                  "content": "Overnight shift · data arrives once the W2 attendance API reconciles",
+                                  "fontFamily": "$font",
+                                  "fontSize": 13,
+                                  "fontWeight": "normal"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "hRPrh",
+                              "name": "Panel Hdr Spacer",
+                              "width": "fill_container",
+                              "height": 1
+                            },
+                            {
+                              "type": "frame",
+                              "id": "gWVOX",
+                              "name": "Panel MOCKED",
+                              "fill": "$selected-wash",
+                              "cornerRadius": 6,
+                              "padding": [
+                                3,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "CvLa7",
+                                  "name": "Panel MOCKED Label",
+                                  "fill": "$red-ink",
+                                  "content": "MOCKED · awaits W2",
+                                  "lineHeight": 1.33,
+                                  "fontFamily": "$font",
+                                  "fontSize": 12,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "ZfEIM",
+                          "name": "Column Header",
+                          "width": "fill_container",
+                          "fill": "$surface-wash",
+                          "stroke": "$divider",
+                          "strokeWidth": {
+                            "bottom": 1
+                          },
+                          "padding": [
+                            10,
+                            20
+                          ],
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "HWODg",
+                              "name": "Col Person",
+                              "fill": "$ink-2",
+                              "textGrowth": "fixed-width",
+                              "width": 329,
+                              "content": "PERSON",
+                              "fontFamily": "$font",
+                              "fontSize": 12,
+                              "fontWeight": "600",
+                              "letterSpacing": 0.4
+                            },
+                            {
+                              "type": "text",
+                              "id": "MSXBg",
+                              "name": "Col Shift window",
+                              "fill": "$ink-2",
+                              "textGrowth": "fixed-width",
+                              "width": 219,
+                              "content": "SHIFT WINDOW",
+                              "fontFamily": "$font",
+                              "fontSize": 12,
+                              "fontWeight": "600",
+                              "letterSpacing": 0.4
+                            },
+                            {
+                              "type": "text",
+                              "id": "bPogr",
+                              "name": "Col Attendance",
+                              "fill": "$ink-2",
+                              "textGrowth": "fixed-width",
+                              "width": 219,
+                              "content": "ATTENDANCE",
+                              "fontFamily": "$font",
+                              "fontSize": 12,
+                              "fontWeight": "600",
+                              "letterSpacing": 0.4
+                            },
+                            {
+                              "type": "text",
+                              "id": "iAxrM",
+                              "name": "Col Chase state",
+                              "fill": "$ink-2",
+                              "textGrowth": "fixed-width",
+                              "width": 219,
+                              "content": "CHASE STATE",
+                              "fontFamily": "$font",
+                              "fontSize": 12,
+                              "fontWeight": "600",
+                              "letterSpacing": 0.4
+                            },
+                            {
+                              "type": "text",
+                              "id": "MgfZl",
+                              "name": "Col Action",
+                              "fill": "$ink-2",
+                              "textGrowth": "fixed-width",
+                              "width": "fill_container",
+                              "content": "ACTION",
+                              "fontFamily": "$font",
+                              "fontSize": 12,
+                              "fontWeight": "600",
+                              "letterSpacing": 0.4
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "A9XFX",
+                          "name": "Empty State Body",
+                          "width": "fill_container",
+                          "height": "fill_container",
+                          "layout": "vertical",
+                          "gap": 14,
+                          "padding": [
+                            40,
+                            40,
+                            48,
+                            40
+                          ],
+                          "justifyContent": "center",
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "I0Nd1I",
+                              "name": "Empty Box",
+                              "width": 720,
+                              "fill": "$canvas",
+                              "cornerRadius": 16,
+                              "stroke": "$divider",
+                              "strokeWidth": 1,
+                              "strokeDash": [
+                                6,
+                                6
+                              ],
+                              "layout": "vertical",
+                              "gap": 12,
+                              "padding": [
+                                32,
+                                36
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "frame",
+                                  "id": "RWxey",
+                                  "name": "Empty Icon Wrap",
+                                  "width": 48,
+                                  "height": 48,
+                                  "fill": "$surface-wash",
+                                  "cornerRadius": 12,
+                                  "justifyContent": "center",
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "icon",
+                                      "id": "Q3tFho",
+                                      "name": "Users Icon",
+                                      "width": 22,
+                                      "height": 22,
+                                      "icon": "users",
+                                      "library": "lucide",
+                                      "fill": "$ink-2"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "pTsoe",
+                                  "name": "Empty Title",
+                                  "fill": "$ink",
+                                  "textGrowth": "fixed-width",
+                                  "width": "fill_container",
+                                  "content": "No roster data yet — awaits the W2 attendance API",
+                                  "textAlign": "center",
+                                  "fontFamily": "$font",
+                                  "fontSize": 15,
+                                  "fontWeight": "600"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "rGOgo",
+                                  "name": "Empty Body Text",
+                                  "fill": "$ink-2",
+                                  "textGrowth": "fixed-width",
+                                  "width": "fill_container",
+                                  "content": "After the legacy import reconciles, roster rows will appear here. No sample names, check-in times, or chase counts are shown.",
+                                  "lineHeight": 1.46,
+                                  "textAlign": "center",
+                                  "fontFamily": "$font",
+                                  "fontSize": 13,
+                                  "fontWeight": "normal"
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "cqhAg",
+                                  "name": "Empty Chips Row",
+                                  "gap": 8,
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "frame",
+                                      "id": "te55b",
+                                      "name": "Empty MOCKED Chip",
+                                      "fill": "$selected-wash",
+                                      "cornerRadius": 6,
+                                      "padding": [
+                                        3,
+                                        8
+                                      ],
+                                      "alignItems": "center",
+                                      "children": [
+                                        {
+                                          "type": "text",
+                                          "id": "kXPsI",
+                                          "name": "Empty MOCKED Chip Label",
+                                          "fill": "$red-ink",
+                                          "content": "MOCKED",
+                                          "lineHeight": 1.33,
+                                          "fontFamily": "$font",
+                                          "fontSize": 12,
+                                          "fontWeight": "500"
+                                        }
+                                      ]
+                                    },
+                                    {
+                                      "type": "frame",
+                                      "id": "ckNGj",
+                                      "name": "Empty API Chip",
+                                      "fill": "$neutral-bg",
+                                      "cornerRadius": 6,
+                                      "padding": [
+                                        3,
+                                        8
+                                      ],
+                                      "alignItems": "center",
+                                      "children": [
+                                        {
+                                          "type": "text",
+                                          "id": "P9Vsu",
+                                          "name": "Empty API Chip Label",
+                                          "fill": "$neutral-text",
+                                          "content": "awaits /w2/attendance",
+                                          "lineHeight": 1.33,
+                                          "fontFamily": "$font",
+                                          "fontSize": 12,
+                                          "fontWeight": "500"
+                                        }
+                                      ]
+                                    }
+                                  ]
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "frame",
+          "id": "VdQeR",
+          "x": 1520,
+          "y": 0,
+          "name": "team-history",
+          "clip": true,
+          "width": 1440,
+          "height": 900,
+          "fill": "$canvas",
+          "children": [
+            {
+              "type": "frame",
+              "id": "oLFv1",
+              "name": "Sidebar",
+              "width": 256,
+              "height": "fill_container",
+              "fill": "$surface",
+              "stroke": "$divider",
+              "strokeWidth": {
+                "right": 1
+              },
+              "layout": "vertical",
+              "gap": 4,
+              "padding": [
+                20,
+                16,
+                24,
+                16
+              ],
+              "children": [
+                {
+                  "type": "frame",
+                  "id": "hMtnf",
+                  "name": "Brand",
+                  "width": "fill_container",
+                  "gap": 10,
+                  "padding": [
+                    8,
+                    8,
+                    20,
+                    8
+                  ],
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "rectangle",
+                      "cornerRadius": 6,
+                      "id": "vYJpu",
+                      "name": "Brand Dot",
+                      "fill": "$action-red",
+                      "width": 22,
+                      "height": 22
+                    },
+                    {
+                      "type": "text",
+                      "id": "eSEFS",
+                      "name": "Brand Name",
+                      "fill": "$ink",
+                      "content": "Sigma",
+                      "fontFamily": "$font",
+                      "fontSize": 18,
+                      "fontWeight": "700",
+                      "letterSpacing": -0.2
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "D6eLoM",
+                  "name": "Nav Home",
+                  "width": "fill_container",
+                  "fill": "#ffffff",
+                  "cornerRadius": 10,
+                  "gap": 10,
+                  "padding": [
+                    9,
+                    12
+                  ],
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "icon",
+                      "id": "dbBtY",
+                      "name": "Home Icon",
+                      "width": 18,
+                      "height": 18,
+                      "icon": "house",
+                      "library": "lucide",
+                      "fill": "$ink-2"
+                    },
+                    {
+                      "type": "text",
+                      "id": "miXph",
+                      "name": "Home Label",
+                      "fill": "$ink",
+                      "content": "Home",
+                      "fontFamily": "$font",
+                      "fontSize": 14,
+                      "fontWeight": "500"
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "DfV1y",
+                  "name": "Nav Projects",
+                  "width": "fill_container",
+                  "fill": "#ffffff",
+                  "cornerRadius": 10,
+                  "gap": 10,
+                  "padding": [
+                    9,
+                    12
+                  ],
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "icon",
+                      "id": "PZiDJ",
+                      "name": "Projects Icon",
+                      "width": 18,
+                      "height": 18,
+                      "icon": "folder",
+                      "library": "lucide",
+                      "fill": "$ink-2"
+                    },
+                    {
+                      "type": "text",
+                      "id": "gpVjB",
+                      "name": "Projects Label",
+                      "fill": "$ink",
+                      "content": "Projects",
+                      "fontFamily": "$font",
+                      "fontSize": 14,
+                      "fontWeight": "500"
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "U7rM6n",
+                  "name": "Nav Reviews",
+                  "width": "fill_container",
+                  "fill": "#ffffff",
+                  "cornerRadius": 10,
+                  "gap": 10,
+                  "padding": [
+                    9,
+                    12
+                  ],
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "icon",
+                      "id": "FE8VF",
+                      "name": "Reviews Icon",
+                      "width": 18,
+                      "height": 18,
+                      "icon": "clipboard-check",
+                      "library": "lucide",
+                      "fill": "$ink-2"
+                    },
+                    {
+                      "type": "text",
+                      "id": "ZaExZ",
+                      "name": "Reviews Label",
+                      "fill": "$ink",
+                      "content": "Reviews",
+                      "fontFamily": "$font",
+                      "fontSize": 14,
+                      "fontWeight": "500"
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "bRL0D",
+                  "name": "Nav Team",
+                  "width": "fill_container",
+                  "fill": "$selected-wash",
+                  "cornerRadius": 10,
+                  "gap": 10,
+                  "padding": [
+                    9,
+                    12
+                  ],
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "icon",
+                      "id": "t48mz",
+                      "name": "Team Icon",
+                      "width": 18,
+                      "height": 18,
+                      "icon": "users",
+                      "library": "lucide",
+                      "fill": "$red-ink"
+                    },
+                    {
+                      "type": "text",
+                      "id": "fQCRE",
+                      "name": "Team Label",
+                      "fill": "$red-ink",
+                      "content": "Team",
+                      "fontFamily": "$font",
+                      "fontSize": 14,
+                      "fontWeight": "600"
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "ero9w",
+                  "name": "Nav Admin",
+                  "width": "fill_container",
+                  "fill": "#ffffff",
+                  "cornerRadius": 10,
+                  "gap": 10,
+                  "padding": [
+                    9,
+                    12
+                  ],
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "icon",
+                      "id": "zVEpo",
+                      "name": "Admin Icon",
+                      "width": 18,
+                      "height": 18,
+                      "icon": "settings",
+                      "library": "lucide",
+                      "fill": "$ink-2"
+                    },
+                    {
+                      "type": "text",
+                      "id": "SPBYi",
+                      "name": "Admin Label",
+                      "fill": "$ink",
+                      "content": "Admin",
+                      "fontFamily": "$font",
+                      "fontSize": 14,
+                      "fontWeight": "500"
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "kc4vk",
+                  "name": "Spacer",
+                  "width": "fill_container",
+                  "height": "fill_container"
+                },
+                {
+                  "type": "frame",
+                  "id": "DiqgP",
+                  "name": "User Row",
+                  "width": "fill_container",
+                  "cornerRadius": 10,
+                  "gap": 10,
+                  "padding": 8,
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "ellipse",
+                      "id": "l7hLii",
+                      "name": "Avatar",
+                      "fill": "$surface-wash",
+                      "width": 28,
+                      "height": 28
+                    },
+                    {
+                      "type": "frame",
+                      "id": "T1RFZ",
+                      "name": "User Col",
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "Ohu9f",
+                          "name": "User Name",
+                          "fill": "$ink",
+                          "content": "QA Operator",
+                          "fontFamily": "$font",
+                          "fontSize": 13,
+                          "fontWeight": "600"
+                        },
+                        {
+                          "type": "text",
+                          "id": "gMQ5A",
+                          "name": "User Role",
+                          "fill": "$ink-2",
+                          "content": "W2 import pending",
+                          "fontFamily": "$font",
+                          "fontSize": 12,
+                          "fontWeight": "normal"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "frame",
+              "id": "HlRna",
+              "name": "Main",
+              "width": "fill_container",
+              "height": "fill_container",
+              "fill": "$canvas",
+              "layout": "vertical",
+              "gap": 24,
+              "padding": [
+                32,
+                40,
+                40,
+                40
+              ],
+              "children": [
+                {
+                  "type": "frame",
+                  "id": "bLBsu",
+                  "name": "Inner",
+                  "width": "fill_container",
+                  "height": "fill_container",
+                  "layout": "vertical",
+                  "gap": 20,
+                  "children": [
+                    {
+                      "type": "frame",
+                      "id": "XpOhZ",
+                      "name": "Header",
+                      "width": "fill_container",
+                      "layout": "vertical",
+                      "gap": 8,
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "YSZ0L",
+                          "name": "Header Row",
+                          "width": "fill_container",
+                          "gap": 12,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "ags1E",
+                              "name": "Page Title",
+                              "fill": "$ink",
+                              "content": "Team",
+                              "lineHeight": 1.286,
+                              "fontFamily": "$font",
+                              "fontSize": 28,
+                              "fontWeight": "700",
+                              "letterSpacing": -0.4
+                            },
+                            {
+                              "type": "frame",
+                              "id": "WzjnT",
+                              "name": "Header MOCKED Chip",
+                              "fill": "$selected-wash",
+                              "cornerRadius": 6,
+                              "padding": [
+                                3,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "Y1JmbA",
+                                  "name": "Header MOCKED Chip Label",
+                                  "fill": "$red-ink",
+                                  "content": "MOCKED",
+                                  "lineHeight": 1.33,
+                                  "fontFamily": "$font",
+                                  "fontSize": 12,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "type": "text",
+                          "id": "GwsWX",
+                          "name": "Header Support",
+                          "fill": "$ink-2",
+                          "textGrowth": "fixed-width",
+                          "width": "fill_container",
+                          "content": "Roster, tonight's attendance, history and reports — honest empty states until the W2 legacy import reconciles.",
+                          "lineHeight": 1.429,
+                          "fontFamily": "$font",
+                          "fontSize": 14,
+                          "fontWeight": "normal"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "dpeVM",
+                      "name": "Section Tabs",
+                      "width": "fill_container",
+                      "stroke": "$divider",
+                      "strokeWidth": {
+                        "bottom": 1
+                      },
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "NqZce",
+                          "name": "Tab Tonight",
+                          "layout": "vertical",
+                          "gap": 8,
+                          "padding": [
+                            10,
+                            14,
+                            12,
+                            14
+                          ],
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "OhI0r",
+                              "name": "Tonight Text",
+                              "fill": "$ink-2",
+                              "content": "Tonight",
+                              "fontFamily": "$font",
+                              "fontSize": 14,
+                              "fontWeight": "500"
+                            },
+                            {
+                              "type": "rectangle",
+                              "id": "YVjyG",
+                              "name": "Tonight Underline",
+                              "fill": "#ffffff00",
+                              "width": "fill_container",
+                              "height": 2
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "sg5Ko",
+                          "name": "Tab Attendance history",
+                          "layout": "vertical",
+                          "gap": 8,
+                          "padding": [
+                            10,
+                            14,
+                            12,
+                            14
+                          ],
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "u4dzs",
+                              "name": "Attendance history Text",
+                              "fill": "$red-ink",
+                              "content": "Attendance history",
+                              "fontFamily": "$font",
+                              "fontSize": 14,
+                              "fontWeight": "600"
+                            },
+                            {
+                              "type": "rectangle",
+                              "id": "PJEPP",
+                              "name": "Attendance history Underline",
+                              "fill": "$action-red",
+                              "width": "fill_container",
+                              "height": 2
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "TyVVg",
+                          "name": "Tab Reports",
+                          "layout": "vertical",
+                          "gap": 8,
+                          "padding": [
+                            10,
+                            14,
+                            12,
+                            14
+                          ],
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "NCyuy",
+                              "name": "Reports Text",
+                              "fill": "$ink-2",
+                              "content": "Reports",
+                              "fontFamily": "$font",
+                              "fontSize": 14,
+                              "fontWeight": "500"
+                            },
+                            {
+                              "type": "rectangle",
+                              "id": "AkG4H",
+                              "name": "Reports Underline",
+                              "fill": "#ffffff00",
+                              "width": "fill_container",
+                              "height": 2
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "E01neZ",
+                          "name": "Tab Performance",
+                          "layout": "vertical",
+                          "gap": 8,
+                          "padding": [
+                            10,
+                            14,
+                            12,
+                            14
+                          ],
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "A9kOoA",
+                              "name": "Performance Text",
+                              "fill": "$ink-2",
+                              "content": "Performance",
+                              "fontFamily": "$font",
+                              "fontSize": 14,
+                              "fontWeight": "500"
+                            },
+                            {
+                              "type": "rectangle",
+                              "id": "IjXyD",
+                              "name": "Performance Underline",
+                              "fill": "#ffffff00",
+                              "width": "fill_container",
+                              "height": 2
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "ly0vC",
+                      "name": "History Filter Bar",
+                      "width": "fill_container",
+                      "fill": "$surface",
+                      "cornerRadius": 20,
+                      "stroke": "$divider",
+                      "strokeWidth": 1,
+                      "layout": "vertical",
+                      "gap": 12,
+                      "padding": [
+                        16,
+                        18
+                      ],
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "vY71A",
+                          "name": "Range Row",
+                          "width": "fill_container",
+                          "gap": 12,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "Gg2cG",
+                              "name": "Date Range Selector",
+                              "fill": "$surface",
+                              "cornerRadius": 10,
+                              "stroke": "$field-edge",
+                              "strokeWidth": 1,
+                              "gap": 10,
+                              "padding": [
+                                8,
+                                12
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "icon",
+                                  "id": "wXNn9",
+                                  "name": "Calendar Icon",
+                                  "width": 16,
+                                  "height": 16,
+                                  "icon": "calendar",
+                                  "library": "lucide",
+                                  "fill": "$ink-2"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "cx40a",
+                                  "name": "Range Label",
+                                  "fill": "$ink",
+                                  "content": "Shift range:",
+                                  "fontFamily": "$font",
+                                  "fontSize": 13,
+                                  "fontWeight": "500"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "WQLHu",
+                                  "name": "Range Value",
+                                  "fill": "$ink-2",
+                                  "content": "—",
+                                  "fontFamily": "$font",
+                                  "fontSize": 13,
+                                  "fontWeight": "normal"
+                                },
+                                {
+                                  "type": "icon",
+                                  "id": "eIZ7f",
+                                  "name": "Caret",
+                                  "width": 14,
+                                  "height": 14,
+                                  "icon": "chevron-down",
+                                  "library": "lucide",
+                                  "fill": "$ink-2"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "qOjIc",
+                              "name": "Timezone Note",
+                              "fill": "$surface-wash",
+                              "cornerRadius": 8,
+                              "gap": 8,
+                              "padding": [
+                                6,
+                                10
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "icon",
+                                  "id": "ePUM3",
+                                  "name": "Globe Icon",
+                                  "width": 14,
+                                  "height": 14,
+                                  "icon": "globe",
+                                  "library": "lucide",
+                                  "fill": "$ink-2"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "bdEbu",
+                                  "name": "TZ Text",
+                                  "fill": "$ink-2",
+                                  "content": "18:00–03:00 overnight · naive times localized to shift timezone",
+                                  "fontFamily": "$font",
+                                  "fontSize": 12,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "vCzWe",
+                              "name": "History Row1 Spacer",
+                              "width": "fill_container",
+                              "height": 1
+                            },
+                            {
+                              "type": "frame",
+                              "id": "fIN1R",
+                              "name": "History MOCKED",
+                              "fill": "$selected-wash",
+                              "cornerRadius": 6,
+                              "padding": [
+                                3,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "iRfIk",
+                                  "name": "History MOCKED Label",
+                                  "fill": "$red-ink",
+                                  "content": "MOCKED · awaits /w2/history",
+                                  "lineHeight": 1.33,
+                                  "fontFamily": "$font",
+                                  "fontSize": 12,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "HxOmE",
+                          "name": "Legend Row 2",
+                          "width": "fill_container",
+                          "gap": 10,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "fYz87",
+                              "name": "Legend2 Label",
+                              "fill": "$ink-2",
+                              "content": "Attendance:",
+                              "fontFamily": "$font",
+                              "fontSize": 12,
+                              "fontWeight": "500"
+                            },
+                            {
+                              "type": "frame",
+                              "id": "S3dw1T",
+                              "name": "H Legend On time",
+                              "fill": "$ok-bg",
+                              "cornerRadius": 6,
+                              "padding": [
+                                3,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "CJObJ",
+                                  "name": "H Legend On time Label",
+                                  "fill": "$ok-text",
+                                  "content": "On time",
+                                  "lineHeight": 1.33,
+                                  "fontFamily": "$font",
+                                  "fontSize": 12,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "LUqjd",
+                              "name": "H Legend Late",
+                              "fill": "$warn-bg",
+                              "cornerRadius": 6,
+                              "padding": [
+                                3,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "roWsr",
+                                  "name": "H Legend Late Label",
+                                  "fill": "$warn-text",
+                                  "content": "Late",
+                                  "lineHeight": 1.33,
+                                  "fontFamily": "$font",
+                                  "fontSize": 12,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "sPHAi",
+                              "name": "H Legend Late 15+",
+                              "fill": "$warn-bg",
+                              "cornerRadius": 6,
+                              "padding": [
+                                3,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "QXs2v",
+                                  "name": "H Legend Late 15+ Label",
+                                  "fill": "$warn-text",
+                                  "content": "Late 15+",
+                                  "lineHeight": 1.33,
+                                  "fontFamily": "$font",
+                                  "fontSize": 12,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "GVTn2",
+                              "name": "H Legend No show",
+                              "fill": "$err-bg",
+                              "cornerRadius": 6,
+                              "padding": [
+                                3,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "E04mKt",
+                                  "name": "H Legend No show Label",
+                                  "fill": "$err-text",
+                                  "content": "No show",
+                                  "lineHeight": 1.33,
+                                  "fontFamily": "$font",
+                                  "fontSize": 12,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "e0epQ",
+                              "name": "H Legend Absent",
+                              "fill": "$err-bg",
+                              "cornerRadius": 6,
+                              "padding": [
+                                3,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "bW196",
+                                  "name": "H Legend Absent Label",
+                                  "fill": "$err-text",
+                                  "content": "Absent",
+                                  "lineHeight": 1.33,
+                                  "fontFamily": "$font",
+                                  "fontSize": 12,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "m87ru",
+                              "name": "H Legend Off day",
+                              "fill": "$neutral-bg",
+                              "cornerRadius": 6,
+                              "padding": [
+                                3,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "kElEZ",
+                                  "name": "H Legend Off day Label",
+                                  "fill": "$neutral-text",
+                                  "content": "Off day",
+                                  "lineHeight": 1.33,
+                                  "fontFamily": "$font",
+                                  "fontSize": 12,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "emfwJ",
+                      "name": "History Panel",
+                      "clip": true,
+                      "width": "fill_container",
+                      "height": "fill_container",
+                      "fill": "$surface",
+                      "cornerRadius": 20,
+                      "stroke": "$divider",
+                      "strokeWidth": 1,
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "r8klQc",
+                          "name": "History Panel Header",
+                          "width": "fill_container",
+                          "stroke": "$divider",
+                          "strokeWidth": {
+                            "bottom": 1
+                          },
+                          "gap": 12,
+                          "padding": [
+                            18,
+                            20
+                          ],
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "ur75d",
+                              "name": "H Header Left",
+                              "layout": "vertical",
+                              "gap": 2,
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "c4vv6",
+                                  "name": "History Title",
+                                  "fill": "$ink",
+                                  "content": "Attendance History Grid",
+                                  "fontFamily": "$font",
+                                  "fontSize": 18,
+                                  "fontWeight": "600"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "AGwbj",
+                                  "name": "History Sub",
+                                  "fill": "$ink-2",
+                                  "content": "Person × shift-day matrix · 7-shift trailing window",
+                                  "fontFamily": "$font",
+                                  "fontSize": 13,
+                                  "fontWeight": "normal"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "s4bcB",
+                              "name": "H Hdr Spacer",
+                              "width": "fill_container",
+                              "height": 1
+                            },
+                            {
+                              "type": "frame",
+                              "id": "ZmomB",
+                              "name": "History Hdr MOCKED",
+                              "fill": "$selected-wash",
+                              "cornerRadius": 6,
+                              "padding": [
+                                3,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "sRMXb",
+                                  "name": "History Hdr MOCKED Label",
+                                  "fill": "$red-ink",
+                                  "content": "MOCKED · awaits W2 import reconcile",
+                                  "lineHeight": 1.33,
+                                  "fontFamily": "$font",
+                                  "fontSize": 12,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "SXf0W",
+                          "name": "Grid Header",
+                          "width": "fill_container",
+                          "fill": "$surface-wash",
+                          "stroke": "$divider",
+                          "strokeWidth": {
+                            "bottom": 1
+                          },
+                          "padding": [
+                            10,
+                            20
+                          ],
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "ymnl6",
+                              "name": "H Col Person",
+                              "fill": "$ink-2",
+                              "textGrowth": "fixed-width",
+                              "width": 260,
+                              "content": "PERSON",
+                              "fontFamily": "$font",
+                              "fontSize": 12,
+                              "fontWeight": "600",
+                              "letterSpacing": 0.4
+                            },
+                            {
+                              "type": "text",
+                              "id": "S7Enwd",
+                              "name": "H Col Shift -6",
+                              "fill": "$ink-2",
+                              "textGrowth": "fixed-width",
+                              "width": "fill_container",
+                              "content": "SHIFT -6",
+                              "textAlign": "center",
+                              "fontFamily": "$font",
+                              "fontSize": 12,
+                              "fontWeight": "600",
+                              "letterSpacing": 0.4
+                            },
+                            {
+                              "type": "text",
+                              "id": "gwPc6",
+                              "name": "H Col Shift -5",
+                              "fill": "$ink-2",
+                              "textGrowth": "fixed-width",
+                              "width": "fill_container",
+                              "content": "SHIFT -5",
+                              "textAlign": "center",
+                              "fontFamily": "$font",
+                              "fontSize": 12,
+                              "fontWeight": "600",
+                              "letterSpacing": 0.4
+                            },
+                            {
+                              "type": "text",
+                              "id": "oxdSW",
+                              "name": "H Col Shift -4",
+                              "fill": "$ink-2",
+                              "textGrowth": "fixed-width",
+                              "width": "fill_container",
+                              "content": "SHIFT -4",
+                              "textAlign": "center",
+                              "fontFamily": "$font",
+                              "fontSize": 12,
+                              "fontWeight": "600",
+                              "letterSpacing": 0.4
+                            },
+                            {
+                              "type": "text",
+                              "id": "meHtX",
+                              "name": "H Col Shift -3",
+                              "fill": "$ink-2",
+                              "textGrowth": "fixed-width",
+                              "width": "fill_container",
+                              "content": "SHIFT -3",
+                              "textAlign": "center",
+                              "fontFamily": "$font",
+                              "fontSize": 12,
+                              "fontWeight": "600",
+                              "letterSpacing": 0.4
+                            },
+                            {
+                              "type": "text",
+                              "id": "MsLMH",
+                              "name": "H Col Shift -2",
+                              "fill": "$ink-2",
+                              "textGrowth": "fixed-width",
+                              "width": "fill_container",
+                              "content": "SHIFT -2",
+                              "textAlign": "center",
+                              "fontFamily": "$font",
+                              "fontSize": 12,
+                              "fontWeight": "600",
+                              "letterSpacing": 0.4
+                            },
+                            {
+                              "type": "text",
+                              "id": "bhHX1",
+                              "name": "H Col Shift -1",
+                              "fill": "$ink-2",
+                              "textGrowth": "fixed-width",
+                              "width": "fill_container",
+                              "content": "SHIFT -1",
+                              "textAlign": "center",
+                              "fontFamily": "$font",
+                              "fontSize": 12,
+                              "fontWeight": "600",
+                              "letterSpacing": 0.4
+                            },
+                            {
+                              "type": "text",
+                              "id": "sCjON",
+                              "name": "H Col Tonight",
+                              "fill": "$red-ink",
+                              "textGrowth": "fixed-width",
+                              "width": "fill_container",
+                              "content": "TONIGHT",
+                              "textAlign": "center",
+                              "fontFamily": "$font",
+                              "fontSize": 12,
+                              "fontWeight": "700",
+                              "letterSpacing": 0.4
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "jYrtW",
+                          "name": "H Empty State Body",
+                          "width": "fill_container",
+                          "height": "fill_container",
+                          "layout": "vertical",
+                          "gap": 14,
+                          "padding": [
+                            48,
+                            40,
+                            56,
+                            40
+                          ],
+                          "justifyContent": "center",
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "NpPL0",
+                              "name": "H Empty Box",
+                              "width": 720,
+                              "fill": "$canvas",
+                              "cornerRadius": 16,
+                              "stroke": "$divider",
+                              "strokeWidth": 1,
+                              "strokeDash": [
+                                6,
+                                6
+                              ],
+                              "layout": "vertical",
+                              "gap": 12,
+                              "padding": [
+                                32,
+                                36
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "frame",
+                                  "id": "g2Gzz6",
+                                  "name": "H Empty Icon Wrap",
+                                  "width": 48,
+                                  "height": 48,
+                                  "fill": "$surface-wash",
+                                  "cornerRadius": 12,
+                                  "justifyContent": "center",
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "icon",
+                                      "id": "xKGUO",
+                                      "name": "Grid Icon",
+                                      "width": 22,
+                                      "height": 22,
+                                      "icon": "calendar-days",
+                                      "library": "lucide",
+                                      "fill": "$ink-2"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "KfXjC",
+                                  "name": "H Empty Title",
+                                  "fill": "$ink",
+                                  "textGrowth": "fixed-width",
+                                  "width": "fill_container",
+                                  "content": "No attendance history yet — awaits the reconciled W2 legacy import",
+                                  "textAlign": "center",
+                                  "fontFamily": "$font",
+                                  "fontSize": 15,
+                                  "fontWeight": "600"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "IEPhq",
+                                  "name": "H Empty Body",
+                                  "fill": "$ink-2",
+                                  "textGrowth": "fixed-width",
+                                  "width": "fill_container",
+                                  "content": "The Person × Shift-day grid populates after the W2 legacy import reconciles. No sample dates, people, or status cells are invented.",
+                                  "lineHeight": 1.46,
+                                  "textAlign": "center",
+                                  "fontFamily": "$font",
+                                  "fontSize": 13,
+                                  "fontWeight": "normal"
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "B15Bf",
+                                  "name": "H Chips Row",
+                                  "gap": 8,
+                                  "children": [
+                                    {
+                                      "type": "frame",
+                                      "id": "UHYWc",
+                                      "name": "H Empty MOCKED",
+                                      "fill": "$selected-wash",
+                                      "cornerRadius": 6,
+                                      "padding": [
+                                        3,
+                                        8
+                                      ],
+                                      "alignItems": "center",
+                                      "children": [
+                                        {
+                                          "type": "text",
+                                          "id": "Y9TIs",
+                                          "name": "H Empty MOCKED Label",
+                                          "fill": "$red-ink",
+                                          "content": "MOCKED",
+                                          "lineHeight": 1.33,
+                                          "fontFamily": "$font",
+                                          "fontSize": 12,
+                                          "fontWeight": "500"
+                                        }
+                                      ]
+                                    },
+                                    {
+                                      "type": "frame",
+                                      "id": "QvXl5",
+                                      "name": "H Empty Endpoint",
+                                      "fill": "$neutral-bg",
+                                      "cornerRadius": 6,
+                                      "padding": [
+                                        3,
+                                        8
+                                      ],
+                                      "alignItems": "center",
+                                      "children": [
+                                        {
+                                          "type": "text",
+                                          "id": "hQw6Y",
+                                          "name": "H Empty Endpoint Label",
+                                          "fill": "$neutral-text",
+                                          "content": "awaits /w2/attendance/history",
+                                          "lineHeight": 1.33,
+                                          "fontFamily": "$font",
+                                          "fontSize": 12,
+                                          "fontWeight": "500"
+                                        }
+                                      ]
+                                    }
+                                  ]
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "frame",
+          "id": "kPoNN",
+          "x": 3040,
+          "y": 0,
+          "name": "team-reports",
+          "clip": true,
+          "width": 1440,
+          "height": 900,
+          "fill": "$canvas",
+          "children": [
+            {
+              "type": "frame",
+              "id": "XWz5V",
+              "name": "Sidebar",
+              "width": 256,
+              "height": "fill_container",
+              "fill": "$surface",
+              "stroke": "$divider",
+              "strokeWidth": {
+                "right": 1
+              },
+              "layout": "vertical",
+              "gap": 4,
+              "padding": [
+                20,
+                16,
+                24,
+                16
+              ],
+              "children": [
+                {
+                  "type": "frame",
+                  "id": "Nk0TE",
+                  "name": "Brand",
+                  "width": "fill_container",
+                  "gap": 10,
+                  "padding": [
+                    8,
+                    8,
+                    20,
+                    8
+                  ],
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "rectangle",
+                      "cornerRadius": 6,
+                      "id": "WrNga",
+                      "name": "Brand Dot",
+                      "fill": "$action-red",
+                      "width": 22,
+                      "height": 22
+                    },
+                    {
+                      "type": "text",
+                      "id": "ZAe22",
+                      "name": "Brand Name",
+                      "fill": "$ink",
+                      "content": "Sigma",
+                      "fontFamily": "$font",
+                      "fontSize": 18,
+                      "fontWeight": "700",
+                      "letterSpacing": -0.2
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "CtIq6",
+                  "name": "Nav Home",
+                  "width": "fill_container",
+                  "fill": "#ffffff",
+                  "cornerRadius": 10,
+                  "gap": 10,
+                  "padding": [
+                    9,
+                    12
+                  ],
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "icon",
+                      "id": "C78Rp",
+                      "name": "Home Icon",
+                      "width": 18,
+                      "height": 18,
+                      "icon": "house",
+                      "library": "lucide",
+                      "fill": "$ink-2"
+                    },
+                    {
+                      "type": "text",
+                      "id": "RLfVN",
+                      "name": "Home Label",
+                      "fill": "$ink",
+                      "content": "Home",
+                      "fontFamily": "$font",
+                      "fontSize": 14,
+                      "fontWeight": "500"
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "sa150",
+                  "name": "Nav Projects",
+                  "width": "fill_container",
+                  "fill": "#ffffff",
+                  "cornerRadius": 10,
+                  "gap": 10,
+                  "padding": [
+                    9,
+                    12
+                  ],
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "icon",
+                      "id": "m67tUI",
+                      "name": "Projects Icon",
+                      "width": 18,
+                      "height": 18,
+                      "icon": "folder",
+                      "library": "lucide",
+                      "fill": "$ink-2"
+                    },
+                    {
+                      "type": "text",
+                      "id": "nl1rw",
+                      "name": "Projects Label",
+                      "fill": "$ink",
+                      "content": "Projects",
+                      "fontFamily": "$font",
+                      "fontSize": 14,
+                      "fontWeight": "500"
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "vXV5b",
+                  "name": "Nav Reviews",
+                  "width": "fill_container",
+                  "fill": "#ffffff",
+                  "cornerRadius": 10,
+                  "gap": 10,
+                  "padding": [
+                    9,
+                    12
+                  ],
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "icon",
+                      "id": "Cs2Fh",
+                      "name": "Reviews Icon",
+                      "width": 18,
+                      "height": 18,
+                      "icon": "clipboard-check",
+                      "library": "lucide",
+                      "fill": "$ink-2"
+                    },
+                    {
+                      "type": "text",
+                      "id": "P68WO",
+                      "name": "Reviews Label",
+                      "fill": "$ink",
+                      "content": "Reviews",
+                      "fontFamily": "$font",
+                      "fontSize": 14,
+                      "fontWeight": "500"
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "Ifd79",
+                  "name": "Nav Team",
+                  "width": "fill_container",
+                  "fill": "$selected-wash",
+                  "cornerRadius": 10,
+                  "gap": 10,
+                  "padding": [
+                    9,
+                    12
+                  ],
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "icon",
+                      "id": "zXqbY",
+                      "name": "Team Icon",
+                      "width": 18,
+                      "height": 18,
+                      "icon": "users",
+                      "library": "lucide",
+                      "fill": "$red-ink"
+                    },
+                    {
+                      "type": "text",
+                      "id": "w1SfjH",
+                      "name": "Team Label",
+                      "fill": "$red-ink",
+                      "content": "Team",
+                      "fontFamily": "$font",
+                      "fontSize": 14,
+                      "fontWeight": "600"
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "ndOvY",
+                  "name": "Nav Admin",
+                  "width": "fill_container",
+                  "fill": "#ffffff",
+                  "cornerRadius": 10,
+                  "gap": 10,
+                  "padding": [
+                    9,
+                    12
+                  ],
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "icon",
+                      "id": "SMvuO",
+                      "name": "Admin Icon",
+                      "width": 18,
+                      "height": 18,
+                      "icon": "settings",
+                      "library": "lucide",
+                      "fill": "$ink-2"
+                    },
+                    {
+                      "type": "text",
+                      "id": "Cc1ys",
+                      "name": "Admin Label",
+                      "fill": "$ink",
+                      "content": "Admin",
+                      "fontFamily": "$font",
+                      "fontSize": 14,
+                      "fontWeight": "500"
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "Ln3Gc",
+                  "name": "Spacer",
+                  "width": "fill_container",
+                  "height": "fill_container"
+                },
+                {
+                  "type": "frame",
+                  "id": "wjSuf",
+                  "name": "User Row",
+                  "width": "fill_container",
+                  "cornerRadius": 10,
+                  "gap": 10,
+                  "padding": 8,
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "ellipse",
+                      "id": "F0gf61",
+                      "name": "Avatar",
+                      "fill": "$surface-wash",
+                      "width": 28,
+                      "height": 28
+                    },
+                    {
+                      "type": "frame",
+                      "id": "ahpsT",
+                      "name": "User Col",
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "O71FW",
+                          "name": "User Name",
+                          "fill": "$ink",
+                          "content": "QA Operator",
+                          "fontFamily": "$font",
+                          "fontSize": 13,
+                          "fontWeight": "600"
+                        },
+                        {
+                          "type": "text",
+                          "id": "KZD76",
+                          "name": "User Role",
+                          "fill": "$ink-2",
+                          "content": "W2 import pending",
+                          "fontFamily": "$font",
+                          "fontSize": 12,
+                          "fontWeight": "normal"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "frame",
+              "id": "uASWq",
+              "name": "Main",
+              "width": "fill_container",
+              "height": "fill_container",
+              "fill": "$canvas",
+              "layout": "vertical",
+              "gap": 24,
+              "padding": [
+                32,
+                40,
+                40,
+                40
+              ],
+              "children": [
+                {
+                  "type": "frame",
+                  "id": "XUgNu",
+                  "name": "Inner",
+                  "width": "fill_container",
+                  "height": "fill_container",
+                  "layout": "vertical",
+                  "gap": 20,
+                  "children": [
+                    {
+                      "type": "frame",
+                      "id": "O0AWh",
+                      "name": "Header",
+                      "width": "fill_container",
+                      "layout": "vertical",
+                      "gap": 8,
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "IbHZE",
+                          "name": "Header Row",
+                          "width": "fill_container",
+                          "gap": 12,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "dcWTg",
+                              "name": "Page Title",
+                              "fill": "$ink",
+                              "content": "Team",
+                              "lineHeight": 1.286,
+                              "fontFamily": "$font",
+                              "fontSize": 28,
+                              "fontWeight": "700",
+                              "letterSpacing": -0.4
+                            },
+                            {
+                              "type": "frame",
+                              "id": "TRlw7",
+                              "name": "Header MOCKED Chip",
+                              "fill": "$selected-wash",
+                              "cornerRadius": 6,
+                              "padding": [
+                                3,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "W3tn0",
+                                  "name": "Header MOCKED Chip Label",
+                                  "fill": "$red-ink",
+                                  "content": "MOCKED",
+                                  "lineHeight": 1.33,
+                                  "fontFamily": "$font",
+                                  "fontSize": 12,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "type": "text",
+                          "id": "izhRZ",
+                          "name": "Header Support",
+                          "fill": "$ink-2",
+                          "textGrowth": "fixed-width",
+                          "width": "fill_container",
+                          "content": "Roster, tonight's attendance, history and reports — honest empty states until the W2 legacy import reconciles.",
+                          "lineHeight": 1.429,
+                          "fontFamily": "$font",
+                          "fontSize": 14,
+                          "fontWeight": "normal"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "NvnMA",
+                      "name": "Section Tabs",
+                      "width": "fill_container",
+                      "stroke": "$divider",
+                      "strokeWidth": {
+                        "bottom": 1
+                      },
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "Ew5jV",
+                          "name": "Tab Tonight",
+                          "layout": "vertical",
+                          "gap": 8,
+                          "padding": [
+                            10,
+                            14,
+                            12,
+                            14
+                          ],
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "D0aSn",
+                              "name": "Tonight Text",
+                              "fill": "$ink-2",
+                              "content": "Tonight",
+                              "fontFamily": "$font",
+                              "fontSize": 14,
+                              "fontWeight": "500"
+                            },
+                            {
+                              "type": "rectangle",
+                              "id": "F9YDMn",
+                              "name": "Tonight Underline",
+                              "fill": "#ffffff00",
+                              "width": "fill_container",
+                              "height": 2
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "T9b1nO",
+                          "name": "Tab Attendance history",
+                          "layout": "vertical",
+                          "gap": 8,
+                          "padding": [
+                            10,
+                            14,
+                            12,
+                            14
+                          ],
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "WVwHK",
+                              "name": "Attendance history Text",
+                              "fill": "$ink-2",
+                              "content": "Attendance history",
+                              "fontFamily": "$font",
+                              "fontSize": 14,
+                              "fontWeight": "500"
+                            },
+                            {
+                              "type": "rectangle",
+                              "id": "DbfdA",
+                              "name": "Attendance history Underline",
+                              "fill": "#ffffff00",
+                              "width": "fill_container",
+                              "height": 2
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "O8O0s",
+                          "name": "Tab Reports",
+                          "layout": "vertical",
+                          "gap": 8,
+                          "padding": [
+                            10,
+                            14,
+                            12,
+                            14
+                          ],
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "YcXyu",
+                              "name": "Reports Text",
+                              "fill": "$red-ink",
+                              "content": "Reports",
+                              "fontFamily": "$font",
+                              "fontSize": 14,
+                              "fontWeight": "600"
+                            },
+                            {
+                              "type": "rectangle",
+                              "id": "vwHvI",
+                              "name": "Reports Underline",
+                              "fill": "$action-red",
+                              "width": "fill_container",
+                              "height": 2
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "gSg1c",
+                          "name": "Tab Performance",
+                          "layout": "vertical",
+                          "gap": 8,
+                          "padding": [
+                            10,
+                            14,
+                            12,
+                            14
+                          ],
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "Kvya0",
+                              "name": "Performance Text",
+                              "fill": "$ink-2",
+                              "content": "Performance",
+                              "fontFamily": "$font",
+                              "fontSize": 14,
+                              "fontWeight": "500"
+                            },
+                            {
+                              "type": "rectangle",
+                              "id": "Q1Ol3q",
+                              "name": "Performance Underline",
+                              "fill": "#ffffff00",
+                              "width": "fill_container",
+                              "height": 2
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "ZEQ73",
+                      "name": "Reports Filter Bar",
+                      "width": "fill_container",
+                      "fill": "$surface",
+                      "cornerRadius": 20,
+                      "stroke": "$divider",
+                      "strokeWidth": 1,
+                      "gap": 12,
+                      "padding": [
+                        14,
+                        18
+                      ],
+                      "alignItems": "center",
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "oTxeV",
+                          "name": "Shift Selector",
+                          "fill": "$surface",
+                          "cornerRadius": 10,
+                          "stroke": "$field-edge",
+                          "strokeWidth": 1,
+                          "gap": 10,
+                          "padding": [
+                            8,
+                            12
+                          ],
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "icon",
+                              "id": "J4n98",
+                              "name": "Shift Cal Icon",
+                              "width": 16,
+                              "height": 16,
+                              "icon": "calendar",
+                              "library": "lucide",
+                              "fill": "$ink-2"
+                            },
+                            {
+                              "type": "text",
+                              "id": "jQ4hm",
+                              "name": "Shift Sel Label",
+                              "fill": "$ink",
+                              "content": "Shift:",
+                              "fontFamily": "$font",
+                              "fontSize": 13,
+                              "fontWeight": "500"
+                            },
+                            {
+                              "type": "text",
+                              "id": "J1UDX",
+                              "name": "Shift Sel Val",
+                              "fill": "$ink-2",
+                              "content": "—",
+                              "fontFamily": "$font",
+                              "fontSize": 13,
+                              "fontWeight": "normal"
+                            },
+                            {
+                              "type": "icon",
+                              "id": "IwOlV",
+                              "name": "Shift Caret",
+                              "width": 14,
+                              "height": 14,
+                              "icon": "chevron-down",
+                              "library": "lucide",
+                              "fill": "$ink-2"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "Z97Be",
+                          "name": "Rating Note",
+                          "fill": "$surface-wash",
+                          "cornerRadius": 8,
+                          "gap": 8,
+                          "padding": [
+                            6,
+                            10
+                          ],
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "icon",
+                              "id": "x8dTc",
+                              "name": "Info Icon",
+                              "width": 14,
+                              "height": 14,
+                              "icon": "info",
+                              "library": "lucide",
+                              "fill": "$ink-2"
+                            },
+                            {
+                              "type": "text",
+                              "id": "NeuEp",
+                              "name": "Rating Note Text",
+                              "fill": "$ink-2",
+                              "content": "Ratings normalized 0–100 from legacy rebuild",
+                              "fontFamily": "$font",
+                              "fontSize": 12,
+                              "fontWeight": "500"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "VBLPO",
+                          "name": "R Filter Spacer",
+                          "width": "fill_container",
+                          "height": 1
+                        },
+                        {
+                          "type": "frame",
+                          "id": "XzYsx",
+                          "name": "Reports Filter MOCKED",
+                          "fill": "$selected-wash",
+                          "cornerRadius": 6,
+                          "padding": [
+                            3,
+                            8
+                          ],
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "QgP5k",
+                              "name": "Reports Filter MOCKED Label",
+                              "fill": "$red-ink",
+                              "content": "MOCKED · awaits /w2/reports",
+                              "lineHeight": 1.33,
+                              "fontFamily": "$font",
+                              "fontSize": 12,
+                              "fontWeight": "500"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "wiSy7",
+                      "name": "Reports Body",
+                      "width": "fill_container",
+                      "height": "fill_container",
+                      "gap": 20,
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "aqlN0",
+                          "name": "Per-shift Reports Panel",
+                          "clip": true,
+                          "width": "fill_container",
+                          "height": "fill_container",
+                          "fill": "$surface",
+                          "cornerRadius": 20,
+                          "stroke": "$divider",
+                          "strokeWidth": 1,
+                          "layout": "vertical",
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "nPijY",
+                              "name": "R Panel Header",
+                              "width": "fill_container",
+                              "stroke": "$divider",
+                              "strokeWidth": {
+                                "bottom": 1
+                              },
+                              "gap": 12,
+                              "padding": [
+                                18,
+                                20
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "frame",
+                                  "id": "A8sn7",
+                                  "name": "R Hdr Left",
+                                  "layout": "vertical",
+                                  "gap": 2,
+                                  "children": [
+                                    {
+                                      "type": "text",
+                                      "id": "R2Lmo",
+                                      "name": "R Panel Title",
+                                      "fill": "$ink",
+                                      "content": "Per-shift Reports",
+                                      "fontFamily": "$font",
+                                      "fontSize": 18,
+                                      "fontWeight": "600"
+                                    },
+                                    {
+                                      "type": "text",
+                                      "id": "fEbxk",
+                                      "name": "R Panel Sub",
+                                      "fill": "$ink-2",
+                                      "content": "One row per person per shift · reviewed by QA leads",
+                                      "fontFamily": "$font",
+                                      "fontSize": 13,
+                                      "fontWeight": "normal"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "RyADx",
+                                  "name": "R Hdr Spacer",
+                                  "width": "fill_container",
+                                  "height": 1
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "c2zhf",
+                                  "name": "R Panel MOCKED",
+                                  "fill": "$selected-wash",
+                                  "cornerRadius": 6,
+                                  "padding": [
+                                    3,
+                                    8
+                                  ],
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "text",
+                                      "id": "d9oVlQ",
+                                      "name": "R Panel MOCKED Label",
+                                      "fill": "$red-ink",
+                                      "content": "MOCKED",
+                                      "lineHeight": 1.33,
+                                      "fontFamily": "$font",
+                                      "fontSize": 12,
+                                      "fontWeight": "500"
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "oFn1O",
+                              "name": "R Column Header",
+                              "width": "fill_container",
+                              "fill": "$surface-wash",
+                              "stroke": "$divider",
+                              "strokeWidth": {
+                                "bottom": 1
+                              },
+                              "padding": [
+                                10,
+                                20
+                              ],
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "DWaw5",
+                                  "name": "R Col Person",
+                                  "fill": "$ink-2",
+                                  "textGrowth": "fixed-width",
+                                  "width": 192,
+                                  "content": "PERSON",
+                                  "fontFamily": "$font",
+                                  "fontSize": 12,
+                                  "fontWeight": "600",
+                                  "letterSpacing": 0.4
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "EDO6d",
+                                  "name": "R Col Shift date",
+                                  "fill": "$ink-2",
+                                  "textGrowth": "fixed-width",
+                                  "width": 128,
+                                  "content": "SHIFT DATE",
+                                  "fontFamily": "$font",
+                                  "fontSize": 12,
+                                  "fontWeight": "600",
+                                  "letterSpacing": 0.4
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "NWyna",
+                                  "name": "R Col Rating (0–100)",
+                                  "fill": "$ink-2",
+                                  "textGrowth": "fixed-width",
+                                  "width": 128,
+                                  "content": "RATING (0–100)",
+                                  "fontFamily": "$font",
+                                  "fontSize": 12,
+                                  "fontWeight": "600",
+                                  "letterSpacing": 0.4
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "kQgaM",
+                                  "name": "R Col Summary",
+                                  "fill": "$ink-2",
+                                  "textGrowth": "fixed-width",
+                                  "width": 224,
+                                  "content": "SUMMARY",
+                                  "fontFamily": "$font",
+                                  "fontSize": 12,
+                                  "fontWeight": "600",
+                                  "letterSpacing": 0.4
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "LiPg9",
+                                  "name": "R Col Status",
+                                  "fill": "$ink-2",
+                                  "textGrowth": "fixed-width",
+                                  "width": "fill_container",
+                                  "content": "STATUS",
+                                  "fontFamily": "$font",
+                                  "fontSize": 12,
+                                  "fontWeight": "600",
+                                  "letterSpacing": 0.4
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "nmHsY",
+                              "name": "R Empty Body",
+                              "width": "fill_container",
+                              "height": "fill_container",
+                              "layout": "vertical",
+                              "gap": 14,
+                              "padding": [
+                                48,
+                                32,
+                                56,
+                                32
+                              ],
+                              "justifyContent": "center",
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "frame",
+                                  "id": "WLk8L",
+                                  "name": "R Empty Box",
+                                  "width": 520,
+                                  "fill": "$canvas",
+                                  "cornerRadius": 16,
+                                  "stroke": "$divider",
+                                  "strokeWidth": 1,
+                                  "strokeDash": [
+                                    6,
+                                    6
+                                  ],
+                                  "layout": "vertical",
+                                  "gap": 12,
+                                  "padding": 32,
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "frame",
+                                      "id": "EyT47",
+                                      "name": "R Icon Wrap",
+                                      "width": 48,
+                                      "height": 48,
+                                      "fill": "$surface-wash",
+                                      "cornerRadius": 12,
+                                      "justifyContent": "center",
+                                      "alignItems": "center",
+                                      "children": [
+                                        {
+                                          "type": "icon",
+                                          "id": "qKI6Q",
+                                          "name": "Doc Icon",
+                                          "width": 22,
+                                          "height": 22,
+                                          "icon": "file-text",
+                                          "library": "lucide",
+                                          "fill": "$ink-2"
+                                        }
+                                      ]
+                                    },
+                                    {
+                                      "type": "text",
+                                      "id": "d6PRr",
+                                      "name": "R Empty Title",
+                                      "fill": "$ink",
+                                      "textGrowth": "fixed-width",
+                                      "width": "fill_container",
+                                      "content": "No shift reports yet — awaits the W2 reports API",
+                                      "textAlign": "center",
+                                      "fontFamily": "$font",
+                                      "fontSize": 15,
+                                      "fontWeight": "600"
+                                    },
+                                    {
+                                      "type": "text",
+                                      "id": "LuwgX",
+                                      "name": "R Empty Body Text",
+                                      "fill": "$ink-2",
+                                      "textGrowth": "fixed-width",
+                                      "width": "fill_container",
+                                      "content": "Submitted reports appear here once the reports endpoint returns rows. No sample reports, ratings, or summaries are fabricated.",
+                                      "lineHeight": 1.46,
+                                      "textAlign": "center",
+                                      "fontFamily": "$font",
+                                      "fontSize": 13,
+                                      "fontWeight": "normal"
+                                    },
+                                    {
+                                      "type": "frame",
+                                      "id": "D97gr",
+                                      "name": "R Chips Row",
+                                      "gap": 8,
+                                      "children": [
+                                        {
+                                          "type": "frame",
+                                          "id": "d2Vnr",
+                                          "name": "R Empty MOCKED",
+                                          "fill": "$selected-wash",
+                                          "cornerRadius": 6,
+                                          "padding": [
+                                            3,
+                                            8
+                                          ],
+                                          "alignItems": "center",
+                                          "children": [
+                                            {
+                                              "type": "text",
+                                              "id": "p5Gxl",
+                                              "name": "R Empty MOCKED Label",
+                                              "fill": "$red-ink",
+                                              "content": "MOCKED",
+                                              "lineHeight": 1.33,
+                                              "fontFamily": "$font",
+                                              "fontSize": 12,
+                                              "fontWeight": "500"
+                                            }
+                                          ]
+                                        },
+                                        {
+                                          "type": "frame",
+                                          "id": "QNFmB",
+                                          "name": "R Empty Endpoint",
+                                          "fill": "$neutral-bg",
+                                          "cornerRadius": 6,
+                                          "padding": [
+                                            3,
+                                            8
+                                          ],
+                                          "alignItems": "center",
+                                          "children": [
+                                            {
+                                              "type": "text",
+                                              "id": "bPnWy",
+                                              "name": "R Empty Endpoint Label",
+                                              "fill": "$neutral-text",
+                                              "content": "awaits /w2/reports",
+                                              "lineHeight": 1.33,
+                                              "fontFamily": "$font",
+                                              "fontSize": 12,
+                                              "fontWeight": "500"
+                                            }
+                                          ]
+                                        }
+                                      ]
+                                    }
+                                  ]
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "Gdlkx",
+                          "name": "Shift Summary Panel",
+                          "clip": true,
+                          "width": 360,
+                          "height": "fill_container",
+                          "fill": "$surface",
+                          "cornerRadius": 20,
+                          "stroke": "$divider",
+                          "strokeWidth": 1,
+                          "layout": "vertical",
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "D3xBZ",
+                              "name": "Sum Hdr",
+                              "width": "fill_container",
+                              "stroke": "$divider",
+                              "strokeWidth": {
+                                "bottom": 1
+                              },
+                              "gap": 12,
+                              "padding": [
+                                18,
+                                20
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "ghaND",
+                                  "name": "Sum Title",
+                                  "fill": "$ink",
+                                  "content": "Shift Summary",
+                                  "fontFamily": "$font",
+                                  "fontSize": 18,
+                                  "fontWeight": "600"
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "K6WV70",
+                                  "name": "Sum Hdr Spacer",
+                                  "width": "fill_container",
+                                  "height": 1
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "OlVf7",
+                                  "name": "Sum MOCKED",
+                                  "fill": "$selected-wash",
+                                  "cornerRadius": 6,
+                                  "padding": [
+                                    3,
+                                    8
+                                  ],
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "text",
+                                      "id": "WzGOi",
+                                      "name": "Sum MOCKED Label",
+                                      "fill": "$red-ink",
+                                      "content": "MOCKED",
+                                      "lineHeight": 1.33,
+                                      "fontFamily": "$font",
+                                      "fontSize": 12,
+                                      "fontWeight": "500"
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "fx5PS",
+                              "name": "Metrics Col",
+                              "width": "fill_container",
+                              "layout": "vertical",
+                              "children": [
+                                {
+                                  "type": "frame",
+                                  "id": "ug58Q",
+                                  "name": "Metric Reports submitted",
+                                  "width": "fill_container",
+                                  "stroke": "$divider",
+                                  "strokeWidth": {
+                                    "bottom": 1
+                                  },
+                                  "gap": 8,
+                                  "padding": [
+                                    14,
+                                    20
+                                  ],
+                                  "justifyContent": "space_between",
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "text",
+                                      "id": "vg2a6",
+                                      "name": "M Label Reports submitted",
+                                      "fill": "$ink-2",
+                                      "content": "Reports submitted",
+                                      "fontFamily": "$font",
+                                      "fontSize": 13,
+                                      "fontWeight": "500"
+                                    },
+                                    {
+                                      "type": "text",
+                                      "id": "IIm9k",
+                                      "name": "M Value Reports submitted",
+                                      "fill": "$ink",
+                                      "content": "—",
+                                      "fontFamily": "$font",
+                                      "fontSize": 20,
+                                      "fontWeight": "700"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "o4UL3",
+                                  "name": "Metric Average rating",
+                                  "width": "fill_container",
+                                  "stroke": "$divider",
+                                  "strokeWidth": {
+                                    "bottom": 1
+                                  },
+                                  "gap": 8,
+                                  "padding": [
+                                    14,
+                                    20
+                                  ],
+                                  "justifyContent": "space_between",
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "text",
+                                      "id": "iNcTN",
+                                      "name": "M Label Average rating",
+                                      "fill": "$ink-2",
+                                      "content": "Average rating",
+                                      "fontFamily": "$font",
+                                      "fontSize": 13,
+                                      "fontWeight": "500"
+                                    },
+                                    {
+                                      "type": "text",
+                                      "id": "pxrUv",
+                                      "name": "M Value Average rating",
+                                      "fill": "$ink",
+                                      "content": "—",
+                                      "fontFamily": "$font",
+                                      "fontSize": 20,
+                                      "fontWeight": "700"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "T3Gdnr",
+                                  "name": "Metric Pending review",
+                                  "width": "fill_container",
+                                  "stroke": "$divider",
+                                  "gap": 8,
+                                  "padding": [
+                                    14,
+                                    20
+                                  ],
+                                  "justifyContent": "space_between",
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "text",
+                                      "id": "PS96p",
+                                      "name": "M Label Pending review",
+                                      "fill": "$ink-2",
+                                      "content": "Pending review",
+                                      "fontFamily": "$font",
+                                      "fontSize": 13,
+                                      "fontWeight": "500"
+                                    },
+                                    {
+                                      "type": "text",
+                                      "id": "Ure4X",
+                                      "name": "M Value Pending review",
+                                      "fill": "$ink",
+                                      "content": "—",
+                                      "fontFamily": "$font",
+                                      "fontSize": 20,
+                                      "fontWeight": "700"
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "s4w3qD",
+                              "name": "Sum Empty Body",
+                              "width": "fill_container",
+                              "height": "fill_container",
+                              "layout": "vertical",
+                              "gap": 10,
+                              "padding": [
+                                20,
+                                20,
+                                24,
+                                20
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "frame",
+                                  "id": "pqihT",
+                                  "name": "Sum Empty Box",
+                                  "width": "fill_container",
+                                  "fill": "$canvas",
+                                  "cornerRadius": 14,
+                                  "stroke": "$divider",
+                                  "strokeWidth": 1,
+                                  "strokeDash": [
+                                    6,
+                                    6
+                                  ],
+                                  "layout": "vertical",
+                                  "gap": 10,
+                                  "padding": 20,
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "frame",
+                                      "id": "y0ljJV",
+                                      "name": "Sum Icon Wrap",
+                                      "width": 40,
+                                      "height": 40,
+                                      "fill": "$surface-wash",
+                                      "cornerRadius": 10,
+                                      "justifyContent": "center",
+                                      "alignItems": "center",
+                                      "children": [
+                                        {
+                                          "type": "icon",
+                                          "id": "a9zyWs",
+                                          "name": "Chart Icon",
+                                          "width": 20,
+                                          "height": 20,
+                                          "icon": "chart-column",
+                                          "library": "lucide",
+                                          "fill": "$ink-2"
+                                        }
+                                      ]
+                                    },
+                                    {
+                                      "type": "text",
+                                      "id": "zTtUI",
+                                      "name": "Sum Empty Title",
+                                      "fill": "$ink",
+                                      "textGrowth": "fixed-width",
+                                      "width": "fill_container",
+                                      "content": "No rollup yet",
+                                      "textAlign": "center",
+                                      "fontFamily": "$font",
+                                      "fontSize": 13,
+                                      "fontWeight": "600"
+                                    },
+                                    {
+                                      "type": "text",
+                                      "id": "BppxV",
+                                      "name": "Sum Empty Body Text",
+                                      "fill": "$ink-2",
+                                      "textGrowth": "fixed-width",
+                                      "width": "fill_container",
+                                      "content": "Submitted-count, average rating, and pending review derive from /w2/reports once it returns rows.",
+                                      "lineHeight": 1.5,
+                                      "textAlign": "center",
+                                      "fontFamily": "$font",
+                                      "fontSize": 12,
+                                      "fontWeight": "normal"
+                                    }
+                                  ]
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "variables": {
+    "canvas": {
+      "type": "color",
+      "value": "#fbfcff"
+    },
+    "surface": {
+      "type": "color",
+      "value": "#ffffff"
+    },
+    "surface-wash": {
+      "type": "color",
+      "value": "#eef0f6"
+    },
+    "ink": {
+      "type": "color",
+      "value": "#151922"
+    },
+    "ink-2": {
+      "type": "color",
+      "value": "#4b5160"
+    },
+    "divider": {
+      "type": "color",
+      "value": "#e4e8f2"
+    },
+    "field-edge": {
+      "type": "color",
+      "value": "#8a90a0"
+    },
+    "action-red": {
+      "type": "color",
+      "value": "#ec031d"
+    },
+    "red-ink": {
+      "type": "color",
+      "value": "#d0021a"
+    },
+    "selected-wash": {
+      "type": "color",
+      "value": "#fde7ea"
+    },
+    "ok-text": {
+      "type": "color",
+      "value": "#067647"
+    },
+    "ok-bg": {
+      "type": "color",
+      "value": "#ecfdf3"
+    },
+    "warn-text": {
+      "type": "color",
+      "value": "#92400e"
+    },
+    "warn-bg": {
+      "type": "color",
+      "value": "#fffbeb"
+    },
+    "err-text": {
+      "type": "color",
+      "value": "#b91c1c"
+    },
+    "err-bg": {
+      "type": "color",
+      "value": "#fef2f2"
+    },
+    "neutral-text": {
+      "type": "color",
+      "value": "#4b5160"
+    },
+    "neutral-bg": {
+      "type": "color",
+      "value": "#eef0f6"
+    },
+    "font": {
+      "type": "string",
+      "value": "Inter"
+    }
+  },
+  "fileToken": "187ab0fb-079d-4bb6-bd76-4c1fb074b02f"
+}
