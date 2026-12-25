@@ -99,3 +99,16 @@ No Show / Absent) map straight to the dashboard; the Arrival time only sets the 
 detail. There are no charges. `POST /api/v1/attendance/import-sheet` runs the same pull on
 demand. Run the service with a **single** worker so only one scheduler fires (the import is
 idempotent regardless).
+
+### Platform session settings (W1, optional)
+
+The cookie-session login at `/api/v1/platform/auth/*` (ADR 0003) reads three optional settings:
+
+```env
+SIGMA_SESSION_COOKIE_SECURE=true     # default true; set false for plain-HTTP local dev
+SIGMA_SESSION_COOKIE_SAMESITE=lax    # lax (default) or strict
+SIGMA_SESSION_MINUTES=480            # session lifetime, default 480
+```
+
+The SPA and API must be served from one origin for the `SameSite` cookie to work. The legacy
+bearer login at `/api/v1/auth/login` is unchanged.
