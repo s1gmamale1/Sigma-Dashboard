@@ -46,12 +46,15 @@ from sqlalchemy.engine import URL
 from backend.app import models  # noqa: F401
 from backend.app.db import Base
 
-# Only the URL guards are borrowed from the shared helper — they parse and
-# compare strings and open at most a `SELECT current_database()`. The
-# create/drop dance below stays local on purpose: this file is the test of the
-# migration machinery, so it must not call a helper that runs `upgrade head`.
+# Only the URL guards and the credential-safe engine boundary are borrowed from
+# the shared helper — they parse and compare strings and open at most a
+# `SELECT current_database()`. The create/drop dance below stays local on
+# purpose: this file is the test of the migration machinery, so it must not call
+# a helper that runs `upgrade head`.
 from backend.tests._pg_helper import (
     PG_URL_ENV,
+    _reraise,
+    engine_for,
     parse_url,
     throwaway_target,
     verify_throwaway,
@@ -93,11 +96,20 @@ def pg_url(monkeypatch: pytest.MonkeyPatch) -> Iterator[URL]:
     db_name = f"sigma_alembic_test_{uuid.uuid4().hex[:8]}"
     target = throwaway_target(admin_url, db_name)
 
-    # CREATE/DROP DATABASE cannot run inside a transaction block.
-    admin_engine = create_engine(admin_url, isolation_level="AUTOCOMMIT")
+    # CREATE/DROP DATABASE cannot run inside a transaction block. Construction,
+    # the CREATE and the teardown DROP are all credential-bearing boundaries —
+    # `create_engine` quotes a rejected query parameter through `repr`, and
+    # pytest prints a fixture or teardown error in full — so each one reports
+    # through `_reraise`, which quotes none of the driver's own text.
+    admin_engine = engine_for(
+        admin_url, "could not build a maintenance engine", isolation_level="AUTOCOMMIT"
+    )
     try:
-        with admin_engine.connect() as conn:
-            conn.execute(text(f'CREATE DATABASE "{db_name}"'))
+        try:
+            with admin_engine.connect() as conn:
+                conn.execute(text(f'CREATE DATABASE "{db_name}"'))
+        except Exception as exc:  # noqa: BLE001 — withhold before it reaches pytest
+            _reraise(f"could not create test database {db_name}", exc, admin_url)
         try:
             verify_throwaway(target, db_name)
             monkeypatch.setenv("SIGMA_DATABASE_URL", target.render_as_string(hide_password=False))
@@ -106,8 +118,11 @@ def pg_url(monkeypatch: pytest.MonkeyPatch) -> Iterator[URL]:
             # FORCE terminates any connection the test left behind (a pooled
             # engine, or a session aborted by a failing assert) so the drop
             # cannot hang and leak the database.
-            with admin_engine.connect() as conn:
-                conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)'))
+            try:
+                with admin_engine.connect() as conn:
+                    conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)'))
+            except Exception as exc:  # noqa: BLE001 — withhold before it reaches pytest
+                _reraise(f"could not drop test database {db_name}", exc, admin_url)
     finally:
         admin_engine.dispose()
 

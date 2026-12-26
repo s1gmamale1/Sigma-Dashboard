@@ -236,15 +236,18 @@ def test_env_scrubs_a_url_the_dialect_rejects(
     assert url not in message
 
 
-def test_env_scrubs_a_password_that_only_the_query_string_carries(
+def test_env_withholds_the_driver_message_for_a_query_string_password(
     monkeypatch: pytest.MonkeyPatch, isolated_cwd: Path
 ) -> None:
-    """The ``?password=`` harvest, pinned by making the driver print it.
-
-    With the password *only* in ``?password=`` and ``?port=`` set to the same
+    """With the password *only* in ``?password=`` and ``?port=`` set to the same
     value, the dialect's own message is ``Received non-integer port arguments:
-    ('<password>',)``. Seeing ``('***',)`` instead is proof that
-    ``_remember_secret`` read the query string, not just ``userinfo``.
+    ('<password>',)``.
+
+    That used to be scrubbed to ``('***',)``, and asserted as such. W2 round 2
+    showed why scrubbing is not enough: the dialect formats the value through
+    ``repr``, so a password containing a newline arrives escaped and walks past a
+    literal replace. The driver's text is now dropped whole — none of it appears,
+    scrubbed or otherwise; only the exception class name survives.
     """
     monkeypatch.setenv(
         "SIGMA_DATABASE_URL",
@@ -255,7 +258,9 @@ def test_env_scrubs_a_password_that_only_the_query_string_carries(
         alembic_command.upgrade(Config(str(ALEMBIC_INI)), "head")
 
     message = str(err.value)
-    assert "Received non-integer port arguments: ('***',)" in message
+    assert "ArgumentError" in message
+    assert "withheld in full" in message
+    assert "Received non-integer port arguments" not in message  # not even scrubbed
     assert SECRET not in message
 
 
@@ -338,16 +343,20 @@ def test_seed_scrubs_a_url_the_dialect_rejects(url: str, tmp_path: Path) -> None
     assert "Traceback" not in output
 
 
-def test_seed_scrubs_a_password_that_only_the_query_string_carries(tmp_path: Path) -> None:
-    """See `test_env_scrubs_a_password_that_only_the_query_string_carries`: the
-    `('***',)` is the observable proof that `?password=` was harvested."""
+def test_seed_withholds_the_driver_message_for_a_query_string_password(tmp_path: Path) -> None:
+    """Same boundary as `test_env_withholds_the_driver_message_for_a_query_string_password`:
+    the dialect's `Received non-integer port arguments: ('<password>',)` is
+    dropped whole rather than scrubbed, because it is `repr`-formatted and a
+    scrub cannot keep up with that."""
     result = _run_seed(
         f"postgresql://postgres@/sigma?host=/tmp&port={SECRET}&password={SECRET}", tmp_path
     )
 
-    assert result.returncode == 2, result.stdout + result.stderr
-    assert "Received non-integer port arguments: ('***',)" in result.stderr
-    assert SECRET not in result.stdout + result.stderr
+    output = result.stdout + result.stderr
+    assert result.returncode == 2, output
+    assert "ArgumentError" in result.stderr and "withheld in full" in result.stderr
+    assert "Received non-integer port arguments" not in output
+    assert SECRET not in output
 
 
 def test_seed_connection_failure_is_scrubbed(tmp_path: Path) -> None:
@@ -359,6 +368,104 @@ def test_seed_connection_failure_is_scrubbed(tmp_path: Path) -> None:
     output = result.stdout + result.stderr
     assert "database error" in result.stderr
     assert SECRET not in output
+
+
+# --------------------------------------------------------------------------- #
+# 1c. The escaped-password leak (W2 round 2)
+#
+# Every scrub above is a denylist over text somebody else wrote, and this is the
+# input that beats one: a password containing a **newline**, percent-encoded
+# into the URL, supplied in `userinfo` *and* in `?password=` *and* in `?port=`.
+# SQLAlchemy rejects the non-integer `?port=` with the value formatted through
+# `repr`, so the newline reaches the message as the two characters `\n` — the
+# escaped spelling, which `str.replace(password, "***")` does not match.
+#
+# The fix is not a better denylist. At a boundary that is *known* to be holding
+# a connection string, the foreign text is withheld whole. These three run as
+# subprocesses because stdout, stderr and the exit code are the thing under
+# test, and because a cold process also exercises the import-time `create_engine`
+# in `backend.app.db` (this suite has it imported already, so an in-process run
+# fails at a different boundary).
+# --------------------------------------------------------------------------- #
+
+RECONCILE_SCRIPT = REPO_ROOT / "scripts" / "reconcile_legacy.py"
+
+#: A synthetic password with a newline in it. Nothing's real credential — the
+#: point is purely that `repr("…\n…")` differs from the literal string.
+NEWLINE_SECRET = "CANARYNEWLINE\nLEAK456"
+
+#: What `repr` turns it into: `CANARYNEWLINE\\nLEAK456`, the spelling that used
+#: to survive redaction.
+ESCAPED_NEWLINE_SECRET = repr(NEWLINE_SECRET)[1:-1]
+
+#: Carried three ways at once — `userinfo`, `?password=` and `?port=`. The
+#: `?port=` is what makes the driver echo it; the others are what a scrub was
+#: supposed to have harvested.
+NEWLINE_SECRET_URL = (
+    f"postgresql://postgres:{quote_plus(NEWLINE_SECRET)}@/sigma"
+    f"?host=/tmp&port={quote_plus(NEWLINE_SECRET)}&password={quote_plus(NEWLINE_SECRET)}"
+)
+
+
+def _assert_no_canary(result: subprocess.CompletedProcess[str]) -> None:
+    """Neither spelling of the canary, on either stream."""
+    output = result.stdout + result.stderr
+    assert ESCAPED_NEWLINE_SECRET != NEWLINE_SECRET  # precondition: they differ
+    assert NEWLINE_SECRET not in output, "raw password leaked"
+    assert ESCAPED_NEWLINE_SECRET not in output, "repr-escaped password leaked"
+    # The `%0A` spelling is what an echoed raw URL would carry.
+    assert quote_plus(NEWLINE_SECRET) not in output, "percent-encoded password leaked"
+    assert "CANARYNEWLINE" not in output, "any part of the password leaked"
+
+
+def test_env_withholds_an_escaped_newline_password(tmp_path: Path) -> None:
+    """`alembic upgrade head` in a cold subprocess, exactly as a developer runs
+    it, with the newline password in userinfo, `?password=` and `?port=`."""
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", "-c", str(ALEMBIC_INI), "upgrade", "head"],
+        cwd=str(tmp_path),  # empty dir: hides any `.env` from the fallback lookup
+        env={**os.environ, "SIGMA_DATABASE_URL": NEWLINE_SECRET_URL},
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,  # a nonzero exit is the thing under test
+    )
+
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "ArgumentError" in result.stderr
+    _assert_no_canary(result)
+
+
+def test_seed_withholds_an_escaped_newline_password(tmp_path: Path) -> None:
+    result = _run_seed(NEWLINE_SECRET_URL, tmp_path)
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "could not initialise the database engine" in result.stderr
+    _assert_no_canary(result)
+
+
+def test_reconcile_withholds_an_escaped_newline_password(tmp_path: Path) -> None:
+    """`reconcile_legacy.py` fails the same way and at the same boundary: it
+    resolves `SIGMA_DATABASE_URL` and imports `backend.app.db`, which builds the
+    engine at module scope, before `main()` ever sees an argument."""
+    result = subprocess.run(
+        [sys.executable, str(RECONCILE_SCRIPT), "--sqlite", str(tmp_path / "absent.db")],
+        cwd=str(tmp_path),
+        env={**os.environ, "SIGMA_DATABASE_URL": NEWLINE_SECRET_URL},
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,  # a nonzero exit is the thing under test
+    )
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "could not initialise the database layer" in result.stderr
+    _assert_no_canary(result)
+
+
+# The matching unit test for the redaction *helper* (the defence-in-depth
+# denylist, fed the exact `repr`-escaped message SQLAlchemy writes) lives in
+# `test_reconcile_legacy.py`, which already has that module loaded.
 
 
 # --------------------------------------------------------------------------- #
@@ -905,10 +1012,13 @@ def test_pg_helper_safe_hides_the_password_and_withholds_other_query_keys() -> N
     assert "password" not in rendered and "sslmode" not in rendered
 
 
-def test_pg_helper_reraise_scrubs_both_spellings_of_the_password() -> None:
-    """A driver message is not ours and may quote the credential in either form:
-    decoded (what psycopg reports) or percent-encoded (what an echoed raw URL
-    carries). `_reraise` strips both, and chains nothing."""
+def test_pg_helper_reraise_withholds_the_whole_driver_message() -> None:
+    """A driver message is not ours and may quote the credential in any spelling:
+    decoded (what psycopg reports), percent-encoded (what an echoed raw URL
+    carries) or `repr`-escaped (what `create_engine` prints for a rejected query
+    parameter). `_reraise` used to scrub all three out of the quoted text; the
+    escaped spelling is what showed that a denylist is the wrong shape, so it now
+    quotes none of the text at all and chains nothing."""
     secret = "p@ss/w0rd#1"
     url = make_url(f"postgresql+psycopg://user:{quote_plus(secret)}@localhost:5432/sigma")
     assert url.password == secret  # precondition: SQLAlchemy decoded it
@@ -923,8 +1033,9 @@ def test_pg_helper_reraise_scrubs_both_spellings_of_the_password() -> None:
 
     message = str(err.value)
     assert secret not in message and quote_plus(secret) not in message
-    assert message.count("***") >= 3  # two in the body, one in the rendered URL
-    assert "RuntimeError" in message  # the type survives; the text is scrubbed
+    assert "url had" not in message  # the driver's text is gone, not laundered
+    assert "***" in message  # the rendered URL still hides its password
+    assert "RuntimeError" in message  # only the type survives
     assert err.value.__cause__ is None and err.value.__suppress_context__ is True
 
 
@@ -996,7 +1107,7 @@ def test_pg_helper_require_throwaway_database_refuses_a_foreign_database(
     try:
         with engine.begin() as conn:
             with pytest.raises(pg_helper.PgFixtureError) as err:
-                pg_helper.require_throwaway_database(conn)
+                pg_helper.require_throwaway_database(conn, "sigma_test_abcd1234")
     finally:
         engine.dispose()
 
@@ -1017,9 +1128,49 @@ def test_pg_helper_require_throwaway_database_accepts_every_minted_prefix(
     engine = _answers_current_database(tmp_path / "x.db", name)
     try:
         with engine.begin() as conn:
-            assert pg_helper.require_throwaway_database(conn) == name
+            assert pg_helper.require_throwaway_database(conn, name) == name
     finally:
         engine.dispose()
+
+
+def test_pg_helper_require_throwaway_database_refuses_a_same_prefix_stranger(
+    tmp_path: Path,
+) -> None:
+    """A prefix match is necessary and **not** sufficient — the W2 round-2 Minor.
+
+    `sigma_test_unrelated_existing` sitting on a developer's own server starts
+    with a minted prefix and is not a database these fixtures created, so the
+    old prefix-only guard would have TRUNCATEd it had a connection been
+    redirected there. The guard now demands the exact name this session minted.
+    """
+    stranger = "sigma_test_unrelated_existing"
+    assert stranger.startswith(pg_helper.THROWAWAY_PREFIXES)  # precondition
+    engine = _answers_current_database(tmp_path / "x.db", stranger)
+    try:
+        with engine.begin() as conn:
+            with pytest.raises(pg_helper.PgFixtureError) as err:
+                pg_helper.require_throwaway_database(conn, "sigma_test_12345678")
+    finally:
+        engine.dispose()
+
+    message = str(err.value)
+    assert f"refusing to TRUNCATE database {stranger!r}" in message
+    assert "sigma_test_12345678" in message
+    assert "prefix check alone is not the guard" in message
+
+
+def test_pg_helper_throwaway_database_refuses_an_unminted_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`throwaway_database(prefix=...)` is what lets `test_reconcile_legacy.py`
+    share this entrypoint instead of hand-rolling the dance. Only the three
+    prefixes the destructive guards recognise are accepted; anything else would
+    mint a database no guard in this module would ever agree to touch."""
+    monkeypatch.setenv(pg_helper.PG_URL_ENV, "postgresql://postgres@127.0.0.1:55432/postgres")
+
+    with pytest.raises(pg_helper.PgFixtureError, match="not one of"):
+        with pg_helper.throwaway_database(prefix="something_else"):
+            pass  # pragma: no cover - the context manager never opens
 
 
 @pg_helper.requires_pg
@@ -1036,7 +1187,7 @@ def test_pg_helper_proves_the_connected_database_against_a_real_server() -> None
                     conn.execute(text("SELECT current_database()")).scalar_one() == url.database
                 )
                 pg_helper.assert_connected_database(conn, url.database)
-                assert pg_helper.require_throwaway_database(conn) == url.database
+                assert pg_helper.require_throwaway_database(conn, url.database) == url.database
                 with pytest.raises(pg_helper.PgFixtureError, match="not the throwaway"):
                     pg_helper.assert_connected_database(conn, "sigma_test_not_this_one")
         finally:

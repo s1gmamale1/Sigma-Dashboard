@@ -17,11 +17,19 @@ third from the W2 review:
    is virgin by construction and disposable by definition, and DROPs only that.
    No schema in the supplied database is ever touched.
 2. **No credentials in output.** Our own messages render the URL with the
-   password hidden *and the query string reduced to ``host``/``port``*, and
-   anything raised out of the driver is re-raised with the password scrubbed,
+   password hidden *and the query string reduced to ``host`` plus a ``port``
+   that is actually a port number*, and anything raised out of the driver is
+   re-raised with **none of its own text quoted** — only its exception class —
    because a fixture error is printed in full by pytest. A URL carries secrets
    in more places than ``userinfo``: ``?password=`` is a documented libpq
    parameter, so no query parameter is rendered unless it is on the whitelist.
+   Scrubbing alone was not enough (W2 round 2): ``?port=<password>`` was
+   rendered verbatim by ``safe()`` because ``port`` is whitelisted, and
+   ``create_engine`` rejected it with the value quoted through ``repr`` — so a
+   password containing a newline arrived escaped and outlived the literal
+   replace. ``?port=`` is now validated in ``parse_url`` *before* any engine
+   exists, every ``create_engine`` call goes through ``engine_for``, and teardown
+   is wrapped too.
 3. **The connection is proved to be on the throwaway database before anything
    destructive runs.** ``URL.set(database=...)`` rewrites only the path, and
    *keeps the query string* — so a maintenance URL carrying ``?dbname=live``
@@ -31,7 +39,9 @@ third from the W2 review:
    host/port/dbname). Both are **refused** while parsing the env var, both are
    stripped when a throwaway URL is built, and every connection that is about
    to be migrated or truncated first asks the server ``SELECT
-   current_database()`` and compares it to the name this module minted.
+   current_database()`` and compares it to the **exact** name this module
+   minted. Exact, not prefixed: a pre-existing ``sigma_test_unrelated`` on a
+   developer's server matches every fixture prefix and is still not ours.
 
 ``backend/tests/test_alembic_baseline.py`` deliberately keeps its own, narrower
 copy of the create/drop dance: it is the test of the migration machinery, so it
@@ -45,7 +55,7 @@ import os
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from urllib.parse import quote_plus
+from urllib.parse import quote, quote_plus
 
 import pytest
 from alembic import command as alembic_command
@@ -85,8 +95,13 @@ SECRET_QUERY_KEYS = ("password", "sslpassword")
 
 #: Database names this module is willing to TRUNCATE or migrate. Every fixture
 #: that creates a throwaway database mints its name with one of these prefixes,
-#: so the check doubles as "is this a database we created?".
+#: so the check doubles as "is this a database we created?". A prefix match is
+#: necessary and **not** sufficient: the destructive guard also demands the exact
+#: name this process minted (see :func:`require_throwaway_database`).
 THROWAWAY_PREFIXES = ("sigma_test_", "sigma_alembic_test_", "sigma_reconcile_test_")
+
+#: libpq's own bounds on a TCP port.
+MIN_PORT, MAX_PORT = 1, 65535
 
 requires_pg = pytest.mark.skipif(
     not os.environ.get(PG_URL_ENV),
@@ -138,6 +153,42 @@ def require_no_database_override(url: URL) -> URL:
     return url
 
 
+def _is_port(value: object) -> bool:
+    """True when ``value`` spells a TCP port libpq would accept."""
+    text_value = str(value)
+    return text_value.isdigit() and MIN_PORT <= int(text_value) <= MAX_PORT
+
+
+def query_port_values(url: URL) -> tuple[str, ...]:
+    """``?port=`` as written, as a tuple (the key can repeat)."""
+    raw = url.query.get("port")
+    if raw is None:
+        return ()
+    return tuple(str(v) for v in (raw if isinstance(raw, tuple) else (raw,)))
+
+
+def require_valid_query_port(url: URL) -> URL:
+    """Refuse a URL whose ``?port=`` is not a port number.
+
+    This is the W2 round-2 leak, and it is a leak rather than a typo because of
+    *when* it fails: ``?port=<canary>&password=<canary>`` passes every check in
+    this module, and dies later inside ``create_engine`` with an ``ArgumentError``
+    that quotes the offending value through ``repr`` — so a password spelled in
+    ``?port=`` reaches pytest's output in an escaped spelling no literal scrub
+    can catch. Validating the value *before* an engine is ever constructed
+    deletes that message instead of trying to clean it.
+    """
+    values = query_port_values(url)
+    if values and not all(_is_port(value) for value in values):
+        raise PgFixtureError(
+            f"{PG_URL_ENV} carries a ?port= that is not a port number (expected an"
+            f" integer {MIN_PORT}–{MAX_PORT}). The value is withheld: a"
+            " non-integer ?port= is how a credential ends up quoted inside a"
+            " driver error, which is the leak this check exists to prevent."
+        )
+    return url
+
+
 def validate_admin_url(url: URL) -> URL:
     """Scheme, database name and query string of the maintenance URL.
 
@@ -162,7 +213,7 @@ def validate_admin_url(url: URL) -> URL:
             " database explicitly (…@host:5432/postgres, or"
             " …@/postgres?host=/tmp over a unix socket). Value withheld."
         )
-    return require_no_database_override(url)
+    return require_valid_query_port(require_no_database_override(url))
 
 
 def parse_url(raw: str) -> URL:
@@ -214,19 +265,31 @@ def throwaway_target(admin_url: URL, db_name: str) -> URL:
 def safe(url: URL) -> str:
     """Render a URL for human eyes: password hidden, query string whitelisted.
 
-    Only ``host`` and ``port`` survive — they are what makes a unix-socket URL
-    readable and neither can be a credential. Anything else is reported as a
-    count, because ``?password=`` is a real libpq parameter and an unknown key
-    could be anything.
+    Only ``host`` and a *valid* ``port`` survive — they are what makes a
+    unix-socket URL readable and neither can be a credential. Anything else is
+    reported as a count, because ``?password=`` is a real libpq parameter and an
+    unknown key could be anything.
+
+    ``port`` being on the whitelist was itself the leak: ``?port=<password>``
+    rendered the credential verbatim out of a function whose entire job is to be
+    safe to print. A ``?port=`` that is not an integer in
+    ``MIN_PORT``–``MAX_PORT`` is not a port, so it is withheld like any other
+    unrecognised value, and the authority port is checked the same way in case a
+    hand-made ``URL.create`` put something else there.
     """
-    kept = {k: v for k, v in url.query.items() if k.lower() in RENDERABLE_QUERY_KEYS}
+    kept = {
+        k: v
+        for k, v in url.query.items()
+        if k.lower() in RENDERABLE_QUERY_KEYS
+        and (k.lower() != "port" or all(_is_port(p) for p in query_port_values(url)))
+    }
     withheld = len(url.query) - len(kept)
     rendered = URL.create(
         drivername=url.drivername,
         username=url.username,
         password=url.password,
         host=url.host,
-        port=url.port,
+        port=url.port if url.port is not None and _is_port(url.port) else None,
         database=url.database,
         query=kept,
     ).render_as_string(hide_password=True)
@@ -236,34 +299,65 @@ def safe(url: URL) -> str:
 
 
 def _secrets(url: URL) -> set[str]:
-    """Every credential ``url`` carries, decoded and percent-encoded."""
+    """Every credential ``url`` carries, in every spelling a message may print.
+
+    Decoded (what psycopg reports), percent-encoded (what an echoed raw URL
+    carries) and ``repr``-escaped (what SQLAlchemy prints when it quotes a
+    rejected query parameter — a newline in the value becomes the two characters
+    ``\\n``, which is what defeated the literal scrub in W2 round 2).
+    """
     values: set[str] = set()
     candidates = [url.password]
     for key, value in url.query.items():
         if key.lower() in SECRET_QUERY_KEYS:
             candidates.extend(value if isinstance(value, tuple) else [value])
     for candidate in candidates:
-        if candidate:
-            values.add(str(candidate))
-            values.add(quote_plus(str(candidate)))
-    return values
+        if not candidate:
+            continue
+        text_value = str(candidate)
+        values.update(
+            {
+                text_value,
+                repr(text_value)[1:-1],
+                quote(text_value, safe=""),
+                quote_plus(text_value),
+            }
+        )
+    return {value for value in values if value}
 
 
 def _scrub(message: str, url: URL) -> str:
-    """Remove `url`'s credentials from a driver message, raw and encoded."""
+    """Remove `url`'s credentials from a message, in every spelling.
+
+    Defence in depth only. :func:`_reraise` no longer quotes foreign text at all,
+    because scrubbing somebody else's string is a denylist and a denylist loses
+    to whatever escaping that side invents.
+    """
     for form in sorted(_secrets(url), key=len, reverse=True):
         message = message.replace(form, "***")
     return message
 
 
 def _reraise(what: str, exc: Exception, url: URL) -> None:
-    """Re-raise `exc` with the credentials stripped.
+    """Re-raise `exc` as a fixture error that quotes none of its text.
+
+    Only the exception's class name survives — SQLAlchemy and psycopg derive that
+    from the code, never from the URL — alongside :func:`safe`'s sanitized
+    rendering of the URL. The driver's own message is dropped: ``create_engine``
+    quotes a rejected ``?port=`` through ``repr``, so a credential spelled there
+    reached pytest in an escaped form that no literal replace could catch.
 
     ``from None``, not ``from exc``: chaining would print the original,
-    unscrubbed message right underneath this one.
+    unwithheld message right underneath this one.
     """
     raise PgFixtureError(
-        f"{what} ({safe(url)}): {type(exc).__name__}: {_scrub(str(exc), url)}"
+        _scrub(
+            f"{what} ({safe(url)}): {type(exc).__name__}. The driver's own message"
+            " is withheld in full: it can embed the connection string, and"
+            " SQLAlchemy renders a rejected query parameter through repr(), so a"
+            " credential spelled there survives a literal scrub in escaped form.",
+            url,
+        )
     ) from None
 
 
@@ -286,11 +380,17 @@ def assert_connected_database(conn: Connection, expected: str) -> None:
         )
 
 
-def require_throwaway_database(conn: Connection) -> str:
-    """Refuse to run a destructive statement outside a throwaway database.
+def require_throwaway_database(conn: Connection, expected_db_name: str) -> str:
+    """Refuse to run a destructive statement outside *this run's* database.
 
     The last line of defence, independent of every URL check above: whatever the
-    URL said, the database the server reports must be one this module minted.
+    URL said, the database the server reports must be the exact name this process
+    minted. A prefix match is not enough and used to be all that was asked —
+    ``sigma_test_unrelated_existing`` sitting on a developer's own server starts
+    with a minted prefix and is not a database these fixtures created, so a
+    connection redirected onto it would have been TRUNCATEd. Both are checked:
+    the prefix says "this looks like a fixture database", the exact name says
+    "and it is *ours*".
     """
     actual = str(conn.execute(text("SELECT current_database()")).scalar_one())
     if not actual.startswith(THROWAWAY_PREFIXES):
@@ -299,18 +399,41 @@ def require_throwaway_database(conn: Connection) -> str:
             f" database created by these fixtures (expected a name starting with"
             f" one of {', '.join(THROWAWAY_PREFIXES)})."
         )
+    if actual != expected_db_name:
+        raise PgFixtureError(
+            f"refusing to TRUNCATE database {actual!r}: this fixture minted"
+            f" {expected_db_name!r}, and that exact database is the only one it"
+            " may touch. The name matches a throwaway prefix, which is why a"
+            " prefix check alone is not the guard — a pre-existing database"
+            " someone else named that way is still not ours."
+        )
     return actual
+
+
+def engine_for(url: URL, what: str, **kwargs: object) -> Engine:
+    """``create_engine``, with its own failure withheld.
+
+    ``create_engine`` is itself a credential-bearing boundary: it is where the
+    dialect rejects a query parameter, quoting the offending value. Every engine
+    these fixtures build goes through here so there is no construction site left
+    that can raise an unwithheld ``ArgumentError`` into pytest's output.
+    """
+    try:
+        return create_engine(url, **kwargs)  # type: ignore[arg-type]
+    except Exception as exc:  # noqa: BLE001 — withhold before it reaches pytest
+        _reraise(what, exc, url)
+        raise  # unreachable: _reraise always raises
 
 
 def verify_throwaway(url: URL, db_name: str) -> None:
     """Connect to ``url`` once and prove it is ``db_name``, nothing else."""
-    engine = create_engine(url)
+    engine = engine_for(url, f"could not build an engine for the test database {db_name}")
     try:
         with engine.connect() as conn:
             assert_connected_database(conn, db_name)
     except PgFixtureError:
         raise
-    except Exception as exc:  # noqa: BLE001 — scrub before it reaches pytest
+    except Exception as exc:  # noqa: BLE001 — withhold before it reaches pytest
         _reraise(f"could not connect to the test database {db_name}", exc, url)
     finally:
         engine.dispose()
@@ -336,26 +459,45 @@ def _env_var(name: str, value: str) -> Iterator[None]:
 
 
 @contextmanager
-def throwaway_database() -> Iterator[URL]:
+def throwaway_database(prefix: str = "sigma_test_") -> Iterator[URL]:
     """CREATE a uniquely-named database on the configured server, yield its URL,
     DROP it afterwards.
+
+    ``prefix`` picks which of :data:`THROWAWAY_PREFIXES` the minted name carries,
+    so a caller that wants its own namespace (``sigma_reconcile_test_``) gets one
+    without reimplementing the create/verify/drop dance and losing the URL
+    validation, the override stripping and the ``current_database()`` proof along
+    with it. A trailing underscore is optional; an unknown prefix is refused,
+    because the destructive guards only recognise these three.
 
     ``WITH (FORCE)`` on the drop terminates any connection a test left behind (a
     pooled engine, or a session aborted by a failing assert) so teardown cannot
     hang and leak the database.
     """
+    normalized_prefix = prefix if prefix.endswith("_") else f"{prefix}_"
+    if normalized_prefix not in THROWAWAY_PREFIXES:
+        raise PgFixtureError(
+            f"throwaway_database() was asked for the prefix {prefix!r}, which is"
+            f" not one of {', '.join(THROWAWAY_PREFIXES)}. The destructive guards"
+            " only recognise those, so a database minted under any other name"
+            " could never be truncated or dropped by this module."
+        )
     admin_url = pg_url_from_env()
     assert admin_url is not None, f"{PG_URL_ENV} is not set"
-    db_name = f"sigma_test_{uuid.uuid4().hex[:8]}"
+    db_name = f"{normalized_prefix}{uuid.uuid4().hex[:8]}"
     target = throwaway_target(admin_url, db_name)
 
     # CREATE/DROP DATABASE cannot run inside a transaction block.
-    admin_engine = create_engine(admin_url, isolation_level="AUTOCOMMIT")
+    admin_engine = engine_for(
+        admin_url,
+        "could not build a maintenance engine",
+        isolation_level="AUTOCOMMIT",
+    )
     try:
         try:
             with admin_engine.connect() as conn:
                 conn.execute(text(f'CREATE DATABASE "{db_name}"'))
-        except Exception as exc:  # noqa: BLE001 — scrub before it reaches pytest
+        except Exception as exc:  # noqa: BLE001 — withhold before it reaches pytest
             _reraise(f"could not create test database {db_name}", exc, admin_url)
         try:
             # Before anything is migrated or truncated: prove the target URL
@@ -363,8 +505,14 @@ def throwaway_database() -> Iterator[URL]:
             verify_throwaway(target, db_name)
             yield target
         finally:
-            with admin_engine.connect() as conn:
-                conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)'))
+            # Teardown is a credential-bearing boundary too: a DROP that fails
+            # raises out of the driver, and pytest prints teardown errors in
+            # full. Withheld like everything else that touches the URL.
+            try:
+                with admin_engine.connect() as conn:
+                    conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)'))
+            except Exception as exc:  # noqa: BLE001 — withhold before it reaches pytest
+                _reraise(f"could not drop test database {db_name}", exc, admin_url)
     finally:
         admin_engine.dispose()
 
@@ -386,15 +534,15 @@ def migrate_to_head(url: URL) -> None:
     with _env_var(APP_URL_ENV, url.render_as_string(hide_password=False)):
         try:
             alembic_command.upgrade(Config(ALEMBIC_INI), "head")
-        except Exception as exc:  # noqa: BLE001 — scrub before it reaches pytest
+        except Exception as exc:  # noqa: BLE001 — withhold before it reaches pytest
             _reraise("alembic upgrade head failed", exc, url)
 
 
 def make_engine(url: URL) -> Engine:
-    return create_engine(url)
+    return engine_for(url, "could not build an engine for the test database")
 
 
-def truncate_all(engine: Engine) -> None:
+def truncate_all(engine: Engine, expected_db_name: str) -> None:
     """Return the migrated database to its empty state between tests.
 
     One statement over every model table: ``RESTART IDENTITY`` resets the
@@ -403,11 +551,12 @@ def truncate_all(engine: Engine) -> None:
     ``alembic_version`` is not a model table and is deliberately left alone —
     truncating it would un-migrate the database.
 
-    The server is asked which database it is before the statement runs: a
-    ``TRUNCATE`` that landed on a developer's own database would be silent and
-    irreversible.
+    The server is asked which database it is before the statement runs, and the
+    answer has to be ``expected_db_name`` exactly — the name this session minted —
+    not merely something that starts with a fixture prefix. A ``TRUNCATE`` that
+    landed on a developer's own database would be silent and irreversible.
     """
     tables = ", ".join(f'"{name}"' for name in Base.metadata.tables)
     with engine.begin() as conn:
-        require_throwaway_database(conn)
+        require_throwaway_database(conn, expected_db_name)
         conn.execute(text(f"TRUNCATE TABLE {tables} RESTART IDENTITY CASCADE"))

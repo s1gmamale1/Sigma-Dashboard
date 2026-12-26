@@ -75,7 +75,17 @@ Exit codes: ``0`` every check passed · ``1`` at least one discrepancy ·
 ``2`` the tool could not run (bad arguments, unusable URL, unopenable snapshot,
 unreachable database, a ``--json-out`` that would clobber the snapshot).
 Credentials are never printed: a URL problem is reported by the *parsed* driver
-name and by shape, never by echoing any part of the string the operator typed.
+name and by shape, never by echoing any part of the string the operator typed,
+and a message written by a driver is reported by its exception *class* with none
+of its text quoted (SQLAlchemy renders a rejected ``?port=`` through ``repr``, so
+a password spelled there arrives escaped and outlives a literal scrub).
+
+Stored credentials are not printed either. A ``*_hash`` / ``*password*`` /
+``*token*`` / ``*secret*`` column — ``users.password_hash``,
+``auth_sessions.token_hash``, ``auth_sessions.csrf_hash`` — is still *compared*,
+so a hash that differs between the two databases fails the run, but the report
+names the table, the row id and the field and prints ``[redacted]`` instead of
+either value. See :func:`is_sensitive_column`.
 """
 
 from __future__ import annotations
@@ -94,7 +104,7 @@ from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, quote_plus
 from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -153,12 +163,34 @@ def _remember_secret(url: str) -> None:
             _SECRETS.add(str(value))
 
 
+def _secret_forms(secret: str) -> set[str]:
+    """Every spelling of ``secret`` a foreign message could print.
+
+    ``str.replace`` only catches the literal value, and a credential does not
+    always reach stderr literally. SQLAlchemy renders a rejected ``?port=`` value
+    through ``repr``, so a password containing a newline arrives as the two
+    characters ``\\n`` and survives a literal replace — that is the W2 round-2
+    finding. ``repr(secret)[1:-1]`` is exactly that escaped spelling with the
+    surrounding quotes stripped; the percent-encoded forms cover a message that
+    echoed the raw URL text instead of the decoded value.
+    """
+    forms = {secret, repr(secret)[1:-1], quote(secret, safe=""), quote_plus(secret)}
+    return {form for form in forms if form}
+
+
 def _redact(message: str) -> str:
-    """Strip known credentials out of a message this module did not write."""
+    """Strip known credentials out of a message this module did not write.
+
+    Defence in depth only: every boundary that can hold a connection string —
+    the import below, ``create_engine``, the first statement — reports the
+    exception's class name and quotes none of its text, because a denylist over
+    somebody else's string loses to whatever escaping that side invents.
+    """
+    forms = {form for secret in _SECRETS for form in _secret_forms(secret)}
     # Longest first: a short secret that is a substring of a longer one must not
     # chop the longer one into unrecognisable pieces.
-    for secret in sorted(_SECRETS, key=len, reverse=True):
-        message = message.replace(secret, "***")
+    for form in sorted(forms, key=len, reverse=True):
+        message = message.replace(form, "***")
     return message
 
 
@@ -229,10 +261,17 @@ try:
 
     from backend.app.db import Base  # noqa: E402
     from backend.app import models  # noqa: E402,F401  (importing it registers the tables)
-except Exception as exc:  # noqa: BLE001 — an import-time engine error must be scrubbed
+except Exception as exc:  # noqa: BLE001 — an import-time engine error must be withheld
     print(
-        f"reconcile_legacy: could not initialise the database layer from {ENV_VAR}:"
-        f" {type(exc).__name__}: {_redact(str(exc))}",
+        _redact(
+            f"reconcile_legacy: could not initialise the database layer from {ENV_VAR}:"
+            f" {type(exc).__name__}. The driver's own message is withheld in full"
+            " because it can embed the connection string — SQLAlchemy quotes a"
+            " rejected query parameter through repr(), so a password spelled in"
+            " ?port= would arrive escaped and outlive any redaction. Check the"
+            " URL's driver, host, port and query parameters by hand; a non-integer"
+            " ?port= is the usual cause."
+        ),
         file=sys.stderr,
     )
     raise SystemExit(2) from None
@@ -368,6 +407,46 @@ DISTRIBUTION_ONLY: tuple[tuple[str, str], ...] = (
     ("attendance_policy", "currency"),
     ("sheet_sync_runs", "sync_type"),
 )
+
+# --------------------------------------------------------------------------- #
+# Credential-bearing columns
+# --------------------------------------------------------------------------- #
+
+#: A column whose name ends with one of these holds a stored credential digest
+#: (`users.password_hash`, `auth_sessions.token_hash` / `csrf_hash`).
+_SENSITIVE_NAME_SUFFIXES = ("_hash",)
+
+#: A column whose name contains one of these holds, or names, a credential.
+_SENSITIVE_NAME_SUBSTRINGS = ("password", "token", "secret")
+
+#: Stand-in printed instead of a credential value.
+REDACTED_TOKEN = "[redacted]"
+
+
+def is_sensitive_column(column: Any) -> bool:
+    """True for a column whose *values* must never reach the report.
+
+    A password hash is still a credential: publishing ``users.password_hash``
+    into a text report and a JSON artefact hands an offline cracker everything it
+    needs, which is the W2 round-2 finding. The rule is read off the column name
+    rather than a hard-coded list so a future ``*_hash`` or ``*_token`` column is
+    covered the day it is added, without anyone remembering to come back here.
+
+    Booleans are exempt, and only booleans: ``users.must_change_password``
+    matches ``password`` by name but has exactly two possible values, neither of
+    which is a secret, and its distribution is a genuinely useful signal. Any
+    string-typed match is treated as a credential.
+    """
+    name = column.name.lower()
+    matches = name.endswith(_SENSITIVE_NAME_SUFFIXES) or any(
+        fragment in name for fragment in _SENSITIVE_NAME_SUBSTRINGS
+    )
+    return matches and not isinstance(column.type, Boolean)
+
+
+def sensitive_column_names(table: Table) -> frozenset[str]:
+    """The credential-bearing column names on ``table``."""
+    return frozenset(col.name for col in table.columns if is_sensitive_column(col))
 
 
 # --------------------------------------------------------------------------- #
@@ -656,9 +735,20 @@ def _pk_in_clause(table: Table, raw_pks: Iterable[tuple[Any, ...]]) -> Any:
 
 
 def _distribution_columns(table: Table) -> list[Any]:
+    """The columns whose value distribution is compared between the two sides.
+
+    A credential-bearing column is excluded unconditionally, even if somebody
+    adds one to :data:`DOMAINS` or :data:`DISTRIBUTION_ONLY`: this check prints
+    every distinct value it finds, so a hash column here would publish the whole
+    column. Defence in depth — no such column is listed today.
+    """
     names = [col for (t, col) in DOMAINS if t == table.name]
     names += [col for (t, col) in DISTRIBUTION_ONLY if t == table.name]
-    return [table.c[name] for name in names if name in table.c]
+    return [
+        table.c[name]
+        for name in names
+        if name in table.c and not is_sensitive_column(table.c[name])
+    ]
 
 
 def _pick_sample(keys: Sequence[str], size: int, seed: int, salt: str) -> list[str]:
@@ -924,7 +1014,18 @@ def _diff_rows(
     right_rows: dict[str, dict[str, str]],
     left_label: str,
     right_label: str,
+    sensitive: frozenset[str] = frozenset(),
 ) -> list[str]:
+    """Field-by-field discrepancies between two samples of the same rows.
+
+    ``sensitive`` names the credential-bearing columns (see
+    :func:`is_sensitive_column`). They are compared exactly like every other
+    column — a ``password_hash`` that differs between the two databases is a real
+    discrepancy and must fail the run — but the *values* are never printed. A
+    mismatch there is reported as row id, field name and ``[redacted]`` on both
+    sides, which is everything an operator needs to go look and nothing an
+    attacker can take offline.
+    """
     errors: list[str] = []
     for key in sorted(set(left_rows) | set(right_rows)):
         a, b = left_rows.get(key), right_rows.get(key)
@@ -933,11 +1034,19 @@ def _diff_rows(
             errors.append(f"id={display(key)}: sampled row absent from {missing_from}")
             continue
         for column in sorted(set(a) | set(b)):
-            if a.get(column, NULL_TOKEN) != b.get(column, NULL_TOKEN):
+            if a.get(column, NULL_TOKEN) == b.get(column, NULL_TOKEN):
+                continue
+            if column in sensitive:
                 errors.append(
-                    f"id={display(key)} {column}: {left_label}={display(a.get(column, NULL_TOKEN))}"
-                    f" {right_label}={display(b.get(column, NULL_TOKEN))}"
+                    f"id={display(key)} {column}: {left_label}={REDACTED_TOKEN}"
+                    f" {right_label}={REDACTED_TOKEN} — values differ (credential"
+                    " column; both values withheld)"
                 )
+                continue
+            errors.append(
+                f"id={display(key)} {column}: {left_label}={display(a.get(column, NULL_TOKEN))}"
+                f" {right_label}={display(b.get(column, NULL_TOKEN))}"
+            )
     return errors
 
 
@@ -954,7 +1063,9 @@ def _check_sampled_rows(
     keys = _pick_sample(shared, sample_size, sample_seed, table.name)
     left_rows = _fetch_rows(table, left, [left_raw[k] for k in keys])
     right_rows = _fetch_rows(table, right, [right_raw[k] for k in keys])
-    errors = _diff_rows(left_rows, right_rows, left.label, right.label)
+    errors = _diff_rows(
+        left_rows, right_rows, left.label, right.label, sensitive_column_names(table)
+    )
     return CheckResult(
         "sampled_rows",
         table.name,

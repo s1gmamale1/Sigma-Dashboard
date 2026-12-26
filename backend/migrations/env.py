@@ -32,17 +32,22 @@ psycopg2 driver.
 password, and alembic prints its errors to the console and the log. Messages
 quote the parsed *driver name* and nothing else; the URL is parsed through
 ``make_url`` with its ``ArgumentError`` swallowed (that exception embeds the
-string it failed on), and any message that comes from a driver instead of from
-here is run through :func:`_redact` first.
+string it failed on), and a message that comes from a driver instead of from
+here is **not quoted at all** — only its exception class name is reported.
+Redacting it was not enough: SQLAlchemy renders a rejected ``?port=`` value
+through ``repr``, so a password containing a newline reached the log in the
+escaped ``\\n`` spelling, which no literal replace could catch.
 
 A password does not only live in ``userinfo``. ``?password=`` is a documented
 libpq parameter, so every query parameter that carries a credential is harvested
 into :data:`_SECRETS` alongside the userinfo password, and the whole error
 boundary — URL parsing, the ``backend.app`` import that builds the engine,
-``engine_from_config`` and the first ``connect()`` — is wrapped so that nothing
-a driver wrote reaches stderr unredacted. The resolution order below runs
-**before** ``backend.app.db`` is imported, because that module calls
-``create_engine`` at import time.
+``engine_from_config`` and the first ``connect()`` — reports through
+:func:`_withheld`, which quotes nothing a driver wrote. :func:`_redact` survives
+as defence in depth and now covers the escaped and percent-encoded spellings as
+well as the literal one. The resolution order below runs **before**
+``backend.app.db`` is imported, because that module calls ``create_engine`` at
+import time.
 """
 
 from __future__ import annotations
@@ -51,6 +56,7 @@ import os
 import re
 from logging.config import fileConfig
 from typing import Any
+from urllib.parse import quote, quote_plus
 
 from alembic import context
 from alembic import util as alembic_util
@@ -110,13 +116,55 @@ def _remember_secret(url: str) -> None:
             _SECRETS.add(str(value))
 
 
+def _secret_forms(secret: str) -> set[str]:
+    """Every spelling of ``secret`` a foreign message could print.
+
+    ``str.replace`` only catches the literal value, and a credential does not
+    always reach a log literally. SQLAlchemy renders a rejected ``?port=`` value
+    through ``repr``, so a password containing a newline arrives as the two
+    characters ``\\n`` and survives a literal replace — that is the W2 round-2
+    finding. ``repr(secret)[1:-1]`` is exactly that escaped spelling, with the
+    surrounding quotes stripped. The percent-encoded forms cover a message that
+    echoed the raw URL text instead of the decoded value.
+    """
+    forms = {secret, repr(secret)[1:-1], quote(secret, safe=""), quote_plus(secret)}
+    return {form for form in forms if form}
+
+
 def _redact(message: str) -> str:
-    """Strip known passwords out of a message this module did not write."""
+    """Strip known passwords out of a message this module did not write.
+
+    Defence in depth only: every boundary that can hold a connection string now
+    withholds foreign text *entirely* (see :func:`_withheld`), because scrubbing
+    somebody else's string is a denylist and a denylist loses to any escaping the
+    other side invents.
+    """
+    forms = {form for secret in _SECRETS for form in _secret_forms(secret)}
     # Longest first: a short secret that is a substring of a longer one must not
     # chop the longer one into unrecognisable pieces.
-    for secret in sorted(_SECRETS, key=len, reverse=True):
-        message = message.replace(secret, "***")
+    for form in sorted(forms, key=len, reverse=True):
+        message = message.replace(form, "***")
     return message
+
+
+def _withheld(what: str, exc: Exception) -> str:
+    """Report a foreign exception without quoting one character of its text.
+
+    At a boundary that is *known* to be holding a connection string — URL
+    parsing, engine construction, the first ``connect()`` — the only safe amount
+    of driver text is none. Only the exception's class name survives, which
+    SQLAlchemy and psycopg both derive from the code, never from the URL. The
+    result still goes through :func:`_redact` so an accidental interpolation in
+    ``what`` cannot slip past.
+    """
+    return _redact(
+        f"{what}: {type(exc).__name__}. The driver's own message is"
+        " withheld in full because it can embed the connection string — SQLAlchemy"
+        " quotes a rejected query parameter through repr(), so a password spelled"
+        " in ?port= would arrive escaped and outlive any redaction. Check the"
+        " URL's driver, host, port and query parameters by hand; a non-integer"
+        " ?port= or a dialect argument the driver rejects is the usual cause."
+    )
 
 
 def _normalize(url: str) -> str:
@@ -244,10 +292,9 @@ os.environ[ENV_VAR] = DATABASE_URL
 try:
     from backend.app import models  # noqa: F401,E402
     from backend.app.db import Base  # noqa: E402
-except Exception as exc:  # noqa: BLE001 — any import-time engine error must be scrubbed
+except Exception as exc:  # noqa: BLE001 — any import-time engine error must be withheld
     raise alembic_util.CommandError(
-        f"could not initialise the application models for {ENV_VAR}:"
-        f" {type(exc).__name__}: {_redact(str(exc))}"
+        _withheld(f"could not initialise the application models for {ENV_VAR}", exc)
     ) from None
 
 target_metadata = Base.metadata
@@ -285,25 +332,23 @@ def run_migrations_online() -> None:
     section["sqlalchemy.url"] = get_url()
 
     # Engine construction and the first connect() are the two places a *driver*
-    # gets to write the message, and drivers are not careful about the URL. Both
-    # are rewritten through _redact() and re-raised with `from None`, so neither
-    # the message nor a chained traceback can carry the password. Running the
-    # migrations themselves is deliberately left outside: a failing migration
-    # should surface its own error, unmolested.
+    # gets to write the message, and drivers are not careful about the URL. The
+    # driver's text is discarded outright (see _withheld) and both are re-raised
+    # with `from None`, so neither the message nor a chained traceback can carry
+    # the password. Running the migrations themselves is deliberately left
+    # outside: a failing migration should surface its own error, unmolested.
     try:
         connectable = engine_from_config(section, prefix="sqlalchemy.", poolclass=pool.NullPool)
-    except Exception as exc:  # noqa: BLE001 — any driver error must be scrubbed
+    except Exception as exc:  # noqa: BLE001 — any driver error must be withheld
         raise alembic_util.CommandError(
-            f"could not build an engine for {ENV_VAR}:"
-            f" {type(exc).__name__}: {_redact(str(exc))}"
+            _withheld(f"could not build an engine for {ENV_VAR}", exc)
         ) from None
     try:
         connection_ctx = connectable.connect()
-    except Exception as exc:  # noqa: BLE001 — any driver error must be scrubbed
+    except Exception as exc:  # noqa: BLE001 — any driver error must be withheld
         connectable.dispose()
         raise alembic_util.CommandError(
-            f"could not connect to the database named by {ENV_VAR}:"
-            f" {type(exc).__name__}: {_redact(str(exc))}"
+            _withheld(f"could not connect to the database named by {ENV_VAR}", exc)
         ) from None
 
     with connection_ctx as connection:

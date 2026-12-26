@@ -43,10 +43,10 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 import os
 import subprocess
 import sys
-import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -56,7 +56,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from sqlalchemy import create_engine, text
-from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.engine import Engine
 
 from backend.app.db import Base
 from backend.app import models  # noqa: F401  (registers the tables on Base.metadata)
@@ -985,6 +985,138 @@ def test_text_output_reports_a_zero_overnight_count_too(pair: Pair) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# 5b. Stored credentials never reach the report (W2 round 2)
+#
+# A password hash is still a credential: publishing `users.password_hash` into
+# the text report *and* the JSON artefact hands an offline cracker everything it
+# needs. The mismatch must still be caught — a hash that differs between the two
+# databases is a real discrepancy — so this is specifically a test that the
+# *value* is withheld while the *finding* survives.
+# --------------------------------------------------------------------------- #
+
+#: An obviously-fake digest, long enough to be unmistakable in any output.
+HASH_CANARY = "canary-hash-0123456789abcdef-NOT-A-REAL-CREDENTIAL"
+
+
+def _report_surfaces(report: Any) -> tuple[str, str]:
+    """Both published forms of a report: the text render and the JSON artefact."""
+    return rl.render(report), json.dumps(report.to_dict())
+
+
+def test_a_mismatched_password_hash_fails_the_run_without_publishing_the_hash(
+    pair: Pair,
+) -> None:
+    """`users.password_hash` differs between the two sides.
+
+    The run must fail (sampled_rows catches it, and so does the checksum), and
+    neither published surface may carry the value — not the text report, not the
+    JSON. The row id and the field name are reported instead, which is everything
+    an operator needs to go and look.
+    """
+    # `updated_at=TS` is passed explicitly because `TimestampMixin.onupdate`
+    # would otherwise rewrite it and add a second, unrelated diff to the row.
+    pair.update("target", "users", 1, password_hash=HASH_CANARY, updated_at=TS)
+
+    report = pair.reconcile()
+    text_output, json_output = _report_surfaces(report)
+
+    assert report.ok is False
+    assert "sampled_rows" in _failed(report)
+    assert HASH_CANARY not in text_output, "the hash reached the text report"
+    assert HASH_CANARY not in json_output, "the hash reached the JSON report"
+    # ...and the finding is still legible: table, row id, field, redacted marker.
+    assert "FAIL users" in text_output
+    assert f"id=1 password_hash: sqlite={rl.REDACTED_TOKEN} pg={rl.REDACTED_TOKEN}" in text_output
+    assert "credential column" in text_output
+    # The *other* side's value is a credential too, and it is a fixture value —
+    # pin that it is withheld as well, not just the one that was changed.
+    assert "not-a-real-hash" not in text_output
+    assert "not-a-real-hash" not in json_output
+
+
+def test_a_mismatched_auth_session_hash_is_also_withheld(pair: Pair) -> None:
+    """`auth_sessions.token_hash` / `csrf_hash`, the other credential columns.
+
+    The legacy snapshot predates ADR 0003 sessions, so `pair` drops the table
+    entirely and the default run skips it. Recreating it on both sides and
+    passing `--include-auth-sessions` is what puts those columns under the same
+    comparison as `users.password_hash`.
+    """
+    table = Base.metadata.tables["auth_sessions"]
+    with pair.snapshot.begin() as conn:
+        table.create(conn)
+    snapshot_hash = "a" * 64
+    rows = [
+        dict(id=1, user_id=1, token_hash=snapshot_hash, csrf_hash="b" * 64,
+             created_at=TS, expires_at=_utc(2026, 6, 16, 16, 0),
+             last_used_at=_utc(2026, 6, 15, 16, 30), revoked_at=None),
+    ]
+    for side in (pair.snapshot, pair.target):
+        with side.begin() as conn:
+            conn.execute(table.insert(), rows)
+    pair.update("target", "auth_sessions", 1, token_hash=HASH_CANARY)
+
+    report = pair.reconcile(include_auth_sessions=True)
+    text_output, json_output = _report_surfaces(report)
+
+    assert report.ok is False
+    assert HASH_CANARY not in text_output and HASH_CANARY not in json_output
+    # The snapshot side's hash is a credential too, not just the changed one.
+    assert snapshot_hash not in text_output and snapshot_hash not in json_output
+    assert "FAIL auth_sessions" in text_output
+    assert f"id=1 token_hash: sqlite={rl.REDACTED_TOKEN} pg={rl.REDACTED_TOKEN}" in text_output
+
+
+def test_sensitive_columns_are_recognised_by_name_not_by_a_hand_list() -> None:
+    """The rule is read off the column name so a future `*_hash` / `*_token`
+    column is covered the day it is added.
+
+    Booleans are the one exemption, and `users.must_change_password` is why:
+    it matches `password` by name, has exactly two possible values, and its
+    distribution is a useful signal rather than a secret.
+    """
+    users = Base.metadata.tables["users"]
+    sessions = Base.metadata.tables["auth_sessions"]
+
+    assert rl.sensitive_column_names(users) == {"password_hash"}
+    assert rl.sensitive_column_names(sessions) == {"token_hash", "csrf_hash"}
+    assert rl.is_sensitive_column(users.c.must_change_password) is False
+    assert rl.is_sensitive_column(users.c.username) is False
+    # ...and the credential columns are therefore never offered to the
+    # distribution check, which prints every distinct value it finds.
+    assert "password_hash" not in [c.name for c in rl._distribution_columns(users)]
+    assert "must_change_password" in [c.name for c in rl._distribution_columns(users)]
+
+
+def test_redaction_helper_covers_the_repr_escaped_spelling() -> None:
+    """The defence-in-depth denylist, fed the exact message SQLAlchemy writes.
+
+    A password containing a newline reaches a driver message through `repr`, as
+    the two characters `\\n` — which is what defeated the literal
+    `str.replace(password, "***")` in W2 round 2. The boundary now withholds
+    foreign text entirely (see `test_db_hardening.py`'s `1c` section); this pins
+    that the fallback would also have caught it.
+    """
+    secret = "CANARYNEWLINE\nLEAK456"
+    escaped = repr(secret)[1:-1]
+    assert escaped != secret  # precondition: the two spellings really differ
+    url = f"postgresql://postgres:{secret}@/sigma?host=/tmp&port={secret}&password={secret}"
+
+    previous = set(rl._SECRETS)
+    try:
+        rl._remember_secret(url)
+        scrubbed = rl._redact(f"Received non-integer port arguments: ('{escaped}',)")
+    finally:
+        rl._SECRETS.clear()
+        rl._SECRETS.update(previous)
+
+    assert secret not in scrubbed
+    assert escaped not in scrubbed
+    assert "CANARYNEWLINE" not in scrubbed
+    assert "***" in scrubbed
+
+
+# --------------------------------------------------------------------------- #
 # 6. Live PostgreSQL — skipped unless SIGMA_TEST_PG_URL is set
 # --------------------------------------------------------------------------- #
 
@@ -996,29 +1128,24 @@ def throwaway_pg(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
 
     `SIGMA_TEST_PG_URL` is a maintenance connection, never the database under
     test: the URL it names is only connected to, so a stray env var cannot cost
-    anyone their own database. Same contract as
-    `backend/tests/test_alembic_baseline.py`.
-    """
-    from alembic import command as alembic_command
-    from alembic.config import Config
+    anyone their own database.
 
-    admin_url = make_url(rl._normalize_pg_url(os.environ[PG_URL_ENV]))
-    db_name = f"sigma_reconcile_test_{uuid.uuid4().hex[:8]}"
-    target = admin_url.set(database=db_name)
-    admin_engine = create_engine(admin_url, isolation_level="AUTOCOMMIT")
-    try:
-        with admin_engine.connect() as conn:
-            conn.execute(text(f'CREATE DATABASE "{db_name}"'))
-        try:
-            url = target.render_as_string(hide_password=False)
-            monkeypatch.setenv("SIGMA_DATABASE_URL", url)
-            alembic_command.upgrade(Config(str(ALEMBIC_INI)), "head")
-            yield url
-        finally:
-            with admin_engine.connect() as conn:
-                conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)'))
-    finally:
-        admin_engine.dispose()
+    This used to be a hand-rolled copy of `_pg_helper`'s dance, which is exactly
+    how it drifted: `admin_url.set(database=...)` keeps the query string, so a
+    maintenance URL carrying `?dbname=` would have pointed the `upgrade head` and
+    the DROP straight back at the supplied database. Going through the shared
+    entrypoint buys the URL validation (including the `?port=` check that keeps a
+    credential out of a `create_engine` error), the override stripping, and the
+    `SELECT current_database()` proof that the target really is the database just
+    minted.
+    """
+    from backend.tests._pg_helper import migrate_to_head, throwaway_database
+
+    with throwaway_database(prefix="sigma_reconcile_test") as target:
+        url = target.render_as_string(hide_password=False)
+        monkeypatch.setenv("SIGMA_DATABASE_URL", url)
+        migrate_to_head(target)
+        yield url
 
 
 @requires_pg

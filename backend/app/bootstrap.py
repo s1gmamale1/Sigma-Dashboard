@@ -111,11 +111,18 @@ _ALEMBIC_INI = Path(__file__).resolve().parents[1] / "alembic.ini"
 def expected_heads() -> set[str] | None:
     """The head revision(s) ``backend/migrations`` declares, or None.
 
-    ``None`` means "cannot tell": the migrations directory is not shipped (a
-    deployment that installs only ``backend/app``), ``alembic`` is not
-    importable, or the script directory would not load. In that case the caller
-    falls back to the weaker "some revision is stamped" check rather than
-    refusing to boot over a question it cannot answer.
+    ``None`` means one specific thing: **the migrations are not shipped**, as in
+    a deployment that installs only ``backend/app``. Nothing else. The caller
+    then falls back to the weaker "some revision is stamped" check rather than
+    refusing to boot over a question it genuinely cannot answer.
+
+    When the migrations *are* shipped and loading them fails — ``alembic`` not
+    importable, a script that does not parse, a directory that declares no head
+    at all — that is a broken deployment, not an unanswerable question, and it
+    raises. Returning ``None`` there was the W2 round-2 finding: it silently
+    downgraded this guard to "something is stamped", so a database stamped
+    ``not_the_head`` booted clean. A check that disables itself on error is worse
+    than no check, because it reads like one that passed.
 
     Reading the scripts rather than hard-coding a revision is the point: the
     expected value has to move when a migration is added, and nothing but the
@@ -127,9 +134,23 @@ def expected_heads() -> set[str] | None:
         from alembic.config import Config
         from alembic.script import ScriptDirectory
 
-        return set(ScriptDirectory.from_config(Config(str(_ALEMBIC_INI))).get_heads())
-    except Exception:  # noqa: BLE001 - unreadable scripts must not block a boot
-        return None
+        heads = set(ScriptDirectory.from_config(Config(str(_ALEMBIC_INI))).get_heads())
+    except Exception as exc:  # noqa: BLE001 - re-raised loudly, never swallowed
+        raise RuntimeError(
+            "backend/migrations is shipped but its revisions could not be read"
+            f" ({type(exc).__name__}), so the head revision this database has to"
+            " be stamped at is unknown. Refusing to boot: accepting an unknown"
+            " head would silently downgrade the Alembic guard to 'some revision"
+            " is stamped', which a half-migrated database passes."
+        ) from exc
+    if not heads:
+        raise RuntimeError(
+            "backend/migrations is shipped but declares no head revision."
+            " Refusing to boot: there is nothing to compare alembic_version"
+            " against, and accepting that would silently downgrade the Alembic"
+            " guard to 'some revision is stamped'."
+        )
+    return heads
 
 
 def require_alembic_applied(target: Engine) -> None:
@@ -153,8 +174,9 @@ def require_alembic_applied(target: Engine) -> None:
        stamp of ``not_the_head`` — a database migrated to an older revision, or
        stamped by hand — passes (1) and (2) while the schema is missing
        everything the later migrations add. Skipped only when the migration
-       scripts are not available to compare against (see
-       :func:`expected_heads`).
+       scripts are **not shipped at all**; if they are shipped and unreadable,
+       :func:`expected_heads` raises rather than letting this check quietly
+       evaporate.
     """
     if not inspect(target).has_table("alembic_version"):
         raise RuntimeError(_NOT_MIGRATED.format(reason="there is no alembic_version table"))

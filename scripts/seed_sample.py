@@ -56,6 +56,7 @@ import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, quote_plus
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -122,21 +123,53 @@ def _remember_secret(url: str) -> None:
             _SECRETS.add(str(value))
 
 
+def _secret_forms(secret: str) -> set[str]:
+    """Every spelling of ``secret`` a foreign message could print.
+
+    ``str.replace`` only catches the literal value, and a credential does not
+    always reach stderr literally. SQLAlchemy renders a rejected ``?port=`` value
+    through ``repr``, so a password containing a newline arrives as the two
+    characters ``\\n`` and survives a literal replace — that is the W2 round-2
+    finding. ``repr(secret)[1:-1]`` is exactly that escaped spelling with the
+    surrounding quotes stripped; the percent-encoded forms cover a message that
+    echoed the raw URL text instead of the decoded value.
+    """
+    forms = {secret, repr(secret)[1:-1], quote(secret, safe=""), quote_plus(secret)}
+    return {form for form in forms if form}
+
+
 def _fail(message: str) -> None:
     """Clear error, nonzero exit, no fallback.
 
     Every message goes out through here, and every message is scrubbed of the
-    passwords seen while resolving the target — including the ones this module
-    did not write (a psycopg connection error, say). ``from None`` keeps the
-    original exception off the chain, so a leaky ``__context__`` cannot be
-    printed either.
+    passwords seen while resolving the target — in the literal, escaped and
+    percent-encoded spellings. ``from None`` keeps the original exception off the
+    chain, so a leaky ``__context__`` cannot be printed either.
+
+    Scrubbing is defence in depth, not the primary defence: the boundaries that
+    are known to hold a connection string (``create_engine`` at import time, the
+    first statement) report only the exception's class name and quote none of the
+    driver's own text — a denylist over somebody else's string loses to whatever
+    escaping that side invents.
     """
+    forms = {form for secret in _SECRETS for form in _secret_forms(secret)}
     # Longest first: a short secret that is a substring of a longer one must not
     # chop the longer one into unrecognisable pieces.
-    for secret in sorted(_SECRETS, key=len, reverse=True):
-        message = message.replace(secret, "***")
+    for form in sorted(forms, key=len, reverse=True):
+        message = message.replace(form, "***")
     print(f"seed_sample: {message}", file=sys.stderr)
     raise SystemExit(2) from None
+
+
+#: Appended wherever a driver's own message is dropped on the floor.
+_WITHHELD_HINT = (
+    " The driver's own message is withheld in full because it can embed the"
+    " connection string — SQLAlchemy quotes a rejected query parameter through"
+    " repr(), so a password spelled in ?port= would arrive escaped and outlive"
+    " any redaction. Check the URL's driver, host, port and query parameters by"
+    " hand; a non-integer ?port= or a dialect argument the driver rejects is the"
+    " usual cause."
+)
 
 
 def _require_postgres_url() -> None:
@@ -222,8 +255,8 @@ try:
     from backend.app.models import AttendanceRecord, Goal, Person, Report
 except SystemExit:
     raise
-except Exception as exc:  # noqa: BLE001 — an import-time engine error must be scrubbed
-    _fail(f"could not initialise the database engine: {type(exc).__name__}: {exc}")
+except Exception as exc:  # noqa: BLE001 — an import-time engine error must be withheld
+    _fail(f"could not initialise the database engine: {type(exc).__name__}.{_WITHHELD_HINT}")
 
 LABEL = "synthetic sample data"
 
@@ -562,9 +595,10 @@ def main() -> None:
     except SeedCollisionError as exc:
         _fail(str(exc))
     except SQLAlchemyError as exc:
-        # Driver and SQLAlchemy errors can quote the connection string; _fail
-        # scrubs the password back out and drops the exception chain.
-        _fail(f"database error: {type(exc).__name__}: {exc}")
+        # Driver and SQLAlchemy errors can quote the connection string, and
+        # scrubbing one is a denylist that loses to repr-escaping — so none of
+        # the driver's text is quoted. `_fail` drops the exception chain too.
+        _fail(f"database error: {type(exc).__name__}.{_WITHHELD_HINT}")
 
     print(f"seeded {LABEL} (every row is fake; safe to delete)")
     for entity, count in created.items():

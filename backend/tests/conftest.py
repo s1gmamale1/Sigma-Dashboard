@@ -86,13 +86,19 @@ def pg_engine(pg_test_url: URL | None) -> Iterator[Engine | None]:
 
 
 @pytest.fixture
-def db_engine(pg_engine: Engine | None, monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
+def db_engine(
+    pg_engine: Engine | None,
+    pg_test_url: URL | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[Engine]:
     """An engine on an empty database for exactly one test.
 
     PostgreSQL: the session's throwaway database, truncated before the test
     runs. Truncating up front rather than afterwards means a test that fails
     mid-transaction leaves its rows behind for inspection instead of taking the
-    cleanup down with it.
+    cleanup down with it. The minted database name is passed to ``truncate_all``
+    so the guard can demand that exact name back from ``current_database()``,
+    rather than settling for "starts with a fixture prefix".
 
     SQLite: a fresh in-memory database created from ``Base.metadata``.
     ``StaticPool`` + ``check_same_thread=False`` keep the single in-memory
@@ -111,7 +117,8 @@ def db_engine(pg_engine: Engine | None, monkeypatch: pytest.MonkeyPatch) -> Iter
         )
         Base.metadata.create_all(engine)
     else:
-        truncate_all(pg_engine)
+        assert pg_test_url is not None and pg_test_url.database
+        truncate_all(pg_engine, pg_test_url.database)
         engine = pg_engine
 
     monkeypatch.setattr(app_db, "engine", engine)
