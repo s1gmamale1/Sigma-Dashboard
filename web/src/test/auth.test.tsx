@@ -308,18 +308,164 @@ describe("logout response validation", () => {
     expect(csrfText()).toBe("none");
   });
 
-  it("still signs out on 401 — the session is already gone server-side", async () => {
-    await mountSignedIn();
-    logoutHandler = () => jsonResponse(401, { detail: "Not authenticated" });
+  /**
+   * A 401 from POST /logout is *not* an absence transition. It says this call
+   * was not authorized — which can equally mean a CSRF rejection, a proxy that
+   * never passed the cookie on, or a session that is still very much alive. The
+   * only thing that establishes absence is GET /session, so the three cases
+   * below are the three answers it can give. (Replaces the round-5 test that
+   * signed out on the 401 alone while the fixture's session was still live.)
+   */
+  describe("a logout answered 401", () => {
+    const LOGOUT_401 = () => jsonResponse(401, { detail: "Not authenticated" });
 
-    await act(async () => {
-      await auth.logout();
+    it("rejects, then lets GET /session confirm the absence", async () => {
+      await mountSignedIn();
+      logoutHandler = LOGOUT_401;
+
+      // The reconciliation is held open, so the gate is observable.
+      const reconcile = deferred<Response>();
+      sessionHandler = () => reconcile.promise;
+      const callsBefore = sessionCalls();
+
+      let caught: unknown;
+      await act(async () => {
+        caught = await auth.logout().then(
+          () => null,
+          (error: unknown) => error,
+        );
+      });
+
+      expect(caught).toBeInstanceOf(ApiError);
+      expect(sessionCalls()).toBe(callsBefore + 1);
+      expect(statusText()).toBe("loading");
+
+      await act(async () => {
+        reconcile.resolve(SESSION_401());
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(statusText()).toBe("unauthenticated"));
+      expect(userText()).toBe("none");
+      expect(csrfText()).toBe("none");
+      expect(auth.serverSession).toBe("confirmed-absent");
     });
 
-    expect(statusText()).toBe("unauthenticated");
-    expect(userText()).toBe("none");
-    expect(csrfText()).toBe("none");
+    it("keeps the session the 401 could not revoke when the check still finds it", async () => {
+      await mountSignedIn();
+      logoutHandler = LOGOUT_401;
+      const callsBefore = sessionCalls();
+
+      let caught: unknown;
+      await act(async () => {
+        caught = await auth.logout().then(
+          () => null,
+          (error: unknown) => error,
+        );
+      });
+
+      expect(caught).toBeInstanceOf(ApiError);
+      expect(sessionCalls()).toBe(callsBefore + 1);
+      // The default fixture still holds a live session, so signing out locally
+      // over it would have left the server session standing.
+      await waitFor(() => expect(statusText()).toBe("authenticated"));
+      expect(userText()).toBe("synth_admin");
+      expect(auth.serverSession).toBe("confirmed-present");
+      expect(screen.getByTestId("logout-error")).toHaveTextContent(/could not sign out/i);
+    });
+
+    it("leaves the session unknown when that check is unavailable", async () => {
+      await mountSignedIn();
+      logoutHandler = LOGOUT_401;
+      sessionHandler = () => jsonResponse(502, { detail: "Bad gateway" });
+
+      let caught: unknown;
+      await act(async () => {
+        caught = await auth.logout().then(
+          () => null,
+          (error: unknown) => error,
+        );
+      });
+
+      expect(caught).toBeInstanceOf(ApiError);
+      // Settled, and still no answer about the cookie: not "signed out".
+      await waitFor(() => expect(statusText()).toBe("unavailable"));
+      expect(auth.serverSession).toBe("unknown");
+      expect(userText()).toBe("none");
+      expect(protectedNode()).not.toBeInTheDocument();
+      expect(screen.getByTestId("logout-error")).toHaveTextContent(/could not sign out/i);
+    });
   });
+});
+
+describe("GET /session outcomes", () => {
+  /**
+   * The knowledge table, row by row: what the server answered, what the
+   * provider may conclude from it, and whether preview is eligible afterwards.
+   * Only a 401 and an explicit `{ data: null }` are evidence of absence; an
+   * outage leaves knowledge *unknown*, which renders as "unavailable" — never
+   * as "signed out".
+   */
+  it.each([
+    ["a valid user", SESSION_OK, "authenticated", "confirmed-present", false],
+    [
+      "an explicit data: null",
+      () => jsonResponse(200, { data: null, meta: {}, error: null }),
+      "unauthenticated",
+      "confirmed-absent",
+      false,
+    ],
+    [
+      "a malformed envelope",
+      () => jsonResponse(200, { data: { username: "synth_admin" } }),
+      "unavailable",
+      "unknown",
+      false,
+    ],
+    [
+      "a 2xx whose payload is not a user",
+      () => jsonResponse(200, { data: { display_name: "No username" }, meta: {}, error: null }),
+      "unavailable",
+      "unknown",
+      false,
+    ],
+    ["a 401", SESSION_401, "unauthenticated", "confirmed-absent", false],
+    ["a 403", () => jsonResponse(403, { detail: "Forbidden" }), "unavailable", "unknown", false],
+    ["a 422", () => jsonResponse(422, { detail: "Unprocessable" }), "unavailable", "unknown", false],
+    ["a 429", () => jsonResponse(429, { detail: "Slow down" }), "unavailable", "unknown", false],
+    ["a 500", () => jsonResponse(500, { detail: "Boom" }), "unavailable", "unknown", false],
+    ["a 502", () => jsonResponse(502, { detail: "Bad gateway" }), "unavailable", "unknown", true],
+    ["a 503", () => jsonResponse(503, { detail: "Unavailable" }), "unavailable", "unknown", true],
+    ["a 504", () => jsonResponse(504, { detail: "Timeout" }), "unavailable", "unknown", true],
+    [
+      "a network error",
+      () => Promise.reject(new TypeError("Failed to fetch")),
+      "unavailable",
+      "unknown",
+      true,
+    ],
+  ])(
+    "answers %s with the knowledge, status and preview eligibility the table specifies",
+    async (_label, handler, expectedStatus, expectedKnowledge, previewOffered) => {
+      sessionHandler = handler as () => Response | Promise<Response>;
+      render(
+        <AuthProvider>
+          <Probe />
+        </AuthProvider>,
+      );
+
+      // Never stuck in loading: every row settles its own sequence.
+      await waitFor(() => expect(statusText()).not.toBe("loading"));
+      expect(statusText()).toBe(expectedStatus);
+      expect(auth.serverSession).toBe(expectedKnowledge);
+      // No real user here, so the badge is preview eligibility exactly.
+      expect(auth.isMocked).toBe(previewOffered);
+      if (expectedStatus === "authenticated") {
+        expect(protectedNode()).toBeInTheDocument();
+      } else {
+        expect(protectedNode()).not.toBeInTheDocument();
+      }
+    },
+  );
 });
 
 describe("bfcache restore", () => {

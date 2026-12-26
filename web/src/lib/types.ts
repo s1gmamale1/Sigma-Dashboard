@@ -28,9 +28,23 @@ export interface AuthUser {
   isMocked?: boolean;
 }
 
+/**
+ * What the server itself has said about the session cookie, independent of
+ * preview and route state. "unknown" is the starting point and the answer to
+ * every outage: it is *not* evidence that no cookie exists.
+ */
+export type ServerSessionKnowledge = "confirmed-present" | "confirmed-absent" | "unknown";
+
 export interface AuthState {
   user: AuthUser | null;
-  status: "loading" | "authenticated" | "unauthenticated";
+  /**
+   * "unavailable" is settled-but-unknown: the check finished and told us
+   * nothing. It is required to satisfy both "never stuck in loading after
+   * settlement" and "never claim unauthenticated while a cookie may exist".
+   * Frontend only — it changes no backend contract.
+   */
+  status: "loading" | "authenticated" | "unauthenticated" | "unavailable";
   isMocked: boolean;
   csrfToken: string | null;
+  serverSession: ServerSessionKnowledge;
 }

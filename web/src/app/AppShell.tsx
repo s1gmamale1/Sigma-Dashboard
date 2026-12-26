@@ -267,7 +267,7 @@ export function AppShell({ mobileMenuTrigger }: AppShellProps) {
   const crumbs = useBreadcrumbs();
   const navigate = useNavigate();
   const { resolvedTheme, toggleTheme } = useTheme();
-  const { user, isMocked, logout, logoutError, clearLogoutError } = useAuth();
+  const { user, isMocked, logout } = useAuth();
   const queryClient = useQueryClient();
   const isAdmin = user?.role === "admin";
   const searchHintId = useId();
@@ -362,29 +362,11 @@ export function AppShell({ mobileMenuTrigger }: AppShellProps) {
           </header>
 
           <main className="workarea" id="main">
-            {logoutError ? (
-              <div
-                className="status status--error"
-                role="alert"
-                style={{
-                  marginBottom: "16px",
-                  display: "flex",
-                  gap: "12px",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  flexWrap: "wrap",
-                }}
-              >
-                <span>{logoutError}</span>
-                <button
-                  type="button"
-                  className="action action--quiet action--small"
-                  onClick={clearLogoutError}
-                >
-                  Dismiss
-                </button>
-              </div>
-            ) : null}
+            {/* Auth feedback is not rendered here: a failed sign-out drops to
+                the loading gate while GET /session reconciles, which unmounts
+                this shell, and the reconciliation may land the visitor on the
+                login screen instead. One shared banner inside the auth
+                provider, above both route gates, owns it. */}
             <Outlet />
           </main>
         </div>

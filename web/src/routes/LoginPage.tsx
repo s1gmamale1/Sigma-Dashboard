@@ -1,42 +1,17 @@
 /**
  * Direction B "Paper Desk" login screen.
  *
- * A single record card on the paper canvas: page title, two labelled fields,
- * one prominent action, and a status banner that speaks plainly about what went
- * wrong without repeating anything the server said about its internals.
+ * A single record card on the paper canvas: page title, two labelled fields and
+ * one prominent action. What went wrong is *not* rendered here: the provider
+ * retains sign-in and sign-out feedback and one shared banner above both route
+ * gates renders it, because a reconciliation can unmount this form or land the
+ * visitor on the shell instead.
  */
 import { useId, useState, type CSSProperties, type FormEvent } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
-import { ApiError } from "../lib/api";
-import { useAuth } from "../lib/auth";
+import { AUTH_SIGNIN_MESSAGE_ID, useAuth } from "../lib/auth";
 import { safeNextPath } from "../lib/redirect";
-
-const MESSAGES = {
-  rateLimited: "Too many attempts — please wait a minute before trying again.",
-  disabled: "This account is disabled. Contact an administrator.",
-  invalid: "Invalid username or password.",
-  generic: "Something went wrong. Please try again.",
-} as const;
-
-/**
- * Map a failure onto user-facing copy. Server text is only ever *matched*
- * against, never shown, so internal details cannot leak into the banner.
- */
-function messageForError(error: unknown): string {
-  if (!(error instanceof ApiError)) return MESSAGES.generic;
-
-  if (error.status === 429) return MESSAGES.rateLimited;
-
-  if (error.status === 403) {
-    const haystack = `${error.message} ${error.rawDetail ?? ""}`.toLowerCase();
-    if (haystack.includes("account is disabled")) return MESSAGES.disabled;
-  }
-
-  if (error.status === 401) return MESSAGES.invalid;
-
-  return MESSAGES.generic;
-}
 
 /* Paper Desk roles, applied inline so the screen is correct on its own. The
    component classes (.record/.field/.action) still carry the shared geometry. */
@@ -63,22 +38,6 @@ const styles: Record<string, CSSProperties> = {
   label: { fontSize: "var(--fs-support, 13px)", fontWeight: 600 },
   input: { borderRadius: "var(--r-field)" },
   submit: { inlineSize: "100%", borderRadius: "var(--r-action)" },
-  status: {
-    display: "flex",
-    flexWrap: "wrap",
-    gap: "var(--sp-3, 12px)",
-    alignItems: "center",
-    justifyContent: "space-between",
-    padding: "var(--sp-3, 12px) var(--sp-4, 16px)",
-    borderRadius: "var(--r-action)",
-    border: "1px solid var(--error)",
-    background: "var(--error-bg)",
-    color: "var(--error)",
-    fontSize: "var(--fs-support, 13px)",
-  },
-  /* The banner is retained by the provider, so it can outlive the attempt that
-     raised it: the visitor needs a way to put it away. */
-  dismiss: { flex: "none" },
   note: {
     margin: 0,
     paddingBlockStart: "var(--sp-4, 16px)",
@@ -113,32 +72,24 @@ export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = 
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const nextPath = safeNextPath(searchParams.get("next"));
-  const {
-    login,
-    loginAsMockedPreview,
-    isMocked,
-    isAuthMutating,
-    loginError,
-    clearLoginError,
-  } = useAuth();
+  const { login, loginAsMockedPreview, isMocked, isAuthMutating, loginError, serverSession } =
+    useAuth();
 
   const usernameId = useId();
   const passwordId = useId();
-  const errorId = useId();
 
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
   /**
-   * The failure lives in the auth provider, not here: an outcome that cannot
+   * Whether a sign-in failure is currently retained. The message itself is
+   * rendered by the shared banner inside the provider — an outcome that cannot
    * prove no cookie was written reconciles against GET /session behind the
-   * loading gate, and that gate unmounts this form (RedirectIfSignedIn shows
-   * SessionLoading while the status is "loading"). A component-local message
-   * would go down with it and the form would come back blank. The wording still
-   * belongs to this screen, so the provider keeps the raw error.
+   * loading gate, and that gate unmounts this form, so a component-local
+   * message would go down with it. The fields still have to point at it.
    */
-  const error = loginError ? messageForError(loginError) : null;
+  const hasError = Boolean(loginError);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -176,22 +127,6 @@ export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = 
           <p style={styles.lede}>Use your Sigma platform account.</p>
         </header>
 
-        {error ? (
-          <div className="status" role="alert" style={styles.status}>
-            {/* The id sits on the message, not the row, so the fields'
-                aria-describedby does not read the Dismiss button aloud. */}
-            <span id={errorId}>{error}</span>
-            <button
-              type="button"
-              className="action action--quiet action--small"
-              style={styles.dismiss}
-              onClick={clearLoginError}
-            >
-              Dismiss
-            </button>
-          </div>
-        ) : null}
-
         <form style={styles.form} onSubmit={handleSubmit} noValidate>
           <div style={styles.fieldRow}>
             <label htmlFor={usernameId} style={styles.label}>
@@ -210,8 +145,8 @@ export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = 
               required
               value={username}
               onChange={(event) => setUsername(event.target.value)}
-              aria-invalid={error ? true : undefined}
-              aria-describedby={error ? errorId : undefined}
+              aria-invalid={hasError ? true : undefined}
+              aria-describedby={hasError ? AUTH_SIGNIN_MESSAGE_ID : undefined}
               disabled={submitting}
             />
           </div>
@@ -230,8 +165,8 @@ export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = 
               required
               value={password}
               onChange={(event) => setPassword(event.target.value)}
-              aria-invalid={error ? true : undefined}
-              aria-describedby={error ? errorId : undefined}
+              aria-invalid={hasError ? true : undefined}
+              aria-describedby={hasError ? AUTH_SIGNIN_MESSAGE_ID : undefined}
               disabled={submitting}
             />
           </div>
@@ -251,8 +186,10 @@ export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = 
           <div style={styles.mocked}>
             <span style={styles.badge}>MOCKED</span>
             <span>
-              The Sigma API is not reachable from this browser, so nothing here is real
-              data. Preview mode signs in no one and changes nothing on the server.
+              {serverSession === "unknown"
+                ? "The Sigma API is not reachable from this browser, so nothing here is real data."
+                : "Preview mode is configured for this build, so nothing here is real data."}{" "}
+              Preview mode signs in no one and changes nothing on the server.
             </span>
             {/* Disabled while a real sign-in or sign-out is still in play: it
                 may already have minted a session cookie, and preview must not
