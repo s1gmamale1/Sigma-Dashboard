@@ -34,6 +34,15 @@ quote the parsed *driver name* and nothing else; the URL is parsed through
 ``make_url`` with its ``ArgumentError`` swallowed (that exception embeds the
 string it failed on), and any message that comes from a driver instead of from
 here is run through :func:`_redact` first.
+
+A password does not only live in ``userinfo``. ``?password=`` is a documented
+libpq parameter, so every query parameter that carries a credential is harvested
+into :data:`_SECRETS` alongside the userinfo password, and the whole error
+boundary — URL parsing, the ``backend.app`` import that builds the engine,
+``engine_from_config`` and the first ``connect()`` — is wrapped so that nothing
+a driver wrote reaches stderr unredacted. The resolution order below runs
+**before** ``backend.app.db`` is imported, because that module calls
+``create_engine`` at import time.
 """
 
 from __future__ import annotations
@@ -41,6 +50,7 @@ from __future__ import annotations
 import os
 import re
 from logging.config import fileConfig
+from typing import Any
 
 from alembic import context
 from alembic import util as alembic_util
@@ -61,21 +71,50 @@ _SECRETS: set[str] = set()
 # `scheme://user:password@host` — the password as written, before unquoting.
 _RAW_PASSWORD_RE = re.compile(r"://[^/@]*?:([^@/]+)@")
 
+# `?password=…` / `&sslpassword=…` as written, before unquoting. libpq reads
+# these keywords, so a URL can carry a credential with an empty userinfo.
+_RAW_QUERY_SECRET_RE = re.compile(r"[?&](?:password|sslpassword)=([^&#]+)", re.IGNORECASE)
+
+#: Query parameter names whose value is a credential.
+_SECRET_QUERY_KEYS = ("password", "sslpassword")
+
+#: Query parameter names that override the database named by the URL path.
+#: libpq honours ``dbname`` over the path and ``service`` names a
+#: ``pg_service.conf`` section that supplies host, port *and* dbname — either
+#: one would migrate a database other than the one validated here.
+_OVERRIDING_QUERY_KEYS = ("dbname", "service")
+
 
 def _remember_secret(url: str) -> None:
+    """Harvest every credential ``url`` carries, parsable or not.
+
+    Both spellings are kept: the raw substring (what an echoing message would
+    print) and the decoded value (what a driver reports back). The regexes run
+    even when ``make_url`` fails, which is the case that matters most — an
+    unparsable URL is the one whose text tends to end up in an exception.
+    """
     for secret in _RAW_PASSWORD_RE.findall(url):
         _SECRETS.add(secret)
+    for secret in _RAW_QUERY_SECRET_RE.findall(url):
+        _SECRETS.add(secret)
     try:
-        password = make_url(url).password
-    except Exception:  # noqa: BLE001 — unparsable; the regex above is all we get
+        parsed = make_url(url)
+    except Exception:  # noqa: BLE001 — unparsable; the regexes above are all we get
         return
-    if password:
-        _SECRETS.add(str(password))
+    values: list[Any] = [parsed.password]
+    for key, value in parsed.query.items():
+        if key.lower() in _SECRET_QUERY_KEYS:
+            values.extend(value if isinstance(value, tuple) else [value])
+    for value in values:
+        if value:
+            _SECRETS.add(str(value))
 
 
 def _redact(message: str) -> str:
     """Strip known passwords out of a message this module did not write."""
-    for secret in _SECRETS:
+    # Longest first: a short secret that is a substring of a longer one must not
+    # chop the longer one into unrecognisable pieces.
+    for secret in sorted(_SECRETS, key=len, reverse=True):
         message = message.replace(secret, "***")
     return message
 
@@ -168,6 +207,16 @@ def _resolve_url() -> str:
             " explicitly (…@host:5432/sigma, or …@/sigma?host=/tmp over a unix"
             " socket)."
         )
+    overriding = sorted({k for k in parsed.query if k.lower() in _OVERRIDING_QUERY_KEYS})
+    if overriding:
+        raise alembic_util.CommandError(
+            f"{ENV_VAR} carries the query parameter(s) {', '.join(overriding)},"
+            " which override the database named by the URL itself (libpq honours"
+            " ?dbname= over the URL path, and ?service= reads host, port and"
+            " dbname out of pg_service.conf). The check above would then be"
+            " checking one database while the migration ran against another —"
+            " name the target in the URL path instead. Value withheld."
+        )
     # Normalized by prefix swap, not by re-rendering the parsed URL: whatever
     # quoting the operator wrote is handed to the driver byte for byte.
     return _normalize(url)
@@ -185,8 +234,21 @@ os.environ[ENV_VAR] = DATABASE_URL
 # `prepend_sys_path = %(here)s/..` in alembic.ini puts the repo root on sys.path,
 # so `backend.*` imports resolve the same way they do for the app and pytest.
 # Importing `models` is what registers every table on Base.metadata.
-from backend.app import models  # noqa: F401
-from backend.app.db import Base
+#
+# This import *builds an engine*: `backend.app.db` calls `create_engine` at
+# module scope from `Settings`. The URL it reads is the one resolved above, so
+# it is already known to be a parsable PostgreSQL URL naming a database — but
+# `create_engine` can still raise (a missing driver, a dialect argument it
+# rejects) with the connection string in the message, so the import sits inside
+# the same redacting boundary as everything else that touches the URL.
+try:
+    from backend.app import models  # noqa: F401,E402
+    from backend.app.db import Base  # noqa: E402
+except Exception as exc:  # noqa: BLE001 — any import-time engine error must be scrubbed
+    raise alembic_util.CommandError(
+        f"could not initialise the application models for {ENV_VAR}:"
+        f" {type(exc).__name__}: {_redact(str(exc))}"
+    ) from None
 
 target_metadata = Base.metadata
 

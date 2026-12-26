@@ -101,17 +101,45 @@ PostgreSQL target with real FK constraints cannot hold them.
 ### 1.4 Record and re-verify hashes
 
 ```bash
-sha256sum "$LIVE"  | tee -a /srv/snapshots/SHA256SUMS.live      # before AND after the backup
+sha256sum "$LIVE"  | tee -a /srv/snapshots/SHA256SUMS.live      # context only — see below
 sha256sum "$SNAP"  | tee -a /srv/snapshots/SHA256SUMS           # the chain of custody
-sha256sum -c /srv/snapshots/SHA256SUMS                          # before + after every run
+
+# before AND after every reconcile_legacy.py run — this is the hash that must not move
+sha256sum -c /srv/snapshots/SHA256SUMS
 ```
 
-- The two `SHA256SUMS.live` lines **must be identical** — that is the proof the live database
-  was not touched.
-- `$LIVE` and `$SNAP` hashes **will differ** and that is expected: the backup API rewrites
-  pages, it does not byte-copy. Consistency of *content* is what §2 verifies.
-- Re-run `sha256sum -c` after each reconciliation run. `reconcile_legacy.py` opens the snapshot
-  `mode=ro`, so the hash must be unchanged; a change means something else wrote to it.
+**The snapshot hash is the one that carries a guarantee.** `$SNAP` is the artefact this
+procedure depends on, and nothing downstream of §1.2 may write to it:
+
+- Re-run `sha256sum -c /srv/snapshots/SHA256SUMS` immediately **before and after** each
+  `reconcile_legacy.py` run and record both. The tool opens the snapshot through
+  `file:<path>?mode=ro`, so the two must match; a change means something else wrote to it and the
+  run's verdict is void. `--json-out` is refused if it resolves to `$SNAP` or one of its
+  `-wal`/`-shm`/`-journal` sidecars, so the tool cannot be the thing that moved it.
+- No `-wal`, `-shm` or `-journal` sidecar may appear next to `$SNAP` during a run. SQLite creates
+  none in `mode=ro`; one appearing means the file was opened for writing.
+
+**The live hash does not.** `$LIVE` is a database the legacy app on `:8001` is still serving and
+still writing to, so two `SHA256SUMS.live` lines taken either side of the backup **are expected to
+differ** — a write between them changes the file and says nothing about whether the backup touched
+it. Do not treat an inequality there as an incident, and do not treat equality as proof. What
+makes §1.2 read-only is structural, not hash-based: the source connection is opened
+`file:$LIVE?mode=ro`, which SQLite refuses to write to or journal, and the online backup API only
+reads through it. Record the live hashes as context (which generation of the live database this
+snapshot came from), not as a check.
+
+`$LIVE` and `$SNAP` hashes **will differ** and that is expected too: the backup API rewrites pages,
+it does not byte-copy. Consistency of *content* is what §2 verifies.
+
+> **Timestamps in the snapshot have two provenances, and §2 reads them differently.**
+> `attendance_records.check_in_at` / `check_out_at` are **shift-local** wall clock (the
+> 18:00–03:00 window, read in `--shift-tz`, default `Asia/Riyadh`). Every other datetime column —
+> `created_at`, `updated_at`, `last_login_at`, `started_at`, `finished_at`, `last_update_at`,
+> `last_activity_at` — is application metadata written by `backend/app/db.py:utc_now()` and is
+> therefore **already UTC**. A naive `16:00` in `created_at` means `16:00+00:00` on PostgreSQL,
+> *not* `13:00+00:00`. Reading the metadata columns as shift-local would invent a three-hour
+> offset and fail the checksum of every table. See §3 and `SHIFT_LOCAL_COLUMNS` in
+> `scripts/reconcile_legacy.py`.
 
 ### 1.5 Handling the snapshot afterwards
 
@@ -140,8 +168,15 @@ write refused      : attempt to write a readonly database
 snapshot sha256    : 1cd72cffe91d5aee9eea1250605c90d448d764d0dee1cbb579dc71ac18b66ee7
 ```
 
-Note the raw storage format in the last-but-one line: `shift_date` is a plain calendar date and
-the timestamps are **naive local wall clock with no offset**. That is the whole reason §3 exists.
+The two `live sha256` lines match here because this synthetic writer held its connection open
+without committing between them — on the real `:8001` host a commit in that window changes the
+file and the lines will differ, which is expected (§1.4). What the run does establish is that the
+backup path itself never wrote: `live mtime changed: False` and no `-wal`/`-journal` sidecar
+appeared.
+
+Note the raw storage format in the `raw check_in_at(1)` line: `shift_date` is a plain calendar date
+and `check_in_at`/`check_out_at` are **naive shift-local wall clock with no offset**. The metadata
+columns in the same row are naive **UTC**. That split is the whole reason §3 exists.
 
 ---
 
@@ -267,18 +302,29 @@ most likely way a migration silently corrupts attendance.
 
 So `check_in_at`, `check_out_at`, `created_at`, `updated_at`, `last_login_at`, `last_update_at`,
 `next_nudge_at`, `last_activity_at`, `started_at`, `finished_at` and the `auth_sessions`
-timestamps all come off the two sides in different shapes. The tool resolves this by declaring,
-**per side**, what a naive value means:
+timestamps all come off the two sides in different shapes. A naive value therefore needs a rule —
+and the rule is **per column, not per side**, because the legacy app wrote its two kinds of
+timestamp on two different clocks:
 
-- **snapshot side** — naive means local wall clock in `--shift-tz`; it is localized with
-  `ZoneInfo(shift_tz)` and then converted to UTC;
-- **target side** — naive means UTC (a real `timestamptz` is never naive, so this rule only
-  applies to a SQLite stand-in; it is what lets the test suite compare SQLite against SQLite
-  without a PostgreSQL server).
+- **Shift-local columns** — `attendance_records.check_in_at` and `attendance_records.check_out_at`,
+  and only those two (`SHIFT_LOCAL_COLUMNS` in `scripts/reconcile_legacy.py`). These are the shift
+  times a human typed or a sheet recorded, in local wall clock. On the snapshot side a naive value
+  is localized with `ZoneInfo(--shift-tz)` and then converted to UTC.
+- **UTC metadata columns** — every other datetime column. These are generated by the application,
+  and `backend/app/db.py:utc_now()` generates them as `datetime.now(timezone.utc)`, so a naive
+  value in the snapshot is **already UTC** and is read as UTC on both sides. Localizing one to the
+  shift timezone would invent an offset that was never there, and since every table has a
+  `created_at`, it would fail every table's checksum.
+
+The PostgreSQL side reads every naive value as UTC regardless: a real `timestamptz` is never
+naive, so that rule only applies to a SQLite stand-in — which is what lets the test suite compare
+SQLite against SQLite without a PostgreSQL server.
 
 Both sides then render as UTC ISO-8601 with fixed-width microseconds
-(`2026-06-15T15:30:00.000000+00:00`). A naive-local value and an aware-UTC value therefore match
-**if and only if they denote the same instant**.
+(`2026-06-15T15:30:00.000000+00:00`). A naive value and an aware-UTC value therefore match **if and
+only if they denote the same instant**: `check_in_at = 2026-06-15 18:30` in the snapshot matches
+`2026-06-15T15:30:00+00:00` on PostgreSQL, while the same row's `created_at = 2026-06-15 16:00`
+matches `2026-06-15T16:00:00+00:00` — *not* `13:00`.
 
 ### 3.2 `--shift-tz` is a real decision, not a formality
 
@@ -286,12 +332,15 @@ Both sides then render as UTC ISO-8601 with fixed-width microseconds
 tool defaults `--shift-tz` to **`Asia/Riyadh` (UTC+3)**. They are not the same clock. Before the
 first real run, establish which clock the legacy host actually wrote
 (`timedatectl`/`/etc/localtime` on that machine, or a known shift whose real start time you can
-corroborate) and pass it explicitly. A wrong zone shifts **every** timestamp by a constant and
-shows up as `table_checksums` + `sampled_rows` failures on every table carrying a datetime,
-while `row_counts`, `primary_key_ids`, `foreign_keys`, `null_counts` and
-`value_distributions` all still pass — that signature *is* the diagnosis. Both zones are
-DST-free, so the offset is constant year-round; a zone with DST would need the same care per
-shift date.
+corroborate) and pass it explicitly. A wrong zone shifts the two **shift-local** columns by a
+constant and shows up as `table_checksums` + `sampled_rows` failures on **`attendance_records`
+and nothing else** — the metadata columns are UTC on both sides, so no other table moves — while
+`row_counts`, `primary_key_ids`, `foreign_keys`, `null_counts` and `value_distributions` all
+still pass. That narrow signature *is* the diagnosis, and it is what distinguishes a wrong
+`--shift-tz` from a genuine data discrepancy; it is pinned in
+`backend/tests/test_reconcile_legacy.py::test_wrong_shift_timezone_only_drifts_the_shift_local_columns`.
+Both zones are DST-free, so the offset is constant year-round; a zone with DST would need the
+same care per shift date.
 
 ### 3.3 `shift_date` stays the shift's **start** date
 

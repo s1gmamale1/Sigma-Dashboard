@@ -9,19 +9,30 @@ legacy data. Product-truth: **Built, tested on synthetic data only**.
 
 The default run needs no PostgreSQL server: both sides are SQLite files. That is
 sound because the only thing PostgreSQL changes about the comparison is datetime
-awareness, and the tool states that rule per side — the snapshot side reads a
-naive datetime as local wall clock in `--shift-tz`, the target side reads one as
-UTC, which is what `timestamptz` hands back anyway. The target fixture therefore
-stores naive **UTC** where real PostgreSQL would store aware UTC; both
+awareness, and the tool states its naive-reading rule **per column** — see
+`scripts/reconcile_legacy.py`'s `SHIFT_LOCAL_COLUMNS`. The target fixture
+therefore stores naive **UTC** where real PostgreSQL would store aware UTC; both
 canonicalize identically (pinned directly in
 `test_canonical_matches_naive_local_against_aware_utc`), and the aware path runs
 for real in the `SIGMA_TEST_PG_URL` test at the bottom.
 
-The headline case is the overnight shift: `shift_date=2026-06-15` with naive
-snapshot `check_in_at=2026-06-15 18:30:00` and `check_out_at=2026-06-16
-02:45:00` in `Asia/Riyadh` (UTC+3) must reconcile against UTC
-`2026-06-15T15:30:00+00:00` / `2026-06-15T23:45:00+00:00` with `shift_date`
-unchanged on both sides.
+Two timestamp provenances run side by side in these fixtures, because the legacy
+app wrote on two different clocks and conflating them is a silent three-hour
+error:
+
+* **Shift-local** — `attendance_records.check_in_at` / `check_out_at`. The
+  headline case is the overnight shift: `shift_date=2026-06-15` with naive
+  snapshot `check_in_at=2026-06-15 18:30:00` and `check_out_at=2026-06-16
+  02:45:00` in `Asia/Riyadh` (UTC+3) reconciles against UTC
+  `2026-06-15T15:30:00+00:00` / `2026-06-15T23:45:00+00:00`, with `shift_date`
+  unchanged on both sides.
+* **UTC metadata** — `created_at`, `updated_at`, `last_login_at`, `started_at`,
+  `finished_at`, `last_update_at`, `last_activity_at`. `backend/app/db.py:14`
+  generates these with `datetime.now(timezone.utc)`, so naive `16:00` in the
+  snapshot means `16:00+00:00` on PostgreSQL — **not** `13:00+00:00`. The
+  fixtures store them unconverted on both sides, which is what makes
+  `test_wrong_shift_timezone_only_drifts_the_shift_local_columns` meaningful: a
+  wrong `--shift-tz` must move the shift times and nothing else.
 
     pytest backend/tests/test_reconcile_legacy.py -q
     SIGMA_TEST_PG_URL=postgresql+psycopg://postgres@127.0.0.1:55432/postgres \
@@ -82,12 +93,35 @@ requires_pg = pytest.mark.skipif(
 # Synthetic dataset — every value below is fabricated.
 # --------------------------------------------------------------------------- #
 
-TS = datetime(2026, 6, 15, 19, 0, 0)  # naive local "written at" stamp
+#: `created_at`/`updated_at` for every row — naive **UTC**, because that is what
+#: `backend/app/db.py:utc_now()` wrote. 16:00 UTC is 19:00 Riyadh, half an hour
+#: after the 15:30 UTC check-in below; the tool's module docstring pins this same
+#: value as the worked metadata example.
+TS = datetime(2026, 6, 15, 16, 0, 0)
 SHIFT = date(2026, 6, 15)
 NEXT_SHIFT = date(2026, 6, 16)
 
+#: Mirrors `reconcile_legacy.SHIFT_LOCAL_COLUMNS`; pinned equal in
+#: `test_fixture_provenance_matches_the_tools_shift_local_columns` so the two
+#: cannot drift apart silently.
+SHIFT_LOCAL_FIELDS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("attendance_records", "check_in_at"),
+        ("attendance_records", "check_out_at"),
+    }
+)
+
 
 def _local(y: int, m: int, d: int, hh: int, mm: int) -> datetime:
+    """A naive **shift-local** wall clock — only for `SHIFT_LOCAL_FIELDS`."""
+    return datetime(y, m, d, hh, mm, 0)
+
+
+def _utc(y: int, m: int, d: int, hh: int, mm: int) -> datetime:
+    """A naive **UTC** wall clock — every application-metadata datetime column,
+    because `backend/app/db.py:utc_now()` generates them as
+    `datetime.now(timezone.utc)`. Identical to `_local` in construction; the
+    names carry the provenance, which is the thing that is easy to get wrong."""
     return datetime(y, m, d, hh, mm, 0)
 
 
@@ -106,14 +140,19 @@ OVERNIGHT_IDS = (1, 2, 4)
 
 
 def _dataset() -> dict[str, list[dict[str, Any]]]:
-    """Every domain table, in parent-before-child order. Datetimes are naive
-    **local** here; `_as_utc_rows` converts them for the target side."""
+    """Every domain table, in parent-before-child order — exactly as the snapshot
+    stores it.
+
+    Metadata datetimes (`_utc`) are naive UTC and go to the target side
+    **unconverted**; the two shift-local columns (`_local`) are naive wall clock
+    in `--shift-tz` and are the only values `_as_utc_rows` moves.
+    """
     stamps = {"created_at": TS, "updated_at": TS}
     return {
         "users": [
             dict(id=1, username="synthetic-admin", display_name="Synthetic Admin",
                  password_hash="not-a-real-hash", role="admin", active=True,
-                 must_change_password=False, last_login_at=_local(2026, 6, 15, 18, 5), **stamps),
+                 must_change_password=False, last_login_at=_utc(2026, 6, 15, 15, 5), **stamps),
             dict(id=2, username="synthetic-viewer", display_name="Synthetic Viewer",
                  password_hash="not-a-real-hash", role="viewer", active=False,
                  must_change_password=True, last_login_at=None, **stamps),
@@ -152,7 +191,7 @@ def _dataset() -> dict[str, list[dict[str, Any]]]:
         "goals": [
             dict(id=1, slug="synthetic-goal-01", title="Synthetic Goal 01", owner_person_id=1,
                  topic_id="synthetic-topic-1", deadline=date(2026, 7, 15), status="active",
-                 progress_percent=40, last_update_at=_local(2026, 6, 15, 20, 0),
+                 progress_percent=40, last_update_at=_utc(2026, 6, 15, 17, 0),
                  next_nudge_at=None, **stamps),
         ],
         "goal_logs": [
@@ -160,7 +199,9 @@ def _dataset() -> dict[str, list[dict[str, Any]]]:
         ],
         "project_conditions": [
             dict(id=1, topic_id="synthetic-topic-1", summary="Synthetic condition summary.",
-                 last_activity_at=_local(2026, 6, 15, 21, 30), open_items_json="[]", **stamps),
+                 # Same 18:30 wall clock as `check_in_at`, different provenance:
+                 # if the tool ever read metadata as shift-local this row drifts.
+                 last_activity_at=_utc(2026, 6, 15, 18, 30), open_items_json="[]", **stamps),
         ],
         "project_logs": [
             dict(id=1, topic_id="synthetic-topic-1", body="Synthetic project log.", **stamps),
@@ -176,7 +217,7 @@ def _dataset() -> dict[str, list[dict[str, Any]]]:
         ],
         "sheet_sync_runs": [
             dict(id=1, sync_type="attendance", status="success",
-                 started_at=_local(2026, 6, 15, 18, 1), finished_at=_local(2026, 6, 15, 18, 2),
+                 started_at=_utc(2026, 6, 15, 15, 1), finished_at=_utc(2026, 6, 15, 15, 2),
                  error_message=None, **stamps),
         ],
         "audit_logs": [
@@ -187,7 +228,10 @@ def _dataset() -> dict[str, list[dict[str, Any]]]:
 
 
 def _to_utc_naive(value: datetime) -> datetime:
-    """Local wall clock → the UTC wall clock PostgreSQL would return."""
+    """Shift-local wall clock → the UTC wall clock PostgreSQL would return.
+
+    Only valid for `SHIFT_LOCAL_FIELDS`; a metadata stamp is already UTC.
+    """
     return value.replace(tzinfo=RIYADH).astimezone(timezone.utc).replace(tzinfo=None)
 
 
@@ -196,13 +240,30 @@ def _to_utc_aware(value: datetime) -> datetime:
 
 
 def _as_utc_rows(
-    rows: list[dict[str, Any]], *, aware: bool = False
+    table_name: str, rows: list[dict[str, Any]], *, aware: bool = False
 ) -> list[dict[str, Any]]:
-    convert = _to_utc_aware if aware else _to_utc_naive
+    """The snapshot rows as the target side holds them.
+
+    Only `SHIFT_LOCAL_FIELDS` move: those are wall clock in `Asia/Riyadh` in the
+    snapshot and the same instant in UTC on the target. Every other datetime is
+    already UTC in the snapshot (`utc_now()` wrote it), so it is carried over
+    with its wall clock intact — converting it here would invent a three-hour
+    offset that the tool, correctly, would then report as drift.
+
+    ``aware=True`` is the real-PostgreSQL shape: same instants, tz-aware, so the
+    driver stores them in ``timestamptz`` without depending on the session's
+    ``TimeZone`` setting.
+    """
+
+    def convert(column: str, value: datetime) -> datetime:
+        if (table_name, column) in SHIFT_LOCAL_FIELDS:
+            return _to_utc_aware(value) if aware else _to_utc_naive(value)
+        return value.replace(tzinfo=timezone.utc) if aware else value
+
     # `datetime` subclasses `date`, so plain dates (shift_date, report_date…) are
     # untouched by the isinstance test below — they must stay calendar dates.
     return [
-        {k: (convert(v) if isinstance(v, datetime) else v) for k, v in row.items()}
+        {k: (convert(k, v) if isinstance(v, datetime) else v) for k, v in row.items()}
         for row in rows
     ]
 
@@ -211,7 +272,10 @@ def _populate(engine: Engine, *, utc: bool, aware: bool = False) -> None:
     with engine.begin() as conn:
         for table_name, rows in _dataset().items():
             table = Base.metadata.tables[table_name]
-            conn.execute(table.insert(), _as_utc_rows(rows, aware=aware) if utc else rows)
+            conn.execute(
+                table.insert(),
+                _as_utc_rows(table_name, rows, aware=aware) if utc else rows,
+            )
 
 
 def _sqlite_engine(path: Path) -> Engine:
@@ -405,20 +469,70 @@ def test_overnight_shift_maps_to_the_documented_utc_instants(pair: Pair) -> None
 # --------------------------------------------------------------------------- #
 
 
-def test_wrong_shift_timezone_fails_checksums_and_samples(pair: Pair) -> None:
-    """Reading the snapshot as UTC instead of UTC+3 shifts every timestamp by
-    three hours. Nothing else about the data changed, so the row counts, ids,
-    FKs, nulls and distributions must all still pass — which is what makes the
-    checksum/sample failure diagnostic."""
+def test_wrong_shift_timezone_only_drifts_the_shift_local_columns(pair: Pair) -> None:
+    """Reading the snapshot as UTC instead of UTC+3 moves the two shift-local
+    columns by three hours — and **nothing else**.
+
+    This is the signature of a wrong `--shift-tz`, and the reason the per-column
+    rule matters: `created_at` and friends are UTC on both sides, so only
+    `attendance_records` may drift. Counts, ids, FKs and nulls still pass, which
+    is what makes the checksum/sample failure diagnostic rather than noise.
+    """
     report = pair.reconcile(shift_tz="UTC")
 
     assert report.ok is False
     assert {"table_checksums", "sampled_rows"} <= _failed(report)
     assert _failed(report) & {"row_counts", "primary_key_ids", "foreign_keys", "null_counts"} == set()
     assert "--shift-tz" in _messages(report, "sampled_rows")
-    # Every table carrying a datetime drifts, not just attendance.
+    # Exactly one table drifts: the only one with shift-local columns.
     drifted = {c.table for c in report.failed if c.check == "table_checksums"}
-    assert {"attendance_records", "users", "people", "goals"} <= drifted
+    assert drifted == {"attendance_records"}
+    assert {c.table for c in report.failed if c.check == "sampled_rows"} == {
+        "attendance_records"
+    }
+    # And within it, only the two shift-local columns — not `created_at`.
+    messages = _messages(report, "sampled_rows")
+    assert "check_in_at" in messages and "check_out_at" in messages
+    assert "created_at" not in messages and "updated_at" not in messages
+
+
+def test_fixture_provenance_matches_the_tools_shift_local_columns() -> None:
+    """The fixture decides which columns it writes shift-local; the tool decides
+    which it reads shift-local. If those two sets ever diverge, every test in
+    this file passes for the wrong reason — so pin them equal."""
+    assert SHIFT_LOCAL_FIELDS == rl.SHIFT_LOCAL_COLUMNS
+    assert rl.METADATA_NAIVE_TZ is timezone.utc
+
+
+def test_utc_metadata_and_shift_local_attendance_reconcile_side_by_side(
+    pair: Pair,
+) -> None:
+    """The split itself, read straight off both fixture files: a metadata column
+    keeps its wall clock across the two sides while `check_in_at` moves by the
+    UTC offset — and the run still passes."""
+    attendance = Base.metadata.tables["attendance_records"]
+    conditions = Base.metadata.tables["project_conditions"]
+
+    def one(engine: Engine, table, pk: Any) -> Any:
+        pk_col = list(table.primary_key.columns)[0]
+        with engine.connect() as conn:
+            return conn.execute(table.select().where(pk_col == pk)).mappings().one()
+
+    snap_att = one(pair.snapshot, attendance, 1)
+    tgt_att = one(pair.target, attendance, 1)
+    snap_cond = one(pair.snapshot, conditions, 1)
+    tgt_cond = one(pair.target, conditions, 1)
+
+    # Shift-local: 18:30 Riyadh in the snapshot, 15:30 UTC on the target.
+    assert snap_att["check_in_at"] == datetime(2026, 6, 15, 18, 30)
+    assert tgt_att["check_in_at"] == datetime(2026, 6, 15, 15, 30)
+    # UTC metadata: same wall clock on both sides, deliberately the same 18:30
+    # that the shift column carries, so a mixed-up rule cannot hide here.
+    assert snap_cond["last_activity_at"] == datetime(2026, 6, 15, 18, 30)
+    assert tgt_cond["last_activity_at"] == datetime(2026, 6, 15, 18, 30)
+    assert snap_att["created_at"] == tgt_att["created_at"] == TS
+
+    assert pair.reconcile().ok
 
 
 def test_off_by_three_hours_timestamp_is_caught(pair: Pair) -> None:
@@ -444,7 +558,7 @@ def test_row_count_mismatch_is_caught(pair: Pair) -> None:
     pair.insert(
         "target", "people", id=99, slug="synthetic-person-99",
         display_name="Synthetic Person 99", active=True, sort_order=99,
-        created_at=_to_utc_naive(TS), updated_at=_to_utc_naive(TS),
+        created_at=TS, updated_at=TS,  # metadata: UTC on both sides
     )
 
     report = pair.reconcile()
@@ -467,7 +581,7 @@ def test_missing_id_in_pg_is_caught(pair: Pair) -> None:
 def test_extra_id_in_pg_is_caught(pair: Pair) -> None:
     pair.insert(
         "target", "goal_logs", id=777, goal_id=1, body="Extra synthetic log.",
-        created_at=_to_utc_naive(TS), updated_at=_to_utc_naive(TS),
+        created_at=TS, updated_at=TS,  # metadata: UTC on both sides
     )
 
     report = pair.reconcile()
@@ -624,6 +738,11 @@ BAD_URLS = [
     pytest.param(f"postgresql://admin:{SECRET}@db.internal:5432", id="no-database"),
     pytest.param(f"admin:{SECRET}@db.internal/sigma", id="no-scheme"),
     pytest.param(f"postgresql://admin:{SECRET}@db.internal:not-a-port/sigma", id="unparseable"),
+    pytest.param(f"postgresql://admin:{SECRET}@db.internal:5432/sigma?dbname=other", id="dbname"),
+    pytest.param(f"postgresql://admin:{SECRET}@db.internal:5432/sigma?service=foo", id="service"),
+    # The old `_scheme()` leak in its purest form: no `://` anywhere, so
+    # `url.split("://", 1)[0]` *is* the whole credential-bearing string.
+    pytest.param(f"postgres-admin:{SECRET}@db.internal", id="no-scheme-separator"),
 ]
 
 
@@ -634,6 +753,40 @@ def test_resolve_pg_url_rejects_without_leaking(url: str) -> None:
     assert SECRET not in str(excinfo.value)
     assert "admin" not in str(excinfo.value)
     assert "db.internal" not in str(excinfo.value)
+
+
+def test_resolve_pg_url_never_echoes_the_unparsed_scheme_prefix() -> None:
+    """`_scheme()` returns everything before `://` — and on a URL with no `://`
+    that is the entire string. `resolve_pg_url` used to format exactly that into
+    `not {scheme}://`, which printed the password of
+    `admin:hunter2@db.internal/sigma`. Nothing derived from the raw text may
+    appear; only `parsed.drivername`, which SQLAlchemy has matched against
+    `[\\w+]+` and which therefore cannot hold userinfo, a host or a query."""
+    raw = f"postgres-admin:{SECRET}@db.internal/sigma"
+    # Precondition: this really is the shape that defeats the old helper.
+    assert rl._scheme(raw) == raw.lower()
+
+    with pytest.raises(rl.CliError) as excinfo:
+        rl.resolve_pg_url(raw)
+
+    message = str(excinfo.value)
+    assert SECRET not in message
+    assert "postgres-admin" not in message and "db.internal" not in message
+    assert "value withheld" in message.lower()
+
+
+def test_query_string_passwords_are_harvested_and_scrubbed() -> None:
+    """`?password=` is a documented libpq keyword, so a URL can carry a
+    credential with empty userinfo. Anything this tool did not write (a driver
+    message, a dialect error) is pushed through `_redact`, which can only scrub
+    what `_remember_secret` harvested."""
+    url = f"postgresql://postgres@/sigma?host=/tmp&port=5432&password={SECRET}"
+    rl._remember_secret(url)
+
+    assert rl._redact(f"connection failed: password={SECRET} rejected") == (
+        "connection failed: password=*** rejected"
+    )
+    assert SECRET not in rl._redact(f"Received non-integer port arguments: ('{SECRET}',)")
 
 
 def test_resolve_pg_url_normalizes_to_psycopg() -> None:
@@ -685,6 +838,150 @@ def test_cli_without_a_target_explains_itself(pair: Pair) -> None:
     result = _run_cli("--sqlite", str(pair.snapshot_path))
     assert result.returncode == 2
     assert "SIGMA_DATABASE_URL" in result.stderr
+
+
+# A URL that *parses* but that the psycopg dialect then rejects: `?port=` is a
+# query parameter, so `resolve_pg_url` sees a well-formed PostgreSQL URL naming
+# a database and `create_engine` is the thing that dies — with the offending
+# value in its message. Putting the password in `?port=` makes the leak visible.
+BAD_PORT_URLS = [
+    pytest.param(f"postgresql://admin:{SECRET}@db.internal/sigma?port=BAD", id="port-BAD"),
+    pytest.param(
+        f"postgresql://postgres@/sigma?host=/tmp&port={SECRET}&password={SECRET}",
+        id="port-is-the-password",
+    ),
+]
+
+
+@pytest.mark.parametrize("url", BAD_PORT_URLS)
+def test_cli_rejects_a_dialect_rejected_url_without_leaking(pair: Pair, url: str) -> None:
+    """`create_engine` used to run outside the redacting boundary, so this exact
+    input printed `ArgumentError: Received non-integer port arguments:
+    ('<password>',)` with a full traceback."""
+    result = _run_cli("--sqlite", str(pair.snapshot_path), "--pg-url", url)
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    combined = result.stdout + result.stderr
+    assert SECRET not in combined
+    assert "db.internal" not in combined
+    assert "Traceback" not in combined
+    assert "could not build the database engines" in result.stderr
+
+
+def test_cli_refuses_a_json_out_that_would_destroy_the_snapshot(pair: Pair) -> None:
+    """`--json-out` is an unconditional overwrite and the snapshot is the one
+    irreplaceable artefact in the procedure. Refused before a byte is read, so
+    the file is byte-identical afterwards."""
+    before = _digest(pair.snapshot_path)
+    before_stat = pair.snapshot_path.stat()
+
+    result = _run_cli(
+        "--sqlite", str(pair.snapshot_path),
+        "--pg-url", "postgresql://localhost/sigma",
+        "--json-out", str(pair.snapshot_path),
+    )
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "points at the --sqlite snapshot itself" in result.stderr
+    assert _digest(pair.snapshot_path) == before
+    assert pair.snapshot_path.stat().st_size == before_stat.st_size
+    assert pair.snapshot_path.stat().st_mtime_ns == before_stat.st_mtime_ns
+
+
+def test_cli_refuses_a_json_out_aimed_at_the_snapshot_through_a_symlink(
+    pair: Pair, tmp_path: Path
+) -> None:
+    """Same file, spelled differently. `resolve()` is what catches it."""
+    link = tmp_path / "report-link.json"
+    link.symlink_to(pair.snapshot_path)
+    before = _digest(pair.snapshot_path)
+
+    result = _run_cli(
+        "--sqlite", str(pair.snapshot_path),
+        "--pg-url", "postgresql://localhost/sigma",
+        "--json-out", str(link),
+    )
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "points at the --sqlite snapshot itself" in result.stderr
+    assert _digest(pair.snapshot_path) == before
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+def test_cli_refuses_a_json_out_aimed_at_a_snapshot_sidecar(pair: Pair, suffix: str) -> None:
+    sidecar = pair.snapshot_path.with_name(pair.snapshot_path.name + suffix)
+    sidecar.write_bytes(b"not really a sidecar, but it is the path SQLite would use")
+    before = sidecar.read_bytes()
+
+    result = _run_cli(
+        "--sqlite", str(pair.snapshot_path),
+        "--pg-url", "postgresql://localhost/sigma",
+        "--json-out", str(sidecar),
+    )
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert f"snapshot's {suffix} sidecar" in result.stderr
+    assert sidecar.read_bytes() == before
+
+
+def test_json_out_next_to_the_snapshot_is_allowed(pair: Pair, tmp_path: Path) -> None:
+    """The guard must not be a blanket ban on the snapshot's directory — only
+    the snapshot and its own sidecars are refused."""
+    target = pair.snapshot_path.with_name(pair.snapshot_path.name + ".report.json")
+    rl.check_json_out_target(str(target), pair.snapshot_path)  # does not raise
+    rl.check_json_out_target(str(tmp_path / "elsewhere.json"), pair.snapshot_path)
+
+
+def test_sample_size_zero_samples_no_rows(pair: Pair) -> None:
+    """`--sample-size 0` disables the row-by-row comparison and says so. The
+    other six checks still run, so a structural discrepancy is still caught."""
+    report = pair.reconcile(sample_size=0)
+
+    assert report.ok, report.errors()
+    sampled = [c for c in report.checks if c.check == "sampled_rows"]
+    assert sampled, "sampled_rows must still be reported, with zero rows in it"
+    assert all(c.info.get("ids", []) == [] for c in sampled if not c.scope)
+    assert report.overnight_rows_compared == 0
+    # Found is a separate fact from compared: the snapshot still holds them.
+    assert report.overnight_rows_found == len(OVERNIGHT_IDS)
+    assert "(sampling disabled)" in rl.render(report)
+
+    # The drift a sample would have caught now slips past sampled_rows, but the
+    # checksum does not depend on sampling and still fails the run.
+    pair.update("target", "people", 2, display_name="Quietly Renamed")
+    after = pair.reconcile(sample_size=0)
+    assert after.ok is False
+    assert "table_checksums" in _failed(after)
+    assert "sampled_rows" not in _failed(after)
+
+
+def test_text_output_reports_the_overnight_shift_count_on_a_pass(pair: Pair) -> None:
+    """A PASS has to say whether the 18:00–03:00 boundary was exercised at all.
+    A silent zero reads like a verified boundary and is not one."""
+    text_output = rl.render(pair.reconcile())
+
+    assert "RESULT: PASS" in text_output
+    assert (
+        f"overnight shifts: {len(OVERNIGHT_IDS)} found in the snapshot,"
+        f" {len(OVERNIGHT_IDS)} compared (18:00-03:00 local)"
+    ) in text_output
+    # ...and the timestamp-provenance split is stated in the same header.
+    assert "attendance_records.check_in_at" in text_output
+    assert "attendance_records.check_out_at" in text_output
+    assert "metadata" in text_output
+
+
+def test_text_output_reports_a_zero_overnight_count_too(pair: Pair) -> None:
+    """The counterpart: with no overnight row in the snapshot the line is still
+    printed, reading 0 — that is the whole point of printing it on a PASS."""
+    for row_id in OVERNIGHT_IDS:
+        for side in ("snapshot", "target"):
+            pair.delete(side, "attendance_records", row_id)
+
+    report = pair.reconcile()
+
+    assert report.ok, report.errors()
+    assert "overnight shifts: 0 found in the snapshot, 0 compared" in rl.render(report)
 
 
 # --------------------------------------------------------------------------- #

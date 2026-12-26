@@ -146,10 +146,12 @@ SIGMA_TEST_PG_URL="postgresql+psycopg://postgres@/postgres?host=/tmp&port=55432"
 #### Starting the API on PostgreSQL
 
 `alembic upgrade head` must have run first — on any non-SQLite database the app refuses to boot
-until `alembic_version` holds a revision, and it never builds the schema itself
-(`backend/app/bootstrap.py`). Booting first used to "work": `create_all` would quietly build a
-schema from the models, skipping every named CHECK, `ON DELETE` rule and `timestamptz` the Alembic
-baseline carries, and leave `alembic_version` empty.
+until `alembic_version` holds the head revision of `backend/migrations`, and it never builds the
+schema itself (`backend/app/bootstrap.py`). Booting first used to "work": `create_all` would
+quietly build the tables straight from the models and leave `alembic_version` empty. The schema it
+produces is shaped like the models, but it sits **outside Alembic's version tracking and migration
+history entirely** — the next `alembic upgrade head` starts from the baseline and fails trying to
+create tables that already exist, so no migration can ever be applied in order afterwards.
 
 ```bash
 # required
