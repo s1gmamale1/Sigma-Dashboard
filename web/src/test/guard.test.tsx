@@ -33,6 +33,8 @@ const VIEWER = { username: "synth_viewer", display_name: "Synthetic Viewer", rol
 
 let signedIn: typeof ADMIN | null = null;
 let sessionDelay: Promise<void> | null = null;
+/** When true POST /logout 500s and the server session stays live. */
+let logoutFails = false;
 
 const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = String(input);
@@ -46,6 +48,7 @@ const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => 
     return json(200, { data: { ...ADMIN, csrf_token: "csrf-synth" }, meta: {}, error: null });
   }
   if (url.includes("/auth/logout") && method === "POST") {
+    if (logoutFails) return json(500, { detail: "Logout exploded" });
     signedIn = null;
     return json(200, { data: { logged_out: true }, meta: {}, error: null });
   }
@@ -98,6 +101,7 @@ beforeEach(() => {
   window.localStorage.clear();
   signedIn = null;
   sessionDelay = null;
+  logoutFails = false;
   fetchMock.mockClear();
   vi.stubGlobal("fetch", fetchMock);
 });
@@ -227,6 +231,77 @@ describe("RequireSession after a bfcache restore", () => {
 
     expect(screen.getByRole("heading", { level: 1, name: "Projects" })).toBeInTheDocument();
     expect(screen.queryByText(/checking your session/i)).not.toBeInTheDocument();
+  });
+});
+
+describe("a sign-out that fails, through the real shell", () => {
+  /** Open the account menu and press Sign out. */
+  async function signOut(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(await screen.findByRole("button", { name: /synthetic/i }));
+    await user.click(screen.getByRole("menuitem", { name: /sign out/i }));
+  }
+
+  it("still shows the failure after reconciliation remounts the shell", async () => {
+    signedIn = ADMIN;
+    logoutFails = true;
+    renderAt("/team");
+    await screen.findByRole("heading", { level: 1, name: "Team" });
+
+    // The reconciliation is held open, so the gate — which unmounts the shell
+    // that raised the error — is observable.
+    let release: () => void = () => {};
+    sessionDelay = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    const user = userEvent.setup();
+    await signOut(user);
+
+    await waitFor(() =>
+      expect(screen.getByText(/checking your session/i)).toBeInTheDocument(),
+    );
+    expect(screen.queryByRole("heading", { level: 1, name: "Team" })).not.toBeInTheDocument();
+
+    // The session is still live, so a fresh shell mounts — and it has to carry
+    // the explanation the signed-in user is owed.
+    await act(async () => {
+      release();
+    });
+    expect(await screen.findByRole("heading", { level: 1, name: "Team" })).toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toHaveTextContent(/could not sign out/i);
+    expect(loc()).toBe("/team");
+  });
+
+  it("lets the user dismiss the failure", async () => {
+    signedIn = ADMIN;
+    logoutFails = true;
+    renderAt("/team");
+    await screen.findByRole("heading", { level: 1, name: "Team" });
+
+    const user = userEvent.setup();
+    await signOut(user);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/could not sign out/i);
+
+    await user.click(screen.getByRole("button", { name: /dismiss/i }));
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+  });
+
+  it("clears the failure once a later sign-out succeeds", async () => {
+    signedIn = ADMIN;
+    logoutFails = true;
+    renderAt("/team");
+    await screen.findByRole("heading", { level: 1, name: "Team" });
+
+    const user = userEvent.setup();
+    await signOut(user);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/could not sign out/i);
+
+    logoutFails = false;
+    await signOut(user);
+    await waitFor(() => expect(loc()).toBe("/login"));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });
 

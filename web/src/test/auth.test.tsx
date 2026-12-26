@@ -93,6 +93,13 @@ function Probe() {
       <dd data-testid="user">{auth.user?.username ?? "none"}</dd>
       <dt>csrf</dt>
       <dd data-testid="csrf">{auth.csrfToken ?? "none"}</dd>
+      <dt>logout error</dt>
+      <dd data-testid="logout-error">{auth.logoutError ?? "none"}</dd>
+      {/* Stands in for RequireSession: protected content exists only while the
+          provider says, in so many words, that the session is confirmed. */}
+      {auth.status === "authenticated" && auth.user ? (
+        <dd data-testid="protected">Protected content</dd>
+      ) : null}
     </dl>
   );
 }
@@ -130,6 +137,7 @@ async function mountSignedOut() {
 const statusText = () => screen.getByTestId("status").textContent;
 const userText = () => screen.getByTestId("user").textContent;
 const csrfText = () => screen.getByTestId("csrf").textContent;
+const protectedNode = () => screen.queryByTestId("protected");
 
 beforeEach(() => {
   fetchMock.mockClear();
@@ -769,11 +777,15 @@ describe("overlapping logout and login", () => {
         logoutDone = auth.logout();
       });
 
-      // ...and a *newer* login completes while it is still in flight.
+      // ...and a *newer* login completes while it is still in flight. Its 200
+      // proves a session existed, not that it outlived the revoke this logout
+      // may still land, so the protected view stays behind the gate until
+      // GET /session has spoken.
       await act(async () => {
         await auth.login("synth_admin", "pw");
       });
-      expect(statusText()).toBe("authenticated");
+      expect(statusText()).toBe("loading");
+      expect(protectedNode()).not.toBeInTheDocument();
 
       const callsBefore = sessionCalls();
       sessionHandler = handler;
@@ -791,4 +803,372 @@ describe("overlapping logout and login", () => {
       expect(userText()).toBe(expectedUser);
     },
   );
+});
+
+describe("an overlapping logout and login hold the protected-view gate", () => {
+  /**
+   * Both mutations settle while the reconciliation they ask for is still
+   * pending. Neither can vouch for the cookie — the logout may have revoked the
+   * session the login minted, or the other way round — so protected content has
+   * to stay hidden until GET /session answers, in either completion order.
+   */
+  it("hides protected content until reconciliation answers (logout settles first)", async () => {
+    await mountSignedIn();
+
+    const pendingLogout = deferred<Response>();
+    logoutHandler = () => pendingLogout.promise;
+    let logoutDone!: Promise<unknown>;
+    act(() => {
+      logoutDone = auth.logout().then(
+        () => null,
+        (error: unknown) => error,
+      );
+    });
+
+    const pendingLogin = deferred<Response>();
+    loginHandler = () => pendingLogin.promise;
+    let loginDone!: Promise<unknown>;
+    act(() => {
+      loginDone = auth.login("synth_admin", "pw");
+    });
+
+    // A persisted restore asks for a probe; it is deferred behind the pair.
+    act(() => {
+      firePageShow(true);
+    });
+
+    // The reconciliation is held open so the gate is observable.
+    const reconcile = deferred<Response>();
+    sessionHandler = () => reconcile.promise;
+    const callsBefore = sessionCalls();
+
+    await act(async () => {
+      pendingLogout.resolve(LOGOUT_OK());
+      await logoutDone;
+    });
+    await act(async () => {
+      pendingLogin.resolve(LOGIN_OK());
+      await loginDone;
+    });
+
+    expect(sessionCalls()).toBe(callsBefore + 1);
+    expect(statusText()).toBe("loading");
+    expect(protectedNode()).not.toBeInTheDocument();
+
+    // Here the logout won on the server: the gate closes signed out.
+    await act(async () => {
+      reconcile.resolve(SESSION_401());
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(statusText()).toBe("unauthenticated"));
+    expect(protectedNode()).not.toBeInTheDocument();
+    expect(userText()).toBe("none");
+  });
+
+  it("hides protected content until reconciliation answers (login settles first)", async () => {
+    await mountSignedIn();
+
+    const pendingLogout = deferred<Response>();
+    logoutHandler = () => pendingLogout.promise;
+    let logoutDone!: Promise<unknown>;
+    act(() => {
+      logoutDone = auth.logout().then(
+        () => null,
+        (error: unknown) => error,
+      );
+    });
+
+    const pendingLogin = deferred<Response>();
+    loginHandler = () => pendingLogin.promise;
+    let loginDone!: Promise<unknown>;
+    act(() => {
+      loginDone = auth.login("synth_admin", "pw");
+    });
+
+    act(() => {
+      firePageShow(true);
+    });
+
+    const reconcile = deferred<Response>();
+    sessionHandler = () => reconcile.promise;
+    const callsBefore = sessionCalls();
+
+    await act(async () => {
+      pendingLogin.resolve(LOGIN_OK());
+      await loginDone;
+    });
+    // The logout still owns the state, so nothing may be asked yet — and the
+    // login's own 200 may not open the gate on its own.
+    expect(sessionCalls()).toBe(callsBefore);
+    expect(statusText()).toBe("loading");
+    expect(protectedNode()).not.toBeInTheDocument();
+
+    await act(async () => {
+      pendingLogout.resolve(LOGOUT_OK());
+      await logoutDone;
+    });
+
+    expect(sessionCalls()).toBe(callsBefore + 1);
+    expect(statusText()).toBe("loading");
+    expect(protectedNode()).not.toBeInTheDocument();
+
+    // Here the login's cookie survived, so the gate closes signed in.
+    await act(async () => {
+      reconcile.resolve(SESSION_OK());
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(statusText()).toBe("authenticated"));
+    expect(protectedNode()).toBeInTheDocument();
+    expect(userText()).toBe("synth_admin");
+  });
+});
+
+describe("a login whose failure cannot vouch for the cookie", () => {
+  it.each([
+    [
+      "a malformed 200",
+      () => jsonResponse(200, { data: { display_name: "No username" }, meta: {}, error: null }),
+    ],
+    ["a 2xx that is not JSON at all", () => htmlResponse(200)],
+    ["a network error", () => Promise.reject(new TypeError("Failed to fetch"))],
+    ["a 500", () => jsonResponse(500, { detail: "Login exploded" })],
+  ])(
+    "re-asks GET /session after %s rather than assuming no cookie was written",
+    async (_label, handler) => {
+      await mountSignedOut();
+      loginHandler = handler;
+
+      const reconcile = deferred<Response>();
+      sessionHandler = () => reconcile.promise;
+      const callsBefore = sessionCalls();
+
+      let caught: unknown;
+      await act(async () => {
+        caught = await auth.login("synth_admin", "pw").then(
+          () => null,
+          (error: unknown) => error,
+        );
+      });
+
+      // The caller still learns the login failed...
+      expect(caught).toBeInstanceOf(ApiError);
+      // ...but the UI may not claim "signed out" over a cookie the server may
+      // have written before the answer was lost.
+      expect(sessionCalls()).toBe(callsBefore + 1);
+      expect(statusText()).toBe("loading");
+      expect(protectedNode()).not.toBeInTheDocument();
+
+      await act(async () => {
+        reconcile.resolve(SESSION_OK());
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(statusText()).toBe("authenticated"));
+      expect(userText()).toBe("synth_admin");
+    },
+  );
+
+  it.each([
+    ["401", 401],
+    ["403", 403],
+    ["422", 422],
+    ["429", 429],
+  ])("still settles signed out on a definitive %s with no overlap", async (_label, status) => {
+    await mountSignedOut();
+    loginHandler = () => jsonResponse(status, { detail: "Rejected" });
+    const callsBefore = sessionCalls();
+
+    let caught: unknown;
+    await act(async () => {
+      caught = await auth.login("synth_admin", "pw").then(
+        () => null,
+        (error: unknown) => error,
+      );
+    });
+
+    expect(caught).toBeInstanceOf(ApiError);
+    // The server answered the credentials themselves: no cookie was minted, so
+    // nothing needs reconciling and the gate must not be left standing.
+    expect(sessionCalls()).toBe(callsBefore);
+    expect(statusText()).toBe("unauthenticated");
+  });
+
+  it("keeps a discarded login's reconciliation when the newer login is rejected", async () => {
+    await mountSignedOut();
+
+    // Login A is in flight...
+    const pendingA = deferred<Response>();
+    loginHandler = () => pendingA.promise;
+    let aDone!: Promise<unknown>;
+    act(() => {
+      aDone = auth.login("synth_admin", "pw");
+    });
+
+    // ...when login B starts, discarding A's result.
+    const pendingB = deferred<Response>();
+    loginHandler = () => pendingB.promise;
+    let bDone!: Promise<unknown>;
+    act(() => {
+      bDone = auth.login("synth_admin", "wrong").then(
+        () => null,
+        (error: unknown) => error,
+      );
+    });
+
+    const reconcile = deferred<Response>();
+    sessionHandler = () => reconcile.promise;
+    const callsBefore = sessionCalls();
+
+    // A succeeds, but B owns the state: A can only record a reconciliation.
+    await act(async () => {
+      pendingA.resolve(LOGIN_OK());
+      await aDone;
+    });
+    expect(sessionCalls()).toBe(callsBefore);
+    expect(statusText()).toBe("loading");
+
+    // B is then rejected. It must not clear A's reconciliation, nor claim
+    // signed out while A's cookie may be live.
+    let caught: unknown;
+    await act(async () => {
+      pendingB.resolve(jsonResponse(401, { detail: "Invalid credentials" }));
+      caught = await bDone;
+    });
+    expect(caught).toBeInstanceOf(ApiError);
+    expect(sessionCalls()).toBe(callsBefore + 1);
+    expect(statusText()).toBe("loading");
+    expect(protectedNode()).not.toBeInTheDocument();
+
+    await act(async () => {
+      reconcile.resolve(SESSION_OK());
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(statusText()).toBe("authenticated"));
+    expect(userText()).toBe("synth_admin");
+  });
+
+  it("reconciles a malformed login 200 that an otherwise clean logout overlapped", async () => {
+    await mountSignedIn();
+
+    const pendingLogin = deferred<Response>();
+    loginHandler = () => pendingLogin.promise;
+    let loginDone!: Promise<unknown>;
+    act(() => {
+      loginDone = auth.login("synth_admin", "pw").then(
+        () => null,
+        (error: unknown) => error,
+      );
+    });
+
+    const pendingLogout = deferred<Response>();
+    logoutHandler = () => pendingLogout.promise;
+    let logoutDone!: Promise<unknown>;
+    act(() => {
+      logoutDone = auth.logout().then(
+        () => null,
+        (error: unknown) => error,
+      );
+    });
+
+    const reconcile = deferred<Response>();
+    sessionHandler = () => reconcile.promise;
+    const callsBefore = sessionCalls();
+
+    let caught: unknown;
+    await act(async () => {
+      pendingLogin.resolve(
+        jsonResponse(200, { data: { display_name: "No username" }, meta: {}, error: null }),
+      );
+      caught = await loginDone;
+    });
+    expect(caught).toBeInstanceOf(ApiError);
+    // The logout still owns the state: the ask is recorded, not raced.
+    expect(sessionCalls()).toBe(callsBefore);
+
+    // The logout then confirms, but it cannot retire the login's ask: the
+    // malformed 200 may have minted a cookie after the revoke.
+    await act(async () => {
+      pendingLogout.resolve(LOGOUT_OK());
+      await logoutDone;
+    });
+    expect(sessionCalls()).toBe(callsBefore + 1);
+    expect(statusText()).toBe("loading");
+
+    await act(async () => {
+      reconcile.resolve(SESSION_OK());
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(statusText()).toBe("authenticated"));
+    expect(userText()).toBe("synth_admin");
+  });
+});
+
+describe("a failed logout's user-visible error", () => {
+  it("is retained in the provider so it survives the loading gate", async () => {
+    await mountSignedIn();
+    logoutHandler = () => jsonResponse(500, { detail: "Logout exploded" });
+
+    const reconcile = deferred<Response>();
+    sessionHandler = () => reconcile.promise;
+
+    let caught: unknown;
+    await act(async () => {
+      caught = await auth.logout().then(
+        () => null,
+        (error: unknown) => error,
+      );
+    });
+    expect(caught).toBeInstanceOf(ApiError);
+
+    // The message is held above the gate, where no unmount can lose it.
+    expect(screen.getByTestId("logout-error")).toHaveTextContent(/could not sign out/i);
+    expect(statusText()).toBe("loading");
+
+    await act(async () => {
+      reconcile.resolve(SESSION_OK());
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(statusText()).toBe("authenticated"));
+    expect(screen.getByTestId("logout-error")).toHaveTextContent(/could not sign out/i);
+  });
+
+  it("clears on the next successful logout, on a clean login, and on dismiss", async () => {
+    await mountSignedIn();
+    logoutHandler = () => jsonResponse(500, { detail: "Logout exploded" });
+    await act(async () => {
+      await auth.logout().catch(() => null);
+    });
+    await waitFor(() => expect(statusText()).toBe("authenticated"));
+    expect(screen.getByTestId("logout-error")).toHaveTextContent(/could not sign out/i);
+
+    // Explicit dismissal.
+    act(() => {
+      auth.clearLogoutError();
+    });
+    expect(screen.getByTestId("logout-error")).toHaveTextContent("none");
+
+    // A clean login clears it too.
+    logoutHandler = () => jsonResponse(500, { detail: "Logout exploded" });
+    await act(async () => {
+      await auth.logout().catch(() => null);
+    });
+    await waitFor(() => expect(statusText()).toBe("authenticated"));
+    expect(screen.getByTestId("logout-error")).toHaveTextContent(/could not sign out/i);
+    await act(async () => {
+      await auth.login("synth_admin", "pw");
+    });
+    expect(screen.getByTestId("logout-error")).toHaveTextContent("none");
+
+    // And so does a logout that finally confirms.
+    logoutHandler = () => jsonResponse(500, { detail: "Logout exploded" });
+    await act(async () => {
+      await auth.logout().catch(() => null);
+    });
+    await waitFor(() => expect(screen.getByTestId("logout-error")).toHaveTextContent(/could not/i));
+    logoutHandler = LOGOUT_OK;
+    await act(async () => {
+      await auth.logout();
+    });
+    expect(screen.getByTestId("logout-error")).toHaveTextContent("none");
+    expect(statusText()).toBe("unauthenticated");
+  });
 });
