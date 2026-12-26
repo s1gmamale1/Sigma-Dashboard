@@ -72,7 +72,7 @@ export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = 
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const nextPath = safeNextPath(searchParams.get("next"));
-  const { login, loginAsMockedPreview, isMocked, isAuthMutating, loginError, serverSession } =
+  const { login, loginAsMockedPreview, isMocked, isAuthMutating, loginError, previewReason } =
     useAuth();
 
   const usernameId = useId();
@@ -185,10 +185,15 @@ export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = 
         {isMocked ? (
           <div style={styles.mocked}>
             <span style={styles.badge}>MOCKED</span>
+            {/* Why preview is offered, not what is known about the cookie: a
+                403 leaves the session unknown but the API very much answered,
+                and telling the visitor it is unreachable would be false. */}
             <span>
-              {serverSession === "unknown"
+              {previewReason === "unreachable"
                 ? "The Sigma API is not reachable from this browser, so nothing here is real data."
-                : "Preview mode is configured for this build, so nothing here is real data."}{" "}
+                : previewReason === "configured"
+                  ? "Preview mode is configured for this build, so nothing here is real data."
+                  : "This preview could not be checked against the Sigma API, so nothing here is real data."}{" "}
               Preview mode signs in no one and changes nothing on the server.
             </span>
             {/* Disabled while a real sign-in or sign-out is still in play: it

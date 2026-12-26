@@ -147,6 +147,21 @@ export interface AuthContextValue extends AuthState {
    * authentication attempt that may already have minted a cookie.
    */
   isAuthMutating: boolean;
+  /**
+   * *Why* preview is on offer, so the screen can say so honestly:
+   *
+   * - `"unreachable"` — the API did not answer at all (network failure, or a
+   *   gateway status that never reached the app).
+   * - `"configured"` — `VITE_MOCK_AUTH=true` configures preview for this build;
+   *   the server may well have answered, including with a 403.
+   * - `"unverified"` — neither: a preview session is standing over a session
+   *   this browser could not verify.
+   *
+   * Session *knowledge* cannot answer this on its own — it is equally "unknown"
+   * after a 403 the server definitely did answer — so the copy may not be
+   * derived from it.
+   */
+  previewReason: "unreachable" | "configured" | "unverified";
   /** Message from the last failed logout, retained across the loading gate. */
   logoutError: string | null;
   /** Dismiss that message; a successful logout or login clears it too. */
@@ -170,7 +185,12 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 
 interface SessionPayload {
   id?: string;
-  username?: string;
+  /**
+   * Typed as `unknown` on purpose: this comes straight off the wire, and the
+   * locked state table makes a nonempty *string* part of what "a valid user"
+   * means. Declaring it `string` would let `123` or `true` through unchecked.
+   */
+  username?: unknown;
   display_name?: string;
   displayName?: string;
   role?: string;
@@ -194,14 +214,30 @@ function toRole(role: string | undefined): AuthUser["role"] {
   return ROLES.find((candidate) => candidate === role) ?? "viewer";
 }
 
+/**
+ * The locked state table's "valid session/login user": a **nonempty string**
+ * `username`. Truthiness is not enough — `123`, `true`, `[]` and `{}` are all
+ * truthy, and `"   "` names nobody — and a payload that fails this is
+ * *malformed*, not proof that no session exists: the callers reconcile it
+ * against `GET /session` rather than signing anybody in or out.
+ */
+function validUsername(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  return value.trim().length > 0 ? value : null;
+}
+
 function mapUser(payload: SessionPayload | null): AuthUser | null {
   const source = unwrapPayload(payload);
-  if (!source || !source.username) return null;
+  if (!source) return null;
+  // Applies to the tolerated nested `data.user` too: `unwrapPayload` has
+  // already hoisted it, so there is one place this rule has to hold.
+  const username = validUsername(source.username);
+  if (username === null) return null;
   return {
     // The contract carries no separate id; the username is the stable handle.
-    id: source.id ?? source.username,
-    username: source.username,
-    displayName: source.display_name ?? source.displayName ?? source.username,
+    id: source.id ?? username,
+    username,
+    displayName: source.display_name ?? source.displayName ?? username,
     role: toRole(source.role),
     mustChangePassword: Boolean(source.must_change_password),
     isMocked: false,
@@ -221,12 +257,29 @@ function provesNoSessionWasWritten(error: unknown): boolean {
   return error instanceof ApiError && CREDENTIAL_REJECTIONS.has(error.status);
 }
 
+/**
+ * Did the API fail to *answer*, as opposed to answering something unwelcome? A
+ * 403 is an answer; a dead socket and a gateway that never reached the app are
+ * not. Only this may be described to the visitor as "not reachable".
+ */
+function apiWasUnreachable(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return true;
+  return error.status === 0 || GATEWAY_STATUSES.has(error.status);
+}
+
 /** Knowledge, viewer and preview eligibility — everything the render derives from. */
 interface Knowledge {
   user: AuthUser | null;
   serverSession: ServerSessionKnowledge;
   /** Preview eligibility after the latest session result. Never evidence of absence. */
   previewOffered: boolean;
+  /**
+   * Whether the latest auth response was a transport failure rather than an
+   * answer. Preview copy is selected from this and the build configuration —
+   * *not* from `serverSession`, which is equally "unknown" after a 403 the
+   * server very much did answer.
+   */
+  apiUnreachable: boolean;
 }
 
 /** Keeps the queue chain alive regardless of how an operation finished. */
@@ -414,6 +467,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     user: null,
     serverSession: "unknown",
     previewOffered: mockAuthForced(),
+    apiUnreachable: false,
   }));
   /**
    * Knowledge as the queue last wrote it. Operations run long after the render
@@ -460,11 +514,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
    * fallback is preserved, so revocation remains possible.
    */
   const applyUncertain = useCallback(
-    (previewOffered?: boolean) => {
+    (previewOffered?: boolean, apiUnreachable = false) => {
       writeKnowledge((previous) => ({
         user: previous.user?.isMocked ? previous.user : null,
         serverSession: "unknown",
         previewOffered: previewOffered ?? previous.previewOffered,
+        apiUnreachable,
       }));
     },
     [writeKnowledge],
@@ -474,7 +529,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const applyConfirmedAbsence = useCallback(
     (previewOffered: boolean) => {
       setCsrfToken(null);
-      writeKnowledge({ user: null, serverSession: "confirmed-absent", previewOffered });
+      writeKnowledge({
+        user: null,
+        serverSession: "confirmed-absent",
+        previewOffered,
+        // It answered, so whatever preview is offered here is configured.
+        apiUnreachable: false,
+      });
     },
     [writeKnowledge],
   );
@@ -588,7 +649,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const { data } = await apiFetch<SessionPayload | null>(`${AUTH_BASE}/session`);
         const user = mapUser(data);
         if (user) {
-          writeKnowledge({ user, serverSession: "confirmed-present", previewOffered: forced });
+          writeKnowledge({
+            user,
+            serverSession: "confirmed-present",
+            previewOffered: forced,
+            apiUnreachable: false,
+          });
           if (recovery) {
             // A real session is standing. The sign-out that failed before this
             // login is no longer the current story, and the login's own failure
@@ -613,11 +679,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           applyConfirmedAbsence(forced);
         } else if (status === 0 || !(error instanceof ApiError)) {
           // Nothing answered at all, so preview is honest about the outage.
-          applyUncertain(true);
+          applyUncertain(true, true);
         } else if (status >= 500) {
-          applyUncertain(forced || GATEWAY_STATUSES.has(status));
+          // A gateway status is "nothing reached the app"; a 500 is the app
+          // itself answering badly, which is not an unreachable API.
+          const gateway = GATEWAY_STATUSES.has(status);
+          applyUncertain(forced || gateway, gateway);
         } else {
-          // 403, 422, 429 and anything else: not proof of absence.
+          // 403, 422, 429 and anything else: not proof of absence — and not
+          // proof of an outage either. The server answered.
           applyUncertain(forced);
         }
         return null;
@@ -757,7 +827,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           // next: if the session that stands at the end is this login's, that
           // is the token its writes need, and a dead one only earns a 401.
           setCsrfToken(token);
-          writeKnowledge({ user, serverSession: "confirmed-present", previewOffered: forced });
+          writeKnowledge({
+            user,
+            serverSession: "confirmed-present",
+            previewOffered: forced,
+            apiUnreachable: false,
+          });
           // This attempt succeeded, so no sign-in failure it or an earlier
           // attempt raised is worth showing any more — and neither is a
           // sign-out failure from before it. That holds on the reconciliation
@@ -803,7 +878,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           // written and the response lost. Reconcile behind the gate rather
           // than claiming a signed-out state the server never gave.
           loginRecoveryRef.current = { id };
-          applyUncertain();
+          applyUncertain(undefined, apiWasUnreachable(failure));
           void askForSessionCheck();
         }
         throw failure;
@@ -841,7 +916,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (mocked && current.serverSession === "confirmed-absent") {
         pendingMutationsRef.current -= 1;
         setCsrfToken(null);
-        writeKnowledge({ user: null, serverSession: "confirmed-absent", previewOffered: forced });
+        writeKnowledge({
+          user: null,
+          serverSession: "confirmed-absent",
+          previewOffered: forced,
+          // No request was sent, so nothing new is known about reachability.
+          apiUnreachable: current.apiUnreachable,
+        });
         clearLogoutFeedbackThrough(id);
         // No server answer is owed by this path, but any ask already raised
         // still is: a persisted pageshow is not consumed by a local sign-out.
@@ -876,7 +957,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!failure) {
         // A confirmed revocation is the one answer that establishes absence.
         setCsrfToken(null);
-        writeKnowledge({ user: null, serverSession: "confirmed-absent", previewOffered: forced });
+        writeKnowledge({
+          user: null,
+          serverSession: "confirmed-absent",
+          previewOffered: forced,
+          apiUnreachable: false,
+        });
         clearLogoutFeedbackThrough(id);
         if (otherWorkPending()) void askForSessionCheck();
         else syncGate();
@@ -888,7 +974,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // have ended the session before its answer was lost, so hold the gate and
       // let a fresh GET /session say what the cookie is, rather than leaving a
       // stale "authenticated" standing or guessing "signed out".
-      applyUncertain();
+      applyUncertain(undefined, apiWasUnreachable(failure));
       recordLogoutFailure(id);
       void askForSessionCheck();
       throw failure;
@@ -969,6 +1055,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       refreshSession,
       loginAsMockedPreview,
       isAuthMutating,
+      // An outage outranks the configuration: when the API really did not
+      // answer, that is the more useful true thing to say.
+      previewReason: knowledge.apiUnreachable
+        ? "unreachable"
+        : mockAuthForced()
+          ? "configured"
+          : "unverified",
       logoutError: logoutFeedback?.message ?? null,
       clearLogoutError,
       loginError: loginFeedback?.kind === "failure" ? loginFeedback.error : null,
