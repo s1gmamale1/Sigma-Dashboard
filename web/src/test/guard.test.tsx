@@ -35,6 +35,8 @@ let signedIn: typeof ADMIN | null = null;
 let sessionDelay: Promise<void> | null = null;
 /** When true POST /logout 500s and the server session stays live. */
 let logoutFails = false;
+/** When set, POST /login answers with this instead of minting a session. */
+let loginFailure: (() => Response) | null = null;
 
 const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = String(input);
@@ -44,6 +46,7 @@ const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => 
     return signedIn ? json(200, { data: signedIn, meta: {}, error: null }) : json(401, { detail: "Not authenticated" });
   }
   if (url.includes("/auth/login") && method === "POST") {
+    if (loginFailure) return loginFailure();
     signedIn = ADMIN;
     return json(200, { data: { ...ADMIN, csrf_token: "csrf-synth" }, meta: {}, error: null });
   }
@@ -102,6 +105,7 @@ beforeEach(() => {
   signedIn = null;
   sessionDelay = null;
   logoutFails = false;
+  loginFailure = null;
   fetchMock.mockClear();
   vi.stubGlobal("fetch", fetchMock);
 });
@@ -301,6 +305,101 @@ describe("a sign-out that fails, through the real shell", () => {
     logoutFails = false;
     await signOut(user);
     await waitFor(() => expect(loc()).toBe("/login"));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+});
+
+describe("a sign-in that fails, through the real router", () => {
+  /** Fill the form from scratch and submit it. */
+  async function attemptSignIn(user: ReturnType<typeof userEvent.setup>) {
+    await user.clear(screen.getByLabelText("Username"));
+    await user.clear(screen.getByLabelText("Password"));
+    await user.type(screen.getByLabelText("Username"), "synth_admin");
+    await user.type(screen.getByLabelText("Password"), "pw");
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+  }
+
+  it.each([
+    ["a 401", () => json(401, { detail: "Invalid credentials" }), "Invalid username or password."],
+    [
+      "a 403 for a disabled account",
+      () => json(403, { detail: "Account is disabled" }),
+      "This account is disabled. Contact an administrator.",
+    ],
+    [
+      "a 429",
+      () => json(429, { detail: "Too many login attempts from 10.0.0.4" }),
+      "Too many attempts — please wait a minute before trying again.",
+    ],
+  ])("reports %s on the form it was typed into", async (_label, failure, message) => {
+    loginFailure = failure;
+    renderAt("/login");
+    await screen.findByRole("heading", { level: 1, name: "Sign in to Sigma" });
+
+    const user = userEvent.setup();
+    await attemptSignIn(user);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(message);
+    expect(screen.getByLabelText("Username")).toBeInTheDocument();
+    expect(loc()).toBe("/login");
+  });
+
+  it.each([
+    ["a 500", () => json(500, { detail: "Login exploded" })],
+    [
+      "a 2xx that is not a session",
+      () => json(200, { data: { display_name: "No username" }, meta: {}, error: null }),
+    ],
+  ])("still reports %s after reconciliation remounts the form", async (_label, failure) => {
+    loginFailure = failure;
+    renderAt("/login");
+    await screen.findByRole("heading", { level: 1, name: "Sign in to Sigma" });
+
+    // Neither outcome proves the cookie was never written, so the provider
+    // reconciles behind the loading gate — which unmounts the form that asked.
+    // Holding GET /session open makes that window observable.
+    let release: () => void = () => {};
+    sessionDelay = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    const user = userEvent.setup();
+    await attemptSignIn(user);
+
+    await waitFor(() => expect(screen.getByText(/checking your session/i)).toBeInTheDocument());
+    expect(screen.queryByLabelText("Username")).not.toBeInTheDocument();
+
+    // No session was minted, so the form comes back — and it has to carry the
+    // explanation the visitor is owed, not a blank slate.
+    await act(async () => {
+      release();
+    });
+    expect(await screen.findByLabelText("Username")).toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Something went wrong. Please try again.",
+    );
+    expect(loc()).toBe("/login");
+  });
+
+  it("clears the failure on dismiss, and on the attempt that succeeds", async () => {
+    loginFailure = () => json(401, { detail: "Invalid credentials" });
+    renderAt("/login");
+    await screen.findByRole("heading", { level: 1, name: "Sign in to Sigma" });
+
+    const user = userEvent.setup();
+    await attemptSignIn(user);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Invalid username or password.");
+
+    await user.click(screen.getByRole("button", { name: /dismiss/i }));
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+
+    // A failure again, then the attempt that works: no stale alert may survive.
+    await attemptSignIn(user);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Invalid username or password.");
+
+    loginFailure = null;
+    await attemptSignIn(user);
+    await waitFor(() => expect(loc()).toBe("/"));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

@@ -11,16 +11,36 @@
  * `VITE_MOCK_AUTH === "true"`, so the UI can show an honest MOCKED badge. A real
  * login is never faked.
  *
- * Because the cookie is the truth, overlapping calls are settled by asking
- * again rather than by guessing: a revalidation requested while a login or
- * logout is in flight is deferred rather than raced (racing it would also make
- * the mutation discard its own result), and any mutation that cannot vouch for
- * the state it would write — a logout whose outcome is unknown, a logout and a
- * login that overlapped, a successful login whose write was superseded, a login
- * failure that does not prove the cookie was never written — ends on a fresh
- * `GET /session` *behind the loading gate*, so protected views stay hidden
- * until the server has spoken. Only GET /session retires such an ask: one
- * mutation may never clear the reconciliation another one is owed.
+ * ## One serialized queue, not a pile of flags
+ *
+ * Earlier revisions tried to referee overlapping auth calls with generation
+ * counters and epochs, and every round a new overlap permutation slipped
+ * through. So they are gone. `login()`, `logout()` and every session check —
+ * the mount probe, a bfcache revalidation, a reconciliation a mutation is owed
+ * — are appended to **one promise chain**, so at most one auth operation is in
+ * flight at a time and a later call simply waits its turn. With the operations
+ * serialized there is no such thing as a stale answer landing after a newer
+ * mutation: the newer mutation had not been sent yet.
+ *
+ * Two refs carry the whole protocol:
+ *
+ * - `pendingMutationsRef` — logins and logouts that have been requested but not
+ *   settled (queued *or* running). A mutation that settles while this is still
+ *   above zero cannot vouch for the state it would write, because another
+ *   mutation is about to change it.
+ * - `recheckOwedRef` — a fresh `GET /session` answer is owed to somebody: a
+ *   bfcache restore asked for one, or a mutation ended without being able to
+ *   vouch for the session cookie (an unknown logout outcome, a login failure
+ *   that does not prove no cookie was written, a success another operation was
+ *   queued behind). It is cleared **only when a session check actually
+ *   settles** — never when one merely starts — so an intervening login or
+ *   logout cannot discard the obligation. Asks coalesce into a single queued
+ *   check, and the mocked paths (where there is no server to ask) are the only
+ *   thing besides a settled check that may retire it.
+ *
+ * While an obligation is outstanding the provider holds `status: "loading"`, so
+ * protected views stay hidden until the server has spoken: a login success may
+ * only write "authenticated" when nothing else is queued and nothing is owed.
  */
 import {
   createContext,
@@ -53,6 +73,12 @@ export const LOGOUT_FAILED_MESSAGE = "Could not sign out right now. Please try a
 export interface AuthContextValue extends AuthState {
   login(username: string, password: string): Promise<AuthUser>;
   logout(): Promise<void>;
+  /**
+   * Ask the server again. Resolves with the answer when this call is the one
+   * that gets to run the check, and with null — "no answer yet" — when an
+   * operation was already in flight: the ask then coalesces into a queued
+   * re-check, and callers read provider state rather than this return value.
+   */
   refreshSession(): Promise<AuthUser | null>;
   /** Preview-only sign-in used when the backend is unreachable. Always MOCKED. */
   loginAsMockedPreview(username?: string): void;
@@ -60,6 +86,15 @@ export interface AuthContextValue extends AuthState {
   logoutError: string | null;
   /** Dismiss that message; a successful logout or clean login clears it too. */
   clearLogoutError(): void;
+  /**
+   * The error the last failed sign-in rejected with, retained across the
+   * loading gate for the same reason `logoutError` is: a reconciliation drops
+   * the provider to "loading", which unmounts the login form that asked. The
+   * raw error is kept rather than copy, so the screen owns its own wording.
+   */
+  loginError: unknown;
+  /** Dismiss that failure; the next attempt and a success clear it too. */
+  clearLoginError(): void;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -131,116 +166,126 @@ const SIGNED_OUT: AuthState = {
   csrfToken: null,
 };
 
+/** Before the mount probe answers, nothing is known: the gate starts closed. */
+const INITIAL_STATE: AuthState = {
+  user: null,
+  status: "loading",
+  isMocked: MOCK_AUTH_FORCED,
+  csrfToken: null,
+};
+
+/** Keeps the queue chain alive regardless of how an operation finished. */
+const IGNORE = () => undefined;
+
 /* -------------------------------------------------------------------------- */
 /* Provider                                                                    */
 /* -------------------------------------------------------------------------- */
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  /** Bumped by every auth call; only the newest one may write state. */
-  const requestGenRef = useRef(0);
-  /** Bumped once per *completed* logout, so a probe can see it was lapped. */
-  const logoutEpochRef = useRef(0);
-  /** > 0 while a POST /logout is in flight. */
-  const logoutPendingRef = useRef(0);
-  /** > 0 while a POST /login is in flight. */
-  const loginInFlightRef = useRef(0);
-  /** Bumped once per completed login, so a late logout cannot clobber it. */
-  const loginEpochRef = useRef(0);
   /**
-   * A session probe that was asked for while a mutation owned the state (a
-   * bfcache restore mid-logout, say). The mutation drains it once it settles,
-   * so the loading gate can never be left hanging. A mutation that *can* vouch
-   * for the cookie — a confirmed logout, a clean login — answers it outright.
+   * Tail of the serialized auth queue. Every login, logout and session check is
+   * appended to it, so exactly one of them runs at a time and a later call
+   * starts only once the current one has settled.
    */
-  const deferredProbeRef = useRef(false);
-  /**
-   * A mutation settled without being able to vouch for the session cookie: a
-   * discarded or logout-overlapped login, a logout whose outcome is unknown, a
-   * login failure that does not prove the cookie was never written. Only
-   * GET /session can retire this, so no other mutation may clear it.
-   */
-  const cookieCheckRef = useRef(false);
-  const [state, setState] = useState<AuthState>({
-    user: null,
-    status: "loading",
-    isMocked: MOCK_AUTH_FORCED,
-    csrfToken: null,
-  });
-  const [logoutError, setLogoutError] = useState<string | null>(null);
+  const queueRef = useRef<Promise<unknown>>(Promise.resolve());
+  /** Logins and logouts requested but not yet settled (queued *or* running). */
+  const pendingMutationsRef = useRef(0);
+  /** A fresh GET /session answer is owed. Only a *settled* check clears it. */
+  const recheckOwedRef = useRef(false);
+  /** A check sits in the queue and has not started yet, so asks coalesce. */
+  const recheckQueuedRef = useRef(false);
 
-  /** A login or logout owns the auth state for as long as it is in flight. */
-  const mutationInFlight = useCallback(
-    () => logoutPendingRef.current > 0 || loginInFlightRef.current > 0,
+  const [state, setState] = useState<AuthState>(INITIAL_STATE);
+  /**
+   * The state as the queue last wrote it. Operations run long after the render
+   * that started them, so they read decisions off this rather than a closure.
+   */
+  const stateRef = useRef<AuthState>(INITIAL_STATE);
+  const [logoutError, setLogoutError] = useState<string | null>(null);
+  const [loginError, setLoginError] = useState<unknown>(null);
+
+  const clearLogoutError = useCallback(() => setLogoutError(null), []);
+  const clearLoginError = useCallback(() => setLoginError(null), []);
+
+  /** The single writer, so `stateRef` can never drift from what React renders. */
+  const writeState = useCallback(
+    (next: AuthState | ((previous: AuthState) => AuthState)) => {
+      const resolved = typeof next === "function" ? next(stateRef.current) : next;
+      stateRef.current = resolved;
+      setState(resolved);
+    },
     [],
   );
 
   /** Drop to the loading gate without clobbering an already-loading state. */
   const enterLoadingGate = useCallback(() => {
-    setState((previous) =>
+    writeState((previous) =>
       previous.status === "loading" ? previous : { ...previous, status: "loading" },
     );
-  }, []);
+  }, [writeState]);
 
-  /** Is a GET /session answer still owed to somebody? */
-  const reconcileOwed = useCallback(
-    () => deferredProbeRef.current || cookieCheckRef.current,
+  /**
+   * Is anything *else* still outstanding? Each mutation decrements its own
+   * entry before asking, so what is left is a sibling that is queued or running
+   * plus any session answer still owed.
+   */
+  const otherWorkPending = useCallback(
+    () => pendingMutationsRef.current > 0 || recheckOwedRef.current,
     [],
   );
 
-  const clearLogoutError = useCallback(() => setLogoutError(null), []);
+  /**
+   * A session the server itself confirmed is standing. A rejected password does
+   * not end such a session, so a credential rejection may not sign it out; a
+   * MOCKED preview is not a server-confirmed session and does not count.
+   */
+  const holdsConfirmedSession = useCallback(
+    () =>
+      stateRef.current.status === "authenticated" &&
+      stateRef.current.user !== null &&
+      !stateRef.current.isMocked,
+    [],
+  );
 
-  const refreshSession = useCallback(async (): Promise<AuthUser | null> => {
+  /** Append an operation to the queue and hand its result back to the caller. */
+  const enqueue = useCallback(<T,>(operation: () => Promise<T>): Promise<T> => {
+    const result = queueRef.current.then(() => operation());
+    queueRef.current = result.then(IGNORE, IGNORE);
+    return result;
+  }, []);
+
+  /**
+   * The GET that answers "am I signed in?" — the only authority on the session
+   * cookie, and the only thing that retires an owed re-check.
+   *
+   * Its answer is written even when a mutation is queued behind it: that
+   * mutation has not been sent yet, so the answer is current, and withholding
+   * it is exactly what let a valid session response be thrown away in round 3.
+   * The queued mutation then settles the state itself, or asks again.
+   */
+  const runSessionCheck = useCallback(async (): Promise<AuthUser | null> => {
     if (MOCK_AUTH_FORCED) {
-      requestGenRef.current += 1;
-      deferredProbeRef.current = false;
-      cookieCheckRef.current = false;
-      setState({ ...SIGNED_OUT, isMocked: true });
+      recheckOwedRef.current = false;
+      writeState({ ...SIGNED_OUT, isMocked: true });
       return null;
     }
-    // A probe that overlaps a login or logout must not run at all. Its answer
-    // would predate the cookie that mutation is writing, and starting it would
-    // bump the request generation, making the mutation discard its own result
-    // — that is how a successful login used to be dropped. Record the ask
-    // instead: whichever mutation is in flight drains it once it settles, so
-    // the loading gate is always closed by a real server answer. The null here
-    // means "no answer yet", so callers read the provider state, not this.
-    if (mutationInFlight()) {
-      deferredProbeRef.current = true;
-      return null;
-    }
-
-    // This call *is* the answer every outstanding ask was waiting for.
-    deferredProbeRef.current = false;
-    cookieCheckRef.current = false;
-
-    const gen = ++requestGenRef.current;
-    const logoutEpoch = logoutEpochRef.current;
-
-    /**
-     * A probe that overlapped a logout must never write state: GET /session
-     * can have been answered by the backend *before* the logout landed, so its
-     * 200 still carries the user whose session is now gone. A mutation that
-     * started after this probe bumped the generation; one that completed moved
-     * the logout epoch; one still in flight owns the state outright.
-     */
-    const superseded = () =>
-      gen !== requestGenRef.current ||
-      mutationInFlight() ||
-      logoutEpochRef.current !== logoutEpoch;
 
     try {
       const { data } = await apiFetch<SessionPayload | null>(`${AUTH_BASE}/session`);
-      if (superseded()) return null;
+      // `loginAsMockedPreview` retires the ask outright — there is no server to
+      // answer it — so an answer that arrives afterwards is no longer wanted.
+      if (!recheckOwedRef.current) return null;
+      recheckOwedRef.current = false;
       const user = mapUser(data);
       if (!user) {
         // The server says there is no session, so the token login left in
         // memory is dead too: drop it rather than leave React state and the
         // transport disagreeing about whether we are signed in.
         setCsrfToken(null);
-        setState(SIGNED_OUT);
+        writeState(SIGNED_OUT);
         return null;
       }
-      setState({
+      writeState({
         user,
         status: "authenticated",
         isMocked: false,
@@ -248,28 +293,47 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       });
       return user;
     } catch (error) {
-      if (superseded()) return null;
-      // 401 here is a real signed-out state: the backend answered.
+      if (!recheckOwedRef.current) return null;
+      recheckOwedRef.current = false;
+      // 401 here is a real signed-out state: the backend answered. A network
+      // failure or a 5xx gateway status is "the API is not answering", which is
+      // the only thing that may raise the MOCKED badge.
       if (!isUnreachable(error)) setCsrfToken(null);
-      setState({ ...SIGNED_OUT, isMocked: isUnreachable(error) });
+      writeState({ ...SIGNED_OUT, isMocked: isUnreachable(error) });
       return null;
     }
-  }, [mutationInFlight]);
+  }, [writeState]);
 
   /**
-   * Run the revalidation a mutation had to postpone. Called once a mutation
-   * settles *without* a state it can vouch for: a logout whose outcome is
-   * unknown (the server session may be live or already gone), a logout and a
-   * login that overlapped (only the server knows which one its cookie ended up
-   * reflecting), or a successful login whose state write was superseded. A
-   * mutation that is still in flight owns the state, so it drains the flag
-   * instead — the last one to settle is the one that asks.
+   * Record that a fresh `GET /session` is owed and make sure exactly one check
+   * is queued to answer it. Several asks while one is waiting coalesce into that
+   * single check; an ask raised while a check is already *running* queues
+   * another, because a running check was started before the ask was made.
+   *
+   * The returned promise is the check's own when this call is what queued it,
+   * and resolves to null when the ask coalesced into one already waiting.
    */
-  const drainDeferredRevalidate = useCallback(() => {
-    if (!reconcileOwed()) return;
-    if (mutationInFlight()) return;
-    void refreshSession();
-  }, [mutationInFlight, reconcileOwed, refreshSession]);
+  const queueSessionCheck = useCallback((): Promise<AuthUser | null> => {
+    recheckOwedRef.current = true;
+    if (recheckQueuedRef.current) return Promise.resolve(null);
+    recheckQueuedRef.current = true;
+    return enqueue(async () => {
+      // It is starting now, so a later ask has to queue a check of its own.
+      recheckQueuedRef.current = false;
+      if (!recheckOwedRef.current) return null;
+      return runSessionCheck();
+    });
+  }, [enqueue, runSessionCheck]);
+
+  const refreshSession = useCallback(async (): Promise<AuthUser | null> => {
+    // Whether this call gets to *be* the check depends on what is already in
+    // flight: if a mutation owns the queue, or an answer is already owed, this
+    // ask coalesces into the queued re-check and the caller gets "no answer
+    // yet" (null) and reads provider state, as it does for a deferred probe.
+    const busy = pendingMutationsRef.current > 0 || recheckOwedRef.current;
+    const answer = queueSessionCheck();
+    return busy ? null : answer;
+  }, [queueSessionCheck]);
 
   useEffect(() => {
     void refreshSession();
@@ -280,15 +344,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const onPageShow = (event: PageTransitionEvent) => {
       if (!event.persisted) return;
-      // Drop to the loading gate *before* the probe runs: until GET /session
+      // Drop to the loading gate *before* the check runs: until GET /session
       // confirms the session, the restored protected view is unverified, so
       // RequireSession must hide it instead of trusting the cached render.
       enterLoadingGate();
-      // If a login or logout owns the state right now, `refreshSession` defers
-      // the ask rather than racing it (probing here would make that mutation
-      // discard its own result — a successful login would be silently
-      // dropped), and the mutation drains it on settle. Either way this gate is
-      // closed by a real server answer.
+      // If an operation owns the queue the ask is coalesced into a re-check that
+      // runs once the queue drains; the obligation survives until that check
+      // settles, so this gate is always closed by a real server answer.
       void refreshSession();
     };
     window.addEventListener("pageshow", onPageShow);
@@ -296,211 +358,183 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [enterLoadingGate, refreshSession]);
 
   const login = useCallback(
-    async (username: string, password: string): Promise<AuthUser> => {
-      const gen = ++requestGenRef.current;
-      const logoutEpoch = logoutEpochRef.current;
-      const startedDuringLogout = logoutPendingRef.current > 0;
-      loginInFlightRef.current += 1;
-      /**
-       * A logout overlapped this login, in either order. Its 200 proves a
-       * session existed, but not that it outlived the revoke the server may
-       * have processed afterwards, so only the cookie can settle it.
-       */
-      const overlappedLogout = () =>
-        startedDuringLogout ||
-        logoutPendingRef.current > 0 ||
-        logoutEpochRef.current !== logoutEpoch;
-      try {
-        // Login is the endpoint that mints sigma_csrf (ADR 0003), so it cannot require a pre-existing CSRF token.
-        const { data } = await apiFetch<SessionPayload | null>(`${AUTH_BASE}/login`, {
-          method: "POST",
-          body: JSON.stringify({ username, password }),
-          skipCsrf: true,
-        });
-
-        const source = unwrapPayload(data);
-        const user = mapUser(data);
-        if (!user) {
-          throw new ApiError("Login response was missing the user.", {
-            status: 500,
-            code: "malformed_login_response",
+    (username: string, password: string): Promise<AuthUser> => {
+      pendingMutationsRef.current += 1;
+      // A fresh attempt supersedes whatever the previous one had to say.
+      setLoginError(null);
+      return enqueue(async () => {
+        let user: AuthUser | null = null;
+        let token: string | null = null;
+        let failure: unknown = null;
+        try {
+          // Login is the endpoint that mints sigma_csrf (ADR 0003), so it cannot
+          // require a pre-existing CSRF token.
+          const { data } = await apiFetch<SessionPayload | null>(`${AUTH_BASE}/login`, {
+            method: "POST",
+            body: JSON.stringify({ username, password }),
+            skipCsrf: true,
           });
+          user = mapUser(data);
+          if (!user) {
+            throw new ApiError("Login response was missing the user.", {
+              status: 500,
+              code: "malformed_login_response",
+            });
+          }
+          // Memory only — the cookie is the source of truth, this is the fallback.
+          token = unwrapPayload(data)?.csrf_token ?? readCsrfCookie() ?? null;
+        } catch (error) {
+          failure = error;
+        }
+        // This login has settled: what follows asks about everybody else.
+        pendingMutationsRef.current -= 1;
+
+        if (user) {
+          // Keep the minted token as the in-memory fallback whatever happens
+          // next: if the session that stands at the end is this login's, that
+          // is the token its writes need, and a dead one only earns a 401.
+          setCsrfToken(token);
+          if (otherWorkPending()) {
+            // Another mutation is queued behind this one, or a server answer is
+            // still owed. This 200 proves a cookie was minted, not that it is
+            // the one left standing when the queue drains — "authenticated"
+            // here would be a guess, and the session answer may well be a 401.
+            // So hold the gate and let GET /session have the last word.
+            queueSessionCheck();
+            enterLoadingGate();
+          } else {
+            writeState({ user, status: "authenticated", isMocked: false, csrfToken: token });
+            // A clean 200 with nothing else outstanding *is* a fresh server
+            // answer about this cookie, and the sign-out that failed before it
+            // is no longer worth reporting.
+            setLoginError(null);
+            setLogoutError(null);
+          }
+          return user;
         }
 
-        // Memory only — the cookie is the source of truth, this is the fallback.
-        const token = source?.csrf_token ?? readCsrfCookie();
-        // The epoch counts *completed* logins rather than state writes: a late
-        // logout has to know a session was minted even when the write below is
-        // discarded, or it would sign the UI out over a live cookie.
-        loginEpochRef.current += 1;
-        const discarded = gen !== requestGenRef.current;
-        if (discarded || overlappedLogout()) {
-          // Either another mutation superseded this 200 — so the state on
-          // screen is not ours and may say signed out while this login's
-          // cookie is live — or a logout overlapped it, in which case only the
-          // server knows which of the two its cookie ended up reflecting.
-          // Reconcile with GET /session once every overlapping mutation has
-          // settled instead of dropping a successful login on the floor, and
-          // keep protected views hidden until it answers: "authenticated" here
-          // would be a guess, and the next session response may well be a 401.
-          cookieCheckRef.current = true;
+        // The caller is owed the rejection, and so is the form — which the gate
+        // below may unmount before it can show anything.
+        setLoginError(failure);
+        if (!provesNoSessionWasWritten(failure) || otherWorkPending()) {
+          // Either the failure cannot prove no cookie was written (a malformed
+          // 2xx, a network error, a 5xx), or something else is still queued or
+          // owed whose answer outranks this rejection. Reconcile behind the
+          // gate rather than claiming a signed-out state the server never gave.
+          queueSessionCheck();
           enterLoadingGate();
-          // Keep the minted token as the in-memory fallback all the same: if
-          // the reconciliation finds this login's cookie alive, that is the
-          // token its writes need, and a dead one only ever earns a 401.
-          if (!discarded) setCsrfToken(token ?? null);
-        } else {
-          setCsrfToken(token ?? null);
-          setState({ user, status: "authenticated", isMocked: false, csrfToken: token ?? null });
-          // A clean 200 *is* a fresh server answer about this cookie, so it
-          // closes a probe a bfcache restore deferred behind it — and the
-          // sign-out that failed before it is no longer worth reporting.
-          deferredProbeRef.current = false;
-          setLogoutError(null);
+        } else if (!holdsConfirmedSession()) {
+          // The server answered the credentials themselves with nothing else in
+          // flight: no cookie was minted, so this *is* the signed-out answer.
+          setCsrfToken(null);
+          writeState(SIGNED_OUT);
         }
-        return user;
-      } catch (error) {
-        const discarded = gen !== requestGenRef.current;
-        // Only the server answering the credentials proves that no cookie was
-        // written. A malformed 2xx, a network error or a 5xx can all have left
-        // a live session behind, and so can any failure a logout overlapped —
-        // rejecting to the caller is right, assuming "signed out" is not.
-        if (provesNoSessionWasWritten(error) && !overlappedLogout()) {
-          if (!discarded) {
-            if (cookieCheckRef.current) {
-              // Another mutation is owed a GET /session whose answer outranks
-              // this rejection — a sibling login may have minted a cookie — so
-              // hide protected views instead of asserting a signed-out state.
-              enterLoadingGate();
-            } else {
-              setState({ user: null, status: "unauthenticated", isMocked: false, csrfToken: null });
-              // This rejection answers a probe deferred behind it: signed out.
-              deferredProbeRef.current = false;
-            }
-          }
-          // A discarded rejection writes nothing: the newer mutation owns the
-          // state, and this login minted no cookie to reconcile.
-        } else {
-          cookieCheckRef.current = true;
-          enterLoadingGate();
-        }
-        throw error;
-      } finally {
-        loginInFlightRef.current -= 1;
-        drainDeferredRevalidate();
-      }
+        // Otherwise a session the server confirmed is standing, and a rejected
+        // password does not end it: leave it alone rather than signing out over
+        // a live cookie (and without spending a probe to re-learn that).
+        throw failure;
+      });
     },
-    [drainDeferredRevalidate, enterLoadingGate],
+    [
+      enqueue,
+      enterLoadingGate,
+      holdsConfirmedSession,
+      otherWorkPending,
+      queueSessionCheck,
+      writeState,
+    ],
   );
 
-  const logout = useCallback(async (): Promise<void> => {
-    // Invalidate any session probe already in flight: its answer predates us.
-    requestGenRef.current += 1;
-    const loginEpoch = loginEpochRef.current;
+  const logout = useCallback((): Promise<void> => {
+    pendingMutationsRef.current += 1;
+    return enqueue(async () => {
+      if (MOCK_AUTH_FORCED || stateRef.current.isMocked) {
+        pendingMutationsRef.current -= 1;
+        // There is no server session to ask about, so nothing can be owed; a
+        // queued check will see the ask retired and step aside.
+        recheckOwedRef.current = false;
+        setLogoutError(null);
+        setCsrfToken(null);
+        writeState({ ...SIGNED_OUT, isMocked: true });
+        return;
+      }
 
-    if (MOCK_AUTH_FORCED || state.isMocked) {
-      logoutEpochRef.current += 1;
-      deferredProbeRef.current = false;
-      cookieCheckRef.current = false;
-      setLogoutError(null);
-      setCsrfToken(null);
-      setState({ ...SIGNED_OUT, isMocked: true });
-      return;
-    }
-
-    logoutPendingRef.current += 1;
-    let sessionEnded = false;
-    // Held rather than rethrown from the catch: the deferred-revalidation
-    // bookkeeping below has to run on the failing path too, or a bfcache
-    // restore that dropped to the loading gate mid-logout stays there forever.
-    let failure: unknown = null;
-    try {
-      // apiFetch attaches X-CSRF-Token for us (cookie, then in-memory token).
-      const { data } = await apiFetch<{ logged_out?: boolean } | null>(`${AUTH_BASE}/logout`, {
-        method: "POST",
-      });
-      // A 2xx that does not say `logged_out: true` is not a logout. The server
-      // session may still be live, so keep the user signed in and let the
-      // caller surface "could not sign out" rather than faking success.
-      sessionEnded = data?.logged_out === true;
-      if (!sessionEnded) {
-        failure = new ApiError("Logout did not confirm that the session was ended.", {
-          status: 200,
-          code: "malformed_logout_response",
+      // Held rather than rethrown from the catch: the bookkeeping below has to
+      // run on the failing path too, or a bfcache restore that dropped to the
+      // loading gate mid-logout would stay there forever.
+      let failure: unknown = null;
+      try {
+        // apiFetch attaches X-CSRF-Token for us (cookie, then in-memory token).
+        const { data } = await apiFetch<{ logged_out?: boolean } | null>(`${AUTH_BASE}/logout`, {
+          method: "POST",
         });
+        // A 2xx that does not say `logged_out: true` is not a logout. The server
+        // session may still be live, so keep the user signed in and let the
+        // caller surface "could not sign out" rather than faking success.
+        if (data?.logged_out !== true) {
+          failure = new ApiError("Logout did not confirm that the session was ended.", {
+            status: 200,
+            code: "malformed_logout_response",
+          });
+        }
+      } catch (error) {
+        // A 401 means the session is already gone server-side; any other failure
+        // leaves the server session intact, so do not claim logout succeeded.
+        if (!(error instanceof ApiError && error.status === 401)) failure = error;
       }
-    } catch (error) {
-      // A 401 means the session is already gone server-side; any other failure
-      // leaves the server session intact, so do not claim logout succeeded.
-      if (error instanceof ApiError && error.status === 401) {
-        sessionEnded = true;
+      pendingMutationsRef.current -= 1;
+
+      // The caller is owed an explanation it can still show after the loading
+      // gate below unmounts the view that asked for the sign-out.
+      setLogoutError(failure ? LOGOUT_FAILED_MESSAGE : null);
+
+      if (failure || otherWorkPending()) {
+        // Nothing on hand can vouch for the cookie: either this logout's own
+        // outcome is unknown — a network error, a 5xx, or a 2xx that never
+        // confirmed `logged_out`, any of which can still have ended the session
+        // before the answer was lost — or another mutation is queued behind it,
+        // or an answer is owed that this logout may not retire. Hold the gate
+        // (protected views stay hidden) and let a fresh GET /session say what
+        // the cookie is, rather than leaving a stale "authenticated" standing
+        // or guessing "signed out" over a session that is still live.
+        queueSessionCheck();
+        enterLoadingGate();
       } else {
-        failure = error;
+        // A confirmed end, with nothing else outstanding.
+        setCsrfToken(null);
+        writeState(SIGNED_OUT);
       }
-    } finally {
-      logoutPendingRef.current -= 1;
-      if (sessionEnded) logoutEpochRef.current += 1;
-    }
 
-    // A *newer* login landed while this logout was in flight. Its 200 proves a
-    // session existed, but not that it outlived the logout the server may have
-    // processed afterwards — so neither "signed in" nor "signed out" can be
-    // trusted here.
-    // The caller is owed an explanation it can still show after the loading
-    // gate below unmounts the view that asked for the sign-out.
-    setLogoutError(failure ? LOGOUT_FAILED_MESSAGE : null);
-
-    const lappedByLogin = loginEpochRef.current !== loginEpoch;
-    // A login that settled mid-logout without being able to vouch for its own
-    // cookie (a malformed 2xx, a lost answer) recorded this. Even a confirmed
-    // logout cannot retire it: the server may have written that cookie after
-    // processing the revoke.
-    if (lappedByLogin || failure || cookieCheckRef.current) {
-      // Nothing on hand can vouch for the cookie. Either a login overlapped
-      // this logout, or the logout's own outcome is unknown: a network error,
-      // a 5xx, or a 2xx that never confirmed `logged_out` — and any of those
-      // can still have ended the session server-side before the answer was
-      // lost. So hold the loading gate (protected views stay hidden) and let a
-      // fresh GET /session say what the cookie is, rather than leaving a stale
-      // "authenticated" standing, stranding a probe this logout invalidated,
-      // or guessing "signed out" over a session that is still live.
-      cookieCheckRef.current = true;
-      enterLoadingGate();
-    } else {
-      // A confirmed end. Logout always wins over a concurrent session probe.
-      deferredProbeRef.current = false;
-      setCsrfToken(null);
-      setState(SIGNED_OUT);
-    }
-    // The reconciliation runs here, once no mutation is in flight; if a login
-    // is still pending it drains the flag instead, when it settles.
-    drainDeferredRevalidate();
-
-    if (failure) throw failure;
-  }, [drainDeferredRevalidate, enterLoadingGate, state.isMocked]);
-
-  const loginAsMockedPreview = useCallback((username = "preview") => {
-    // Preview sign-in is only legitimate when the backend is unreachable or
-    // VITE_MOCK_AUTH=true; otherwise it would fake a session the guard trusts.
-    if (!MOCK_AUTH_FORCED && !state.isMocked) return;
-    requestGenRef.current += 1;
-    deferredProbeRef.current = false;
-    cookieCheckRef.current = false;
-    setLogoutError(null);
-    setState({
-      user: {
-        id: username,
-        username,
-        displayName: "Preview (MOCKED)",
-        role: "viewer",
-        mustChangePassword: false,
-        isMocked: true,
-      },
-      status: "authenticated",
-      isMocked: true,
-      csrfToken: null,
+      if (failure) throw failure;
     });
-  }, [state.isMocked]);
+  }, [enqueue, enterLoadingGate, otherWorkPending, queueSessionCheck, writeState]);
+
+  const loginAsMockedPreview = useCallback(
+    (username = "preview") => {
+      // Preview sign-in is only legitimate when the backend is unreachable or
+      // VITE_MOCK_AUTH=true; otherwise it would fake a session the guard trusts.
+      if (!MOCK_AUTH_FORCED && !stateRef.current.isMocked) return;
+      // Nothing server-side is owed to a preview session, and an unreachable
+      // backend has no answer to give: retire the ask instead of hanging on it.
+      recheckOwedRef.current = false;
+      setLogoutError(null);
+      setLoginError(null);
+      writeState({
+        user: {
+          id: username,
+          username,
+          displayName: "Preview (MOCKED)",
+          role: "viewer",
+          mustChangePassword: false,
+          isMocked: true,
+        },
+        status: "authenticated",
+        isMocked: true,
+        csrfToken: null,
+      });
+    },
+    [writeState],
+  );
 
   const value = useMemo<AuthContextValue>(
     () => ({
@@ -511,8 +545,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       loginAsMockedPreview,
       logoutError,
       clearLogoutError,
+      loginError,
+      clearLoginError,
     }),
-    [state, login, logout, refreshSession, loginAsMockedPreview, logoutError, clearLogoutError],
+    [
+      state,
+      login,
+      logout,
+      refreshSession,
+      loginAsMockedPreview,
+      logoutError,
+      clearLogoutError,
+      loginError,
+      clearLoginError,
+    ],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

@@ -64,8 +64,11 @@ const styles: Record<string, CSSProperties> = {
   input: { borderRadius: "var(--r-field)" },
   submit: { inlineSize: "100%", borderRadius: "var(--r-action)" },
   status: {
-    display: "grid",
-    gap: "var(--sp-1, 4px)",
+    display: "flex",
+    flexWrap: "wrap",
+    gap: "var(--sp-3, 12px)",
+    alignItems: "center",
+    justifyContent: "space-between",
     padding: "var(--sp-3, 12px) var(--sp-4, 16px)",
     borderRadius: "var(--r-action)",
     border: "1px solid var(--error)",
@@ -73,6 +76,9 @@ const styles: Record<string, CSSProperties> = {
     color: "var(--error)",
     fontSize: "var(--fs-support, 13px)",
   },
+  /* The banner is retained by the provider, so it can outlive the attempt that
+     raised it: the visitor needs a way to put it away. */
+  dismiss: { flex: "none" },
   note: {
     margin: 0,
     paddingBlockStart: "var(--sp-4, 16px)",
@@ -107,7 +113,7 @@ export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = 
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const nextPath = safeNextPath(searchParams.get("next"));
-  const { login, loginAsMockedPreview, isMocked } = useAuth();
+  const { login, loginAsMockedPreview, isMocked, loginError, clearLoginError } = useAuth();
 
   const usernameId = useId();
   const passwordId = useId();
@@ -115,21 +121,31 @@ export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = 
 
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
-  const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  /**
+   * The failure lives in the auth provider, not here: an outcome that cannot
+   * prove no cookie was written reconciles against GET /session behind the
+   * loading gate, and that gate unmounts this form (RedirectIfSignedIn shows
+   * SessionLoading while the status is "loading"). A component-local message
+   * would go down with it and the form would come back blank. The wording still
+   * belongs to this screen, so the provider keeps the raw error.
+   */
+  const error = loginError ? messageForError(loginError) : null;
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (submitting) return;
 
-    setError(null);
     setSubmitting(true);
     try {
+      // `login` clears the retained failure as the attempt starts.
       await login(username, password);
       onSignedIn?.();
       navigate(nextPath, { replace: true });
-    } catch (caught) {
-      setError(messageForError(caught));
+    } catch {
+      // Nothing to do: the provider retains the failure for the banner above,
+      // which survives the reconciliation gate remounting this form.
     } finally {
       setSubmitting(false);
     }
@@ -150,9 +166,19 @@ export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = 
         </header>
 
         {error ? (
-          <p className="status" role="alert" id={errorId} style={styles.status}>
-            {error}
-          </p>
+          <div className="status" role="alert" style={styles.status}>
+            {/* The id sits on the message, not the row, so the fields'
+                aria-describedby does not read the Dismiss button aloud. */}
+            <span id={errorId}>{error}</span>
+            <button
+              type="button"
+              className="action action--quiet action--small"
+              style={styles.dismiss}
+              onClick={clearLoginError}
+            >
+              Dismiss
+            </button>
+          </div>
         ) : null}
 
         <form style={styles.form} onSubmit={handleSubmit} noValidate>

@@ -156,7 +156,7 @@ afterEach(() => {
 });
 
 describe("logout vs refreshSession races", () => {
-  it("stays signed out when a refresh started before logout resolves after it", async () => {
+  it("stays signed out when a refresh in flight at logout time answers afterwards", async () => {
     await mountSignedIn();
 
     // GET /session is in flight before logout() is ever called.
@@ -167,24 +167,28 @@ describe("logout vs refreshSession races", () => {
       refreshDone = auth.refreshSession();
     });
 
-    // logout() runs to completion while that probe is still pending.
-    await act(async () => {
-      await auth.logout();
+    // logout() is requested while that check is still pending. The queue runs
+    // it after the check, so the POST can never be lapped by an older answer.
+    let logoutDone!: Promise<void>;
+    act(() => {
+      logoutDone = auth.logout();
     });
-    expect(statusText()).toBe("unauthenticated");
 
-    // Only now does the earlier probe answer 200 with a valid user.
+    // The check answers 200 with a valid user — which is honest, the logout has
+    // not been sent yet — and the logout then runs and wins.
     await act(async () => {
       pendingSession.resolve(SESSION_OK());
       await refreshDone;
+      await logoutDone;
     });
 
     expect(statusText()).toBe("unauthenticated");
     expect(userText()).toBe("none");
     expect(csrfText()).toBe("none");
+    expect(protectedNode()).not.toBeInTheDocument();
   });
 
-  it("does not let a refresh started during an in-flight logout resurrect the user", async () => {
+  it("does not let a refresh asked for during an in-flight logout resurrect the user", async () => {
     await mountSignedIn();
 
     // POST /logout is pending...
@@ -195,29 +199,36 @@ describe("logout vs refreshSession races", () => {
       logoutDone = auth.logout();
     });
 
-    // ...and a session probe is started while it is still in flight.
-    const pendingSession = deferred<Response>();
-    sessionHandler = () => pendingSession.promise;
+    // ...and a session check is asked for while it is still in flight. It is
+    // queued behind the logout rather than raced with it, so there is no
+    // answer-from-before-the-logout for the UI to be fooled by.
+    const callsBefore = sessionCalls();
     let refreshDone!: Promise<unknown>;
     act(() => {
       refreshDone = auth.refreshSession();
     });
+    await act(async () => {
+      await refreshDone;
+    });
+    expect(sessionCalls()).toBe(callsBefore);
 
-    // POST /logout succeeds: the concurrent probe must not suppress sign-out.
+    // POST /logout succeeds. The ask is still owed and only a settled check may
+    // retire it, so the gate stays shut instead of the sign-out being dropped.
+    const reconcile = deferred<Response>();
+    sessionHandler = () => reconcile.promise;
     await act(async () => {
       pendingLogout.resolve(LOGOUT_OK());
       await logoutDone;
     });
-    expect(statusText()).toBe("unauthenticated");
-    expect(userText()).toBe("none");
+    expect(protectedNode()).not.toBeInTheDocument();
+    await waitFor(() => expect(sessionCalls()).toBe(callsBefore + 1));
 
-    // The probe answers 200 with a valid user afterwards; it must be ignored.
+    // The session really is gone, so the fresh answer closes the gate signed out.
     await act(async () => {
-      pendingSession.resolve(SESSION_OK());
-      await refreshDone;
+      reconcile.resolve(SESSION_401());
+      await Promise.resolve();
     });
-
-    expect(statusText()).toBe("unauthenticated");
+    await waitFor(() => expect(statusText()).toBe("unauthenticated"));
     expect(userText()).toBe("none");
     expect(csrfText()).toBe("none");
   });
@@ -448,7 +459,7 @@ describe("a revalidation deferred behind a mutation", () => {
     expect(csrfText()).toBe("none");
   });
 
-  it("keeps a successful login that a bfcache restore raced, without a second probe", async () => {
+  it("keeps a successful login a bfcache restore raced, confirmed by the check it asked for", async () => {
     await mountSignedOut();
 
     // POST /login is pending when the page is restored from the bfcache.
@@ -459,24 +470,30 @@ describe("a revalidation deferred behind a mutation", () => {
       loginDone = auth.login("synth_admin", "pw");
     });
 
-    act(() => {
+    const callsBefore = sessionCalls();
+    await act(async () => {
       firePageShow(true);
     });
     expect(statusText()).toBe("loading");
-    const callsBefore = sessionCalls();
+    // The restore's ask was coalesced behind the login, not raced with it: a
+    // probe alongside the POST would answer from before the cookie it mints.
+    expect(sessionCalls()).toBe(callsBefore);
 
+    // The login's cookie is live, so that is what the server reports.
+    sessionHandler = SESSION_OK;
     await act(async () => {
       pendingLogin.resolve(LOGIN_OK());
       await loginDone;
     });
 
-    // The restore must not have lapped the pending login: its 200 *is* a fresh
-    // server answer, so it is kept rather than silently discarded, and no
-    // second GET /session is needed to confirm it.
+    // The restore must not have lapped the pending login: its 200 is kept
+    // rather than silently discarded. The restore is still owed a real answer
+    // though, and only a settled GET /session retires that — one extra check,
+    // which confirms the session rather than guessing at it.
     await waitFor(() => expect(statusText()).toBe("authenticated"));
     expect(userText()).toBe("synth_admin");
     expect(csrfText()).toBe("csrf-fresh");
-    expect(sessionCalls()).toBe(callsBefore);
+    expect(sessionCalls()).toBe(callsBefore + 1);
   });
 });
 
@@ -553,46 +570,48 @@ describe("a logout whose outcome is unknown", () => {
     expect(userText()).toBe("synth_admin");
   });
 
-  it("replaces a session probe a pageshow started before the logout", async () => {
+  it("replaces a session check a pageshow started before the logout", async () => {
     await mountSignedIn();
 
     // A persisted pageshow starts GET /session and it is still in flight...
-    const stale = deferred<Response>();
-    sessionHandler = () => stale.promise;
-    act(() => {
+    const first = deferred<Response>();
+    sessionHandler = () => first.promise;
+    await act(async () => {
       firePageShow(true);
     });
     expect(statusText()).toBe("loading");
     const callsBefore = sessionCalls();
 
-    // ...when a logout starts — invalidating that probe — and then fails.
+    // ...when a logout is requested. The queue runs it after that check, so no
+    // second probe may be started alongside it.
     const reconcile = deferred<Response>();
-    sessionHandler = () => reconcile.promise;
     logoutHandler = () => jsonResponse(500, { detail: "Logout exploded" });
-
-    let caught: unknown;
-    await act(async () => {
-      caught = await auth.logout().then(
+    let logoutDone!: Promise<unknown>;
+    act(() => {
+      logoutDone = auth.logout().then(
         () => null,
         (error: unknown) => error,
       );
     });
+    expect(sessionCalls()).toBe(callsBefore);
+
+    // The check answers 200 — the logout POST has not been sent yet, so that is
+    // the truth at the time — and the logout then runs and fails.
+    sessionHandler = () => reconcile.promise;
+    let caught: unknown;
+    await act(async () => {
+      first.resolve(SESSION_OK());
+      caught = await logoutDone;
+    });
     expect(caught).toBeInstanceOf(ApiError);
 
-    // The invalidated probe has to be replaced, not merely dropped, or the
-    // loading gate the pageshow closed is never opened again.
-    expect(sessionCalls()).toBe(callsBefore + 1);
+    // Its outcome is unknown, so the answer the pageshow already got cannot
+    // stand: a replacement check runs and the gate stays shut until it answers.
+    await waitFor(() => expect(sessionCalls()).toBe(callsBefore + 1));
     expect(statusText()).toBe("loading");
+    expect(protectedNode()).not.toBeInTheDocument();
 
-    // The first probe answers late. Its 200 predates the logout attempt, so it
-    // must not close the gate.
-    await act(async () => {
-      stale.resolve(SESSION_OK());
-      await Promise.resolve();
-    });
-    expect(statusText()).toBe("loading");
-
-    // Only the replacement probe settles the state.
+    // Only the replacement check settles the state.
     await act(async () => {
       reconcile.resolve(SESSION_401());
       await Promise.resolve();
@@ -622,9 +641,8 @@ describe("a login a probe or a logout overlapped", () => {
       loginDone = auth.login("synth_admin", "pw");
     });
 
-    // The probe must be deferred, not fired: GET /session would answer from
-    // before the cookie this login is minting, and bumping the request
-    // generation would make the login discard its own 200.
+    // The check must be queued, not fired: GET /session alongside the POST
+    // would answer from before the cookie this login is minting.
     const callsBefore = sessionCalls();
     let refreshDone!: Promise<unknown>;
     act(() => {
@@ -635,6 +653,8 @@ describe("a login a probe or a logout overlapped", () => {
     });
     expect(sessionCalls()).toBe(callsBefore);
 
+    // The login's cookie is live, so that is what the queued check reports.
+    sessionHandler = SESSION_OK;
     await act(async () => {
       pendingLogin.resolve(LOGIN_OK());
       await loginDone;
@@ -643,10 +663,12 @@ describe("a login a probe or a logout overlapped", () => {
     await waitFor(() => expect(statusText()).toBe("authenticated"));
     expect(userText()).toBe("synth_admin");
     expect(csrfText()).toBe("csrf-fresh");
+    // The ask the caller made is answered by a real check, not by the login.
+    expect(sessionCalls()).toBe(callsBefore + 1);
   });
 
   it.each(COOKIE_OUTCOMES)(
-    "reconciles when a failed logout landed first and %s",
+    "reconciles when a logout requested mid-login then fails and %s",
     async (_label, handler, expectedStatus, expectedUser) => {
       await mountSignedOut();
 
@@ -658,29 +680,31 @@ describe("a login a probe or a logout overlapped", () => {
         loginDone = auth.login("synth_admin", "pw");
       });
 
-      // ...when a logout starts and fails.
+      // ...when a logout is requested. The queue runs it after the login.
       logoutHandler = () => jsonResponse(500, { detail: "Logout exploded" });
       const callsBefore = sessionCalls();
-      let logoutError: unknown;
-      await act(async () => {
-        logoutError = await auth.logout().then(
+      let logoutDone!: Promise<unknown>;
+      act(() => {
+        logoutDone = auth.logout().then(
           () => null,
           (error: unknown) => error,
         );
       });
-      expect(logoutError).toBeInstanceOf(ApiError);
-      // The login still owns the state, so nothing may be asked yet.
+      // Nothing may be asked while the pair is still working.
       expect(sessionCalls()).toBe(callsBefore);
 
       sessionHandler = handler;
+      let logoutError: unknown;
       await act(async () => {
         pendingLogin.resolve(LOGIN_OK());
         await loginDone;
+        logoutError = await logoutDone;
       });
+      expect(logoutError).toBeInstanceOf(ApiError);
 
-      // The logout's generation bump discarded the login's 200, so neither
-      // mutation can vouch for the state: only the cookie decides.
-      expect(sessionCalls()).toBe(callsBefore + 1);
+      // The login had a logout queued behind it and the logout's own outcome is
+      // unknown, so neither can vouch for the state: only the cookie decides.
+      await waitFor(() => expect(sessionCalls()).toBe(callsBefore + 1));
       await waitFor(() => expect(statusText()).toBe(expectedStatus));
       expect(userText()).toBe(expectedUser);
     },
@@ -730,7 +754,7 @@ describe("a login a probe or a logout overlapped", () => {
     },
   );
 
-  it("reconciles when a successful logout discarded a login still in flight", async () => {
+  it("reconciles when a successful logout was queued behind a login in flight", async () => {
     await mountSignedOut();
 
     const pendingLogin = deferred<Response>();
@@ -740,21 +764,23 @@ describe("a login a probe or a logout overlapped", () => {
       loginDone = auth.login("synth_admin", "pw");
     });
 
-    // The logout completes while the login is still in flight: the UI signs
-    // out, but the login's 200 may yet mint a cookie the server keeps.
-    await act(async () => {
-      await auth.logout();
+    // A logout is requested while the login is still in flight. It runs after
+    // it and confirms — but the login's cookie may have been minted after the
+    // server processed the revoke, so neither answer can be trusted alone.
+    let logoutDone!: Promise<void>;
+    act(() => {
+      logoutDone = auth.logout();
     });
-    expect(statusText()).toBe("unauthenticated");
 
     const callsBefore = sessionCalls();
     sessionHandler = SESSION_OK;
     await act(async () => {
       pendingLogin.resolve(LOGIN_OK());
       await loginDone;
+      await logoutDone;
     });
 
-    expect(sessionCalls()).toBe(callsBefore + 1);
+    await waitFor(() => expect(sessionCalls()).toBe(callsBefore + 1));
     await waitFor(() => expect(statusText()).toBe("authenticated"));
     expect(userText()).toBe("synth_admin");
   });
@@ -777,28 +803,34 @@ describe("overlapping logout and login", () => {
         logoutDone = auth.logout();
       });
 
-      // ...and a *newer* login completes while it is still in flight. Its 200
-      // proves a session existed, not that it outlived the revoke this logout
-      // may still land, so the protected view stays behind the gate until
-      // GET /session has spoken.
+      // ...and a *newer* login is requested while it is still in flight. The
+      // queue runs it after the logout; its 200 proves a session was minted,
+      // not that the server kept it once the revoke had been processed, so the
+      // protected view stays behind the gate until GET /session has spoken.
+      let loginDone!: Promise<unknown>;
+      act(() => {
+        loginDone = auth.login("synth_admin", "pw");
+      });
+
+      const callsBefore = sessionCalls();
+      const reconcile = deferred<Response>();
+      sessionHandler = () => reconcile.promise;
+
+      // The logout lands and confirms, then the login runs. Neither may claim
+      // the state: only the cookie knows which of the two the server kept.
       await act(async () => {
-        await auth.login("synth_admin", "pw");
+        pendingLogout.resolve(LOGOUT_OK());
+        await logoutDone;
+        await loginDone;
       });
       expect(statusText()).toBe("loading");
       expect(protectedNode()).not.toBeInTheDocument();
 
-      const callsBefore = sessionCalls();
-      sessionHandler = handler;
-
-      // The late logout lands. It must not trust the authenticated state it
-      // finds (the server may have ended the session the login just minted),
-      // and it must not blindly clear it either: only the cookie knows.
+      await waitFor(() => expect(sessionCalls()).toBe(callsBefore + 1));
       await act(async () => {
-        pendingLogout.resolve(LOGOUT_OK());
-        await logoutDone;
+        reconcile.resolve(handler());
+        await Promise.resolve();
       });
-
-      expect(sessionCalls()).toBe(callsBefore + 1);
       await waitFor(() => expect(statusText()).toBe(expectedStatus));
       expect(userText()).toBe(expectedUser);
     },
@@ -865,8 +897,15 @@ describe("an overlapping logout and login hold the protected-view gate", () => {
     expect(userText()).toBe("none");
   });
 
-  it("hides protected content until reconciliation answers (login settles first)", async () => {
+  it("hides protected content until reconciliation answers (login requested first)", async () => {
     await mountSignedIn();
+
+    const pendingLogin = deferred<Response>();
+    loginHandler = () => pendingLogin.promise;
+    let loginDone!: Promise<unknown>;
+    act(() => {
+      loginDone = auth.login("synth_admin", "pw");
+    });
 
     const pendingLogout = deferred<Response>();
     logoutHandler = () => pendingLogout.promise;
@@ -876,13 +915,6 @@ describe("an overlapping logout and login hold the protected-view gate", () => {
         () => null,
         (error: unknown) => error,
       );
-    });
-
-    const pendingLogin = deferred<Response>();
-    loginHandler = () => pendingLogin.promise;
-    let loginDone!: Promise<unknown>;
-    act(() => {
-      loginDone = auth.login("synth_admin", "pw");
     });
 
     act(() => {
@@ -897,8 +929,8 @@ describe("an overlapping logout and login hold the protected-view gate", () => {
       pendingLogin.resolve(LOGIN_OK());
       await loginDone;
     });
-    // The logout still owns the state, so nothing may be asked yet — and the
-    // login's own 200 may not open the gate on its own.
+    // The logout is still queued, so nothing may be asked yet — and the login's
+    // own 200 may not open the gate on its own.
     expect(sessionCalls()).toBe(callsBefore);
     expect(statusText()).toBe("loading");
     expect(protectedNode()).not.toBeInTheDocument();
@@ -908,7 +940,7 @@ describe("an overlapping logout and login hold the protected-view gate", () => {
       await logoutDone;
     });
 
-    expect(sessionCalls()).toBe(callsBefore + 1);
+    await waitFor(() => expect(sessionCalls()).toBe(callsBefore + 1));
     expect(statusText()).toBe("loading");
     expect(protectedNode()).not.toBeInTheDocument();
 
@@ -995,15 +1027,17 @@ describe("a login whose failure cannot vouch for the cookie", () => {
   it("keeps a discarded login's reconciliation when the newer login is rejected", async () => {
     await mountSignedOut();
 
-    // Login A is in flight...
+    // Login A is in flight — awaited so its POST is actually out before the
+    // handler below is swapped, since the queue starts an operation a microtask
+    // after it is requested.
     const pendingA = deferred<Response>();
     loginHandler = () => pendingA.promise;
     let aDone!: Promise<unknown>;
-    act(() => {
+    await act(async () => {
       aDone = auth.login("synth_admin", "pw");
     });
 
-    // ...when login B starts, discarding A's result.
+    // ...when login B is requested, so A can no longer vouch for the state.
     const pendingB = deferred<Response>();
     loginHandler = () => pendingB.promise;
     let bDone!: Promise<unknown>;
@@ -1099,6 +1133,119 @@ describe("a login whose failure cannot vouch for the cookie", () => {
     });
     await waitFor(() => expect(statusText()).toBe("authenticated"));
     expect(userText()).toBe("synth_admin");
+  });
+});
+
+describe("two overlapping sibling logins", () => {
+  it.each([
+    ["signs in when the server kept a session", SESSION_OK, "authenticated", "synth_admin"],
+    ["signs out when it kept none", SESSION_401, "unauthenticated", "none"],
+  ])(
+    "hold the protected-view gate until GET /session answers, then %s",
+    async (_label, handler, expectedStatus, expectedUser) => {
+      await mountSignedOut();
+
+      // Login A is in flight when login B is requested, and *both* succeed. A
+      // is awaited so its POST is out before the handler is swapped: the queue
+      // starts an operation a microtask after it is requested.
+      const pendingA = deferred<Response>();
+      loginHandler = () => pendingA.promise;
+      let aDone!: Promise<unknown>;
+      await act(async () => {
+        aDone = auth.login("synth_admin", "pw");
+      });
+
+      const pendingB = deferred<Response>();
+      loginHandler = () => pendingB.promise;
+      let bDone!: Promise<unknown>;
+      act(() => {
+        bDone = auth.login("synth_admin", "pw");
+      });
+
+      // The reconciliation is held open, so the gate is observable.
+      const reconcile = deferred<Response>();
+      sessionHandler = () => reconcile.promise;
+      const callsBefore = sessionCalls();
+
+      await act(async () => {
+        pendingA.resolve(LOGIN_OK());
+        await aDone;
+      });
+      expect(statusText()).toBe("loading");
+      expect(protectedNode()).not.toBeInTheDocument();
+
+      await act(async () => {
+        pendingB.resolve(LOGIN_OK());
+        await bDone;
+      });
+
+      // B's 200 is not an answer about which of the two cookies the server kept,
+      // and a check is still owed, so protected content may not appear yet.
+      expect(statusText()).toBe("loading");
+      expect(protectedNode()).not.toBeInTheDocument();
+      await waitFor(() => expect(sessionCalls()).toBe(callsBefore + 1));
+      expect(statusText()).toBe("loading");
+      expect(protectedNode()).not.toBeInTheDocument();
+
+      await act(async () => {
+        reconcile.resolve(handler());
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(statusText()).toBe(expectedStatus));
+      expect(userText()).toBe(expectedUser);
+    },
+  );
+});
+
+describe("an owed session check", () => {
+  it("survives a later login that is rejected while the check is still open", async () => {
+    await mountSignedOut();
+
+    // An uncertain login outcome asks for a reconciliation...
+    loginHandler = () => jsonResponse(500, { detail: "Login exploded" });
+    const reconcile = deferred<Response>();
+    sessionHandler = () => reconcile.promise;
+    const callsBefore = sessionCalls();
+
+    let firstError: unknown;
+    await act(async () => {
+      firstError = await auth.login("synth_admin", "pw").then(
+        () => null,
+        (error: unknown) => error,
+      );
+    });
+    expect(firstError).toBeInstanceOf(ApiError);
+    await waitFor(() => expect(sessionCalls()).toBe(callsBefore + 1));
+    expect(statusText()).toBe("loading");
+
+    // ...and a second login is requested while that check is still open.
+    loginHandler = () => jsonResponse(401, { detail: "Invalid credentials" });
+    let secondDone!: Promise<unknown>;
+    act(() => {
+      secondDone = auth.login("synth_admin", "wrong").then(
+        () => null,
+        (error: unknown) => error,
+      );
+    });
+
+    // The check answers with a valid user. Starting it never retired the
+    // obligation, so that answer is the one that settles it — the rejected
+    // second login may neither discard it nor sign out over the cookie it
+    // proves is live (a wrong password does not end a confirmed session).
+    await act(async () => {
+      reconcile.resolve(SESSION_OK());
+      await Promise.resolve();
+    });
+
+    let secondError: unknown;
+    await act(async () => {
+      secondError = await secondDone;
+    });
+    expect(secondError).toBeInstanceOf(ApiError);
+
+    await waitFor(() => expect(statusText()).toBe("authenticated"));
+    expect(userText()).toBe("synth_admin");
+    expect(protectedNode()).toBeInTheDocument();
   });
 });
 
