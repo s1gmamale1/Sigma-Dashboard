@@ -60,6 +60,7 @@ from backend.tests._pg_helper import (
 @pytest.fixture(scope="session")
 def pg_test_url() -> Iterator[URL | None]:
     """The throwaway PostgreSQL database for this session, or None on SQLite."""
+    __tracebackhide__ = True
     if pg_url_from_env() is None:
         yield None
         return

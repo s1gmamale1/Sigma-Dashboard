@@ -1139,6 +1139,7 @@ def throwaway_pg(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     `SELECT current_database()` proof that the target really is the database just
     minted.
     """
+    __tracebackhide__ = True
     from backend.tests._pg_helper import migrate_to_head, throwaway_database
 
     with throwaway_database(prefix="sigma_reconcile_test") as target:
@@ -1204,3 +1205,72 @@ def test_live_postgres_detects_a_wrong_shift_timezone(pair: Pair, throwaway_pg: 
         assert {"table_checksums", "sampled_rows"} <= report.failed_check_names
     finally:
         pg_engine.dispose()
+
+
+def test_malformed_utf8_in_credential_columns_does_not_leak_in_text_or_json(
+    tmp_path: Path,
+) -> None:
+    """Round 4 regression: SQLite decoding errors on credential columns must not
+    publish stored bytes in rendered text or JSON reports."""
+    canary = "CANARY_UTF8_CRED_9182"
+    bad_bytes = canary.encode("ascii") + b"\xff\xfe"
+
+    snap_path = tmp_path / "bad_utf8_snap.db"
+    target_path = tmp_path / "bad_utf8_target.db"
+    snap_eng = create_engine(f"sqlite:///{snap_path}")
+    target_eng = create_engine(f"sqlite:///{target_path}")
+    try:
+        Base.metadata.create_all(snap_eng)
+        Base.metadata.create_all(target_eng)
+        _populate(snap_eng, utc=False, aware=False)
+        _populate(target_eng, utc=True, aware=False)
+
+        import sqlite3
+
+        # Inject malformed UTF-8 bytes directly via raw sqlite3 into both
+        # users.password_hash and auth_sessions.token_hash.
+        raw_conn = sqlite3.connect(str(snap_path))
+        try:
+            raw_conn.execute(
+                "UPDATE users SET password_hash = CAST(? AS TEXT)",
+                (bad_bytes,),
+            )
+            raw_conn.execute(
+                "INSERT INTO auth_sessions "
+                "(id, user_id, token_hash, csrf_hash, created_at, expires_at, last_used_at, revoked_at) "
+                "VALUES (1, 1, CAST(? AS TEXT), 'csrf', '2026-06-15 16:00:00', '2026-06-16 16:00:00', '2026-06-15 16:00:00', NULL)",
+                (bad_bytes,),
+            )
+            raw_conn.commit()
+        finally:
+            raw_conn.close()
+
+        ro_eng = create_engine(rl.sqlite_readonly_url(snap_path))
+        try:
+            report = rl.reconcile_databases(
+                ro_eng, target_eng, shift_tz=SHIFT_TZ, include_auth_sessions=True
+            )
+        finally:
+            ro_eng.dispose()
+    finally:
+        snap_eng.dispose()
+        target_eng.dispose()
+
+    assert report.ok is False
+    text_out = rl.render(report)
+    json_out = json.dumps(report.to_dict())
+    assert canary not in text_out
+    assert canary not in json_out
+    failed_subjects = {c.subject for c in report.failed}
+    assert "users" in failed_subjects
+    assert "auth_sessions" in failed_subjects
+    aborted = [
+        c for c in report.failed
+        if c.subject in ("users", "auth_sessions")
+        and any("check aborted" in e for e in c.errors)
+    ]
+    assert {c.subject for c in aborted} == {"users", "auth_sessions"}
+    for check in aborted:
+        joined = " ".join(check.errors)
+        assert check.subject in joined
+        assert "details withheld" in joined

@@ -119,6 +119,7 @@ class PgFixtureError(RuntimeError):
 
 def normalize_url(url: str) -> str:
     """``postgresql://`` / ``postgres://`` → ``postgresql+psycopg://``."""
+    __tracebackhide__ = True
     for prefix in _PG_ALIASES:
         if url.startswith(prefix):
             return _PG_DRIVER + url[len(prefix) :]
@@ -127,6 +128,7 @@ def normalize_url(url: str) -> str:
 
 def overriding_query_keys(url: URL) -> list[str]:
     """The database-overriding query parameters present on ``url``, if any."""
+    __tracebackhide__ = True
     return sorted({key for key in url.query if key.lower() in OVERRIDING_QUERY_KEYS})
 
 
@@ -138,6 +140,7 @@ def require_no_database_override(url: URL) -> URL:
     on it, which is only safe while the database a connection lands on is the one
     the URL path names.
     """
+    __tracebackhide__ = True
     offending = overriding_query_keys(url)
     if offending:
         raise PgFixtureError(
@@ -155,16 +158,21 @@ def require_no_database_override(url: URL) -> URL:
 
 def _is_port(value: object) -> bool:
     """True when ``value`` spells a TCP port libpq would accept."""
+    __tracebackhide__ = True
     text_value = str(value)
     return text_value.isdigit() and MIN_PORT <= int(text_value) <= MAX_PORT
 
 
 def query_port_values(url: URL) -> tuple[str, ...]:
-    """``?port=`` as written, as a tuple (the key can repeat)."""
-    raw = url.query.get("port")
-    if raw is None:
-        return ()
-    return tuple(str(v) for v in (raw if isinstance(raw, tuple) else (raw,)))
+    """Every case-insensitive ``?port=`` value as written, as a tuple."""
+    __tracebackhide__ = True
+    out: list[str] = []
+    for k, raw in url.query.items():
+        if k.lower() != "port":
+            continue
+        vals = raw if isinstance(raw, tuple) else (raw,)
+        out.extend(str(v) for v in vals)
+    return tuple(out)
 
 
 def require_valid_query_port(url: URL) -> URL:
@@ -178,6 +186,7 @@ def require_valid_query_port(url: URL) -> URL:
     can catch. Validating the value *before* an engine is ever constructed
     deletes that message instead of trying to clean it.
     """
+    __tracebackhide__ = True
     values = query_port_values(url)
     if values and not all(_is_port(value) for value in values):
         raise PgFixtureError(
@@ -197,6 +206,7 @@ def validate_admin_url(url: URL) -> URL:
     the server's default database (usually the role's own name), which is
     exactly the database these fixtures promise never to touch.
     """
+    __tracebackhide__ = True
     # get_backend_name() drops the driver: postgresql+psycopg -> postgresql.
     if url.get_backend_name() not in ("postgres", "postgresql"):
         raise PgFixtureError(
@@ -223,6 +233,7 @@ def parse_url(raw: str) -> URL:
     versions, so a malformed URL carrying a password would print the password.
     Nothing from the original exception is re-raised or chained.
     """
+    __tracebackhide__ = True
     try:
         parsed = make_url(normalize_url(raw))
     except Exception:  # noqa: BLE001 — see docstring
@@ -237,6 +248,7 @@ def parse_url(raw: str) -> URL:
 def pg_url_from_env() -> URL | None:
     """The configured maintenance URL, normalized and validated — or None when
     PostgreSQL is off."""
+    __tracebackhide__ = True
     raw = os.environ.get(PG_URL_ENV)
     return parse_url(raw) if raw else None
 
@@ -250,6 +262,7 @@ def throwaway_target(admin_url: URL, db_name: str) -> URL:
     keys here as well means a target built from a hand-made URL (a test, a
     future caller) cannot carry the bypass back in.
     """
+    __tracebackhide__ = True
     query = {k: v for k, v in admin_url.query.items() if k.lower() not in OVERRIDING_QUERY_KEYS}
     return URL.create(
         drivername=admin_url.drivername,
@@ -277,11 +290,15 @@ def safe(url: URL) -> str:
     unrecognised value, and the authority port is checked the same way in case a
     hand-made ``URL.create`` put something else there.
     """
+    __tracebackhide__ = True
     kept = {
         k: v
         for k, v in url.query.items()
         if k.lower() in RENDERABLE_QUERY_KEYS
-        and (k.lower() != "port" or all(_is_port(p) for p in query_port_values(url)))
+        and (
+            k.lower() != "port"
+            or all(_is_port(p) for p in (v if isinstance(v, tuple) else (v,)))
+        )
     }
     withheld = len(url.query) - len(kept)
     rendered = URL.create(
@@ -306,6 +323,7 @@ def _secrets(url: URL) -> set[str]:
     rejected query parameter — a newline in the value becomes the two characters
     ``\\n``, which is what defeated the literal scrub in W2 round 2).
     """
+    __tracebackhide__ = True
     values: set[str] = set()
     candidates = [url.password]
     for key, value in url.query.items():
@@ -333,6 +351,7 @@ def _scrub(message: str, url: URL) -> str:
     because scrubbing somebody else's string is a denylist and a denylist loses
     to whatever escaping that side invents.
     """
+    __tracebackhide__ = True
     for form in sorted(_secrets(url), key=len, reverse=True):
         message = message.replace(form, "***")
     return message
@@ -350,6 +369,7 @@ def _reraise(what: str, exc: Exception, url: URL) -> None:
     ``from None``, not ``from exc``: chaining would print the original,
     unwithheld message right underneath this one.
     """
+    __tracebackhide__ = True
     raise PgFixtureError(
         _scrub(
             f"{what} ({safe(url)}): {type(exc).__name__}. The driver's own message"
@@ -369,6 +389,7 @@ def assert_connected_database(conn: Connection, expected: str) -> None:
     the answer. Called before every migration and every TRUNCATE. Database names
     are not credentials, so both sides of the comparison can be printed.
     """
+    __tracebackhide__ = True
     actual = conn.execute(text("SELECT current_database()")).scalar_one()
     if actual != expected:
         raise PgFixtureError(
@@ -392,6 +413,7 @@ def require_throwaway_database(conn: Connection, expected_db_name: str) -> str:
     the prefix says "this looks like a fixture database", the exact name says
     "and it is *ours*".
     """
+    __tracebackhide__ = True
     actual = str(conn.execute(text("SELECT current_database()")).scalar_one())
     if not actual.startswith(THROWAWAY_PREFIXES):
         raise PgFixtureError(
@@ -418,6 +440,7 @@ def engine_for(url: URL, what: str, **kwargs: object) -> Engine:
     these fixtures build goes through here so there is no construction site left
     that can raise an unwithheld ``ArgumentError`` into pytest's output.
     """
+    __tracebackhide__ = True
     try:
         return create_engine(url, **kwargs)  # type: ignore[arg-type]
     except Exception as exc:  # noqa: BLE001 — withhold before it reaches pytest
@@ -427,6 +450,7 @@ def engine_for(url: URL, what: str, **kwargs: object) -> Engine:
 
 def verify_throwaway(url: URL, db_name: str) -> None:
     """Connect to ``url`` once and prove it is ``db_name``, nothing else."""
+    __tracebackhide__ = True
     engine = engine_for(url, f"could not build an engine for the test database {db_name}")
     try:
         with engine.connect() as conn:
@@ -446,6 +470,7 @@ def _env_var(name: str, value: str) -> Iterator[None]:
     `monkeypatch` would be the obvious tool, but it is function-scoped and the
     throwaway database is created once per session.
     """
+    __tracebackhide__ = True
     missing = object()
     previous: object = os.environ.get(name, missing)
     os.environ[name] = value
@@ -474,6 +499,7 @@ def throwaway_database(prefix: str = "sigma_test_") -> Iterator[URL]:
     pooled engine, or a session aborted by a failing assert) so teardown cannot
     hang and leak the database.
     """
+    __tracebackhide__ = True
     normalized_prefix = prefix if prefix.endswith("_") else f"{prefix}_"
     if normalized_prefix not in THROWAWAY_PREFIXES:
         raise PgFixtureError(
@@ -529,6 +555,7 @@ def migrate_to_head(url: URL) -> None:
     the function that writes a schema, so it is where "which database is this,
     really?" has to be answered.
     """
+    __tracebackhide__ = True
     assert url.database, "migrate_to_head needs a URL that names a database"
     verify_throwaway(url, url.database)
     with _env_var(APP_URL_ENV, url.render_as_string(hide_password=False)):
@@ -539,6 +566,7 @@ def migrate_to_head(url: URL) -> None:
 
 
 def make_engine(url: URL) -> Engine:
+    __tracebackhide__ = True
     return engine_for(url, "could not build an engine for the test database")
 
 
@@ -556,6 +584,7 @@ def truncate_all(engine: Engine, expected_db_name: str) -> None:
     not merely something that starts with a fixture prefix. A ``TRUNCATE`` that
     landed on a developer's own database would be silent and irreversible.
     """
+    __tracebackhide__ = True
     tables = ", ".join(f'"{name}"' for name in Base.metadata.tables)
     with engine.begin() as conn:
         require_throwaway_database(conn, expected_db_name)

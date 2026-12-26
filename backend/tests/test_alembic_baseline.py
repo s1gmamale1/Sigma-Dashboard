@@ -92,6 +92,7 @@ def pg_url(monkeypatch: pytest.MonkeyPatch) -> Iterator[URL]:
     resolution path the app and CI use, and it stops an ambient
     ``SIGMA_DATABASE_URL`` from redirecting the run somewhere else.
     """
+    __tracebackhide__ = True
     admin_url = parse_url(os.environ[PG_URL_ENV])
     db_name = f"sigma_alembic_test_{uuid.uuid4().hex[:8]}"
     target = throwaway_target(admin_url, db_name)

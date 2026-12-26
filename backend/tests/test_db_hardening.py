@@ -1192,3 +1192,65 @@ def test_pg_helper_proves_the_connected_database_against_a_real_server() -> None
                     pg_helper.assert_connected_database(conn, "sigma_test_not_this_one")
         finally:
             engine.dispose()
+
+
+def test_pg_helper_safe_and_parse_reject_uppercase_port() -> None:
+    """Round 4 regression: case-insensitive ?PORT= validation in parse_url and safe()."""
+    from sqlalchemy.engine import make_url
+    from backend.tests import _pg_helper
+
+    canary = "CANARY_UPPER_PORT_7741"
+    raw = f"postgresql://u:{canary}@127.0.0.1:5432/postgres?PORT={canary}&password={canary}"
+    with pytest.raises(_pg_helper.PgFixtureError) as exc_info:
+        _pg_helper.parse_url(raw)
+    assert canary not in str(exc_info.value)
+
+    rendered = _pg_helper.safe(make_url(raw))
+    assert canary not in rendered
+
+
+def test_pg_helper_default_pytest_traceback_hides_credentials(tmp_path: Path) -> None:
+    """Round 4 regression: default pytest output must not expose fixture URL
+    credentials via traceback frames or argument displays."""
+    canary = "CANARY_PYTEST_TB_8832"
+    bad_url = f"postgresql://u:{canary}@127.0.0.1:5432/postgres?port={canary}&password={canary}"
+    env = dict(os.environ)
+    env["SIGMA_TEST_PG_URL"] = bad_url
+
+    # (a) Actual test_sessions.py setup failure under default pytest formatting
+    proc_a = subprocess.run(
+        [sys.executable, "-m", "pytest", "backend/tests/test_sessions.py", "-x", "-p", "no:cacheprovider"],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc_a.returncode != 0
+    assert canary not in proc_a.stdout
+    assert canary not in proc_a.stderr
+
+    # (b) Direct engine_for() failure under default pytest formatting
+    probe_file = tmp_path / "test_engine_for_tb_probe.py"
+    probe_file.write_text(
+        "import os\n"
+        "from sqlalchemy.engine import make_url\n"
+        "from backend.tests import _pg_helper\n"
+        "def test_probe() -> None:\n"
+        "    url = make_url(os.environ['SIGMA_TEST_PG_URL'])\n"
+        "    _pg_helper.engine_for(url, 'probe')\n",
+        encoding="utf-8",
+    )
+    env_b = dict(env)
+    env_b["SIGMA_TEST_PG_URL"] = bad_url.replace("postgresql://", "postgresql+psycopg://", 1)
+    proc_b = subprocess.run(
+        [sys.executable, "-m", "pytest", str(probe_file), "-p", "no:cacheprovider"],
+        cwd=str(REPO_ROOT),
+        env=env_b,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc_b.returncode != 0
+    assert canary not in proc_b.stdout
+    assert canary not in proc_b.stderr

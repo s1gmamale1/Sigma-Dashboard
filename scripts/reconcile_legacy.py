@@ -1265,7 +1265,7 @@ def reconcile_databases(
                         "row_counts",
                         table.name,
                         False,
-                        errors=[f"check aborted: {type(exc).__name__}: {exc}"],
+                        errors=[f"check aborted on {table.name}: {type(exc).__name__} (details withheld — may contain row values)"],
                     )
                 )
     return report
