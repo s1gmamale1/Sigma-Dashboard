@@ -113,6 +113,11 @@ SIGMA_SESSION_MINUTES=480            # session lifetime, default 480
 The SPA and API must be served from one origin for the `SameSite` cookie to work. The legacy
 bearer login at `/api/v1/auth/login` is unchanged.
 
+`POST /api/v1/platform/auth/login` and `GET /api/v1/platform/auth/session` return the user fields
+(`username`, `display_name`, `role`, `permissions`, `must_change_password`) flat in `data` (not
+nested under `data.user`), with `csrf_token` alongside them on login. `/api/v1/viper/probe` is a
+test-only route registered inside the Viper allowlist test suite and is not served in production.
+
 ### PostgreSQL, migrations and sample data (W1)
 
 The rebuild runs on PostgreSQL 17. The schema comes from Alembic (`backend/migrations/`), and its

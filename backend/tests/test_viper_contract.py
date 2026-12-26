@@ -50,7 +50,7 @@ def test_viper_auth_and_response_envelope(viper_client, path, auth):
                 assert type(data[field]) is str
     else:
         message = "Invalid Viper token"
-        if path == IMPORT_PATH and auth in {"missing", "empty"}:
+        if path == IMPORT_PATH and auth == "missing":
             message = "Missing bearer token"
         assert_envelope(response, 401, message=message)
 
@@ -70,7 +70,9 @@ def test_viper_validation_error_envelope(viper_client, path):
         assert type(error["type"]) is str
         assert type(error["loc"]) is list
         assert type(error["msg"]) is str
-        assert set(error) == {"type", "loc", "msg", "input"}
+        # No "input" (nor "ctx"/"url"): validation details must never echo the submitted
+        # payload back to the caller — a malformed login would otherwise reflect passwords.
+        assert set(error) == {"type", "loc", "msg"}
 
 
 @pytest.mark.parametrize("role", ["admin", "manager", "viewer"])
@@ -100,6 +102,10 @@ def test_header_precedence_over_legacy_bearer(viper_client, path, header):
     if header == "wrong":
         message = "Invalid token" if path == IMPORT_PATH else "Invalid Viper token"
         assert_envelope(response, 401, message=message)
+    elif header == "empty":
+        # W2 hardening: a present-but-empty X-Viper-Token is rejected (401) and never
+        # falls through to the Authorization bearer token.
+        assert_envelope(response, 401, message="Invalid Viper token")
     else:
         assert_envelope(response, 200)
 

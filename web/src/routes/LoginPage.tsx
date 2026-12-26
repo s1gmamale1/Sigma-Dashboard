@@ -1,42 +1,17 @@
 /**
  * Direction B "Paper Desk" login screen.
  *
- * A single record card on the paper canvas: page title, two labelled fields,
- * one prominent action, and a status banner that speaks plainly about what went
- * wrong without repeating anything the server said about its internals.
+ * A single record card on the paper canvas: page title, two labelled fields and
+ * one prominent action. What went wrong is *not* rendered here: the provider
+ * retains sign-in and sign-out feedback and one shared banner above both route
+ * gates renders it, because a reconciliation can unmount this form or land the
+ * visitor on the shell instead.
  */
 import { useId, useState, type CSSProperties, type FormEvent } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
-import { ApiError } from "../lib/api";
-import { useAuth } from "../lib/auth";
+import { AUTH_SIGNIN_MESSAGE_ID, useAuth } from "../lib/auth";
 import { safeNextPath } from "../lib/redirect";
-
-const MESSAGES = {
-  rateLimited: "Too many attempts — please wait a minute before trying again.",
-  disabled: "This account is disabled. Contact an administrator.",
-  invalid: "Invalid username or password.",
-  generic: "Something went wrong. Please try again.",
-} as const;
-
-/**
- * Map a failure onto user-facing copy. Server text is only ever *matched*
- * against, never shown, so internal details cannot leak into the banner.
- */
-function messageForError(error: unknown): string {
-  if (!(error instanceof ApiError)) return MESSAGES.generic;
-
-  if (error.status === 429) return MESSAGES.rateLimited;
-
-  if (error.status === 403) {
-    const haystack = `${error.message} ${error.rawDetail ?? ""}`.toLowerCase();
-    if (haystack.includes("account is disabled")) return MESSAGES.disabled;
-  }
-
-  if (error.status === 401) return MESSAGES.invalid;
-
-  return MESSAGES.generic;
-}
 
 /* Paper Desk roles, applied inline so the screen is correct on its own. The
    component classes (.record/.field/.action) still carry the shared geometry. */
@@ -63,16 +38,6 @@ const styles: Record<string, CSSProperties> = {
   label: { fontSize: "var(--fs-support, 13px)", fontWeight: 600 },
   input: { borderRadius: "var(--r-field)" },
   submit: { inlineSize: "100%", borderRadius: "var(--r-action)" },
-  status: {
-    display: "grid",
-    gap: "var(--sp-1, 4px)",
-    padding: "var(--sp-3, 12px) var(--sp-4, 16px)",
-    borderRadius: "var(--r-action)",
-    border: "1px solid var(--error)",
-    background: "var(--error-bg)",
-    color: "var(--error)",
-    fontSize: "var(--fs-support, 13px)",
-  },
   note: {
     margin: 0,
     paddingBlockStart: "var(--sp-4, 16px)",
@@ -107,37 +72,50 @@ export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = 
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const nextPath = safeNextPath(searchParams.get("next"));
-  const { login, loginAsMockedPreview, isMocked } = useAuth();
+  const { login, loginAsMockedPreview, isMocked, isAuthMutating, loginError, previewReason } =
+    useAuth();
 
   const usernameId = useId();
   const passwordId = useId();
-  const errorId = useId();
 
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
-  const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  /**
+   * Whether a sign-in failure is currently retained. The message itself is
+   * rendered by the shared banner inside the provider — an outcome that cannot
+   * prove no cookie was written reconciles against GET /session behind the
+   * loading gate, and that gate unmounts this form, so a component-local
+   * message would go down with it. The fields still have to point at it.
+   */
+  const hasError = Boolean(loginError);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (submitting) return;
 
-    setError(null);
     setSubmitting(true);
     try {
+      // `login` clears the retained failure as the attempt starts.
       await login(username, password);
       onSignedIn?.();
       navigate(nextPath, { replace: true });
-    } catch (caught) {
-      setError(messageForError(caught));
+    } catch {
+      // Nothing to do: the provider retains the failure for the banner above,
+      // which survives the reconciliation gate remounting this form.
     } finally {
       setSubmitting(false);
     }
   }
 
   function handlePreview() {
+    // The provider refuses preview while a real login or logout is still in
+    // play, or once one has minted a server session: only navigate if it
+    // actually granted the preview, so this never leaves the visitor on a
+    // guarded route with no session behind it.
+    if (!loginAsMockedPreview()) return;
     onSignedIn?.();
-    loginAsMockedPreview();
     navigate(nextPath, { replace: true });
   }
 
@@ -148,12 +126,6 @@ export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = 
           <h1 style={styles.title}>Sign in to Sigma</h1>
           <p style={styles.lede}>Use your Sigma platform account.</p>
         </header>
-
-        {error ? (
-          <p className="status" role="alert" id={errorId} style={styles.status}>
-            {error}
-          </p>
-        ) : null}
 
         <form style={styles.form} onSubmit={handleSubmit} noValidate>
           <div style={styles.fieldRow}>
@@ -173,8 +145,8 @@ export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = 
               required
               value={username}
               onChange={(event) => setUsername(event.target.value)}
-              aria-invalid={error ? true : undefined}
-              aria-describedby={error ? errorId : undefined}
+              aria-invalid={hasError ? true : undefined}
+              aria-describedby={hasError ? AUTH_SIGNIN_MESSAGE_ID : undefined}
               disabled={submitting}
             />
           </div>
@@ -193,8 +165,8 @@ export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = 
               required
               value={password}
               onChange={(event) => setPassword(event.target.value)}
-              aria-invalid={error ? true : undefined}
-              aria-describedby={error ? errorId : undefined}
+              aria-invalid={hasError ? true : undefined}
+              aria-describedby={hasError ? AUTH_SIGNIN_MESSAGE_ID : undefined}
               disabled={submitting}
             />
           </div>
@@ -213,14 +185,25 @@ export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = 
         {isMocked ? (
           <div style={styles.mocked}>
             <span style={styles.badge}>MOCKED</span>
+            {/* Why preview is offered, not what is known about the cookie: a
+                403 leaves the session unknown but the API very much answered,
+                and telling the visitor it is unreachable would be false. */}
             <span>
-              The Sigma API is not reachable from this browser, so nothing here is real
-              data. Preview mode signs in no one and changes nothing on the server.
+              {previewReason === "unreachable"
+                ? "The Sigma API is not reachable from this browser, so nothing here is real data."
+                : previewReason === "configured"
+                  ? "Preview mode is configured for this build, so nothing here is real data."
+                  : "This preview could not be checked against the Sigma API, so nothing here is real data."}{" "}
+              Preview mode signs in no one and changes nothing on the server.
             </span>
+            {/* Disabled while a real sign-in or sign-out is still in play: it
+                may already have minted a session cookie, and preview must not
+                be offered as a way around it. */}
             <button
               type="button"
               className="action action--quiet"
               onClick={handlePreview}
+              disabled={submitting || isAuthMutating}
             >
               Continue in preview (MOCKED)
             </button>

@@ -272,17 +272,16 @@ export function AppShell({ mobileMenuTrigger }: AppShellProps) {
   const isAdmin = user?.role === "admin";
   const searchHintId = useId();
 
-  const [signOutError, setSignOutError] = useState<string | null>(null);
-
   const handleSignOut = useCallback(async () => {
-    setSignOutError(null);
     try {
       await logout();
       // Drop every cached query so Back cannot resurface signed-in data.
       queryClient.clear();
       navigate("/login", { replace: true });
     } catch {
-      setSignOutError("Could not sign out right now. Please try again.");
+      // The message lives in the auth provider, not here: a failed logout drops
+      // to the loading gate while GET /session reconciles, which unmounts this
+      // shell — a component-local error would never be seen again.
     }
   }, [logout, navigate, queryClient]);
 
@@ -363,11 +362,11 @@ export function AppShell({ mobileMenuTrigger }: AppShellProps) {
           </header>
 
           <main className="workarea" id="main">
-            {signOutError ? (
-              <div className="status status--error" role="alert" style={{ marginBottom: "16px" }}>
-                {signOutError}
-              </div>
-            ) : null}
+            {/* Auth feedback is not rendered here: a failed sign-out drops to
+                the loading gate while GET /session reconciles, which unmounts
+                this shell, and the reconciliation may land the visitor on the
+                login screen instead. One shared banner inside the auth
+                provider, above both route gates, owns it. */}
             <Outlet />
           </main>
         </div>

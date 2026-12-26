@@ -122,6 +122,28 @@ function asString(value: unknown): string | undefined {
 }
 
 /**
+ * A 2xx that is not JSON is not a Sigma response. An absent content-type is
+ * tolerated (unit-test mocks and some proxies omit it); a *present* one that
+ * is not `application/json` or a `+json` suffix type is rejected, so an HTML
+ * 200 from a proxy or SPA fallback can never be read as a successful call.
+ */
+function isJsonContentType(raw: string | null | undefined): boolean {
+  if (!raw) return true;
+  const type = raw.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (!type) return true;
+  return type === "application/json" || type.endsWith("+json");
+}
+
+function malformedResponse(status: number, detail: string, requestId?: string): ApiError {
+  return new ApiError("The server sent a response this app could not read.", {
+    status,
+    code: "malformed_response",
+    requestId,
+    rawDetail: detail,
+  });
+}
+
+/**
  * Accepts every error shape the platform can emit without crashing:
  * `{ error: { code, message, details } }`, `{ error: "text" }`, FastAPI's
  * `{ detail: "text" }` or `{ detail: [...] }`, or no body at all.
@@ -201,7 +223,7 @@ export interface ApiFetchOptions extends RequestInit {
 export async function apiFetch<T>(
   path: string,
   options: ApiFetchOptions = {},
-): Promise<{ data: T; meta: ApiMeta | null }> {
+): Promise<{ data: T; meta: ApiMeta }> {
   const { skipCsrf = false, headers: headersInit, method, ...rest } = options;
 
   const verb = (method ?? "GET").toUpperCase();
@@ -240,24 +262,80 @@ export async function apiFetch<T>(
   }
 
   let payload: unknown = null;
+  let parsed = false;
   try {
     payload = await response.json();
+    parsed = true;
   } catch {
     payload = null;
   }
 
   const envelope = isRecord(payload) ? (payload as unknown as ApiEnvelope<T>) : null;
-  const meta = envelope && isRecord(envelope.meta) ? (envelope.meta as ApiMeta) : null;
+  // Only for reading `request_id` off whatever arrived — the success path below
+  // re-checks the shape before any of it is handed back to a caller.
+  const looseMeta = envelope && isRecord(envelope.meta) ? (envelope.meta as ApiMeta) : null;
   const requestId =
-    asString(meta?.request_id) ?? response.headers?.get?.("x-request-id") ?? undefined;
+    asString(looseMeta?.request_id) ?? response.headers?.get?.("x-request-id") ?? undefined;
 
   if (!response.ok) {
+    // Error bodies stay forgiving: any shape (or none) still yields an ApiError.
     throw parseError(response.status, payload, requestId);
   }
 
-  if (envelope && envelope.error) {
-    throw parseError(response.status, payload, requestId);
+  // Success is the strict path. Swallowing a parse failure here would turn an
+  // HTML 200 page, a truncated body or a non-envelope payload into a silent
+  // `{ data: null }` that callers read as "the request worked".
+  const contentType = response.headers?.get?.("content-type") ?? null;
+  if (!isJsonContentType(contentType)) {
+    throw malformedResponse(response.status, `Expected JSON, got "${contentType}".`, requestId);
+  }
+  if (!parsed) {
+    throw malformedResponse(response.status, "Response body was not valid JSON.", requestId);
+  }
+  if (!envelope) {
+    throw malformedResponse(
+      response.status,
+      "Response body was not a JSON object.",
+      requestId,
+    );
+  }
+  if (!("data" in envelope)) {
+    throw malformedResponse(
+      response.status,
+      'Response body is missing the "data" key of the { data, meta, error } envelope.',
+      requestId,
+    );
   }
 
-  return { data: (envelope ? envelope.data : null) as T, meta };
+  const { error } = envelope;
+  if (error) {
+    throw parseError(response.status, payload, requestId);
+  }
+  if (!("error" in envelope) || error !== null) {
+    // The contract is `{ data, meta, error }` with an explicit `error: null` on
+    // success. A missing key is not "no error": it is a body this app cannot
+    // tell apart from a partial write or a non-Sigma 200, and a present-but-
+    // falsy value (false, 0, "") is not a shape the contract allows either.
+    throw malformedResponse(
+      response.status,
+      'Response body is missing an explicit "error": null on the { data, meta, error } envelope.',
+      requestId,
+    );
+  }
+  if (!("meta" in envelope) || !isRecord(envelope.meta)) {
+    // `meta` is as mandatory as `data` and `error`: the backend's Envelope
+    // declares `meta: dict[str, Any]` defaulting to `{}`, and `ok()` always
+    // sends `meta or {}`, so every Sigma 2xx carries a `meta` *object*. A body
+    // that omits it, or sends null / an array / a scalar, came from somewhere
+    // else (a proxy, a partial write, another service) and must not be read as
+    // a successful call — a logout, above all, where "success" revokes access.
+    // Checked after the error branches so error responses stay forgiving.
+    throw malformedResponse(
+      response.status,
+      'Response body is missing a "meta" object on the { data, meta, error } envelope.',
+      requestId,
+    );
+  }
+
+  return { data: envelope.data as T, meta: envelope.meta as ApiMeta };
 }

@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from .. import ratelimit
 from ..auth import check_password, get_current_user, hash_password
 from ..config import Settings, get_settings
-from ..db import get_db, utc_now
+from ..db import get_db
 from ..models import User
 from ..permissions import permissions_for
 from ..routes import ok
@@ -19,6 +19,7 @@ from ..schemas import Envelope, LoginRequest
 from .sessions import (
     CSRF_COOKIE,
     SESSION_COOKIE,
+    claim_login,
     issue_session,
     lookup_session,
     revoke_session,
@@ -73,22 +74,43 @@ def session_login(
 ) -> Envelope:
     """Sign in and start a server-side session carried by an HttpOnly cookie."""
     client_key = request.client.host if request.client else "unknown"
-    if not ratelimit.allow(client_key):
+    # Reserve the slot *before* bcrypt, so concurrent attempts share one budget. A
+    # reservation only holds other attempts back until this one settles; only a settled
+    # failure spends budget, so concurrent valid logins never lock an account out.
+    rate_token = ratelimit.reserve(client_key)
+    if rate_token is None:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Too many login attempts — try again in a minute",
         )
-    user = db.scalar(select(User).where(User.username == payload.username))
-    # Always pay for exactly one bcrypt check so unknown and disabled usernames take
-    # as long as a wrong password and the response time doesn't reveal which accounts exist.
-    password_ok = check_password(payload.password, user.password_hash if user else _DUMMY_HASH)
-    if user is None or not user.active or not password_ok:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid username or password")
-    user.last_login_at = utc_now()
-    raw_session, raw_csrf, _ = issue_session(db, user, settings)
+    try:
+        user = db.scalar(select(User).where(User.username == payload.username))
+        # Snapshot the hash bcrypt is about to verify; claim_login re-asserts it is still live.
+        expected_hash = user.password_hash if user else _DUMMY_HASH
+        # Always pay for exactly one bcrypt check so unknown and disabled usernames take
+        # as long as a wrong password and the response time doesn't reveal which accounts exist.
+        password_ok = check_password(payload.password, expected_hash)
+        if user is None or not user.active or not password_ok:
+            ratelimit.fail(client_key, rate_token)  # this attempt *is* a failed login
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid username or password")
+        try:
+            claim_login(db, user, expected_hash)
+        except HTTPException:
+            # Lost the race to a password change or deactivation: also a failed login.
+            ratelimit.fail(client_key, rate_token)
+            raise
+        # Read the response fields while the instance is still loaded: issue_session commits,
+        # which expires every attribute on it.
+        user_payload = _user_payload(user)
+        raw_session, raw_csrf, _ = issue_session(db, user, settings)
+    finally:
+        # Settling is idempotent per token, so this is the refund on the happy path and a
+        # no-op after either `fail()` above. Its real job is the unexpected exception: a
+        # reservation that never settles would park every later login in reserve()'s wait.
+        ratelimit.release(client_key, rate_token)
     _set_cookie(response, SESSION_COOKIE, raw_session, settings, httponly=True)
     _set_cookie(response, CSRF_COOKIE, raw_csrf, settings, httponly=False)
-    return ok({**_user_payload(user), "csrf_token": raw_csrf})
+    return ok({**user_payload, "csrf_token": raw_csrf})
 
 
 @router.get("/session", response_model=Envelope)
