@@ -113,7 +113,14 @@ export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = 
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const nextPath = safeNextPath(searchParams.get("next"));
-  const { login, loginAsMockedPreview, isMocked, loginError, clearLoginError } = useAuth();
+  const {
+    login,
+    loginAsMockedPreview,
+    isMocked,
+    isAuthMutating,
+    loginError,
+    clearLoginError,
+  } = useAuth();
 
   const usernameId = useId();
   const passwordId = useId();
@@ -152,8 +159,12 @@ export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = 
   }
 
   function handlePreview() {
+    // The provider refuses preview while a real login or logout is still in
+    // play, or once one has minted a server session: only navigate if it
+    // actually granted the preview, so this never leaves the visitor on a
+    // guarded route with no session behind it.
+    if (!loginAsMockedPreview()) return;
     onSignedIn?.();
-    loginAsMockedPreview();
     navigate(nextPath, { replace: true });
   }
 
@@ -243,10 +254,14 @@ export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = 
               The Sigma API is not reachable from this browser, so nothing here is real
               data. Preview mode signs in no one and changes nothing on the server.
             </span>
+            {/* Disabled while a real sign-in or sign-out is still in play: it
+                may already have minted a session cookie, and preview must not
+                be offered as a way around it. */}
             <button
               type="button"
               className="action action--quiet"
               onClick={handlePreview}
+              disabled={submitting || isAuthMutating}
             >
               Continue in preview (MOCKED)
             </button>

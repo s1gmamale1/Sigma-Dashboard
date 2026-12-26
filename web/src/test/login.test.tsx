@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -209,6 +209,49 @@ describe("LoginPage preview mode", () => {
     expect(await screen.findByText("MOCKED")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Continue in preview (MOCKED)" }));
+    await screen.findByRole("heading", { name: "Dashboard home" });
+  });
+
+  it("disables preview while a real sign-in is still pending", async () => {
+    sessionHandler = () => Promise.reject(new TypeError("Failed to fetch"));
+    let resolveLogin!: (value: Response) => void;
+    loginHandler = () =>
+      new Promise<Response>((settle) => {
+        resolveLogin = settle;
+      });
+
+    const user = await renderSettled();
+    await screen.findByText("MOCKED");
+
+    await user.type(screen.getByLabelText("Username"), "leo");
+    await user.type(screen.getByLabelText("Password"), "correct horse");
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+
+    // A real login may be minting a cookie: the preview shortcut must not be
+    // offered as a way around it.
+    expect(screen.getByRole("button", { name: "Continue in preview (MOCKED)" })).toBeDisabled();
+
+    await act(async () => {
+      resolveLogin(jsonResponse(401, { detail: "Invalid credentials" }));
+    });
+  });
+
+  it("offers preview again once the attempt that blocked it has settled", async () => {
+    // The backend is unreachable throughout, so a real sign-in cannot land and
+    // preview stays the only way in: refusing it for good would strand the
+    // visitor on a dead button.
+    sessionHandler = () => Promise.reject(new TypeError("Failed to fetch"));
+    loginHandler = () => Promise.reject(new TypeError("Failed to fetch"));
+
+    const user = await renderSettled();
+    await screen.findByText("MOCKED");
+    await signIn(user);
+
+    const preview = await screen.findByRole("button", {
+      name: "Continue in preview (MOCKED)",
+    });
+    await waitFor(() => expect(preview).toBeEnabled());
+    await user.click(preview);
     await screen.findByRole("heading", { name: "Dashboard home" });
   });
 });
