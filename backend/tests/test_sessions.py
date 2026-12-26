@@ -3,6 +3,8 @@
 Synthetic accounts only. The legacy bearer path is asserted unchanged alongside.
 """
 
+import threading
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
@@ -710,3 +712,278 @@ def test_every_write_refuses_no_credentials_and_cookie_without_csrf(env, method,
         return
     assert no_csrf.status_code == 403, (method, path, no_csrf.status_code, no_csrf.text[:200])
     assert "CSRF" in no_csrf.text, (method, path, no_csrf.text[:200])
+
+
+# --------------------------------------------------------------------------- #
+# Review fix (Important): login admission must *reserve* the failure slot under
+# the lock before authentication runs. Checking the budget and charging the
+# failure afterwards admits every concurrent attempt in the same instant.
+# --------------------------------------------------------------------------- #
+
+CONCURRENT_ATTEMPTS = 18
+RACE_CLIENT = "198.51.100.7"
+
+
+def _run_concurrently(work, count: int) -> list:
+    """Run `work()` on `count` threads released together; return their results."""
+    barrier = threading.Barrier(count)
+    results: list = []
+    guard = threading.Lock()
+
+    def runner() -> None:
+        barrier.wait()
+        outcome = work()
+        with guard:
+            results.append(outcome)
+
+    threads = [threading.Thread(target=runner) for _ in range(count)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(results) == count
+    return results
+
+
+def test_reserve_admits_at_most_the_budget_under_concurrency():
+    """Concurrent reservations for one client share one budget, not one budget each."""
+    ratelimit.reset()
+    try:
+        tokens = _run_concurrently(lambda: ratelimit.reserve(RACE_CLIENT), CONCURRENT_ATTEMPTS)
+        granted = [token for token in tokens if token is not None]
+        assert len(granted) == ratelimit.MAX_ATTEMPTS
+        assert len(set(granted)) == ratelimit.MAX_ATTEMPTS  # tokens are unique, so refunds cannot alias
+        assert ratelimit.reserve(RACE_CLIENT) is None
+    finally:
+        ratelimit.reset()
+
+
+@pytest.fixture
+def threaded_env(tmp_path):
+    """Login client with a *per-request* DB session, so threads never share a Session."""
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'threaded.db'}", connect_args={"check_same_thread": False}
+    )
+    Base.metadata.create_all(engine)
+    with Session(engine) as seed:
+        seed.add(
+            User(
+                username="syn-admin",
+                display_name="Syn Admin",
+                password_hash=hash_password(PASSWORD),
+                role="admin",
+            )
+        )
+        seed.commit()
+
+    def per_request_db():
+        with Session(engine) as db:
+            yield db
+
+    app.dependency_overrides[get_db] = per_request_db
+    app.dependency_overrides[get_settings] = lambda: make_settings()
+    ratelimit.reset()
+    client = TestClient(app)
+    try:
+        yield client
+    finally:
+        client.close()
+        engine.dispose()
+
+
+def test_concurrent_failed_logins_cannot_exceed_the_failure_budget(threaded_env):
+    """15-20 simultaneous wrong-password logins for one client: 5 reach auth, the rest are 429."""
+    client = threaded_env
+    codes = _run_concurrently(lambda: login(client, password="wrong").status_code, CONCURRENT_ATTEMPTS)
+    assert set(codes) == {401, 429}, codes
+    assert codes.count(401) == ratelimit.MAX_ATTEMPTS, codes
+    assert codes.count(429) == CONCURRENT_ATTEMPTS - ratelimit.MAX_ATTEMPTS, codes
+    # The budget is spent, so even the right password is refused for the rest of the window.
+    assert login(client).status_code == 429
+
+
+def test_valid_logins_refund_their_reservation_and_leave_no_state(threaded_env):
+    """A correct password refunds its slot, so a busy user is never locked out of their account."""
+    client = threaded_env
+    for attempt in range(ratelimit.MAX_ATTEMPTS * 3):
+        client.cookies.clear()
+        resp = login(client)
+        assert resp.status_code == 200, (attempt, resp.status_code, resp.text)
+    assert ratelimit._failures == {}  # every reservation refunded, and the emptied key dropped
+
+
+def test_reserve_and_release_prune_expired_entries_and_empty_keys(monkeypatch):
+    clock = _FakeClock()
+    monkeypatch.setattr(ratelimit, "time", clock)
+    ratelimit.reset()
+    try:
+        tokens = [ratelimit.reserve("198.51.100.4") for _ in range(ratelimit.MAX_ATTEMPTS)]
+        assert all(token is not None for token in tokens)
+        assert ratelimit.reserve("198.51.100.4") is None
+        assert set(ratelimit._failures) == {"198.51.100.4"}
+
+        # A refund frees exactly one slot, and nothing else.
+        ratelimit.release("198.51.100.4", tokens[-1])
+        assert len(ratelimit._failures["198.51.100.4"]) == ratelimit.MAX_ATTEMPTS - 1
+        assert ratelimit.reserve("198.51.100.4") is not None
+        assert ratelimit.reserve("198.51.100.4") is None
+
+        # A refund that empties a key drops the key.
+        ratelimit.reset()
+        solo = ratelimit.reserve("198.51.100.5")
+        ratelimit.release("198.51.100.5", solo)
+        assert ratelimit._failures == {}
+
+        # Expired reservations fall out of the window, and emptied keys are swept by any call.
+        ratelimit.reserve("198.51.100.6")
+        clock.now += ratelimit.WINDOW_SECONDS + 1
+        assert ratelimit.reserve("198.51.100.6") is not None
+        assert len(ratelimit._failures["198.51.100.6"]) == 1
+        clock.now += ratelimit.WINDOW_SECONDS + 1
+        ratelimit.reserve(RACE_CLIENT)
+        assert set(ratelimit._failures) == {RACE_CLIENT}
+
+        # Releasing a token that already expired out of the window is a harmless no-op.
+        ratelimit.release("198.51.100.6", 10**9)
+        assert set(ratelimit._failures) == {RACE_CLIENT}
+    finally:
+        ratelimit.reset()
+
+
+# --------------------------------------------------------------------------- #
+# Review fix (Important): a login that verified the *old* password must not
+# issue a session when a reset/change/deactivation commits while bcrypt is in
+# flight. The guard is a conditional UPDATE on the user row, checked by rowcount.
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def race_env(tmp_path):
+    """Request session plus a second, independent session on one file database."""
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'race.db'}", connect_args={"check_same_thread": False}
+    )
+    Base.metadata.create_all(engine)
+    db = Session(engine)
+    db.add_all(
+        [
+            User(username="syn-admin", display_name="Syn Admin", password_hash=hash_password(PASSWORD), role="admin"),
+            User(username="syn-manager", display_name="Syn Manager", password_hash=hash_password(PASSWORD), role="manager"),
+        ]
+    )
+    db.commit()
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_settings] = lambda: make_settings()
+    ratelimit.reset()
+    client = TestClient(app)
+    try:
+        yield client, db, engine
+    finally:
+        client.close()
+        db.close()
+        engine.dispose()
+
+
+def _commit_password_reset(engine, username: str) -> None:
+    """An admin-style reset committed from another session: new hash + session revocation."""
+    from backend.app.platform.sessions import revoke_user_sessions
+
+    with Session(engine) as other:
+        victim = other.scalar(select(User).where(User.username == username))
+        victim.password_hash = hash_password(NEW_PASSWORD)
+        revoke_user_sessions(other, victim.id)
+        other.commit()
+
+
+def _commit_deactivation(engine, username: str) -> None:
+    with Session(engine) as other:
+        victim = other.scalar(select(User).where(User.username == username))
+        victim.active = False
+        other.commit()
+
+
+def _hook_once_after_password_check(monkeypatch, module, hook) -> list:
+    """Run `hook()` exactly once, the moment a password check first returns True."""
+    real = module.check_password
+    fired: list[bool] = []
+
+    def racing(password: str, password_hash: str) -> bool:
+        okay = real(password, password_hash)
+        if okay and not fired:
+            fired.append(True)
+            hook()  # the reset/change lands here, between the check and issue_session()
+        return okay
+
+    monkeypatch.setattr(module, "check_password", racing)
+    return fired
+
+
+def test_in_flight_platform_login_is_refused_when_the_password_is_reset(race_env, monkeypatch):
+    from backend.app.models import AuthSession
+    from backend.app.platform import routes as platform_routes
+
+    client, db, engine = race_env
+    fired = _hook_once_after_password_check(
+        monkeypatch, platform_routes, lambda: _commit_password_reset(engine, "syn-manager")
+    )
+    resp = login(client, username="syn-manager")
+    assert fired == [True]  # the race really happened
+    assert resp.status_code == 401, resp.text
+    assert resp.json()["data"] is None
+    assert resp.json()["error"]["message"] == "Invalid username or password"
+    assert resp.headers.get_list("set-cookie") == []
+    db.expire_all()
+    assert list(db.scalars(select(AuthSession))) == []  # no session was issued
+
+    # The old password is now simply wrong, and the new one logs in normally.
+    client.cookies.clear()
+    assert login(client, username="syn-manager").status_code == 401
+    client.cookies.clear()
+    assert login(client, username="syn-manager", password=NEW_PASSWORD).status_code == 200
+
+
+def test_in_flight_platform_login_is_refused_when_the_account_is_disabled(race_env, monkeypatch):
+    from backend.app.models import AuthSession
+    from backend.app.platform import routes as platform_routes
+
+    client, db, engine = race_env
+    fired = _hook_once_after_password_check(
+        monkeypatch, platform_routes, lambda: _commit_deactivation(engine, "syn-manager")
+    )
+    resp = login(client, username="syn-manager")
+    assert fired == [True]
+    assert resp.status_code == 401, resp.text
+    assert resp.headers.get_list("set-cookie") == []
+    db.expire_all()
+    assert list(db.scalars(select(AuthSession))) == []
+
+
+def test_in_flight_bearer_login_is_refused_when_the_password_is_reset(race_env, monkeypatch):
+    from backend.app import routes as legacy_routes
+
+    client, _, engine = race_env
+    fired = _hook_once_after_password_check(
+        monkeypatch, legacy_routes, lambda: _commit_password_reset(engine, "syn-manager")
+    )
+    resp = client.post("/api/v1/auth/login", json={"username": "syn-manager", "password": PASSWORD})
+    assert fired == [True]
+    assert resp.status_code == 401, resp.text
+    assert resp.json()["data"] is None
+    assert resp.json()["error"]["message"] == "Invalid username or password"
+
+    # The new password still mints a token, so the guard did not break the happy path.
+    good = client.post("/api/v1/auth/login", json={"username": "syn-manager", "password": NEW_PASSWORD})
+    assert good.status_code == 200, good.text
+    assert good.json()["data"]["access_token"]
+
+
+def test_in_flight_login_does_not_refund_its_rate_limit_slot(race_env, monkeypatch):
+    """A 401 from the conditional UPDATE is a failed login: its reservation stays spent."""
+    from backend.app.platform import routes as platform_routes
+
+    client, _, engine = race_env
+    _hook_once_after_password_check(
+        monkeypatch, platform_routes, lambda: _commit_password_reset(engine, "syn-manager")
+    )
+    assert login(client, username="syn-manager").status_code == 401
+    assert sum(len(window) for window in ratelimit._failures.values()) == 1

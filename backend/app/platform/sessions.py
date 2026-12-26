@@ -14,6 +14,7 @@ import hashlib
 import secrets
 from datetime import UTC, datetime, timedelta
 
+from fastapi import HTTPException, status
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
@@ -34,6 +35,36 @@ def hash_token(raw: str) -> str:
 def _aware(value: datetime) -> datetime:
     # SQLite returns naive datetimes; they are stored as UTC.
     return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
+def claim_login(db: Session, user: User, expected_hash: str) -> None:
+    """Confirm atomically that the credential just verified is still the live one.
+
+    A bcrypt check costs ~300ms. A password change or admin reset that commits inside
+    that window also revokes the account's sessions (`revoke_user_sessions`), but the
+    in-flight login resumes afterwards holding a `User` loaded *before* the write — so
+    without this guard it issues a brand-new session against the password that was
+    just retired.
+
+    The conditional UPDATE re-reads `password_hash` and `active` from the database
+    instead of from the identity map, and it takes the write lock on `users.id` in the
+    same transaction that `issue_session()` then commits. `change_password` and
+    `reset_user_password` update that same row and revoke in one transaction, so both
+    orderings serialize on the row lock — on PostgreSQL and on SQLite — and whichever
+    login lost the race sees `rowcount == 0`.
+
+    Doubles as the deactivate/delete check: `active = true` and the row's existence are
+    re-asserted at the same instant. Raises 401 and rolls back when the row moved, so
+    the caller issues no session, sets no cookies, and keeps its rate-limit slot spent.
+    """
+    result = db.execute(
+        update(User)
+        .where(User.id == user.id, User.password_hash == expected_hash, User.active.is_(True))
+        .values(last_login_at=utc_now())
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid username or password")
 
 
 def issue_session(db: Session, user: User, settings: Settings) -> tuple[str, str, AuthSession]:

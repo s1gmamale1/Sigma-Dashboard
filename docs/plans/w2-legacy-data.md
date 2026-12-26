@@ -70,9 +70,9 @@ naive timestamp columns (`0001_baseline.py:18-22`). `utc_now()` returns aware UT
 | **Storage & schema** | One database. All 16 tables live in the Alembic tree; `0001_baseline` already describes them, so attendance/team tables need **no new DDL** — only data. Alembic is the single schema-change mechanism (ADR 0002 decision 2) and `create_all` is retired for the new stack. Constraint classes SQLite forced into table rebuilds (`bootstrap.py:13-52`, `:55-94`) become ordinary `ALTER`. | Two databases, two schema stories. The platform domain + `auth_sessions` stay on PostgreSQL/Alembic; `attendance_records`, `attendance_policy`, `people`, `reports`, `sheet_sync_runs` (and whatever else the boundary keeps) stay on SQLite with **no migration tooling** — the same gap WISHLIST raises at high/P1 (`WISHLIST.md:84-85`). The duplicate table definitions in `0001_baseline` must be either dropped from the PostgreSQL side or deliberately left unused, and that choice becomes a standing source of drift. |
 | **Writer ownership (the 5 legacy writers, ADR 0004:20-30)** | All five land on one database, so the import-lock collision is fixed by the storage: (1) the in-process sheet importer loop (`main.py:36-57`), (2) the dual-auth on-demand import `POST /attendance/import-sheet` (`routes.py:895-906`, `auth.require_edit_or_viper:200` — ADR 0004's `auth.py:135-158` is stale after the W1 allowlist), (3) the `/viper/*` upserts (`routes.py:743-817` + `:503`, `:549`), (4) `POST /google-sheet/import` (`routes.py:869-880`), (5) `PATCH /attendance/{record_id}/chase-state` (`routes.py:383-402`) all become **constraint-aware upserts** on `uq_attendance_person_shift` instead of relying on a process-local `threading.Lock` (`attendance_sheet.py:227-234`) that writer (4) bypasses entirely (`WISHLIST.md:134-141`). | The collision class survives. A process-local lock cannot serialize writers in two processes, so the adapter must become the single writer for all five paths and serialize them itself — i.e. the lock moves into the adapter and every write path must be routed through it, including (4), which today reaches `upsert_attendance` via `google_sheets._import_attendance_rows:299-323` without the lock. SQLite's single-writer/`database is locked` behaviour becomes a contended production surface rather than a quirk. |
 | **Viper ingest path** | Unchanged contract, new store. Six `/api/v1/viper/*` endpoints (`attendance`, `report`, `goal`, `project-condition`, `evaluation`, `feedback` — `routes.py:743`, `:763`, `:782`, `:802`, `:503`, `:549`) plus dual-auth `POST /api/v1/attendance/import-sheet` keep the `{data, meta, error}` envelope (`main.py:116-123`) byte-for-byte. Idempotency keys are unchanged: `(person, shift_date)` and `(person, report_date)` enforced by `uq_attendance_person_shift` / `uq_report_person_date`. The select-then-insert in `upsert_attendance` (`services.py:120-128`) can become a real `ON CONFLICT … DO UPDATE`. | Same endpoints, same envelope — but each write crosses the adapter boundary. `upsert_attendance` must run on the SQLite session while a Viper call that also touches platform rows (e.g. a future `people ↔ users` link) spans two sessions with **no cross-database transaction**, so partial-write recovery becomes application logic. `X-Viper-Token` allowlisting is unchanged (ADR 0003 decisions 8–9); the adapter adds its own authenticated hop, per the Nov plan's "authenticated compatibility adapter". |
-| **Overnight shift / timezone (18:00→03:00)** | Transform once, with the rule written down and tested. The facts: the policy stores wall-clock **strings** `"18:00"`/`"03:00"` (`models.py:70-71`), the performance math hard-codes `time(18,0)`/`time(3,0)` and derives `_SHIFT_CROSSES_MIDNIGHT` from them (`services.py:435-439`), `shift_start_datetime` localizes to `ZoneInfo(settings.timezone)` = `Asia/Tashkent` (`services.py:82-85`, `config.py:11`), the HR-sheet importer builds aware datetimes and adds a day when `check_out < check_in` (`attendance_sheet.py:193-196`), and the performance path strips tzinfo via `_naive()` to keep wall-clock arithmetic safe against either shape (`services.py:442-444`, `:527-546`). On PostgreSQL every column is `timestamptz`, so naive values are rejected at the boundary instead of silently mixed — the known crash (naive sheet cell → `calculate_attendance_status` subtracting an aware start, `google_sheets.py:274-281` → `services.py:107`, 500 on `POST /google-sheet/import`, `WISHLIST.md:199-207`) becomes a **transform test case with one correct answer**: localize to `Asia/Tashkent`, then attribute to the shift day that owns 18:00. | The same transform work still has to happen — it just happens **twice**, at every adapter read and write, forever. SQLite keeps returning naive datetimes (`platform/sessions.py:35-36` documents exactly this for the session table), so the adapter owns localization on the way out and de-localization on the way in, and `_naive()`-style defensive stripping stays load-bearing in the new stack. Shift-day attribution for overnight rows is enforced by adapter code rather than by column types, so a bug there is a silent data error, not an error. |
-| **Reconciliation & rollback** | Reconciliation is a one-time, repeatable event with a definition of done: counts, checksums, ids/FKs/nulls/status vocabularies and sampled rows per table (`ROADMAP.md:235-238`, `:270-273`), rehearsed on a copy and repeated from a fresh snapshot. Rollback is "legacy is still serving on :8001 and was never written to" (ADR 0004 decisions 1, 3) until the W9 switch; after the switch the runbook states the disposition of post-switch writes (ADR 0004 decision 5). One backup/restore story, one restore drill. | Nothing to reconcile at the start — that is the real benefit. The cost is that reconciliation never ends: two stores with no shared transaction must be checked continuously, and "legacy history provably untouched" (ADR 0002:57-60) is only true while the adapter is read-only. **Note the tension:** ADR 0004 decision 3 says nothing in the new stack writes to the legacy database at any point before cutover, so the **write half of a read/write adapter cannot be exercised against the live legacy DB before the cutover window**. Under Option B the adapter runs read-only until cutover and its write path is proven only against copies — which makes the first real write the cutover itself unless Leo explicitly rules otherwise. | 
-| **Operational complexity** | One engine to host, back up and restore-drill — but PostgreSQL is **new** operational surface, and hosting + budget are **open decision 1** with the legacy Mac offline (ADR 0002 consequences, ADR 0004:107-109). `backend/app/db.py:23-26` already branches `check_same_thread` on a SQLite URL, so both URLs stay valid side by side; the legacy process keeps its SQLite path until cutover either way (ADR 0004 decision 1). | Two engines, two credential sets, two backup/restore procedures, and a second session factory: `db.py:23-26` builds exactly one engine from one URL at import time, so the adapter needs its own engine/sessionmaker and an explicit rule that no SQLAlchemy session ever spans both. Hosting (decision 1) is still required for PostgreSQL, so Option B does not avoid that cost — it adds SQLite operations on top. |
+| **Overnight shift / timezone (18:00→03:00)** | Transform once, with the rule written down and tested. The facts: the policy stores wall-clock **strings** `"18:00"`/`"03:00"` (`models.py:70-71`), the performance math hard-codes `time(18,0)`/`time(3,0)` and derives `_SHIFT_CROSSES_MIDNIGHT` from them (`services.py:435-439`), `shift_start_datetime` localizes to `ZoneInfo(settings.timezone)` = `Asia/Tashkent` (`services.py:82-85`, `config.py:11`), the HR-sheet importer builds aware datetimes and adds a day when `check_out < check_in` (`attendance_sheet.py:193-196`), and the performance path strips tzinfo via `_naive()` to keep wall-clock arithmetic safe against either shape (`services.py:442-444`, `:527-546`). On PostgreSQL every column is `timestamptz`, so naive values are rejected at the boundary instead of silently mixed — the known crash (naive sheet cell → `calculate_attendance_status` subtracting an aware start, `google_sheets.py:274-281` → `services.py:107`, 500 on `POST /google-sheet/import`, `WISHLIST.md:199-207`) becomes a **transform test case with one correct answer**: localize to `Asia/Tashkent`, keep the row's explicit `shift_date`, and advance only an overnight check-out into the next calendar day (§3 step 5). | The same transform work still has to happen — it just happens **twice**, at every adapter read and write, forever. SQLite keeps returning naive datetimes (`platform/sessions.py:35-36` documents exactly this for the session table), so the adapter owns localization on the way out and de-localization on the way in, and `_naive()`-style defensive stripping stays load-bearing in the new stack. Shift-day attribution for overnight rows is enforced by adapter code rather than by column types, so a bug there is a silent data error, not an error. |
+| **Reconciliation & rollback** | Reconciliation is a one-time, repeatable event with a definition of done: counts, checksums, ids/FKs/nulls/status vocabularies and sampled rows per table (`ROADMAP.md:235-238`, `:270-273`), rehearsed on a copy and repeated from a fresh snapshot. Rollback is "legacy is unmodified and was never written to" (ADR 0004 decisions 1, 3) until the W9 switch — note that *serving* on :8001 is a further condition, not a given: the legacy Mac host is offline, so legacy is an executable fallback only once hosting is restored (**open decision 1**, ADR 0004:49-55, `:100-103`). After the switch the runbook states the disposition of post-switch writes (ADR 0004 decision 5). One backup/restore story, one restore drill. | Nothing to reconcile at the start — that is the real benefit. The cost is that reconciliation never ends: two stores with no shared transaction must be checked continuously, and "legacy history provably untouched" (ADR 0002:57-60) is only true while the adapter is read-only. **Note the tension:** ADR 0004 decision 3 says nothing in the new stack writes to the legacy database at any point before cutover, so the **write half of a read/write adapter cannot be exercised against the live legacy DB before the cutover window**. Under Option B the adapter runs read-only until cutover and its write path is proven only against copies — which makes the first real write the cutover itself unless Leo explicitly rules otherwise. | 
+| **Operational complexity** | One engine to host, back up and restore-drill — but PostgreSQL is **new** operational surface, and hosting + budget are **open decision 1** with the legacy Mac offline (ADR 0002 consequences, ADR 0004:117-119). `backend/app/db.py:23-26` already branches `check_same_thread` on a SQLite URL, so both URLs stay valid side by side; the legacy process keeps its SQLite path until cutover either way (ADR 0004 decision 1). | Two engines, two credential sets, two backup/restore procedures, and a second session factory: `db.py:23-26` builds exactly one engine from one URL at import time, so the adapter needs its own engine/sessionmaker and an explicit rule that no SQLAlchemy session ever spans both. Hosting (decision 1) is still required for PostgreSQL, so Option B does not avoid that cost — it adds SQLite operations on top. |
 | **Cutover impact** | W2 is a **migration wave** (ADR 0002:66-67). The migration is rehearsed in W2 on a copy and measured in W9; the real run stops for Leo (ADR 0002 decision 5, ADR 0004 decision 6). At the switch the quiesce order covers all five writers, then exactly one writer remains (ADR 0004 decision 4). Cutover is one coordinated event, already the plan of record. | W2 is an **adapter-boundary wave** (ADR 0002:66-67). Cutover is smaller — no attendance data moves — but it is not eliminated: writer ownership still transfers to the new process, and the adapter becomes the permanent single writer. The migration is deferred, not avoided; whenever consolidation is wanted later it costs the same transform plus the adapter's removal, against a larger dataset. |
 
 ### Where the two options genuinely differ, in one line each
@@ -122,10 +122,26 @@ need no predecessor.
      `settings.timezone` (`Asia/Tashkent`, `config.py:11`). Aware values pass through unchanged.
      Ambiguous/nonexistent local times (DST) must have a stated policy even though Tashkent has no
      DST today — state it, do not leave it implicit.
-   - **Shift-day attribution:** a row belongs to the shift day whose 18:00 start it follows; a
-     check-out between midnight and ~03:00 belongs to the **previous** `shift_date`, matching the
-     importer's `check_out < check_in → +1 day` rule (`attendance_sheet.py:195-196`) and the
-     offset-from-scheduled-start math (`services.py:527-546`).
+   - **Shift-day attribution:** the row's `shift_date` is authoritative and is **never recomputed
+     from the clock**. Both wall-clock times are combined with that explicit `shift_date`
+     (`attendance_sheet.py:193-194`), and then **only the check-out** is advanced by one calendar
+     day, and only when it would otherwise fall before the check-in
+     (`attendance_sheet.py:195-196`) — so an overnight pair reads `shift_date 18:00 →
+     shift_date + 1 ≈ 03:00`, and the check-in is never moved at all. An **early arrival is not
+     reattributed to the preceding day**: 17:55 against an 18:00 start stays on its own `shift_date`,
+     scores `minutes_late = 0` / `on_time` because the lateness math clamps at zero
+     (`services.py:107-109`), and keeps its true negative offset only in the performance averages
+     (`services.py:527-546`). Carry every row over with its stored `shift_date` unchanged.
+   - **Shift-day reconciliation exceptions** (a separate rule — these are *not* fixed by
+     reattributing the day): rows whose `shift_date` is missing or unparseable; rows with a check-out
+     but no check-in, where the `check_out < check_in → +1 day` rule has nothing to compare against;
+     check-outs whose wall-clock sits in the daytime gap between the shift end and the next shift
+     start (`"03:00"`–`"18:00"`, `models.py:70-71`), where advancing a day would land a full day out;
+     and two rows that would collide on `uq_attendance_person_shift` after the transform. Each of
+     these **stops the load** and is reported (§5 gate 2) — never merged, defaulted or re-dated. The
+     thresholds come from `attendance_policy` (`shift_start_local` / `shift_end_local` /
+     `grace_minutes`), not from hard-coded times, and overnight rows stay a named sample class in
+     `reconcile_legacy.py` (`ROADMAP.md:265`).
    - **Report ratings carry as-is.** `migrate_report_rating` already rescaled 1–4 bands ×25 to 0–100
      (`bootstrap.py:55-94`); re-scaling would corrupt them. Assert every row satisfies
      `ck_report_rating` and reject rather than coerce.
@@ -142,9 +158,14 @@ need no predecessor.
    column checksums, PK/FK integrity, null counts, status-vocabulary histograms, and N sampled rows
    with a stable sampling seed. Overnight-shift rows are a named sample class, asserted per row
    (`ROADMAP.md:265`).
-7. **(parallel) Sequence reset.** Every PK is a SQLAlchemy `Integer` primary key; after a load that
-   preserves ids, PostgreSQL identity/serial sequences must be advanced past `max(id)` per table, or
-   the first new insert collides. Add it to the load stage and assert it in reconciliation.
+7. **(parallel) Sequence reset — sequence-backed integer PKs only.** Most tables have a SQLAlchemy
+   `Integer` primary key, but **not all**: `project_topics.topic_id` is a `String(80)` PK
+   (`models.py:164`) with no sequence behind it, and `goals`, `project_conditions` and `project_logs`
+   reference it by that string. After a load that preserves ids, advance the PostgreSQL
+   identity/serial sequence past `max(id)` for **every sequence-backed integer primary key** — and
+   skip the rest, where `pg_get_serial_sequence` returns NULL and a reset is meaningless. Derive the
+   list from the metadata (integer PK **and** a sequence) rather than looping over all 16 tables, and
+   assert that list in reconciliation, so a later string-keyed table does not silently break the step.
 8. **Rehearse twice.** Two runs from two fresh snapshots must produce identical reconciliation output
    (`ROADMAP.md:271-272`). Commit the report with synthetic or redacted numbers only.
 
@@ -184,8 +205,10 @@ need no predecessor.
 **Raphael — gate**
 
 15. Reconciliation verdict (counts, checksums, ids/FKs/nulls/statuses, sampled rows match), contract
-    corpus green, repeatability proven, and the per-wave check that :8001 still serves the unchanged
-    envelope (ADR 0004 decision 7).
+    corpus green, repeatability proven, and the per-wave legacy check: unmodified code verified, and
+    the unchanged-envelope check against a live :8001 either green or recorded as **blocked on
+    hosting** while the legacy host is offline — never as passed (ADR 0004 decision 7, open
+    decision 1).
 
 ---
 
@@ -259,9 +282,9 @@ are shared with Option A — the snapshot and the schema diff are needed either 
 **Raphael — gate**
 
 13. Adapter contract tests green (both timezone directions, single-writer enforcement, no
-    cross-binding), Viper corpus green through the adapter, the :8001 unchanged-and-serving check
-    (ADR 0004 decision 7), and an explicit verdict that the adapter performed **no writes** to any
-    legacy file.
+    cross-binding), Viper corpus green through the adapter, the :8001 legacy check (unmodified
+    verified; live-host envelope check green or **blocked on hosting** — ADR 0004 decision 7, open
+    decision 1), and an explicit verdict that the adapter performed **no writes** to any legacy file.
 
 ---
 
@@ -282,8 +305,10 @@ These are not guidance. Work stops at each of them.
 3. **The legacy app on :8001 is untouched until cutover.** No code, config, schema or service change
    lands on it through W1–W8 (ADR 0004 decision 1), and the legacy database is **read-only to the
    rebuild** — nothing in the new stack writes to it at any point before cutover (ADR 0004
-   decision 3). Rehearsals work from snapshots. Every wave re-verifies that :8001 still serves the
-   unchanged `{data, meta, error}` envelope (ADR 0004 decision 7, `main.py:116-123`).
+   decision 3). Rehearsals work from snapshots. Every wave re-verifies that the legacy app is
+   unmodified, and that a live :8001 still serves the unchanged `{data, meta, error}` envelope — the
+   latter only once the offline legacy host is back (**open decision 1**); until then the wave records
+   it as blocked, not passed (ADR 0004 decision 7, `main.py:116-123`).
 4. **No migration or write against real data without Leo's explicit go-ahead for that exact run**
    (ADR 0002 decision 5). Rehearsal is not the migration: the real run is W9 and it stops for Leo
    (ADR 0004 decision 6).
@@ -309,4 +334,4 @@ These are not guidance. Work stops at each of them.
 4. **Option B only:** confirm the boundary table list in §4 step 1, especially the contested
    `goals` / `goal_logs` / `project_*` group whose FKs cross the line.
 5. **Decision 1** — hosting and budget. PostgreSQL needs a host under **both** options; the legacy Mac
-   is offline (ADR 0004:107-109).
+   is offline (ADR 0004:117-119).

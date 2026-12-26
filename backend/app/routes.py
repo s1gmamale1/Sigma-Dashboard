@@ -23,7 +23,7 @@ from .config import Settings, get_settings
 from .db import get_db, utc_now
 from .google_sheets import GoogleSheetError, get_sheet_preview, import_google_sheet_dashboard_data
 from .permissions import permissions_for
-from .platform.sessions import revoke_user_sessions
+from .platform.sessions import claim_login, revoke_user_sessions
 from .models import (
     Assignment,
     AuthSession,
@@ -203,26 +203,36 @@ def login(
     one that must be rotated before the rest of the API will respond).
     """
     client_key = request.client.host if request.client else "unknown"
-    if not ratelimit.allow(client_key):
+    # Reserve the failure slot *before* bcrypt, so concurrent attempts share one budget.
+    rate_token = ratelimit.reserve(client_key)
+    if rate_token is None:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Too many login attempts — try again in a minute",
         )
     user = db.scalar(select(User).where(User.username == payload.username))
-    if user is None or not user.active or not check_password(payload.password, user.password_hash):
-        ratelimit.record_failure(client_key)
+    # Snapshot the hash bcrypt is about to verify; claim_login re-asserts it is still live.
+    expected_hash = user.password_hash if user else ""
+    if user is None or not user.active or not check_password(payload.password, expected_hash):
+        # The reservation stays spent: this attempt *is* the failure it paid for.
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid username or password")
-    user.last_login_at = utc_now()
+    # Refuse a login whose password was changed, reset or disabled while bcrypt ran.
+    claim_login(db, user, expected_hash)
+    # Read the response fields while the instance is still loaded: the commit below
+    # expires every attribute on it.
+    username, display_name, role = user.username, user.display_name, user.role
+    must_change_password = user.must_change_password
+    ratelimit.release(client_key, rate_token)
     db.commit()
-    token, expires_at = create_access_token(settings, user.username, user.role)
+    token, expires_at = create_access_token(settings, username, role)
     return ok(
         LoginResponse(
             access_token=token,
             expires_at=expires_at,
-            username=user.username,
-            display_name=user.display_name,
-            role=user.role,  # type: ignore[arg-type]
-            must_change_password=user.must_change_password,
+            username=username,
+            display_name=display_name,
+            role=role,  # type: ignore[arg-type]
+            must_change_password=must_change_password,
         )
     )
 

@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from .. import ratelimit
 from ..auth import check_password, get_current_user, hash_password
 from ..config import Settings, get_settings
-from ..db import get_db, utc_now
+from ..db import get_db
 from ..models import User
 from ..permissions import permissions_for
 from ..routes import ok
@@ -19,6 +19,7 @@ from ..schemas import Envelope, LoginRequest
 from .sessions import (
     CSRF_COOKIE,
     SESSION_COOKIE,
+    claim_login,
     issue_session,
     lookup_session,
     revoke_session,
@@ -73,23 +74,31 @@ def session_login(
 ) -> Envelope:
     """Sign in and start a server-side session carried by an HttpOnly cookie."""
     client_key = request.client.host if request.client else "unknown"
-    if not ratelimit.allow(client_key):
+    # Reserve the failure slot *before* bcrypt, so concurrent attempts share one budget.
+    rate_token = ratelimit.reserve(client_key)
+    if rate_token is None:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Too many login attempts — try again in a minute",
         )
     user = db.scalar(select(User).where(User.username == payload.username))
+    # Snapshot the hash bcrypt is about to verify; claim_login re-asserts it is still live.
+    expected_hash = user.password_hash if user else _DUMMY_HASH
     # Always pay for exactly one bcrypt check so unknown and disabled usernames take
     # as long as a wrong password and the response time doesn't reveal which accounts exist.
-    password_ok = check_password(payload.password, user.password_hash if user else _DUMMY_HASH)
+    password_ok = check_password(payload.password, expected_hash)
     if user is None or not user.active or not password_ok:
-        ratelimit.record_failure(client_key)
+        # The reservation stays spent: this attempt *is* the failure it paid for.
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid username or password")
-    user.last_login_at = utc_now()
+    claim_login(db, user, expected_hash)
+    # Read the response fields while the instance is still loaded: issue_session commits,
+    # which expires every attribute on it.
+    user_payload = _user_payload(user)
+    ratelimit.release(client_key, rate_token)
     raw_session, raw_csrf, _ = issue_session(db, user, settings)
     _set_cookie(response, SESSION_COOKIE, raw_session, settings, httponly=True)
     _set_cookie(response, CSRF_COOKIE, raw_csrf, settings, httponly=False)
-    return ok({**_user_payload(user), "csrf_token": raw_csrf})
+    return ok({**user_payload, "csrf_token": raw_csrf})
 
 
 @router.get("/session", response_model=Envelope)
