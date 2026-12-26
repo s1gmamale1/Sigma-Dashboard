@@ -6,6 +6,8 @@ Synthetic accounts only. The legacy bearer path is asserted unchanged alongside.
 import os
 import re
 import threading
+import time
+from contextlib import contextmanager
 
 import pytest
 from fastapi.testclient import TestClient
@@ -624,27 +626,17 @@ def _psycopg_url(url: str) -> str:
     return url
 
 
-@pytest.fixture(params=["sqlite", "postgresql"])
-def ordered_engine(request, tmp_path):
-    """One engine per backend: SQLite always, plus a throwaway PostgreSQL database
-    when `SIGMA_TEST_PG_URL` names a server (the maintenance-connection convention of
-    test_alembic_baseline.py — the named database is never dropped). Statement order
-    is what production's row locking depends on, so PostgreSQL is the run that counts;
-    the SQLite run keeps the assertion live in the default, dependency-free test run."""
-    if request.param == "sqlite":
-        engine = create_engine(
-            f"sqlite:///{tmp_path / 'order.db'}", connect_args={"check_same_thread": False}
-        )
-        Base.metadata.create_all(engine)
-        try:
-            yield engine
-        finally:
-            engine.dispose()
-        return
+@contextmanager
+def _throwaway_pg_engine(prefix: str):
+    """A PostgreSQL database of its own, schema loaded, dropped again on exit.
 
+    Skips the test when `SIGMA_TEST_PG_URL` is unset. Follows the maintenance-connection
+    convention of test_alembic_baseline.py: the URL names a database that is only ever
+    connected *through*, never dropped, and each test gets `<prefix>_<random>`.
+    """
     maintenance = os.environ.get(PG_URL_ENV)
     if not maintenance:
-        pytest.skip(f"{PG_URL_ENV} is not set; PostgreSQL statement-order check skipped")
+        pytest.skip(f"{PG_URL_ENV} is not set; PostgreSQL row-locking check skipped")
 
     import uuid
 
@@ -652,7 +644,7 @@ def ordered_engine(request, tmp_path):
     from sqlalchemy.engine import make_url
 
     url = make_url(_psycopg_url(maintenance))
-    name = f"sigma_order_test_{uuid.uuid4().hex[:8]}"
+    name = f"{prefix}_{uuid.uuid4().hex[:8]}"
     admin = create_engine(url, isolation_level="AUTOCOMMIT")
     with admin.connect() as conn:
         conn.execute(text(f'CREATE DATABASE "{name}"'))
@@ -665,6 +657,27 @@ def ordered_engine(request, tmp_path):
         with admin.connect() as conn:
             conn.execute(text(f'DROP DATABASE IF EXISTS "{name}"'))
         admin.dispose()
+
+
+@pytest.fixture(params=["sqlite", "postgresql"])
+def ordered_engine(request, tmp_path):
+    """One engine per backend: SQLite always, plus a throwaway PostgreSQL database
+    when `SIGMA_TEST_PG_URL` names a server. Statement order is what production's row
+    locking depends on, so PostgreSQL is the run that counts; the SQLite run keeps the
+    assertion live in the default, dependency-free test run."""
+    if request.param == "sqlite":
+        engine = create_engine(
+            f"sqlite:///{tmp_path / 'order.db'}", connect_args={"check_same_thread": False}
+        )
+        Base.metadata.create_all(engine)
+        try:
+            yield engine
+        finally:
+            engine.dispose()
+        return
+
+    with _throwaway_pg_engine("sigma_order_test") as engine:
+        yield engine
 
 
 @pytest.fixture
@@ -733,6 +746,199 @@ def test_admin_reset_updates_users_before_auth_sessions(traced_env):
     assert password_at >= 0, statements
     assert revoke_at >= 0, statements
     assert password_at < revoke_at, [statements[password_at], statements[revoke_at]]
+
+
+# --------------------------------------------------------------------------- #
+# Review fix (Important): `delete_user` used to DELETE FROM auth_sessions before it
+# locked the `users` row — the mirror image of change_password / reset_user_password,
+# which lock users → auth_sessions. Two handlers that take the same pair of locks in
+# opposite orders deadlock on PostgreSQL when they race on one user, so delete_user
+# must take the `users` row lock first as well.
+# --------------------------------------------------------------------------- #
+
+USERS_ROW_LOCK = r"SELECT\b.*\bFROM users\b.*\bFOR UPDATE\b"
+SESSIONS_DELETE = r"DELETE FROM auth_sessions\b"
+USERS_DELETE = r"DELETE FROM users\b"
+
+
+def _index_matching(statements: list[str], pattern: str) -> int:
+    """Position of the first traced statement matching `pattern` (whitespace collapsed)."""
+    for index, statement in enumerate(statements):
+        if re.search(pattern, " ".join(statement.split()), re.IGNORECASE):
+            return index
+    return -1
+
+
+def test_delete_user_locks_the_user_row_before_touching_auth_sessions(ordered_engine, traced_env):
+    """The `users` row lock is taken before the first statement against `auth_sessions`."""
+    from backend.app.models import AuthSession
+
+    client, db, statements = traced_env
+    assert db.autoflush is False  # the production setting these ordering tests exist for
+    victim_id = db.scalar(select(User).where(User.username == "syn-manager")).id
+    assert login(client, username="syn-manager").status_code == 200
+    client.cookies.clear()
+    headers = admin_bearer(client)
+    db.expire_all()
+    # There must be rows under `auth_sessions` for the delete to lock, or the ordering
+    # this test is about would never arise.
+    assert db.scalars(select(AuthSession).where(AuthSession.user_id == victim_id)).all() != []
+    statements.clear()  # trace the delete request only
+
+    deleted = client.delete(f"/api/v1/users/{victim_id}", headers=headers)
+    assert deleted.status_code == 200, deleted.text
+
+    sessions_at = _index_matching(statements, SESSIONS_DELETE)
+    user_at = _index_matching(statements, USERS_DELETE)
+    lock_at = _index_matching(statements, USERS_ROW_LOCK)
+    assert sessions_at >= 0, statements
+    assert user_at >= 0, statements
+
+    if ordered_engine.dialect.name == "postgresql":
+        assert lock_at >= 0, statements  # `SELECT ... FOR UPDATE` really reached the server
+        assert lock_at < sessions_at, [statements[lock_at], statements[sessions_at]]
+        assert lock_at < user_at, [statements[lock_at], statements[user_at]]
+    else:
+        # SQLite has no row locks and its dialect renders no FOR UPDATE clause, so this
+        # run proves the behaviour only; PostgreSQL above is where the order is enforced.
+        assert lock_at == -1, statements
+
+    # Both backends: the user is gone and took its sessions with it.
+    db.expire_all()
+    assert db.get(User, victim_id) is None
+    assert db.scalars(select(AuthSession).where(AuthSession.user_id == victim_id)).all() == []
+
+
+GATE_SECONDS = 2.0
+
+
+@pytest.fixture
+def deadlock_engine():
+    """A PostgreSQL database of its own for the delete/reset race.
+
+    PostgreSQL only: row locks and deadlock detection are the entire subject here and
+    SQLite has neither, so there is nothing a SQLite run could prove.
+    """
+    with _throwaway_pg_engine("sigma_deadlock_test") as engine:
+        yield engine
+
+
+def test_concurrent_reset_and_delete_of_one_user_do_not_deadlock(deadlock_engine, monkeypatch):
+    """An admin password reset and a delete racing on one user must not deadlock.
+
+    The interleaving is forced rather than hoped for: the reset is parked holding its
+    `users` row lock (its flush has already run) and the delete is released into that
+    window. Under the old order the delete took the `auth_sessions` locks first and then
+    waited on `users` while the reset waited on `auth_sessions` — ABBA, and PostgreSQL
+    killed one of them with `DeadlockDetected`. Taking `users` first, the delete simply
+    blocks on the row lock, so the gate below times out — that timeout is the pass.
+    """
+    from fastapi import HTTPException
+
+    from backend.app import routes as app_routes
+    from backend.app.models import AuthSession
+    from backend.app.platform.sessions import issue_session
+    from backend.app.schemas import ResetPasswordRequest
+
+    settings = make_settings()
+    factory = production_sessionmaker(deadlock_engine)
+    with factory() as seed:
+        seed.add_all(
+            [
+                User(username="syn-admin", display_name="Syn Admin", password_hash=hash_password(PASSWORD), role="admin"),
+                User(username="syn-manager", display_name="Syn Manager", password_hash=hash_password(PASSWORD), role="manager"),
+            ]
+        )
+        seed.commit()
+        admin_id = seed.scalar(select(User).where(User.username == "syn-admin")).id
+        victim = seed.scalar(select(User).where(User.username == "syn-manager"))
+        victim_id = victim.id
+        for _ in range(2):  # live rows for the delete to lock
+            issue_session(seed, victim, settings)
+
+    users_locked = threading.Event()  # the reset holds the `users` row lock
+    sessions_touched = threading.Event()  # the delete reached `auth_sessions`
+    raced_sessions_first: list[bool] = []  # ...and did so *inside* the deadlock window
+    delete_ident: list[int] = []
+
+    def watch(conn, cursor, statement, parameters, context, executemany):
+        if delete_ident and threading.get_ident() == delete_ident[0] and "auth_sessions" in statement.lower():
+            sessions_touched.set()
+
+    event.listen(deadlock_engine, "before_cursor_execute", watch)
+    real_revoke = app_routes.revoke_user_sessions
+
+    def gated_revoke(db, user_id):
+        # `reset_user_password` has flushed `UPDATE users` by now, so its row lock is held
+        # and `auth_sessions` has not been touched yet: exactly the deadlock window.
+        users_locked.set()
+        raced_sessions_first.append(sessions_touched.wait(timeout=GATE_SECONDS))
+        return real_revoke(db, user_id)
+
+    monkeypatch.setattr(app_routes, "revoke_user_sessions", gated_revoke)
+
+    def reset_worker():
+        with factory() as db:
+            return app_routes.reset_user_password(
+                victim_id,
+                ResetPasswordRequest(temp_password=NEW_PASSWORD),
+                db=db,
+                admin=db.get(User, admin_id),
+            )
+
+    def delete_worker():
+        delete_ident.append(threading.get_ident())
+        with factory() as db:
+            admin = db.get(User, admin_id)  # plain SELECT: takes no lock, blocks on none
+            assert users_locked.wait(timeout=30), "the reset never reached its row lock"
+            return app_routes.delete_user(victim_id, db=db, admin=admin)
+
+    results: dict[str, object] = {}
+
+    def runner(name, work):
+        def run() -> None:
+            try:
+                results[name] = work()
+            except BaseException as exc:  # kept, not swallowed: asserted on below
+                results[name] = exc
+
+        return threading.Thread(target=run, name=name)
+
+    threads = [runner("reset", reset_worker), runner("delete", delete_worker)]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+            assert not thread.is_alive(), f"{thread.name} never finished: {results}"
+    finally:
+        event.remove(deadlock_engine, "before_cursor_execute", watch)
+
+    assert users_locked.is_set()  # the race window really opened
+
+    # The claim itself: neither side was killed by the deadlock detector, and one of
+    # them committed. A loser is only allowed to lose by finding the user already gone.
+    for name, outcome in results.items():
+        assert "deadlock" not in str(outcome).lower(), (name, repr(outcome))
+        if isinstance(outcome, HTTPException):
+            assert outcome.status_code == 404, (name, outcome.status_code, outcome.detail)
+        else:
+            assert not isinstance(outcome, BaseException), (name, repr(outcome))
+    assert any(not isinstance(outcome, BaseException) for outcome in results.values()), results
+
+    # And the reason there was no deadlock: the delete was parked on the `users` lock for
+    # the whole window, so it never held an `auth_sessions` lock the reset had to wait on.
+    assert raced_sessions_first == [False], raced_sessions_first
+    assert sessions_touched.is_set()  # it did delete them — afterwards, in its own turn
+
+    with factory() as check:
+        remaining = check.scalars(select(AuthSession).where(AuthSession.user_id == victim_id)).all()
+        if isinstance(results["delete"], BaseException):
+            assert check.get(User, victim_id) is not None  # the delete lost, cleanly
+            assert remaining and all(row.revoked_at is not None for row in remaining)
+        else:
+            assert check.get(User, victim_id) is None
+            assert remaining == []
 
 
 UNUSABLE_AUTH = ["", "Bearer", "Bearer ", "Basic x"]
@@ -1224,6 +1430,111 @@ def test_reserve_and_settle_prune_expired_failures_and_empty_keys(monkeypatch):
         ratelimit.release("198.51.100.6", 10**9)
         ratelimit.fail("198.51.100.6", 10**9)
         assert set(ratelimit.snapshot()) == {RACE_CLIENT}
+    finally:
+        ratelimit.reset()
+
+
+# --------------------------------------------------------------------------- #
+# Review fix (Minor): every `time.monotonic()` read must happen *inside* `_lock`.
+# A timestamp read before the lock can be older than one a thread that won the lock
+# already appended, and `_prune` only pops from the head of `confirmed_failures` —
+# so an out-of-order entry pins every newer failure in the window and keeps a client
+# locked out past it.
+# --------------------------------------------------------------------------- #
+
+CLOCK_PROBE_CLIENT = "198.51.100.8"
+
+
+class _LockProbeClock:
+    """Monotonic clock that records whether `ratelimit`'s lock was held on each read."""
+
+    def __init__(self) -> None:
+        self.ticks = 0
+        self.held: list[bool] = []
+
+    def monotonic(self) -> float:
+        self.held.append(ratelimit._lock.locked())
+        self.ticks += 1
+        return float(self.ticks)
+
+
+class _HandshakeClock:
+    """A monotonic clock that parks its first caller until a second thread has charged.
+
+    Read inside the lock, the first caller parks *holding* the lock, the second thread
+    cannot get in to charge, and the wait times out — that timeout is the passing case.
+    Read outside the lock, the second thread records its newer timestamp first and the
+    first caller then appends an older one behind it.
+    """
+
+    def __init__(self) -> None:
+        self.first_read = threading.Event()
+        self.released = threading.Event()
+        self._parked = False
+
+    def monotonic(self) -> float:
+        value = time.monotonic()
+        if not self._parked:
+            self._parked = True
+            self.first_read.set()
+            self.released.wait(timeout=GATE_SECONDS)
+        return value
+
+
+def test_every_rate_limit_clock_read_happens_under_the_lock(monkeypatch):
+    clock = _LockProbeClock()
+    monkeypatch.setattr(ratelimit, "time", clock)
+    ratelimit.reset()
+    try:
+        token = ratelimit.reserve(CLOCK_PROBE_CLIENT)
+        ratelimit.fail(CLOCK_PROBE_CLIENT, token)  # _settle(failed=True)
+        ratelimit.release(CLOCK_PROBE_CLIENT, ratelimit.reserve(CLOCK_PROBE_CLIENT))
+        ratelimit.record_failure(CLOCK_PROBE_CLIENT)
+        ratelimit.allow(CLOCK_PROBE_CLIENT)
+        ratelimit.snapshot()
+        assert clock.held, "no clock read was observed at all"
+        assert all(clock.held), clock.held
+    finally:
+        ratelimit.reset()
+
+
+@pytest.mark.parametrize("entry", ["settle", "record_failure"])
+def test_failure_timestamps_stay_monotonic_under_contention(entry, monkeypatch):
+    """Two threads charging a failure at once leave `confirmed_failures` in order."""
+    ratelimit.reset()
+    try:
+        if entry == "settle":
+            tokens = [ratelimit.reserve(CLOCK_PROBE_CLIENT) for _ in range(2)]  # on the real clock
+            assert all(token is not None for token in tokens)
+
+            def charge(index: int) -> None:
+                ratelimit.fail(CLOCK_PROBE_CLIENT, tokens[index])
+
+        else:
+
+            def charge(index: int) -> None:
+                ratelimit.record_failure(CLOCK_PROBE_CLIENT)
+
+        clock = _HandshakeClock()
+        monkeypatch.setattr(ratelimit, "time", clock)
+
+        first = threading.Thread(target=lambda: charge(0), name="first-charge")
+
+        def second_charge() -> None:
+            charge(1)
+            clock.released.set()  # only reached if the first caller is not holding the lock
+
+        second = threading.Thread(target=second_charge, name="second-charge")
+        first.start()
+        assert clock.first_read.wait(timeout=30), "the clock was never read"
+        second.start()
+        for thread in (first, second):
+            thread.join(timeout=30)
+            assert not thread.is_alive(), f"{thread.name} never finished"
+
+        stamps = list(ratelimit._windows[CLOCK_PROBE_CLIENT].confirmed_failures)
+        assert len(stamps) == 2, stamps
+        assert stamps == sorted(stamps), stamps
     finally:
         ratelimit.reset()
 

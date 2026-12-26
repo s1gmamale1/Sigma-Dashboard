@@ -131,8 +131,12 @@ def _settle(key: str, token: int, failed: bool) -> bool:
     `finally` that backstops a leak) finds it gone and does nothing. Returns whether
     this call was the one that settled it.
     """
-    now = time.monotonic()
     with _settled:
+        # Read the clock *inside* the lock: a timestamp taken outside it can be older
+        # than one a thread that got the lock first already appended, and `_prune`
+        # stops at the first in-window entry, so an out-of-order head would pin every
+        # later failure in the deque and keep the key locked out past its window.
+        now = time.monotonic()
         window = _windows.get(key)
         if window is None or token not in window.pending:
             return False
@@ -160,8 +164,8 @@ def allow(key: str) -> bool:
     Read-only probe kept for callers that only report state; login admission must use
     `reserve()` so the check and the charge cannot be interleaved.
     """
-    now = time.monotonic()
     with _settled:
+        now = time.monotonic()  # a clock read stale by the lock wait under-prunes
         _prune(now)
         window = _windows.get(key)
         return window is None or not window.spent
@@ -169,8 +173,8 @@ def allow(key: str) -> bool:
 
 def record_failure(key: str) -> None:
     """Charge one failed login to `key` outside the reservation flow (no token)."""
-    now = time.monotonic()
     with _settled:
+        now = time.monotonic()  # inside the lock, for the same reason as `_settle`
         _prune(now)
         _windows.setdefault(key, _Window()).confirmed_failures.append(now)
         _settled.notify_all()
@@ -178,8 +182,8 @@ def record_failure(key: str) -> None:
 
 def snapshot() -> dict[str, tuple[int, int]]:
     """Per active client key: (confirmed failures in the window, attempts in flight)."""
-    now = time.monotonic()
     with _settled:
+        now = time.monotonic()  # as in `allow()`: prune against the time we hold the lock
         _prune(now)
         return {
             key: (len(window.confirmed_failures), len(window.pending))

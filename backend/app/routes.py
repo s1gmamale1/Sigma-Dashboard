@@ -1161,7 +1161,13 @@ def delete_user(
 ) -> Envelope:
     """Permanently delete a user. You cannot delete yourself or the last active admin —
     disable those instead (PATCH active=false)."""
-    user = db.get(User, user_id)
+    # Take the `users` row lock *first*, before anything touches `auth_sessions`.
+    # `change_password` and `reset_user_password` lock in that order (users →
+    # auth_sessions, see the flush in each), so a delete that revoked sessions first
+    # would be the mirror image and the two could deadlock on PostgreSQL when they
+    # race on the same user. `with_for_update` emits `SELECT ... FOR UPDATE` there and
+    # is a plain (lock-free) SELECT on SQLite, which has no row locks to take.
+    user = db.get(User, user_id, with_for_update=True)
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="user not found")
     if user.id == admin.id:
