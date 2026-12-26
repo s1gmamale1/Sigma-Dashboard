@@ -3,12 +3,14 @@
 Synthetic accounts only. The legacy bearer path is asserted unchanged alongside.
 """
 
+import os
+import re
 import threading
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
-from sqlalchemy.orm import Session
+from sqlalchemy import create_engine, event, select
+from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from backend.app import ratelimit
@@ -29,6 +31,17 @@ def make_settings(**overrides) -> Settings:
     }
     values.update(overrides)
     return Settings(**values)
+
+
+def production_sessionmaker(engine) -> sessionmaker:
+    """A session factory configured exactly like `backend/app/db.py:SessionLocal`.
+
+    `autoflush=False` is the setting that matters for the ordering tests below: with
+    autoflush on, any `db.execute()` first flushes the pending ORM writes, which hides
+    a handler that revokes sessions before it has written the new password. Production
+    has it off, so tests that assert statement order must have it off too.
+    """
+    return sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
 
 
 @pytest.fixture
@@ -293,19 +306,19 @@ def test_rate_limit_prunes_expired_entries_and_empty_keys(monkeypatch):
         for _ in range(ratelimit.MAX_ATTEMPTS):
             ratelimit.record_failure("198.51.100.1")
         assert ratelimit.allow("198.51.100.1") is False
-        assert set(ratelimit._failures) == {"198.51.100.1"}
+        assert set(ratelimit.snapshot()) == {"198.51.100.1"}
 
         # Past the window the stale timestamps — and the now-empty client key — are gone,
-        # so a long-lived process does not accumulate one deque per IP ever seen.
+        # so a long-lived process does not accumulate one window per IP ever seen.
         clock.now += ratelimit.WINDOW_SECONDS + 1
         assert ratelimit.allow("198.51.100.1") is True
-        assert ratelimit._failures == {}
+        assert ratelimit.snapshot() == {}
 
         # A failure from an unrelated client also sweeps other clients' expired keys.
         ratelimit.record_failure("198.51.100.2")
         clock.now += ratelimit.WINDOW_SECONDS + 1
         ratelimit.record_failure("198.51.100.3")
-        assert set(ratelimit._failures) == {"198.51.100.3"}
+        assert set(ratelimit.snapshot()) == {"198.51.100.3"}
     finally:
         ratelimit.reset()
 
@@ -553,6 +566,175 @@ def test_admin_password_reset_does_not_revoke_the_admins_own_session(env):
     assert client.get("/api/v1/platform/auth/session").status_code == 200
 
 
+# --------------------------------------------------------------------------- #
+# Review fix (Important): the *statement order* of the password write and the
+# session revocation inside one transaction.
+#
+# Production's `SessionLocal` has `autoflush=False` (backend/app/db.py), so
+# `user.password_hash = ...` sits in the unit of work until something flushes it,
+# and the Core UPDATE inside `revoke_user_sessions()` does **not** flush it. Without
+# an explicit `db.flush()` the revocation therefore reaches the server first and
+# `UPDATE users` only lands at commit.
+#
+# That order matters because an in-flight login's `claim_login()` takes the write
+# lock on `users.id` and then writes `auth_sessions`. On PostgreSQL, row locks are
+# taken per statement, so a writer that locks `auth_sessions` first and `users`
+# last can interleave with a login that locked `users` first — the two transactions
+# no longer serialize on one row in a consistent order. Locking `users.id` first,
+# always, is what makes `claim_login()`'s guard airtight.
+# --------------------------------------------------------------------------- #
+
+PASSWORD_WRITE = ("users", "password_hash")
+REVOKE_WRITE = ("auth_sessions", "revoked_at")
+PG_URL_ENV = "SIGMA_TEST_PG_URL"
+
+
+def _set_clause(statement: str) -> str:
+    """The `SET ...` head of an UPDATE: whitespace collapsed, WHERE dropped, `=` tightened."""
+    collapsed = " ".join(statement.split())
+    head = re.split(r"\sWHERE\s", collapsed, maxsplit=1, flags=re.IGNORECASE)[0]
+    return re.sub(r"\s*=\s*", "=", head)
+
+
+def _index_of_update(statements: list[str], table: str, column: str) -> int:
+    """Position of the first traced statement that UPDATEs `table`, assigning `column`."""
+    for index, statement in enumerate(statements):
+        clause = _set_clause(statement)
+        if re.match(rf"UPDATE {table} SET\b", clause, re.IGNORECASE) and f"{column}=" in clause:
+            return index
+    return -1
+
+
+def _trace_statements(engine) -> list[str]:
+    """Record every statement `engine` sends to the server, in execution order."""
+    statements: list[str] = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+    return statements
+
+
+def _psycopg_url(url: str) -> str:
+    """This repo ships psycopg 3, so a bare `postgresql://` needs the driver spelled out."""
+    for prefix in ("postgresql://", "postgres://"):
+        if url.startswith(prefix):
+            return "postgresql+psycopg://" + url[len(prefix) :]
+    return url
+
+
+@pytest.fixture(params=["sqlite", "postgresql"])
+def ordered_engine(request, tmp_path):
+    """One engine per backend: SQLite always, plus a throwaway PostgreSQL database
+    when `SIGMA_TEST_PG_URL` names a server (the maintenance-connection convention of
+    test_alembic_baseline.py — the named database is never dropped). Statement order
+    is what production's row locking depends on, so PostgreSQL is the run that counts;
+    the SQLite run keeps the assertion live in the default, dependency-free test run."""
+    if request.param == "sqlite":
+        engine = create_engine(
+            f"sqlite:///{tmp_path / 'order.db'}", connect_args={"check_same_thread": False}
+        )
+        Base.metadata.create_all(engine)
+        try:
+            yield engine
+        finally:
+            engine.dispose()
+        return
+
+    maintenance = os.environ.get(PG_URL_ENV)
+    if not maintenance:
+        pytest.skip(f"{PG_URL_ENV} is not set; PostgreSQL statement-order check skipped")
+
+    import uuid
+
+    from sqlalchemy import text
+    from sqlalchemy.engine import make_url
+
+    url = make_url(_psycopg_url(maintenance))
+    name = f"sigma_order_test_{uuid.uuid4().hex[:8]}"
+    admin = create_engine(url, isolation_level="AUTOCOMMIT")
+    with admin.connect() as conn:
+        conn.execute(text(f'CREATE DATABASE "{name}"'))
+    engine = create_engine(url.set(database=name))
+    Base.metadata.create_all(engine)
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+        with admin.connect() as conn:
+            conn.execute(text(f'DROP DATABASE IF EXISTS "{name}"'))
+        admin.dispose()
+
+
+@pytest.fixture
+def traced_env(ordered_engine):
+    """A login client on `ordered_engine`, using production session settings, plus the
+    ordered list of statements the engine executed."""
+    db = production_sessionmaker(ordered_engine)()
+    db.add_all(
+        [
+            User(username="syn-admin", display_name="Syn Admin", password_hash=hash_password(PASSWORD), role="admin"),
+            User(username="syn-manager", display_name="Syn Manager", password_hash=hash_password(PASSWORD), role="manager"),
+        ]
+    )
+    db.commit()
+    statements = _trace_statements(ordered_engine)
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_settings] = lambda: make_settings()
+    ratelimit.reset()
+    client = TestClient(app)
+    try:
+        yield client, db, statements
+    finally:
+        client.close()
+        db.close()
+
+
+def test_change_password_updates_users_before_auth_sessions(traced_env):
+    client, db, statements = traced_env
+    assert db.autoflush is False  # the production setting this test exists for
+    session_login = login(client, username="syn-manager")
+    assert session_login.status_code == 200, session_login.text
+    statements.clear()  # trace the change-password request only
+
+    changed = client.post(
+        "/api/v1/auth/change-password",
+        json={"current_password": PASSWORD, "new_password": NEW_PASSWORD},
+        headers=csrf(session_login),
+    )
+    assert changed.status_code == 200, changed.text
+
+    password_at = _index_of_update(statements, *PASSWORD_WRITE)
+    revoke_at = _index_of_update(statements, *REVOKE_WRITE)
+    assert password_at >= 0, statements
+    assert revoke_at >= 0, statements
+    assert password_at < revoke_at, [statements[password_at], statements[revoke_at]]
+
+
+def test_admin_reset_updates_users_before_auth_sessions(traced_env):
+    client, db, statements = traced_env
+    assert db.autoflush is False
+    victim_id = db.scalar(select(User).where(User.username == "syn-manager")).id
+    assert login(client, username="syn-manager").status_code == 200
+    client.cookies.clear()
+    headers = admin_bearer(client)
+    statements.clear()  # trace the reset-password request only
+
+    reset = client.post(
+        f"/api/v1/users/{victim_id}/reset-password",
+        json={"temp_password": NEW_PASSWORD},
+        headers=headers,
+    )
+    assert reset.status_code == 200, reset.text
+
+    password_at = _index_of_update(statements, *PASSWORD_WRITE)
+    revoke_at = _index_of_update(statements, *REVOKE_WRITE)
+    assert password_at >= 0, statements
+    assert revoke_at >= 0, statements
+    assert password_at < revoke_at, [statements[password_at], statements[revoke_at]]
+
+
 UNUSABLE_AUTH = ["", "Bearer", "Bearer ", "Basic x"]
 
 
@@ -732,7 +914,10 @@ def _run_concurrently(work, count: int) -> list:
 
     def runner() -> None:
         barrier.wait()
-        outcome = work()
+        try:
+            outcome = work()
+        except Exception as exc:  # kept, not swallowed: it shows up in the assertion below
+            outcome = exc
         with guard:
             results.append(outcome)
 
@@ -745,15 +930,89 @@ def _run_concurrently(work, count: int) -> list:
     return results
 
 
-def test_reserve_admits_at_most_the_budget_under_concurrency():
-    """Concurrent reservations for one client share one budget, not one budget each."""
+def test_concurrent_failed_reservations_share_one_budget():
+    """Concurrent attempts that all turn out to be failures share one budget, not one each."""
     ratelimit.reset()
     try:
-        tokens = _run_concurrently(lambda: ratelimit.reserve(RACE_CLIENT), CONCURRENT_ATTEMPTS)
+
+        def attempt():
+            token = ratelimit.reserve(RACE_CLIENT)
+            if token is not None:
+                ratelimit.fail(RACE_CLIENT, token)  # this attempt was a wrong password
+            return token
+
+        tokens = _run_concurrently(attempt, CONCURRENT_ATTEMPTS)
         granted = [token for token in tokens if token is not None]
-        assert len(granted) == ratelimit.MAX_ATTEMPTS
-        assert len(set(granted)) == ratelimit.MAX_ATTEMPTS  # tokens are unique, so refunds cannot alias
+        assert len(granted) == ratelimit.MAX_ATTEMPTS, tokens
+        assert len(set(granted)) == ratelimit.MAX_ATTEMPTS  # unique, so settling cannot alias
+        assert ratelimit.snapshot() == {RACE_CLIENT: (ratelimit.MAX_ATTEMPTS, 0)}
         assert ratelimit.reserve(RACE_CLIENT) is None
+    finally:
+        ratelimit.reset()
+
+
+def test_reserve_waits_for_pending_attempts_instead_of_refusing_them():
+    """A full budget of *undecided* attempts delays the next one; it does not refuse it.
+
+    This is the bug: pending reservations used to count as failures, so a sixth
+    concurrent login was told 429 with zero failures on record. The outcome of the
+    in-flight attempts is what decides, so `reserve()` waits for one of them.
+    """
+    ratelimit.reset()
+    try:
+        tokens = [ratelimit.reserve(RACE_CLIENT) for _ in range(ratelimit.MAX_ATTEMPTS)]
+        assert all(token is not None for token in tokens)
+        assert ratelimit.snapshot() == {RACE_CLIENT: (0, ratelimit.MAX_ATTEMPTS)}
+
+        waited: list[int | None] = []
+        waiter = threading.Thread(target=lambda: waited.append(ratelimit.reserve(RACE_CLIENT)))
+        waiter.start()
+        waiter.join(timeout=0.3)
+        assert waiter.is_alive(), f"reserve() refused instead of waiting: {waited}"
+
+        ratelimit.release(RACE_CLIENT, tokens[0])  # one in-flight attempt proves valid
+        waiter.join(timeout=10)
+        assert not waiter.is_alive(), "reserve() never woke after a slot was freed"
+        assert waited and waited[0] is not None, waited  # admitted, not refused
+    finally:
+        ratelimit.reset()
+
+
+def test_reserve_refuses_once_the_pending_attempts_settle_as_failures():
+    """The waiter is admitted or refused by the *outcome* of the attempts it waited for."""
+    ratelimit.reset()
+    try:
+        tokens = [ratelimit.reserve(RACE_CLIENT) for _ in range(ratelimit.MAX_ATTEMPTS)]
+        waited: list[int | None] = []
+        waiter = threading.Thread(target=lambda: waited.append(ratelimit.reserve(RACE_CLIENT)))
+        waiter.start()
+        waiter.join(timeout=0.3)
+        assert waiter.is_alive()
+
+        for token in tokens:  # every one of them was a wrong password
+            ratelimit.fail(RACE_CLIENT, token)
+        waiter.join(timeout=10)
+        assert waited == [None], waited  # budget spent by confirmed failures → 429
+    finally:
+        ratelimit.reset()
+
+
+def test_settling_a_reservation_twice_is_a_no_op():
+    """`release()` after `fail()` must not refund a charged failure — the login routes
+    settle on the failure path and then hit an idempotent `release()` in their `finally`."""
+    ratelimit.reset()
+    try:
+        token = ratelimit.reserve(RACE_CLIENT)
+        ratelimit.fail(RACE_CLIENT, token)
+        assert ratelimit.snapshot() == {RACE_CLIENT: (1, 0)}
+        ratelimit.release(RACE_CLIENT, token)  # the backstop in the route's finally
+        assert ratelimit.snapshot() == {RACE_CLIENT: (1, 0)}
+
+        other = ratelimit.reserve(RACE_CLIENT)
+        ratelimit.release(RACE_CLIENT, other)
+        ratelimit.release(RACE_CLIENT, other)
+        ratelimit.fail(RACE_CLIENT, other)  # already settled: charges nothing
+        assert ratelimit.snapshot() == {RACE_CLIENT: (1, 0)}
     finally:
         ratelimit.reset()
 
@@ -765,7 +1024,8 @@ def threaded_env(tmp_path):
         f"sqlite:///{tmp_path / 'threaded.db'}", connect_args={"check_same_thread": False}
     )
     Base.metadata.create_all(engine)
-    with Session(engine) as seed:
+    factory = production_sessionmaker(engine)  # production settings, autoflush included
+    with factory() as seed:
         seed.add(
             User(
                 username="syn-admin",
@@ -777,7 +1037,7 @@ def threaded_env(tmp_path):
         seed.commit()
 
     def per_request_db():
-        with Session(engine) as db:
+        with factory() as db:
             yield db
 
     app.dependency_overrides[get_db] = per_request_db
@@ -791,15 +1051,94 @@ def threaded_env(tmp_path):
         engine.dispose()
 
 
-def test_concurrent_failed_logins_cannot_exceed_the_failure_budget(threaded_env):
-    """15-20 simultaneous wrong-password logins for one client: 5 reach auth, the rest are 429."""
-    client = threaded_env
-    codes = _run_concurrently(lambda: login(client, password="wrong").status_code, CONCURRENT_ATTEMPTS)
+def _login_status(password: str = PASSWORD, username: str = "syn-admin") -> int:
+    """One login on a client of its own, so concurrent threads never share a cookie jar."""
+    client = TestClient(app)
+    try:
+        return login(client, username=username, password=password).status_code
+    finally:
+        client.close()
+
+
+def _hold_every_password_check(monkeypatch, module, parties: int, timeout: float = 20.0) -> dict:
+    """Park every password check at a barrier of `parties`, so exactly that many attempts
+    are provably inside bcrypt at the same instant. Returns a live concurrency tally.
+
+    A barrier that times out raises `BrokenBarrierError` out of `check_password`, which is
+    also the exception-safety case: the login route must still settle its reservation.
+    """
+    real = module.check_password
+    barrier = threading.Barrier(parties)
+    tally = {"in_flight": 0, "peak": 0, "entered": 0}
+    guard = threading.Lock()
+
+    def gated(password: str, password_hash: str) -> bool:
+        with guard:
+            tally["in_flight"] += 1
+            tally["entered"] += 1
+            tally["peak"] = max(tally["peak"], tally["in_flight"])
+        try:
+            barrier.wait(timeout=timeout)
+        finally:
+            with guard:
+                tally["in_flight"] -= 1
+        return real(password, password_hash)
+
+    monkeypatch.setattr(module, "check_password", gated)
+    return tally
+
+
+def test_concurrent_valid_logins_are_never_rate_limited(threaded_env, monkeypatch):
+    """Ten valid logins at once, all 200: the budget is for *failures*, and there are none.
+
+    `MAX_ATTEMPTS` of them sit inside the password check simultaneously (the barrier
+    proves it) and the rest wait for those to settle instead of being refused. Counting
+    pending reservations as failures — the shape this replaces — answered 429 to five of
+    these ten with zero wrong passwords on record.
+    """
+    from backend.app.platform import routes as platform_routes
+
+    tally = _hold_every_password_check(monkeypatch, platform_routes, ratelimit.MAX_ATTEMPTS)
+    codes = _run_concurrently(_login_status, 10)
+    assert codes == [200] * 10, codes
+    assert 429 not in codes, codes
+    assert tally["peak"] == ratelimit.MAX_ATTEMPTS, tally  # the budget was full of pending attempts
+    assert tally["entered"] == 10, tally  # every attempt reached the password check
+    assert ratelimit.snapshot() == {}  # every reservation settled, and the emptied key dropped
+
+
+def test_concurrent_failed_logins_cannot_exceed_the_failure_budget(threaded_env, monkeypatch):
+    """18 simultaneous wrong-password logins for one client: exactly 5 reach auth, 13 are 429."""
+    from backend.app.platform import routes as platform_routes
+
+    tally = _hold_every_password_check(monkeypatch, platform_routes, ratelimit.MAX_ATTEMPTS)
+    codes = _run_concurrently(lambda: _login_status(password="wrong"), CONCURRENT_ATTEMPTS)
     assert set(codes) == {401, 429}, codes
     assert codes.count(401) == ratelimit.MAX_ATTEMPTS, codes
     assert codes.count(429) == CONCURRENT_ATTEMPTS - ratelimit.MAX_ATTEMPTS, codes
-    # The budget is spent, so even the right password is refused for the rest of the window.
-    assert login(client).status_code == 429
+    # Only the five admitted attempts ever reached bcrypt; the other 13 never got a slot.
+    assert tally["entered"] == ratelimit.MAX_ATTEMPTS, tally
+    # The budget is spent by confirmed failures, so the right password is refused too.
+    assert _login_status() == 429
+
+
+def test_prior_failures_do_not_rate_limit_concurrent_valid_logins(threaded_env):
+    """Four failures on record still leave one slot: six concurrent valid logins all pass.
+
+    They serialize through that last slot rather than taking a 429, and none of them
+    spends it — so the sixth wrong password is still the one that triggers the lockout.
+    """
+    for _ in range(ratelimit.MAX_ATTEMPTS - 1):
+        assert _login_status(password="wrong") == 401
+    assert list(ratelimit.snapshot().values()) == [(ratelimit.MAX_ATTEMPTS - 1, 0)]
+
+    codes = _run_concurrently(_login_status, 6)
+    assert codes == [200] * 6, codes
+    assert list(ratelimit.snapshot().values()) == [(ratelimit.MAX_ATTEMPTS - 1, 0)]
+
+    assert _login_status(password="wrong") == 401  # the fifth failure fills the budget
+    assert _login_status(password="wrong") == 429
+    assert _login_status() == 429  # and the lockout covers valid credentials too
 
 
 def test_valid_logins_refund_their_reservation_and_leave_no_state(threaded_env):
@@ -809,43 +1148,82 @@ def test_valid_logins_refund_their_reservation_and_leave_no_state(threaded_env):
         client.cookies.clear()
         resp = login(client)
         assert resp.status_code == 200, (attempt, resp.status_code, resp.text)
-    assert ratelimit._failures == {}  # every reservation refunded, and the emptied key dropped
+    assert ratelimit.snapshot() == {}  # every reservation refunded, and the emptied key dropped
 
 
-def test_reserve_and_release_prune_expired_entries_and_empty_keys(monkeypatch):
+LOGIN_ROUTES = [
+    ("backend.app.platform.routes", "/api/v1/platform/auth/login"),
+    ("backend.app.routes", "/api/v1/auth/login"),
+]
+
+
+@pytest.mark.parametrize("module_path,login_path", LOGIN_ROUTES)
+def test_an_unexpected_exception_during_login_never_leaks_a_reservation(
+    threaded_env, monkeypatch, module_path, login_path
+):
+    """A crash between `reserve()` and settling would strand every later login in
+    `reserve()`'s wait. Both login routes settle in a `finally`, so the slot comes back
+    even on a 500 — and comes back as a refund, not as a charged failure."""
+    import importlib
+
+    module = importlib.import_module(module_path)
+
+    def exploding(password: str, password_hash: str) -> bool:
+        raise RuntimeError("synthetic failure inside the password check")
+
+    monkeypatch.setattr(module, "check_password", exploding)
+    body = {"username": "syn-admin", "password": PASSWORD}
+    for _ in range(ratelimit.MAX_ATTEMPTS + 2):
+        client = TestClient(app, raise_server_exceptions=False)
+        try:
+            assert client.post(login_path, json=body).status_code == 500
+        finally:
+            client.close()
+    assert ratelimit.snapshot() == {}  # nothing pending, and nothing charged as a failure
+
+    monkeypatch.undo()
+    client = TestClient(app)
+    try:
+        assert client.post(login_path, json=body).status_code == 200  # intact, not wedged
+    finally:
+        client.close()
+
+
+def test_reserve_and_settle_prune_expired_failures_and_empty_keys(monkeypatch):
     clock = _FakeClock()
     monkeypatch.setattr(ratelimit, "time", clock)
     ratelimit.reset()
     try:
         tokens = [ratelimit.reserve("198.51.100.4") for _ in range(ratelimit.MAX_ATTEMPTS)]
         assert all(token is not None for token in tokens)
-        assert ratelimit.reserve("198.51.100.4") is None
-        assert set(ratelimit._failures) == {"198.51.100.4"}
+        assert ratelimit.snapshot() == {"198.51.100.4": (0, ratelimit.MAX_ATTEMPTS)}
 
-        # A refund frees exactly one slot, and nothing else.
+        # A refund frees one slot and charges nothing...
         ratelimit.release("198.51.100.4", tokens[-1])
-        assert len(ratelimit._failures["198.51.100.4"]) == ratelimit.MAX_ATTEMPTS - 1
-        assert ratelimit.reserve("198.51.100.4") is not None
-        assert ratelimit.reserve("198.51.100.4") is None
+        assert ratelimit.snapshot() == {"198.51.100.4": (0, ratelimit.MAX_ATTEMPTS - 1)}
+        # ...a failure frees the slot too, but leaves its timestamp behind.
+        ratelimit.fail("198.51.100.4", tokens[0])
+        assert ratelimit.snapshot() == {"198.51.100.4": (1, ratelimit.MAX_ATTEMPTS - 2)}
 
-        # A refund that empties a key drops the key.
+        # Settling a key's only reservation as valid leaves nothing, so the key is dropped.
         ratelimit.reset()
         solo = ratelimit.reserve("198.51.100.5")
         ratelimit.release("198.51.100.5", solo)
-        assert ratelimit._failures == {}
+        assert ratelimit.snapshot() == {}
 
-        # Expired reservations fall out of the window, and emptied keys are swept by any call.
-        ratelimit.reserve("198.51.100.6")
+        # Confirmed failures fall out of the window, and emptied keys are swept by any call.
+        ratelimit.record_failure("198.51.100.6")
         clock.now += ratelimit.WINDOW_SECONDS + 1
-        assert ratelimit.reserve("198.51.100.6") is not None
-        assert len(ratelimit._failures["198.51.100.6"]) == 1
+        ratelimit.record_failure("198.51.100.6")
+        assert ratelimit.snapshot() == {"198.51.100.6": (1, 0)}
         clock.now += ratelimit.WINDOW_SECONDS + 1
-        ratelimit.reserve(RACE_CLIENT)
-        assert set(ratelimit._failures) == {RACE_CLIENT}
+        ratelimit.record_failure(RACE_CLIENT)
+        assert set(ratelimit.snapshot()) == {RACE_CLIENT}
 
-        # Releasing a token that already expired out of the window is a harmless no-op.
+        # Settling a token the window no longer knows about is a harmless no-op either way.
         ratelimit.release("198.51.100.6", 10**9)
-        assert set(ratelimit._failures) == {RACE_CLIENT}
+        ratelimit.fail("198.51.100.6", 10**9)
+        assert set(ratelimit.snapshot()) == {RACE_CLIENT}
     finally:
         ratelimit.reset()
 
@@ -859,12 +1237,18 @@ def test_reserve_and_release_prune_expired_entries_and_empty_keys(monkeypatch):
 
 @pytest.fixture
 def race_env(tmp_path):
-    """Request session plus a second, independent session on one file database."""
+    """Request session plus a second, independent session on one file database.
+
+    Both use production's settings (`autoflush=False`): with autoflush on, the Core
+    UPDATE inside `revoke_user_sessions` would silently flush the pending password
+    write for free and the race these tests describe would be ordered by accident.
+    """
     engine = create_engine(
         f"sqlite:///{tmp_path / 'race.db'}", connect_args={"check_same_thread": False}
     )
     Base.metadata.create_all(engine)
-    db = Session(engine)
+    factory = production_sessionmaker(engine)
+    db = factory()
     db.add_all(
         [
             User(username="syn-admin", display_name="Syn Admin", password_hash=hash_password(PASSWORD), role="admin"),
@@ -885,18 +1269,23 @@ def race_env(tmp_path):
 
 
 def _commit_password_reset(engine, username: str) -> None:
-    """An admin-style reset committed from another session: new hash + session revocation."""
+    """An admin-style reset committed from another session: new hash + session revocation.
+
+    Mirrors `reset_user_password` statement for statement, flush included — the point of
+    the flush is that `UPDATE users` reaches the server before `UPDATE auth_sessions`.
+    """
     from backend.app.platform.sessions import revoke_user_sessions
 
-    with Session(engine) as other:
+    with production_sessionmaker(engine)() as other:
         victim = other.scalar(select(User).where(User.username == username))
         victim.password_hash = hash_password(NEW_PASSWORD)
+        other.flush()
         revoke_user_sessions(other, victim.id)
         other.commit()
 
 
 def _commit_deactivation(engine, username: str) -> None:
-    with Session(engine) as other:
+    with production_sessionmaker(engine)() as other:
         victim = other.scalar(select(User).where(User.username == username))
         victim.active = False
         other.commit()
@@ -986,4 +1375,4 @@ def test_in_flight_login_does_not_refund_its_rate_limit_slot(race_env, monkeypat
         monkeypatch, platform_routes, lambda: _commit_password_reset(engine, "syn-manager")
     )
     assert login(client, username="syn-manager").status_code == 401
-    assert sum(len(window) for window in ratelimit._failures.values()) == 1
+    assert list(ratelimit.snapshot().values()) == [(1, 0)]  # charged as a failure, not refunded
