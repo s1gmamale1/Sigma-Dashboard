@@ -148,6 +148,7 @@ def _expected_check_constraints() -> dict[str, set[str]]:
 
 @requires_pg
 def test_baseline_upgrades_matches_models_and_downgrades(pg_url: URL) -> None:
+    __tracebackhide__ = True
     cfg = _config()
     expected_tables = set(Base.metadata.tables)
     assert expected_tables, "no model tables registered — check the models import"

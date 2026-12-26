@@ -269,6 +269,7 @@ def _as_utc_rows(
 
 
 def _populate(engine: Engine, *, utc: bool, aware: bool = False) -> None:
+    __tracebackhide__ = True
     with engine.begin() as conn:
         for table_name, rows in _dataset().items():
             table = Base.metadata.tables[table_name]
@@ -748,6 +749,7 @@ BAD_URLS = [
 
 @pytest.mark.parametrize("url", BAD_URLS)
 def test_resolve_pg_url_rejects_without_leaking(url: str) -> None:
+    __tracebackhide__ = True
     with pytest.raises(rl.CliError) as excinfo:
         rl.resolve_pg_url(url)
     assert SECRET not in str(excinfo.value)
@@ -799,6 +801,7 @@ def test_resolve_pg_url_normalizes_to_psycopg() -> None:
 
 
 def _run_cli(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    __tracebackhide__ = True
     environment = {k: v for k, v in os.environ.items() if k != "SIGMA_DATABASE_URL"}
     environment.update(env or {})
     return subprocess.run(
@@ -809,6 +812,7 @@ def _run_cli(*args: str, env: dict[str, str] | None = None) -> subprocess.Comple
 
 @pytest.mark.parametrize("url", BAD_URLS)
 def test_cli_rejects_bad_url_with_exit_2_and_no_credentials(pair: Pair, url: str) -> None:
+    __tracebackhide__ = True
     result = _run_cli("--sqlite", str(pair.snapshot_path), "--pg-url", url)
 
     assert result.returncode == 2, result.stderr
@@ -858,6 +862,7 @@ def test_cli_rejects_a_dialect_rejected_url_without_leaking(pair: Pair, url: str
     """`create_engine` used to run outside the redacting boundary, so this exact
     input printed `ArgumentError: Received non-integer port arguments:
     ('<password>',)` with a full traceback."""
+    __tracebackhide__ = True
     result = _run_cli("--sqlite", str(pair.snapshot_path), "--pg-url", url)
 
     assert result.returncode == 2, result.stdout + result.stderr
@@ -1153,6 +1158,7 @@ def throwaway_pg(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
 def test_cli_against_live_postgres(pair: Pair, throwaway_pg: str) -> None:
     """The real thing, on synthetic rows: aware `timestamptz` values on the
     PostgreSQL side, including the 18:00–03:00 overnight shift."""
+    __tracebackhide__ = True
     pg_engine = create_engine(throwaway_pg)
     try:
         _populate(pg_engine, utc=True, aware=True)
@@ -1193,6 +1199,7 @@ def test_cli_against_live_postgres(pair: Pair, throwaway_pg: str) -> None:
 
 @requires_pg
 def test_live_postgres_detects_a_wrong_shift_timezone(pair: Pair, throwaway_pg: str) -> None:
+    __tracebackhide__ = True
     pg_engine = create_engine(throwaway_pg)
     try:
         _populate(pg_engine, utc=True, aware=True)

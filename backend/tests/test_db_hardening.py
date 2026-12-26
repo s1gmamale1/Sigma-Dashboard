@@ -154,6 +154,7 @@ def isolated_cwd(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Pa
 def test_env_refuses_bad_url_without_leaking_the_password(
     url: str, expected: str, monkeypatch: pytest.MonkeyPatch, isolated_cwd: Path
 ) -> None:
+    __tracebackhide__ = True
     monkeypatch.setenv("SIGMA_DATABASE_URL", url)
 
     with pytest.raises(CommandError) as err:
@@ -173,6 +174,7 @@ def test_env_bad_url_leaks_nothing_through_the_whole_traceback(
     tracebacks render `__cause__`/`__context__`, so a scrubbed message in front
     of an unscrubbed ArgumentError would still put the password on the console.
     Walk the whole chain."""
+    __tracebackhide__ = True
     import traceback
 
     monkeypatch.setenv("SIGMA_DATABASE_URL", url)
@@ -222,6 +224,7 @@ def test_env_scrubs_a_url_the_dialect_rejects(
     in `engine_from_config`. Both are wrapped; the message must be scrubbed
     either way.
     """
+    __tracebackhide__ = True
     monkeypatch.setenv("SIGMA_DATABASE_URL", url)
 
     with pytest.raises(CommandError) as err:
@@ -288,6 +291,7 @@ def test_env_conflicting_target_message_carries_no_credentials(
 
 
 def _run_seed(url: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+    __tracebackhide__ = True
     env = {**os.environ, "SIGMA_DATABASE_URL": url}
     return subprocess.run(
         [sys.executable, str(SEED_SCRIPT)],
@@ -304,6 +308,7 @@ def _run_seed(url: str, cwd: Path) -> subprocess.CompletedProcess[str]:
 def test_seed_refuses_bad_url_without_leaking_the_password(
     url: str, expected: str, tmp_path: Path
 ) -> None:
+    __tracebackhide__ = True
     result = _run_seed(url, tmp_path)
 
     assert result.returncode == 2, result.stderr
@@ -333,6 +338,7 @@ def test_seed_refuses_an_unset_url(tmp_path: Path) -> None:
 def test_seed_scrubs_a_url_the_dialect_rejects(url: str, tmp_path: Path) -> None:
     """Same boundary as env.py: `backend.app.db` builds the engine at import
     time, and `?port=BAD` kills that import with the value in the message."""
+    __tracebackhide__ = True
     result = _run_seed(url, tmp_path)
 
     assert result.returncode == 2, result.stdout + result.stderr
@@ -914,6 +920,7 @@ def test_pg_helper_refuses_a_url_that_can_redirect_the_connection(
     so a maintenance URL carrying `?dbname=live` yields a "throwaway" URL that
     libpq resolves back to `live` — and these fixtures CREATE, migrate, TRUNCATE
     and DROP what they are pointed at."""
+    __tracebackhide__ = True
     with pytest.raises(pg_helper.PgFixtureError) as err:
         pg_helper.parse_url(raw)
 
@@ -948,6 +955,7 @@ def test_pg_helper_refuses_an_unusable_maintenance_url(raw: str, expected: str) 
     """A SQLite URL cannot CREATE DATABASE at all, and a PostgreSQL URL with no
     `/dbname` connects to the server's default database — which is the one
     database these fixtures promise never to touch."""
+    __tracebackhide__ = True
     with pytest.raises(pg_helper.PgFixtureError) as err:
         pg_helper.parse_url(raw)
 
@@ -969,6 +977,7 @@ def test_pg_helper_wraps_a_malformed_url_without_echoing_it(raw: str) -> None:
     """`ArgumentError` embeds the string it failed on, on some SQLAlchemy
     versions, so the original is neither re-raised nor chained — `from None`.
     A chained cause would be rendered right underneath by pytest."""
+    __tracebackhide__ = True
     import traceback
 
     with pytest.raises(pg_helper.PgFixtureError) as err:
@@ -1178,6 +1187,7 @@ def test_pg_helper_proves_the_connected_database_against_a_real_server() -> None
     """The same two guards, against PostgreSQL: `SELECT current_database()` has
     to come back as the name `throwaway_database()` minted, and the mismatch
     branch has to fire when it is compared to anything else."""
+    __tracebackhide__ = True
     with pg_helper.throwaway_database() as url:
         assert url.database and url.database.startswith("sigma_test_")
         engine = create_engine(url)
@@ -1254,3 +1264,67 @@ def test_pg_helper_default_pytest_traceback_hides_credentials(tmp_path: Path) ->
     assert proc_b.returncode != 0
     assert canary not in proc_b.stdout
     assert canary not in proc_b.stderr
+
+
+@pytest.mark.parametrize("failure_stage", ["make_engine", "truncate_all"])
+def test_pg_fixture_default_pytest_traceback_hides_query_password(
+    tmp_path: Path, failure_stage: str,
+) -> None:
+    """A valid URL must stay hidden when pg_engine/db_engine fail after validation."""
+    canary = "CANARY_FIXTURE_QUERY_PASSWORD_5093"
+    (tmp_path / "conftest.py").write_text(
+        "import os\n"
+        "import pytest\n"
+        "from sqlalchemy import create_engine\n"
+        "from backend.tests import conftest as fixtures, _pg_helper\n"
+        "from backend.tests.conftest import pg_engine, db_engine\n"
+        "\n"
+        "@pytest.fixture(scope='session')\n"
+        "def pg_test_url():\n"
+        "    __tracebackhide__ = True\n"
+        "    return _pg_helper.parse_url(os.environ['SIGMA_TEST_PG_URL'])\n"
+        "\n"
+        "def fail_make_engine(url):\n"
+        "    __tracebackhide__ = True\n"
+        "    if os.environ['PROBE_FAILURE_STAGE'] == 'make_engine':\n"
+        "        raise _pg_helper.PgFixtureError('probe make_engine failure')\n"
+        "    return create_engine(url)  # Construction only; never connect.\n"
+        "\n"
+        "def fail_truncate_all(engine, expected_db_name):\n"
+        "    __tracebackhide__ = True\n"
+        "    raise _pg_helper.PgFixtureError('probe truncate_all failure')\n"
+        "\n"
+        "fixtures.make_engine = fail_make_engine\n"
+        "fixtures.truncate_all = fail_truncate_all\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_probe.py").write_text(
+        "def test_probe(db_engine):\n"
+        "    __tracebackhide__ = True\n"
+        "    raise AssertionError('setup should have failed')\n",
+        encoding="utf-8",
+    )
+    env = {
+        **os.environ,
+        "SIGMA_TEST_PG_URL": (
+            "postgresql+psycopg://u@127.0.0.1:5432/sigma_test_probe"
+            f"?password={canary}"
+        ),
+        "SIGMA_DATABASE_URL": "sqlite://",
+        "PROBE_FAILURE_STAGE": failure_stage,
+        "PYTHONPATH": str(REPO_ROOT),
+        "PYTEST_ADDOPTS": "",
+    }
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "test_probe.py", "-p", "no:cacheprovider"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "ERROR at setup of test_probe" in proc.stdout
+    assert f"PgFixtureError: probe {failure_stage} failure" in proc.stdout
+    assert canary not in proc.stdout
+    assert canary not in proc.stderr

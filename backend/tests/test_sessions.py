@@ -64,6 +64,7 @@ def env(db_engine):
     `db_engine` repoints as well — so wiring the engine in here is enough to
     move the whole file onto PostgreSQL.
     """
+    __tracebackhide__ = True
     db = Session(db_engine)
     db.add_all(
         [

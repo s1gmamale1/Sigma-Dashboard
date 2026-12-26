@@ -76,6 +76,7 @@ def pg_engine(pg_test_url: URL | None) -> Iterator[Engine | None]:
     Session-scoped on purpose: ``upgrade head`` is far too slow to repeat per
     test, so the schema is built once and the *data* is reset per test.
     """
+    __tracebackhide__ = True
     if pg_test_url is None:
         yield None
         return
@@ -112,6 +113,7 @@ def db_engine(
     directly hits the test database instead of the app's default
     ``sqlite:///./dashboard.db``.
     """
+    __tracebackhide__ = True
     if pg_engine is None:
         engine = create_engine(
             "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool,
@@ -172,6 +174,7 @@ def viper_client(monkeypatch, db_engine):
     # nothing builds an engine from Settings at request time (`get_db` is
     # overridden below), and keeping the real URL out of Settings keeps any
     # credentials out of a failing test's `settings` repr.
+    __tracebackhide__ = True
     settings = Settings(
         _env_file=None, viper_token=VIPER_TOKEN, jwt_secret="synthetic-contract-jwt-key",
         database_url="sqlite://", sheet_sync_enabled=False, google_credentials_path=None,

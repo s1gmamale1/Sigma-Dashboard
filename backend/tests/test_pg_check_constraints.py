@@ -209,6 +209,7 @@ def pg_db(db_engine) -> Iterator[Session]:
     construction — the assert is there to catch a future conftest change that
     silently hands back SQLite and turns this whole file into a no-op.
     """
+    __tracebackhide__ = True
     assert db_engine.dialect.name == "postgresql", (
         f"{PG_URL_ENV} is set but db_engine is {db_engine.dialect.name!r};"
         " these tests only mean anything against PostgreSQL"
