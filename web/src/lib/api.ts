@@ -223,7 +223,7 @@ export interface ApiFetchOptions extends RequestInit {
 export async function apiFetch<T>(
   path: string,
   options: ApiFetchOptions = {},
-): Promise<{ data: T; meta: ApiMeta | null }> {
+): Promise<{ data: T; meta: ApiMeta }> {
   const { skipCsrf = false, headers: headersInit, method, ...rest } = options;
 
   const verb = (method ?? "GET").toUpperCase();
@@ -271,9 +271,11 @@ export async function apiFetch<T>(
   }
 
   const envelope = isRecord(payload) ? (payload as unknown as ApiEnvelope<T>) : null;
-  const meta = envelope && isRecord(envelope.meta) ? (envelope.meta as ApiMeta) : null;
+  // Only for reading `request_id` off whatever arrived — the success path below
+  // re-checks the shape before any of it is handed back to a caller.
+  const looseMeta = envelope && isRecord(envelope.meta) ? (envelope.meta as ApiMeta) : null;
   const requestId =
-    asString(meta?.request_id) ?? response.headers?.get?.("x-request-id") ?? undefined;
+    asString(looseMeta?.request_id) ?? response.headers?.get?.("x-request-id") ?? undefined;
 
   if (!response.ok) {
     // Error bodies stay forgiving: any shape (or none) still yields an ApiError.
@@ -320,6 +322,20 @@ export async function apiFetch<T>(
       requestId,
     );
   }
+  if (!("meta" in envelope) || !isRecord(envelope.meta)) {
+    // `meta` is as mandatory as `data` and `error`: the backend's Envelope
+    // declares `meta: dict[str, Any]` defaulting to `{}`, and `ok()` always
+    // sends `meta or {}`, so every Sigma 2xx carries a `meta` *object*. A body
+    // that omits it, or sends null / an array / a scalar, came from somewhere
+    // else (a proxy, a partial write, another service) and must not be read as
+    // a successful call — a logout, above all, where "success" revokes access.
+    // Checked after the error branches so error responses stay forgiving.
+    throw malformedResponse(
+      response.status,
+      'Response body is missing a "meta" object on the { data, meta, error } envelope.',
+      requestId,
+    );
+  }
 
-  return { data: envelope.data as T, meta };
+  return { data: envelope.data as T, meta: envelope.meta as ApiMeta };
 }

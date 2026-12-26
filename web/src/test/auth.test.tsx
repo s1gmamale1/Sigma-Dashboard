@@ -57,12 +57,12 @@ const ADMIN = {
   must_change_password: false,
 };
 
-const SESSION_OK = () => jsonResponse(200, { data: ADMIN, meta: null, error: null });
+const SESSION_OK = () => jsonResponse(200, { data: ADMIN, meta: {}, error: null });
 const SESSION_401 = () => jsonResponse(401, { detail: "Not authenticated" });
 const LOGOUT_OK = () =>
   jsonResponse(200, { data: { logged_out: true }, meta: { request_id: "req-logout" }, error: null });
 const LOGIN_OK = () =>
-  jsonResponse(200, { data: { ...ADMIN, csrf_token: "csrf-fresh" }, meta: null, error: null });
+  jsonResponse(200, { data: { ...ADMIN, csrf_token: "csrf-fresh" }, meta: {}, error: null });
 
 let sessionHandler: () => Response | Promise<Response> = SESSION_OK;
 let logoutHandler: () => Response | Promise<Response> = LOGOUT_OK;
@@ -221,11 +221,11 @@ describe("logout response validation", () => {
     ["a 200 with no { data, meta, error } envelope", () => jsonResponse(200, { logged_out: true })],
     [
       "a 200 envelope that does not confirm the logout",
-      () => jsonResponse(200, { data: { logged_out: false }, meta: null, error: null }),
+      () => jsonResponse(200, { data: { logged_out: false }, meta: {}, error: null }),
     ],
     [
       "a 200 envelope with null data",
-      () => jsonResponse(200, { data: null, meta: null, error: null }),
+      () => jsonResponse(200, { data: null, meta: {}, error: null }),
     ],
     [
       "a 200 text/plain body",
@@ -249,7 +249,9 @@ describe("logout response validation", () => {
 
     expect(caught).toBeInstanceOf(ApiError);
     // The server session may still be live, so the UI must not claim success.
-    expect(statusText()).toBe("authenticated");
+    // The outcome is unknown, so the provider re-asks GET /session; the
+    // default handler says the session is still there, so the user stays in.
+    await waitFor(() => expect(statusText()).toBe("authenticated"));
     expect(userText()).toBe("synth_admin");
   });
 
@@ -270,7 +272,7 @@ describe("logout response validation", () => {
 
     expect(caught).toBeInstanceOf(ApiError);
     expect((caught as ApiError).code).toBe("malformed_response");
-    expect(statusText()).toBe("authenticated");
+    await waitFor(() => expect(statusText()).toBe("authenticated"));
     expect(userText()).toBe("synth_admin");
   });
 
@@ -362,7 +364,7 @@ describe("a revalidation deferred behind a mutation", () => {
     ["a 500", () => jsonResponse(500, { detail: "Logout exploded" })],
     [
       "a malformed 200",
-      () => jsonResponse(200, { data: { logged_out: false }, meta: null, error: null }),
+      () => jsonResponse(200, { data: { logged_out: false }, meta: {}, error: null }),
     ],
     [
       "a 200 with no explicit error: null",
@@ -467,6 +469,286 @@ describe("a revalidation deferred behind a mutation", () => {
     expect(userText()).toBe("synth_admin");
     expect(csrfText()).toBe("csrf-fresh");
     expect(sessionCalls()).toBe(callsBefore);
+  });
+});
+
+describe("a logout whose outcome is unknown", () => {
+  it.each([
+    ["a 500", () => jsonResponse(500, { detail: "Logout exploded" })],
+    ["a network error", () => Promise.reject(new TypeError("Failed to fetch"))],
+    [
+      "a 2xx that does not confirm the logout",
+      () => jsonResponse(200, { data: { logged_out: false }, meta: {}, error: null }),
+    ],
+    [
+      "a truncated 2xx with no explicit error: null",
+      () => jsonResponse(200, { data: { logged_out: true } }),
+    ],
+    [
+      "a 2xx whose envelope has no meta object",
+      () => jsonResponse(200, { data: { logged_out: true }, error: null }),
+    ],
+  ])(
+    "re-asks GET /session after %s, holding the loading gate until it answers",
+    async (_label, handler) => {
+      await mountSignedIn();
+      logoutHandler = handler;
+
+      // The reconciliation probe is held open, so the gate is observable.
+      const reconcile = deferred<Response>();
+      sessionHandler = () => reconcile.promise;
+      const callsBefore = sessionCalls();
+
+      let caught: unknown;
+      await act(async () => {
+        caught = await auth.logout().then(
+          () => null,
+          (error: unknown) => error,
+        );
+      });
+
+      // A failed logout still rejects to the caller...
+      expect(caught).toBeInstanceOf(ApiError);
+      // ...and may not leave the UI asserting anything the server did not say:
+      // the POST can have ended the session before its response was lost.
+      expect(sessionCalls()).toBe(callsBefore + 1);
+      expect(statusText()).toBe("loading");
+
+      // Here the session really was gone, so the gate closes signed out.
+      await act(async () => {
+        reconcile.resolve(SESSION_401());
+        await Promise.resolve();
+      });
+
+      await waitFor(() => expect(statusText()).toBe("unauthenticated"));
+      expect(userText()).toBe("none");
+      expect(csrfText()).toBe("none");
+    },
+  );
+
+  it("keeps the user signed in when the reconciliation finds the session alive", async () => {
+    await mountSignedIn();
+    logoutHandler = () => jsonResponse(500, { detail: "Logout exploded" });
+    const callsBefore = sessionCalls();
+
+    let caught: unknown;
+    await act(async () => {
+      caught = await auth.logout().then(
+        () => null,
+        (error: unknown) => error,
+      );
+    });
+
+    expect(caught).toBeInstanceOf(ApiError);
+    expect(sessionCalls()).toBe(callsBefore + 1);
+    await waitFor(() => expect(statusText()).toBe("authenticated"));
+    expect(userText()).toBe("synth_admin");
+  });
+
+  it("replaces a session probe a pageshow started before the logout", async () => {
+    await mountSignedIn();
+
+    // A persisted pageshow starts GET /session and it is still in flight...
+    const stale = deferred<Response>();
+    sessionHandler = () => stale.promise;
+    act(() => {
+      firePageShow(true);
+    });
+    expect(statusText()).toBe("loading");
+    const callsBefore = sessionCalls();
+
+    // ...when a logout starts — invalidating that probe — and then fails.
+    const reconcile = deferred<Response>();
+    sessionHandler = () => reconcile.promise;
+    logoutHandler = () => jsonResponse(500, { detail: "Logout exploded" });
+
+    let caught: unknown;
+    await act(async () => {
+      caught = await auth.logout().then(
+        () => null,
+        (error: unknown) => error,
+      );
+    });
+    expect(caught).toBeInstanceOf(ApiError);
+
+    // The invalidated probe has to be replaced, not merely dropped, or the
+    // loading gate the pageshow closed is never opened again.
+    expect(sessionCalls()).toBe(callsBefore + 1);
+    expect(statusText()).toBe("loading");
+
+    // The first probe answers late. Its 200 predates the logout attempt, so it
+    // must not close the gate.
+    await act(async () => {
+      stale.resolve(SESSION_OK());
+      await Promise.resolve();
+    });
+    expect(statusText()).toBe("loading");
+
+    // Only the replacement probe settles the state.
+    await act(async () => {
+      reconcile.resolve(SESSION_401());
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(statusText()).toBe("unauthenticated"));
+    expect(userText()).toBe("none");
+    expect(csrfText()).toBe("none");
+  });
+});
+
+describe("a login a probe or a logout overlapped", () => {
+  /** The cookie decides: the probe after the mutations is the only authority. */
+  const COOKIE_OUTCOMES: ReadonlyArray<
+    [string, () => Response | Promise<Response>, string, string]
+  > = [
+    ["stays signed in when the login's cookie survived", SESSION_OK, "authenticated", "synth_admin"],
+    ["signs out when the cookie was cleared", SESSION_401, "unauthenticated", "none"],
+  ];
+
+  it("is never raced by a direct refreshSession() while it is in flight", async () => {
+    await mountSignedOut();
+
+    const pendingLogin = deferred<Response>();
+    loginHandler = () => pendingLogin.promise;
+    let loginDone!: Promise<unknown>;
+    act(() => {
+      loginDone = auth.login("synth_admin", "pw");
+    });
+
+    // The probe must be deferred, not fired: GET /session would answer from
+    // before the cookie this login is minting, and bumping the request
+    // generation would make the login discard its own 200.
+    const callsBefore = sessionCalls();
+    let refreshDone!: Promise<unknown>;
+    act(() => {
+      refreshDone = auth.refreshSession();
+    });
+    await act(async () => {
+      await refreshDone;
+    });
+    expect(sessionCalls()).toBe(callsBefore);
+
+    await act(async () => {
+      pendingLogin.resolve(LOGIN_OK());
+      await loginDone;
+    });
+
+    await waitFor(() => expect(statusText()).toBe("authenticated"));
+    expect(userText()).toBe("synth_admin");
+    expect(csrfText()).toBe("csrf-fresh");
+  });
+
+  it.each(COOKIE_OUTCOMES)(
+    "reconciles when a failed logout landed first and %s",
+    async (_label, handler, expectedStatus, expectedUser) => {
+      await mountSignedOut();
+
+      // POST /login is in flight...
+      const pendingLogin = deferred<Response>();
+      loginHandler = () => pendingLogin.promise;
+      let loginDone!: Promise<unknown>;
+      act(() => {
+        loginDone = auth.login("synth_admin", "pw");
+      });
+
+      // ...when a logout starts and fails.
+      logoutHandler = () => jsonResponse(500, { detail: "Logout exploded" });
+      const callsBefore = sessionCalls();
+      let logoutError: unknown;
+      await act(async () => {
+        logoutError = await auth.logout().then(
+          () => null,
+          (error: unknown) => error,
+        );
+      });
+      expect(logoutError).toBeInstanceOf(ApiError);
+      // The login still owns the state, so nothing may be asked yet.
+      expect(sessionCalls()).toBe(callsBefore);
+
+      sessionHandler = handler;
+      await act(async () => {
+        pendingLogin.resolve(LOGIN_OK());
+        await loginDone;
+      });
+
+      // The logout's generation bump discarded the login's 200, so neither
+      // mutation can vouch for the state: only the cookie decides.
+      expect(sessionCalls()).toBe(callsBefore + 1);
+      await waitFor(() => expect(statusText()).toBe(expectedStatus));
+      expect(userText()).toBe(expectedUser);
+    },
+  );
+
+  it.each(COOKIE_OUTCOMES)(
+    "reconciles when the login landed first and the logout then failed and %s",
+    async (_label, handler, expectedStatus, expectedUser) => {
+      await mountSignedOut();
+
+      const pendingLogin = deferred<Response>();
+      loginHandler = () => pendingLogin.promise;
+      let loginDone!: Promise<unknown>;
+      act(() => {
+        loginDone = auth.login("synth_admin", "pw");
+      });
+
+      const pendingLogout = deferred<Response>();
+      logoutHandler = () => pendingLogout.promise;
+      let logoutDone!: Promise<unknown>;
+      act(() => {
+        logoutDone = auth.logout().then(
+          () => null,
+          (error: unknown) => error,
+        );
+      });
+
+      const callsBefore = sessionCalls();
+      await act(async () => {
+        pendingLogin.resolve(LOGIN_OK());
+        await loginDone;
+      });
+      // The logout is still in flight and owns the state: no probe yet.
+      expect(sessionCalls()).toBe(callsBefore);
+
+      sessionHandler = handler;
+      let logoutError: unknown;
+      await act(async () => {
+        pendingLogout.resolve(jsonResponse(500, { detail: "Logout exploded" }));
+        logoutError = await logoutDone;
+      });
+      expect(logoutError).toBeInstanceOf(ApiError);
+
+      expect(sessionCalls()).toBe(callsBefore + 1);
+      await waitFor(() => expect(statusText()).toBe(expectedStatus));
+      expect(userText()).toBe(expectedUser);
+    },
+  );
+
+  it("reconciles when a successful logout discarded a login still in flight", async () => {
+    await mountSignedOut();
+
+    const pendingLogin = deferred<Response>();
+    loginHandler = () => pendingLogin.promise;
+    let loginDone!: Promise<unknown>;
+    act(() => {
+      loginDone = auth.login("synth_admin", "pw");
+    });
+
+    // The logout completes while the login is still in flight: the UI signs
+    // out, but the login's 200 may yet mint a cookie the server keeps.
+    await act(async () => {
+      await auth.logout();
+    });
+    expect(statusText()).toBe("unauthenticated");
+
+    const callsBefore = sessionCalls();
+    sessionHandler = SESSION_OK;
+    await act(async () => {
+      pendingLogin.resolve(LOGIN_OK());
+      await loginDone;
+    });
+
+    expect(sessionCalls()).toBe(callsBefore + 1);
+    await waitFor(() => expect(statusText()).toBe("authenticated"));
+    expect(userText()).toBe("synth_admin");
   });
 });
 

@@ -76,7 +76,7 @@ beforeEach(() => {
         new Response(
           JSON.stringify({
             data: { username: "synth_admin", display_name: "Synthetic Admin", role: "admin", must_change_password: false },
-            meta: null,
+            meta: {},
             error: null,
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },

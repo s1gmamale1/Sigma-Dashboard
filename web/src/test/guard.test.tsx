@@ -39,15 +39,15 @@ const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => 
   const method = (init?.method ?? "GET").toUpperCase();
   if (url.includes("/auth/session")) {
     if (sessionDelay) await sessionDelay;
-    return signedIn ? json(200, { data: signedIn, meta: null, error: null }) : json(401, { detail: "Not authenticated" });
+    return signedIn ? json(200, { data: signedIn, meta: {}, error: null }) : json(401, { detail: "Not authenticated" });
   }
   if (url.includes("/auth/login") && method === "POST") {
     signedIn = ADMIN;
-    return json(200, { data: { ...ADMIN, csrf_token: "csrf-synth" }, meta: null, error: null });
+    return json(200, { data: { ...ADMIN, csrf_token: "csrf-synth" }, meta: {}, error: null });
   }
   if (url.includes("/auth/logout") && method === "POST") {
     signedIn = null;
-    return json(200, { data: { logged_out: true }, meta: null, error: null });
+    return json(200, { data: { logged_out: true }, meta: {}, error: null });
   }
   return json(404, { detail: "Not found" });
 });

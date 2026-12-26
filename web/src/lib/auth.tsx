@@ -13,9 +13,11 @@
  *
  * Because the cookie is the truth, overlapping calls are settled by asking
  * again rather than by guessing: a revalidation requested while a login or
- * logout is in flight is deferred (never raced), and any mutation that cannot
- * vouch for the state it would write — a failed logout, or a logout and a login
- * that overlapped — ends on a fresh `GET /session` instead of a guess.
+ * logout is in flight is deferred rather than raced (racing it would also make
+ * the mutation discard its own result), and any mutation that cannot vouch for
+ * the state it would write — a logout whose outcome is unknown, a logout and a
+ * login that overlapped, a successful login whose write was superseded — ends
+ * on a fresh `GET /session` behind the loading gate instead of a guess.
  */
 import {
   createContext,
@@ -146,30 +148,37 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const refreshSession = useCallback(async (): Promise<AuthUser | null> => {
-    const gen = ++requestGenRef.current;
-    const logoutEpoch = logoutEpochRef.current;
-    const startedDuringLogout = logoutPendingRef.current > 0;
-    // A probe that overlaps a mutation is not allowed to write state (see
-    // `superseded` below), so record the ask: whichever mutation is running
-    // re-runs it on settle if its own answer turns out not to be trustworthy.
-    if (mutationInFlight()) deferredRevalidateRef.current = true;
     if (MOCK_AUTH_FORCED) {
+      requestGenRef.current += 1;
       deferredRevalidateRef.current = false;
       setState({ ...SIGNED_OUT, isMocked: true });
       return null;
     }
+    // A probe that overlaps a login or logout must not run at all. Its answer
+    // would predate the cookie that mutation is writing, and starting it would
+    // bump the request generation, making the mutation discard its own result
+    // — that is how a successful login used to be dropped. Record the ask
+    // instead: whichever mutation is in flight drains it once it settles, so
+    // the loading gate is always closed by a real server answer. The null here
+    // means "no answer yet", so callers read the provider state, not this.
+    if (mutationInFlight()) {
+      deferredRevalidateRef.current = true;
+      return null;
+    }
+
+    const gen = ++requestGenRef.current;
+    const logoutEpoch = logoutEpochRef.current;
 
     /**
      * A probe that overlapped a logout must never write state: GET /session
      * can have been answered by the backend *before* the logout landed, so its
-     * 200 still carries the user whose session is now gone. Both directions
-     * are covered — the probe started before the logout (epoch moved) and the
-     * probe started while the logout was still in flight.
+     * 200 still carries the user whose session is now gone. A mutation that
+     * started after this probe bumped the generation; one that completed moved
+     * the logout epoch; one still in flight owns the state outright.
      */
     const superseded = () =>
       gen !== requestGenRef.current ||
-      startedDuringLogout ||
-      logoutPendingRef.current > 0 ||
+      mutationInFlight() ||
       logoutEpochRef.current !== logoutEpoch;
 
     try {
@@ -202,10 +211,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   /**
    * Run the revalidation a mutation had to postpone. Called once a mutation
-   * settles *without* a state it can vouch for: a failed logout (the server
-   * session may still be live) or a logout and a login that overlapped (only
-   * the server knows which one its cookie ended up reflecting). A mutation
-   * that is still in flight owns the state, so it drains the flag instead.
+   * settles *without* a state it can vouch for: a logout whose outcome is
+   * unknown (the server session may be live or already gone), a logout and a
+   * login that overlapped (only the server knows which one its cookie ended up
+   * reflecting), or a successful login whose state write was superseded. A
+   * mutation that is still in flight owns the state, so it drains the flag
+   * instead — the last one to settle is the one that asks.
    */
   const drainDeferredRevalidate = useCallback(() => {
     if (!deferredRevalidateRef.current) return;
@@ -227,20 +238,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // confirms the session, the restored protected view is unverified, so
       // RequireSession must hide it instead of trusting the cached render.
       enterLoadingGate();
-      if (mutationInFlight()) {
-        // A login or logout owns the state right now. Probing here would bump
-        // requestGenRef and make that mutation discard its own result (a
-        // successful login would be silently dropped), and the probe could not
-        // write state anyway. Record the ask; the mutation drains it on settle,
-        // so this loading gate is always closed by a real answer.
-        deferredRevalidateRef.current = true;
-        return;
-      }
+      // If a login or logout owns the state right now, `refreshSession` defers
+      // the ask rather than racing it (probing here would make that mutation
+      // discard its own result — a successful login would be silently
+      // dropped), and the mutation drains it on settle. Either way this gate is
+      // closed by a real server answer.
       void refreshSession();
     };
     window.addEventListener("pageshow", onPageShow);
     return () => window.removeEventListener("pageshow", onPageShow);
-  }, [enterLoadingGate, mutationInFlight, refreshSession]);
+  }, [enterLoadingGate, refreshSession]);
 
   const login = useCallback(
     async (username: string, password: string): Promise<AuthUser> => {
@@ -248,6 +255,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const logoutEpoch = logoutEpochRef.current;
       const startedDuringLogout = logoutPendingRef.current > 0;
       loginInFlightRef.current += 1;
+      /**
+       * A logout overlapped this login, in either order. Its 200 proves a
+       * session existed, but not that it outlived the revoke the server may
+       * have processed afterwards, so only the cookie can settle it.
+       */
+      const overlappedLogout = () =>
+        startedDuringLogout ||
+        logoutPendingRef.current > 0 ||
+        logoutEpochRef.current !== logoutEpoch;
       try {
         // Login is the endpoint that mints sigma_csrf (ADR 0003), so it cannot require a pre-existing CSRF token.
         const { data } = await apiFetch<SessionPayload | null>(`${AUTH_BASE}/login`, {
@@ -267,22 +283,34 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
         // Memory only — the cookie is the source of truth, this is the fallback.
         const token = source?.csrf_token ?? readCsrfCookie();
-        if (gen === requestGenRef.current) {
-          loginEpochRef.current += 1;
+        // The epoch counts *completed* logins rather than state writes: a late
+        // logout has to know a session was minted even when the write below is
+        // discarded, or it would sign the UI out over a live cookie.
+        loginEpochRef.current += 1;
+        const discarded = gen !== requestGenRef.current;
+        if (!discarded) {
           setCsrfToken(token ?? null);
           setState({ user, status: "authenticated", isMocked: false, csrfToken: token ?? null });
         }
-        // This 200 is a fresh server answer, so it closes any revalidation a
-        // bfcache restore deferred — unless a logout overlapped it, in which
-        // case the session the login minted may already have been ended and
-        // only GET /session can say which side the cookie reflects.
-        deferredRevalidateRef.current =
-          startedDuringLogout ||
-          logoutPendingRef.current > 0 ||
-          logoutEpochRef.current !== logoutEpoch;
+        if (discarded || overlappedLogout()) {
+          // Either another mutation superseded this 200 — so the state on
+          // screen is not ours and may say signed out while this login's
+          // cookie is live — or a logout overlapped it. Reconcile with
+          // GET /session once every overlapping mutation has settled instead
+          // of dropping a successful login on the floor.
+          deferredRevalidateRef.current = true;
+          // Our own write never landed, so hide protected views until the
+          // server answers rather than trusting whatever is on screen.
+          if (discarded) enterLoadingGate();
+        } else {
+          // A clean 200 *is* a fresh server answer about this cookie, so it
+          // closes a revalidation a bfcache restore deferred behind it.
+          deferredRevalidateRef.current = false;
+        }
         return user;
       } catch (error) {
-        if (gen === requestGenRef.current) {
+        const discarded = gen !== requestGenRef.current;
+        if (!discarded) {
           // Never make isMocked sticky: a real 401/403/429 proves the backend is reachable.
           setState({
             user: null,
@@ -292,15 +320,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           });
         }
         // A rejected login is an answer too: signed out either way, so nothing
-        // is left pending behind the loading gate.
-        deferredRevalidateRef.current = false;
+        // is left pending behind the loading gate — but only when the state it
+        // wrote is the one on screen and no logout overlapped it. Anything else
+        // keeps the pending reconciliation, whose answer outranks this one.
+        if (!discarded && !overlappedLogout()) deferredRevalidateRef.current = false;
         throw error;
       } finally {
         loginInFlightRef.current -= 1;
         drainDeferredRevalidate();
       }
     },
-    [drainDeferredRevalidate],
+    [drainDeferredRevalidate, enterLoadingGate],
   );
 
   const logout = useCallback(async (): Promise<void> => {
@@ -353,21 +383,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // A *newer* login landed while this logout was in flight. Its 200 proves a
     // session existed, but not that it outlived the logout the server may have
     // processed afterwards — so neither "signed in" nor "signed out" can be
-    // trusted here. Drop to the gate and let GET /session settle it, instead of
-    // letting a late logout silently desync React state from the cookie.
+    // trusted here.
     const lappedByLogin = loginEpochRef.current !== loginEpoch;
-    if (lappedByLogin) {
+    if (lappedByLogin || failure) {
+      // Nothing on hand can vouch for the cookie. Either a login overlapped
+      // this logout, or the logout's own outcome is unknown: a network error,
+      // a 5xx, or a 2xx that never confirmed `logged_out` — and any of those
+      // can still have ended the session server-side before the answer was
+      // lost. So hold the loading gate (protected views stay hidden) and let a
+      // fresh GET /session say what the cookie is, rather than leaving a stale
+      // "authenticated" standing, stranding a probe this logout invalidated,
+      // or guessing "signed out" over a session that is still live.
       deferredRevalidateRef.current = true;
       enterLoadingGate();
-    } else if (!failure) {
-      // Logout always wins over a concurrent session probe.
+    } else {
+      // A confirmed end. Logout always wins over a concurrent session probe.
       deferredRevalidateRef.current = false;
       setCsrfToken(null);
       setState(SIGNED_OUT);
     }
-    // On a failed logout the state is left as it was, so a revalidation that
-    // was deferred (a persisted `pageshow`, say) is the only thing that can
-    // close the loading gate.
+    // The reconciliation runs here, once no mutation is in flight; if a login
+    // is still pending it drains the flag instead, when it settles.
     drainDeferredRevalidate();
 
     if (failure) throw failure;

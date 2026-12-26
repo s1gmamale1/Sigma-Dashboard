@@ -86,7 +86,7 @@ beforeEach(() => {
               role: "admin",
               must_change_password: false,
             },
-            meta: null,
+            meta: {},
             error: null,
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
