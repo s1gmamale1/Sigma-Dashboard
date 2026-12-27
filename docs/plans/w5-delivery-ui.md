@@ -13,7 +13,7 @@ What is Built, as of this revision:
 | Section | State | Note |
 |---|---|---|
 | §3 Read models for the existing screens | **Built** | All added fields, the `order` parameter, per-task `history`, and the two derived progress fields of §3.3 |
-| §4 The Reviews queue | **Built**, gate cleared | The route, its SQL authority predicate, filters, `summary` and `submitters` are Built, and the **`EXPLAIN` plan gate now passes on both engines** against a 100,000-task backlog (`backend/tests/test_w5_review_plans.py`) on Donatello's migration `0005` indexes |
+| §4 The Reviews queue | **Built**, gate cleared | The route, its SQL authority predicate, filters, `summary` and `submitters` are Built, and the **`EXPLAIN` plan gate passes on both engines** against a 100,000-task backlog whose `in_review` rows cover all 200 projects, all 50 submitters and all 50 assignees (`backend/tests/test_w5_review_plans.py`), on Donatello's migration `0005` indexes |
 | §5 `/platform/home` names | **Built** | `person_display_name` and `person_slug` |
 | §6 `allowed_actions`, `allowed_status_targets`, `editable_fields` | **Built** | Including `icon.upload` and `icon.delete` |
 | §7 Project icons | **Built** | The three routes, the §3.2 `icon` field, the `IconRejected` → envelope mapping and the `delete_user` guard, on Donatello's `delivery_project_icons`, migration `0004` and `icons.py` |
@@ -443,15 +443,30 @@ responses.
   | statement | index | sort |
   |---|---|---|
   | admin page | `ix_delivery_tasks_review_queue`, matched by **exact name** | must **not** sort the matching set |
-  | admin count, manager count, manager page | `ix_delivery_tasks_review_queue` **or** `ix_delivery_tasks_project_status` | unconstrained |
+  | admin count, manager count | `ix_delivery_tasks_review_queue`, `ix_delivery_tasks_review_queue_submitter` **or** `ix_delivery_tasks_project_status` | unconstrained |
+  | manager page | `ix_delivery_tasks_review_queue` **or** `ix_delivery_tasks_project_status` | unconstrained |
+
+  **Why the two counts admit the submitter index.** Both review-queue indexes are **partial on the
+  identical `WHERE status = 'in_review'` predicate**, so scanning either in full yields exactly the
+  same slice of rows: for a count with no submitter filter the planner is choosing between two
+  routes to one set, and on PG17 it takes the submitter index (62 index buffers against 70) once
+  the submitters are spread across all 50 users, which the r2 fixture fix made them. That is a
+  different path to the same work, not a regression, so the criterion names it rather than failing
+  on it. `ix_delivery_tasks_project_status` is **not** a partial index — it is an ordinary
+  `(project_id, status)` index over every task — which is why it serves the per-project shapes a
+  manager's queue decomposes into, and why the counts may land on it too.
 
   No plan may full-scan `delivery_tasks` (`Seq Scan on delivery_tasks`, or a bare
   `SCAN delivery_tasks`). The exact-name rule is not pedantry:
   `ix_delivery_tasks_review_queue_submitter` **starts with** the queue index's whole name, and when
   the queue index is dropped the planner really does fall back to it and sort — on both engines — so
-  a substring check would pass on the broken plan. The manager page is deliberately not held to the
+  a substring check would pass on the broken plan; that is also why the submitter index is admitted
+  for the counts but refused on the admin page. The manager page is deliberately not held to the
   no-sort rule: a manager's rows are spread across their memberships and gathering them before
-  ordering is a legitimate plan. Captured plans for both engines are in the receipts.
+  ordering is a legitimate plan. **Every criterion is evaluated before the gate fails**, and the
+  failures are reported together with all four plans — r2's assertion chain stopped at the admin
+  count and hid an identical manager-count failure. Captured plans for both engines are in the
+  receipts.
 - **Response `data`**: `{items, total}` where each item is
 
 | Field | Source |
@@ -1124,8 +1139,11 @@ and the §7 icon rows in `backend/tests/test_w5_icon_routes.py`.
 5. **Reviews queue plan check (Built)** — the §4 `EXPLAIN` / `EXPLAIN QUERY PLAN` gate against a
    100,000-task backlog on **both** engines, driving the real route and explaining the statements it
    actually emitted, to §4's criteria: the admin page on `ix_delivery_tasks_review_queue` by exact
-   name and with no sort of the matching set; the admin count, manager count and manager page on
-   that index or on `ix_delivery_tasks_project_status`; no full scan of `delivery_tasks` anywhere.
+   name and with no sort of the matching set; the two counts on either review-queue index (both are
+   partial on the same `status = 'in_review'` rows, so both read the same slice) or on
+   `ix_delivery_tasks_project_status`; the manager page on the queue index or
+   `ix_delivery_tasks_project_status`; no full scan of `delivery_tasks` anywhere. All criteria are
+   evaluated and reported together, so one failure cannot mask another.
    The test writes no files — the captured plans go to the receipts from a one-off `-s` run. It is
    independent of query counts and does not pass without Donatello's migration `0005`.
 6. **Generic 404 preserved** — every new and extended read driven as an outsider, as a non-member
@@ -1218,8 +1236,10 @@ Donatello's half is the malformed, oversized, polyglot, decode-bomb and animated
   `delivery/icon_routes.py`).
 - **The Reviews-queue index** (§4) was a request to Donatello's lane and is **closed**: migration
   `0005` adds `ix_delivery_tasks_review_queue` and `ix_delivery_tasks_review_queue_submitter`, both
-  partial on `status = 'in_review'`, and the route's `EXPLAIN` gate passes on both engines against a
-  100,000-task backlog. The per-project candidate was measured and rejected (§4).
+  partial on `status = 'in_review'` (the pre-existing `ix_delivery_tasks_project_status` is not
+  partial), and the route's `EXPLAIN` gate passes on both engines against a 100,000-task backlog —
+  PG17 answers both counts from the submitter index, which §4's criteria admit because it covers the
+  same slice. The per-project candidate was measured and rejected (§4).
 - **Explicit backend response models for the W3 read surfaces** (Home, Performance, People,
   Administration) — **deliberately deferred out of W5** (§8.0). Until they exist those payloads
   cannot be covered by generated types, whatever `web/` imports.

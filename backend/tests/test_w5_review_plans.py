@@ -18,21 +18,39 @@ Three rules make the measurement honest:
 3. **No planner knobs.** Nothing here disables `seqscan` or any other option to force a
    plan: the assertion is that the planner *chooses* the index when it is free to choose.
 
-What is asserted, per the agreed criteria:
+What is asserted, per the agreed criteria (r2-amended):
 
 | statement | index | sort |
 |---|---|---|
 | admin page | `ix_delivery_tasks_review_queue`, by exact name | must **not** sort the matching set |
-| admin count, manager count, manager page | `ix_delivery_tasks_review_queue` **or** `ix_delivery_tasks_project_status` | unconstrained |
+| admin count, manager count | `ix_delivery_tasks_review_queue`, `ix_delivery_tasks_review_queue_submitter` **or** `ix_delivery_tasks_project_status` | unconstrained |
+| manager page | `ix_delivery_tasks_review_queue` **or** `ix_delivery_tasks_project_status` | unconstrained |
 
-The index name is matched **exactly**, never as a prefix:
+**Why the counts admit the submitter index (r2 Important).** Both
+`ix_delivery_tasks_review_queue` and `ix_delivery_tasks_review_queue_submitter` are
+**partial on the same `WHERE status = 'in_review'` predicate**, so scanning either in full
+yields exactly the same slice of rows — for a count with no submitter filter the planner is
+choosing between two routes to one set, and on PG17 it picks the submitter index (62 index
+buffers against 70) once the submitters are spread across all 50 users. That is a different
+path to the same work, not a regression, so the criterion names it.
+`ix_delivery_tasks_project_status` is **not** partial — it is an ordinary
+`(project_id, status)` index over every task — which is why it serves the per-project shapes
+a manager's queue decomposes into.
+
+The index name is still matched **exactly**, never as a prefix:
 `ix_delivery_tasks_review_queue_submitter` starts with the queue index's whole name, so a
-substring check would accept the wrong index — and that index cannot serve an unfiltered
-page, because its leading column is `submitted_by_user_id`. No plan above may full-scan
-`delivery_tasks` (`Seq Scan on delivery_tasks`, or a bare `SCAN delivery_tasks`).
+substring check would accept it on the admin **page**, where it is the wrong index — its
+leading column is `submitted_by_user_id`, so it cannot serve an unfiltered page without a
+sort, and with the queue index dropped that is exactly the plan the planner falls back to.
+No plan above may full-scan `delivery_tasks` (`Seq Scan on delivery_tasks`, or a bare
+`SCAN delivery_tasks`).
 
 The manager page is deliberately **not** held to the no-sort rule: a manager's rows are
 spread across their memberships, and gathering them before ordering is a legitimate plan.
+
+**Every criterion is evaluated before the test fails.** Round 2's assertion chain stopped at
+the admin count and hid an identical manager-count failure; the checks below collect into one
+list and report together, so one failure can never mask another.
 """
 
 from __future__ import annotations
@@ -129,6 +147,10 @@ def _seed_backlog(db) -> None:
     `random.Random` cannot correlate with a stride by construction, and the spread is
     asserted in the fixture rather than argued for here.
 
+    `weight` is drawn from the same generator for the same reason (r2): `index % 5` tied the
+    weight of every `in_review` row to the status stride, so `summary.total_weight` was a
+    fixed multiple of the row count rather than a sum over varied rows.
+
     The status itself stays the deterministic `index % 10`, so the `in_review` share is
     exactly 10 % rather than approximately it, and `submitted_at` keeps a strictly
     decreasing offset, because the queue's total order is what the index exists for.
@@ -211,7 +233,7 @@ def _seed_backlog(db) -> None:
                     "milestone_id": None,
                     "title": f"Task {index}",
                     "description": "",
-                    "weight": (index % 5) + 1,
+                    "weight": rng.randint(1, 5),
                     "committed": True,
                     "assignee_user_id": rng.choice(seed_ids),
                     "status": "in_review" if in_review else "in_progress",
@@ -309,11 +331,12 @@ def backlog(env):
     assert db.scalar(select(func.count()).select_from(DeliveryTask)) == TASK_COUNT
 
     reviewing = DeliveryTask.status == "in_review"
-    in_review, projects, submitters = db.execute(
+    in_review, projects, submitters, assignees = db.execute(
         select(
             func.count(),
             func.count(func.distinct(DeliveryTask.project_id)),
             func.count(func.distinct(DeliveryTask.submitted_by_user_id)),
+            func.count(func.distinct(DeliveryTask.assignee_user_id)),
         ).where(reviewing)
     ).one()
     assert in_review == TASK_COUNT // IN_REVIEW_EVERY
@@ -323,6 +346,11 @@ def backlog(env):
     # submitters and still passed the gate.
     assert projects == PROJECT_COUNT, f"in_review rows cover only {projects} projects"
     assert submitters == SUBMITTER_COUNT, f"in_review rows have only {submitters} submitters"
+    # The assignee matters as much as the submitter: `assignee_user_id` is the queue's
+    # other user filter and the column `ix_delivery_tasks_assignee_status` is built on, so a
+    # backlog whose waiting work belongs to a handful of people is the same unrepresentative
+    # fixture one column over.
+    assert assignees == SUBMITTER_COUNT, f"in_review rows have only {assignees} assignees"
 
     # And the manager's authorized slice is spread too: their 100 manager-kind projects all
     # carry waiting work, so their page is a real cross-project queue rather than one
@@ -377,28 +405,59 @@ def test_the_reviews_queue_uses_the_partial_index_on_a_real_backlog(backlog, cap
         for kind, plan in plans.items():
             print(f"\n===== {dialect} / {actor} / {kind} =====\n{plan}")
 
-    # 1. The admin page — the shape the index exists for — must walk the queue index, by
-    #    its **exact** name, and must not sort the matching set.
-    page_indexes = indexes_used(admin["page"], dialect)
-    assert QUEUE_INDEX in page_indexes, (page_indexes, admin["page"])
-    assert SUBMITTER_INDEX not in page_indexes, "a prefix match on the wrong index"
-    assert not sorts(admin["page"], dialect), admin["page"]
+    # **Every criterion is evaluated, then reported together.** The round-2 chain stopped at
+    # the first failing assertion and hid an identical failure on the next statement, so a
+    # second PG17 run was needed to see the whole picture. Collecting is what makes one
+    # capture conclusive.
+    failures: list[str] = []
 
-    # 2. The other three may use either index: both answer the shape, and which one the
-    #    planner picks is its business.
-    allowed = {QUEUE_INDEX, PROJECT_STATUS_INDEX}
-    for label, plan in (
-        ("admin count", admin["count"]),
-        ("manager count", manager["count"]),
-        ("manager page", manager["page"]),
+    def require(condition: bool, label: str, detail: str) -> None:
+        if not condition:
+            failures.append(f"{label}: {detail}")
+
+    plans = {
+        "admin page": admin["page"],
+        "admin count": admin["count"],
+        "manager count": manager["count"],
+        "manager page": manager["page"],
+    }
+
+    # 1. The admin page — the shape the index exists for — must walk the queue index, by its
+    #    **exact** name, and must not sort the matching set.
+    page_indexes = indexes_used(admin["page"], dialect)
+    require(QUEUE_INDEX in page_indexes, "admin page", f"indexes={sorted(page_indexes)}")
+    require(
+        SUBMITTER_INDEX not in page_indexes,
+        "admin page",
+        "used the submitter index, which cannot serve an unfiltered page without a sort",
+    )
+    require(not sorts(admin["page"], dialect), "admin page", "sorted the matching set")
+
+    # 2. The counts may use **either partial index** — both are partial on the identical
+    #    `WHERE status = 'in_review'` predicate, so a full scan of either reads the same
+    #    slice, and which route the planner takes to one set is its business — or the
+    #    ordinary `(project_id, status)` index.
+    count_allowed = {QUEUE_INDEX, SUBMITTER_INDEX, PROJECT_STATUS_INDEX}
+    # The manager page is not a count and keeps the narrower set: nothing has shown the
+    # submitter index serving an ordered page without a sort.
+    page_allowed = {QUEUE_INDEX, PROJECT_STATUS_INDEX}
+    for label, allowed in (
+        ("admin count", count_allowed),
+        ("manager count", count_allowed),
+        ("manager page", page_allowed),
     ):
-        assert indexes_used(plan, dialect) & allowed, (label, plan)
+        used = indexes_used(plans[label], dialect)
+        require(
+            bool(used & allowed),
+            label,
+            f"indexes={sorted(used)}, none of {sorted(allowed)}",
+        )
 
     # 3. None of the four may read the whole task table.
-    for label, plan in (
-        ("admin page", admin["page"]),
-        ("admin count", admin["count"]),
-        ("manager count", manager["count"]),
-        ("manager page", manager["page"]),
-    ):
-        assert not full_scans_tasks(plan, dialect), (label, plan)
+    for label, plan in plans.items():
+        require(not full_scans_tasks(plan, dialect), label, "full-scanned delivery_tasks")
+
+    assert not failures, "\n".join(
+        ["gate criteria not met:", *failures, "", "plans:"]
+        + [f"--- {label} ---\n{plan}" for label, plan in plans.items()]
+    )
