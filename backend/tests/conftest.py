@@ -29,7 +29,7 @@ from sqlalchemy.pool import StaticPool
 
 from backend.app import attendance_sheet, ratelimit
 from backend.app import db as app_db
-from backend.app.auth import create_access_token, hash_password
+from backend.app.auth import create_access_token
 from backend.app.bootstrap import seed_db
 from backend.app.config import Settings, get_settings
 from backend.app.db import Base, get_db
