@@ -15,7 +15,7 @@ from ..db import get_db
 from ..models import User
 from ..permissions import areas_for_role, permissions_for
 from ..routes import apply_password_change, ok
-from ..schemas import ChangePasswordRequest, Envelope, LoginRequest
+from ..schemas import ChangePasswordRequest, Envelope, LoginRequest, ensure_utc
 from .ids import BoundedIdRoute
 from .sessions import (
     CSRF_COOKIE,
@@ -30,6 +30,16 @@ router = APIRouter(prefix="/api/v1/platform/auth", tags=["Platform auth"], route
 
 # Fixed-cost stand-in hash for logins with an unknown username (timing equalisation).
 _DUMMY_HASH = hash_password("sigma-timing-equaliser")
+
+
+def _ok(payload):
+    """`ok`, with any datetime in these handwritten payloads carrying its UTC offset.
+
+    None of the auth payloads carries one today; routing them through the same helper as
+    `read_routes` is what keeps that true if one is ever added, since the platform
+    timestamp test walks these responses too.
+    """
+    return ok(ensure_utc(payload))
 
 
 def _user_payload(user: User) -> dict:
@@ -112,7 +122,7 @@ def session_login(
         ratelimit.release(client_key, rate_token)
     _set_cookie(response, SESSION_COOKIE, raw_session, settings, httponly=True)
     _set_cookie(response, CSRF_COOKIE, raw_csrf, settings, httponly=False)
-    return ok({**user_payload, "csrf_token": raw_csrf})
+    return _ok({**user_payload, "csrf_token": raw_csrf})
 
 
 @router.post("/change-password", response_model=Envelope)
@@ -162,13 +172,13 @@ def session_change_password(
         # the unexpected exception — an unsettled reservation parks every later attempt.
         ratelimit.release(client_key, rate_token)
     _clear_cookies(response, settings)
-    return ok({"password_changed": True})
+    return _ok({"password_changed": True})
 
 
 @router.get("/session", response_model=Envelope)
 def current_session(user: User = Depends(get_current_user)) -> Envelope:
     """The signed-in user for the current session (or bearer, as on `/auth/me`)."""
-    return ok(_user_payload(user))
+    return _ok(_user_payload(user))
 
 
 @router.post("/logout", response_model=Envelope)
@@ -191,4 +201,4 @@ def session_logout(
     if row is not None and getattr(request.state, "session_cookie_auth", False):
         revoke_session(db, row)
     _clear_cookies(response, settings)
-    return ok({"logged_out": True})
+    return _ok({"logged_out": True})

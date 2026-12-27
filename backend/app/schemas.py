@@ -1,7 +1,7 @@
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 # The HR sheet's 5 Status values, plus off_day (Viper writes the literal "OFF DAY"
 # into the sheet for scheduled days off — Sundays and declared offs).
@@ -12,6 +12,59 @@ GoalStatus = Literal["active", "overdue", "done", "paused"]
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", from_attributes=True)
+
+
+def utc_aware(value: datetime) -> datetime:
+    """A stored datetime as an *aware* UTC instant.
+
+    Every `DateTime(timezone=True)` column in this schema holds UTC, but only PostgreSQL
+    hands it back with a `tzinfo`: SQLite stores no zone and its driver returns naive
+    values, so one and the same row renders as `2026-12-28T09:00:00+00:00` on PG17 and
+    `2026-12-28T09:00:00` on SQLite — and a browser reads the second as **local time**,
+    which is how a timestamp came out hours wrong in the UI (`primitives.tsx:224`).
+    A naive value is therefore interpreted as what it already is: UTC.
+    """
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+
+def ensure_utc(value: Any) -> Any:
+    """`utc_aware` applied through dicts, lists and tuples; everything else is returned
+    unchanged.
+
+    The isinstance order is load-bearing: `datetime` is a subclass of `date`, so a plain
+    date (`shift_date`, `due_date`, `period_start`) has to fall through untouched and
+    keep rendering as a bare `YYYY-MM-DD`. It carries no time of day, so there is no
+    instant for an offset to qualify.
+    """
+    if isinstance(value, datetime):
+        return utc_aware(value)
+    if isinstance(value, dict):
+        return {key: ensure_utc(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [ensure_utc(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(ensure_utc(item) for item in value)
+    return value
+
+
+class PlatformModel(StrictModel):
+    """`StrictModel` plus: every datetime leaves the API with an explicit UTC offset.
+
+    Applied once, on the base class, rather than per field: the platform surface has ~45
+    response models and a list of annotated fields fails open — the two fields the W5
+    contract test missed were both found that way. A field-level validator also reaches
+    datetimes nested in `dict[str, Any]` payloads, which a column type could not.
+
+    **Platform only, on purpose.** The legacy `/api/v1` responses and the Viper contract
+    keep rendering exactly what they always rendered; `StrictModel` is shared with them
+    and is deliberately left alone. Handwritten platform payloads that are not models
+    (`platform/read_routes.py`) call `ensure_utc` directly instead.
+    """
+
+    @field_validator("*", mode="after")
+    @classmethod
+    def _datetimes_carry_utc(cls, value: Any) -> Any:
+        return ensure_utc(value)
 
 
 class ErrorBody(StrictModel):
@@ -98,6 +151,9 @@ DeliveryErrorCode = Literal[
     "ICON_INVALID_IMAGE",
     "ICON_DIMENSIONS_EXCEEDED",
     "ICON_ANIMATED",
+    # 408: the body did not finish arriving inside the route's read deadline, so the
+    # request was never complete enough to judge and nothing was stored.
+    "ICON_UPLOAD_TIMEOUT",
     # Legacy `delete_user`, refusing on delivery history it must not erase (§2.0)
     "USER_HAS_DELIVERY_HISTORY",
     # Contention, not conflict (503)

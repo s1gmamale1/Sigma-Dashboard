@@ -97,7 +97,9 @@ server-computed **composite grade** (`Under`/`Average`/`Good`/`Over`, plus a 0�
 - `avg_check_in`/`avg_check_out` are `"HH:MM"` strings (or `null` when there's no check-in/out data in the window); `avg_hours` is the mean shift length (≈9h for an 18:00 → next-day 03:xx pair), `null` when unknown. Rows are returned best→worst.
 
 Evaluations (Viper's weekly WHAT/HOW/WHY narrative) and feedback notes (Abdul's judgment) have their
-own read endpoints. `evaluation.updated_at` and `feedback.created_at` are **naive-UTC** (no `Z`).
+own read endpoints. `evaluation.updated_at` and `feedback.created_at` are **naive-UTC** (no `Z`)
+on this legacy surface, deliberately unchanged; the `/api/v1/platform` mirror of the same rows
+carries an explicit UTC offset.
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
@@ -148,6 +150,7 @@ Manager who is not assigned to a project cannot tell it exists.
 | `Idempotency-Replayed: true` | response | Present only when the server replayed a stored response instead of acting again. The body is byte-for-byte the original. |
 | `Retry-After: 1` | response | Only on the **503** `WRITE_CONFLICT_RETRY` that follows exhausted lock-contention retries. |
 | `Cache-Control: no-store` + `Pragma: no-cache` | response | On every `/api/v1/platform` response, reads and errors included. |
+| Timestamps | response | Every datetime in a `/api/v1/platform` response carries an **explicit UTC offset** (`2026-12-28T09:00:00+00:00`), on SQLite as well as on PostgreSQL. Plain **dates** (`due_date`, `shift_date`, `period_start`) have no time of day and carry no offset, by design. |
 | `X-Viper-Token` | request | Never authenticates a platform route — the allowlist confines it to `/api/v1/viper/*`. A request presenting only this header is **401**. |
 
 `ETag`, `Idempotency-Replayed`, `Retry-After` and `X-Sigma-Auth-State` are listed in
@@ -156,6 +159,23 @@ Manager who is not assigned to a project cannot tell it exists.
 **When a create is retried, send the same `Idempotency-Key`.** When an update is retried, send
 the key *and* the original `If-Match`: the key is resolved **first**, so a retry of a request
 that already succeeded replays its stored 200 rather than failing the now-stale `If-Match`.
+
+**Out-of-range ids.** A `{..._id}` **path** segment past the 32-bit column range is the generic
+**404** — it cannot name a row, and a 422 there would confirm the route and the object exist. An
+out-of-range **query** filter (`/performance?person_id=`, the task list's `milestone_id` and
+`assignee_user_id`, the Reviews queue's `project_id`, `assignee_user_id` and
+`submitted_by_user_id`) is **422** `VALIDATION_ERROR` instead: the collection is already readable by
+the caller, so nothing is disclosed by saying the filter is malformed, and a silently empty page
+would hide the caller's bug. An *in-range* id that matches nothing stays an empty page.
+
+**Authentication is re-resolved under the write lock, not just at the door.** Every delivery write
+re-reads the credential it authenticated with from live rows before it commits, and a stored
+idempotency receipt is only ever returned after that same check. So a session revoked by a logout, a
+bearer whose `exp` has passed, and a password retired by a self-change or an admin reset are the
+ordinary **401** even when they land after the request was already accepted — and an account put
+behind the change-password gate mid-request is the ordinary **403** with
+`X-Sigma-Auth-State: password-change-required`. Nothing is written in either case. This matters most
+on `PUT /{project_id}/icon`, the one route whose body the client can hold open.
 
 #### Reads
 
@@ -297,7 +317,7 @@ default null ordering, and the board must not depend on the engine.
 | `POST` | `/{project_id}/scope/baseline` | admin, PM | Idem **and** IM (project) | `{reason?}` | **201** `{baseline, project}` | 409 `BASELINE_UNCHANGED` |
 | `POST` | `/{project_id}/repo-link` | admin, PM | Idem | `{provider, provider_repo_id, provider_repo_name?}` | **201** | 409 `PROJECT_ALREADY_LINKED`; 409 `REPO_ALREADY_LINKED` |
 | `DELETE` | `/{project_id}/repo-link/{repo_link_id}` | admin, PM | IM (repo link) | — | 200 `{deleted: true}` | 404 when `repo_link_id` is not this project's current link |
-| `PUT` | `/{project_id}/icon` | admin, PM | Idem **and** IM (project) | **raw image bytes** (`image/png`, `image/jpeg`, `image/webp`), max 2 MiB | 200 `{icon, project}` | 413 `ICON_TOO_LARGE`; 422 `ICON_EMPTY`, `ICON_UNSUPPORTED_FORMAT`, `ICON_INVALID_IMAGE`, `ICON_DIMENSIONS_EXCEEDED`, `ICON_ANIMATED` |
+| `PUT` | `/{project_id}/icon` | admin, PM | Idem **and** IM (project) | **raw image bytes** (`image/png`, `image/jpeg`, `image/webp`), max 2 MiB | 200 `{icon, project}` | 408 `ICON_UPLOAD_TIMEOUT`; 413 `ICON_TOO_LARGE`; 422 `ICON_EMPTY`, `ICON_UNSUPPORTED_FORMAT`, `ICON_INVALID_IMAGE`, `ICON_DIMENSIONS_EXCEEDED`, `ICON_ANIMATED` |
 | `DELETE` | `/{project_id}/icon` | admin, PM | IM (project); Idem optional | — | 200 `{deleted: true}` | 404 when the project has no icon |
 | `GET` | `/{project_id}/icon` | authority ≠ none | — | — | 200 `image/png` bytes | 404 — the same response for no access **and** no icon |
 
@@ -313,10 +333,10 @@ detected from the bytes rather than from `Content-Type`; everything is stored re
 fitted inside 256 × 256 with all metadata stripped, so `sha256` and `byte_size` describe the
 *stored* image, not the upload.
 
-- **Limits:** 2 MiB of input, 4096 px per side, 16 megapixels, single frame. The breached limit is
-  named in `error.details` (`max_bytes`, `max_side`/`max_pixels`, `max_frames`,
-  `allowed_formats`), so a client can say what to fix without holding a copy of the rules — and
-  without ever deciding acceptability itself.
+- **Limits:** 2 MiB of input, 4096 px per side, 16 megapixels, single frame, and **15 seconds for
+  the whole body to arrive**. The breached limit is named in `error.details` (`max_bytes`,
+  `max_side`/`max_pixels`, `max_frames`, `allowed_formats`, `max_seconds`), so a client can say what
+  to fix without holding a copy of the rules — and without ever deciding acceptability itself.
 - **Request order on `PUT`:** authenticate → CSRF → authorize → **bounded body read** →
   `Idempotency-Key` receipt → `If-Match` → decode and store. Two consequences worth relying on: an
   unauthorized caller's body is never read (an oversized upload from one is 401/403/404, not 413),
@@ -324,6 +344,20 @@ fitted inside 256 × 256 with all metadata stripped, so `sha256` and `byte_size`
   200** — a successful `PUT` bumps the project version, so checking the version first would refuse
   a request that already succeeded. A *fresh* key with a stale validator is **412**, as everywhere
   else.
+- **The read deadline:** the body has 15 seconds in total to arrive, not 15 seconds per chunk →
+  **408** `ICON_UPLOAD_TIMEOUT` with `details.max_seconds`, and nothing is stored. The byte cap
+  alone does not bound the request, because a client sending one byte at a time never reaches it.
+  Retry the whole upload; the same `Idempotency-Key` is still usable, since a timed-out request
+  stored no receipt.
+- **The credential is rechecked before the write commits.** Authentication is decided before the
+  body is read, and this is the one route where the *client* chooses how long that gap lasts — so
+  the session or token the request authenticated with is re-resolved from live rows under the write
+  lock, on this and every other delivery write. A session revoked by a logout, a token whose `exp`
+  has passed, and a password retired by a self-change or an admin reset are all the ordinary
+  **401**; an account put behind the change-password gate mid-request is the ordinary **403** with
+  `X-Sigma-Auth-State: password-change-required`. In every case nothing is stored and the project
+  version is unchanged — including when the refusal lands on a request that would otherwise have
+  **replayed** a stored receipt.
 - **`If-Match` and `ETag` are the project's `version`** on all three routes; both writes bump it.
   The icon's own `version` is a replacement counter for cache-busting, never a concurrency token.
 - **`DELETE`** takes an optional key: keyless, a retry carrying the original validator is **412**

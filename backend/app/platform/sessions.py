@@ -85,16 +85,38 @@ def issue_session(db: Session, user: User, settings: Settings) -> tuple[str, str
     return raw_session, raw_csrf, row
 
 
-def lookup_session(db: Session, raw_session: str | None) -> AuthSession | None:
-    """Return the live (not revoked, not expired) session for a cookie value."""
-    if not raw_session:
+def lookup_session_by_hash(db: Session, token_hash: str | None) -> AuthSession | None:
+    """The live (not revoked, not expired) session for an *already hashed* cookie value.
+
+    Split out of `lookup_session` so a long-running write can re-resolve the session it
+    authenticated with without ever holding the raw cookie again — `RequestCredential`
+    keeps only this hash, which is what the table stores anyway.
+
+    `populate_existing=True` is the load-bearing part: `SessionLocal` runs with
+    `expire_on_commit=False`, so the auth dependency's copy of this row is still in the
+    identity map and a plain re-`SELECT` would hand back its **pre-revocation**
+    `revoked_at`. The recheck exists precisely to see a revocation that committed after
+    that first read.
+    """
+    if not token_hash:
         return None
-    row = db.scalar(select(AuthSession).where(AuthSession.token_hash == hash_token(raw_session)))
+    row = db.scalar(
+        select(AuthSession)
+        .where(AuthSession.token_hash == token_hash)
+        .execution_options(populate_existing=True)
+    )
     if row is None or row.revoked_at is not None:
         return None
     if _aware(row.expires_at) <= utc_now():
         return None
     return row
+
+
+def lookup_session(db: Session, raw_session: str | None) -> AuthSession | None:
+    """Return the live (not revoked, not expired) session for a cookie value."""
+    if not raw_session:
+        return None
+    return lookup_session_by_hash(db, hash_token(raw_session))
 
 
 def csrf_matches(row: AuthSession, presented: str | None) -> bool:

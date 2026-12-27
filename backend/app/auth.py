@@ -1,7 +1,9 @@
 import hashlib
 import hmac
 import secrets
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
@@ -15,7 +17,16 @@ from .config import Settings, get_settings
 from .db import get_db
 from .models import User
 from .permissions import can_write
-from .platform.sessions import CSRF_HEADER, SESSION_COOKIE, UNSAFE_METHODS, csrf_matches, lookup_session, touch_session
+from .platform.sessions import (
+    CSRF_HEADER,
+    SESSION_COOKIE,
+    UNSAFE_METHODS,
+    csrf_matches,
+    hash_token,
+    lookup_session,
+    lookup_session_by_hash,
+    touch_session,
+)
 
 bearer_scheme = HTTPBearer(auto_error=False, description="User JWT from POST /api/v1/auth/login")
 VIPER_HEADER = "X-Viper-Token"
@@ -33,6 +44,96 @@ MAX_BCRYPT_PASSWORD_BYTES = 72
 PASSWORD_CHANGE_REQUIRED = "PASSWORD_CHANGE_REQUIRED"
 AUTH_STATE_HEADER = "X-Sigma-Auth-State"
 AUTH_STATE_PASSWORD_CHANGE = "password-change-required"
+
+
+#: Where `get_current_user` leaves the resolved credential for the rest of the request.
+CREDENTIAL_STATE_ATTRIBUTE = "auth_credential"
+
+
+@dataclass(frozen=True)
+class RequestCredential:
+    """What a request actually authenticated with, captured at the auth dependency.
+
+    A dependency decides authentication *once*, before a route runs. That is fine for a
+    request that is over in milliseconds and wrong for one the client can hold open — an
+    icon `PUT` streams its body after the dependency returned — so the credential itself
+    has to be re-resolvable from live rows later, under the write's own locks.
+
+    **Nothing here is a usable secret.** The cookie is kept only as the SHA-256 that
+    `auth_sessions` already stores, and the account's password revision only as a SHA-256
+    of its bcrypt hash, which is a comparison key and not a credential.
+    """
+
+    #: `"session"` for the cookie, `"bearer"` for a JWT — whichever this request used.
+    kind: Literal["session", "bearer"]
+    user_id: int
+    #: SHA-256 of the account's live `password_hash` at authentication time. A password
+    #: change or an admin reset moves it, which is what retires every token issued before.
+    password_hash_digest: str
+    #: Cookie sessions only: SHA-256 of the session id, the `auth_sessions` key.
+    session_token_hash: str | None = None
+    #: Bearer tokens only: the `exp` claim, so expiry is re-checked and not assumed.
+    expires_at: datetime | None = None
+
+
+def _record_credential(request: Request | None, credential: RequestCredential) -> None:
+    """Direct calls pass no `Request`; through FastAPI there is always one."""
+    if request is not None:
+        setattr(request.state, CREDENTIAL_STATE_ATTRIBUTE, credential)
+
+
+def request_credential(request: Request) -> RequestCredential:
+    """The credential this request authenticated with. **Fails closed.**
+
+    A request that reached a write without a recorded credential cannot have its
+    authentication re-checked at all, so it is refused with the same 401 a missing
+    credential gets rather than being taken on trust.
+    """
+    credential = getattr(request.state, CREDENTIAL_STATE_ATTRIBUTE, None)
+    if not isinstance(credential, RequestCredential):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
+    return credential
+
+
+def credential_unauthorized(credential: RequestCredential | None) -> HTTPException:
+    """The 401 the auth dependency itself would have returned for this credential kind."""
+    detail = "Invalid session" if credential is not None and credential.kind == "session" else "Invalid token"
+    return HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
+
+
+def recheck_credential(db: Session, credential: RequestCredential) -> None:
+    """Re-resolve `credential` from live rows; raise the dependency's own 401/403.
+
+    Cookie sessions: the row must still exist, be unrevoked and unexpired — the three
+    conditions `lookup_session` applied, applied again *now*. Bearer tokens: the `exp`
+    claim must still be in the future. Both kinds additionally require the account's
+    password revision to be the one they authenticated against, which is what an admin
+    reset and a self-change retire (both also revoke every session, in the same
+    transaction, so the two checks agree).
+
+    What it deliberately does **not** decide: whether the account exists and is
+    `active`. A delivery write answers both with the generic 404 (§4.2) and this must
+    not turn that into a 401. `must_change_password` *is* decided here, because the
+    dependency's 403 runs ahead of every area and object check and a reset that lands
+    mid-request has to be refused the same way.
+    """
+    user = db.get(User, credential.user_id, populate_existing=True)
+    if user is None:
+        # The caller's existence check owns this one, and answers it with the 404.
+        return
+    if not secrets.compare_digest(
+        hash_token(user.password_hash).encode("ascii"),
+        credential.password_hash_digest.encode("ascii"),
+    ):
+        raise credential_unauthorized(credential)
+    if credential.kind == "session":
+        if lookup_session_by_hash(db, credential.session_token_hash) is None:
+            raise credential_unauthorized(credential)
+    else:
+        expires_at = credential.expires_at
+        if expires_at is None or expires_at <= datetime.now(timezone.utc):
+            raise credential_unauthorized(credential)
+    _gate_password(user)
 
 
 def hash_password(password: str) -> str:
@@ -115,6 +216,20 @@ def get_current_user(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
     if not user.active:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is disabled")
+    expiry = payload.get("exp")
+    _record_credential(
+        request,
+        RequestCredential(
+            kind="bearer",
+            user_id=user.id,
+            password_hash_digest=hash_token(user.password_hash),
+            # `jwt.decode` already refused an expired token; keeping the claim is what
+            # lets a write that outlives it refuse the same way rather than assume.
+            expires_at=(
+                datetime.fromtimestamp(expiry, timezone.utc) if isinstance(expiry, (int, float)) else None
+            ),
+        ),
+    )
     return user
 
 
@@ -132,6 +247,15 @@ def _user_from_session_cookie(request: Request, db: Session) -> User:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="CSRF token missing or invalid")
     touch_session(db, row)
     request.state.session_cookie_auth = True
+    _record_credential(
+        request,
+        RequestCredential(
+            kind="session",
+            user_id=user.id,
+            password_hash_digest=hash_token(user.password_hash),
+            session_token_hash=row.token_hash,
+        ),
+    )
     return user
 
 

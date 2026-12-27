@@ -980,10 +980,17 @@ Both orderings matter and they are not the same ordering:
 2. **CSRF** — `X-CSRF-Token` on this unsafe method → 403 on missing or invalid.
 3. **Authorize** — area gate `require_area("projects", write=True)`, then object authority must be
    `admin` or `manager` → generic 404 otherwise.
-4. **Read the body, bounded** — consume the raw body in chunks with a running byte count and
-   **abort at the first chunk that would exceed 2 MiB** → 413 `ICON_TOO_LARGE`. A `Content-Length`
-   over the cap is refused immediately, but its absence or dishonesty changes nothing: the running
-   count is the enforcement.
+4. **Read the body, bounded in bytes and in time** — consume the raw body in chunks with a running
+   byte count and **abort at the first chunk that would exceed 2 MiB** → 413 `ICON_TOO_LARGE`. A
+   `Content-Length` over the cap is refused immediately, but its absence or dishonesty changes
+   nothing: the running count is the enforcement. The *whole* read is additionally bounded by
+   **`ICON_READ_DEADLINE_SECONDS` = 15 s** → 408 `ICON_UPLOAD_TIMEOUT`, and nothing is stored. A
+   byte cap alone does not bound the window: a client dripping one byte at a time never trips it and
+   never stalls, which is what let the uploader choose how long step 5 was deferred. A per-chunk
+   timeout would not bound it either — the client simply sends a byte more often — so the deadline
+   is over the total elapsed read. **No database transaction is held open across it:** step 3 ends
+   its own transaction before the first chunk is pulled, so a slow upload pins no PostgreSQL
+   snapshot and no SQLite read lock.
 5. **Fingerprint and authorized replay** — the `Idempotency-Key` fingerprint over
    `(method, route template, path params, SHA-256 of the body bytes)`, then the W4 replay gate:
    re-authorize, and if a receipt exists, **return it**.
@@ -1005,11 +1012,65 @@ unauthorized caller from ever reaching it.
 So: **authorization before any byte is read; the cap before any decode; the receipt before the
 version.**
 
+#### 7.4.1 The credential is rechecked under the write lock
+
+Steps 1–2 decide *authentication* in a FastAPI dependency, before step 4. On every other delivery
+route that is microseconds ahead of the commit; here the **uploader controls the gap**, because the
+body is read after authorization. W5 phase-1 QA reproduced the consequence over a real chunked
+socket: 60 of 218 bytes sent, an admin `reset-password` on the uploader (new hash,
+`must_change_password`, every session revoked), the last chunk sent → **200**, project version
+bumped, icon stored, and the same cookie 401-ing on the next request (`VERDICT.draft.md` I-2).
+
+The fix is **not** in the route. `authorize_attempt` is the one function every delivery write and
+every replay exit already goes through, and it re-resolved the *account* but never the *credential*.
+It now does both, and the credential is a **required** keyword argument — the same hole in
+`route_authorize` reopened twice while that argument was optional. `run_write` resolves it from the
+request (`auth.request_credential`), which fails closed when the dependency recorded nothing, so no
+route can pass the wrong one or omit it.
+
+| Captured at the dependency (`auth.RequestCredential`) | Rechecked from live rows |
+|---|---|
+| `kind` — `session` or `bearer`, whichever this request actually used | — |
+| `user_id` | The row is re-read with `populate_existing=True` |
+| `password_hash_digest` — SHA-256 of the account's `password_hash` | Must still match; a self-change and an admin reset both move it |
+| `session_token_hash` (cookie only) — the `auth_sessions` key, never the raw cookie | Row must exist, be unrevoked and unexpired |
+| `expires_at` (bearer only) — the `exp` claim | Must still be in the future |
+
+Nothing in that row is a usable secret: the cookie is kept only as the hash the table already
+stores, and the password revision only as a digest used for comparison.
+
+Outcomes match the dependency exactly: a revoked, expired or retired credential is the same **401**
+(`Invalid session` / `Invalid token`), and `must_change_password` is the same **403** carrying
+`PASSWORD_CHANGE_REQUIRED` and `X-Sigma-Auth-State: password-change-required`. Account existence and
+`active` are deliberately *not* decided there — a delivery write answers both with the generic 404
+(§4.2) and the recheck must not turn that into a 401.
+
+**Closing the window between the recheck and the commit.** The recheck is a read, and a read is not
+a lock. On PostgreSQL an admin reset and a self-change cannot commit inside the transaction anyway —
+both take `users` `FOR UPDATE` and position 1 of the lock order already holds that row `FOR SHARE`
+(on SQLite the engine write lock does the same) — but **`POST /platform/auth/logout` writes only
+`auth_sessions`**, which positions 1–3 do not hold back at all. `lock_credential` closes it with the
+module's own primitives (§3): a conditional no-op `UPDATE auth_sessions SET last_used_at =
+last_used_at WHERE token_hash = ? AND revoked_at IS NULL`. A logout that already committed leaves
+`revoked_at` set, so the update matches 0 rows and the write is refused; one that has not committed
+blocks on that row-exclusive lock until this transaction commits, and then applies. Expiry is read
+back in Python afterwards, because a clock is not a predicate another writer can lose on — and
+because SQLite stores these naive while PostgreSQL stores them aware.
+
+**It is taken last, after the child rows, and that is what keeps it deadlock-free.** The one
+application-wide lock order is `users → delivery_projects → child delivery rows → auth_sessions`
+(§3.0.1), and `delete_user` really walks it in that order, so taking `auth_sessions` *before* the
+children would be the reverse of a live path. Nothing takes `auth_sessions` and then a `users` or
+`delivery_projects` row: `logout` writes that one table, and `change_password`, `reset_user_password`
+and `delete_user` all reach it after `users`. A bearer credential has no row to lock and needs none,
+for the reason above.
+
 ### 7.5 Error codes
 
 Donatello's `IconRejected` codes surface as the route's stable `error.code`. All are **422** except
 `ICON_TOO_LARGE`, which is **413** — the refusal is about the request's size, not its content — and
-all fire only on a project the actor can already write, so none discloses existence:
+`ICON_UPLOAD_TIMEOUT`, which is **408**. All fire only on a project the actor can already write, so
+none discloses existence:
 
 | Code | When |
 |---|---|
@@ -1019,6 +1080,7 @@ all fire only on a project the actor can already write, so none discloses existe
 | `ICON_INVALID_IMAGE` | Not a decodable image, or a polyglot whose sniffed format contradicts its content |
 | `ICON_DIMENSIONS_EXCEEDED` | Over 4096 px per side or over 16 megapixels, caught before full decode |
 | `ICON_ANIMATED` | Multi-frame input |
+| `ICON_UPLOAD_TIMEOUT` | **408.** The body did not finish arriving within `ICON_READ_DEADLINE_SECONDS` (§7.4 step 4). Raised by the route, before `normalize_icon`; `details.max_seconds` is the deadline, never how long this client took. Nothing is stored and the project version is unchanged |
 
 `details` names the limit that was breached, so the UI can say what to fix without a client-side copy
 of the rules — and without the client ever deciding acceptability, which is the gap that caused the

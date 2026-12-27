@@ -26,6 +26,7 @@ runs the lane's other (sync) routes.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -33,6 +34,7 @@ from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
 from ... import icons
+from ...auth import credential_unauthorized, request_credential
 from ...db import get_db
 from ...icons import IconRejected
 from ...models import DeliveryProject, DeliveryProjectIcon, User
@@ -68,6 +70,14 @@ MAX_ICON_BYTES = icons.MAX_INPUT_BYTES
 #: CPython's 4300-digit conversion limit, a `ValueError` in the middle of a route.
 _MAX_LENGTH_DIGITS = 19
 
+#: Total seconds the *whole* body read may take, from the first chunk to the last.
+#: The byte cap bounds how much a client can send; without this, a client that sends
+#: one byte at a time stays under the cap and holds the request open indefinitely —
+#: which is what turned the authorization window into something the uploader controls.
+#: A per-chunk timeout would not bound it: an attacker simply sends a byte more often.
+#: Read at call time, so a test can shorten it instead of waiting.
+ICON_READ_DEADLINE_SECONDS = 15.0
+
 #: Which HTTP status each of Donatello's codes surfaces as (§7.5). `ICON_TOO_LARGE` is
 #: the one 413: the refusal is about the request's size, not its content.
 _ICON_STATUS: dict[str, int] = {
@@ -77,6 +87,8 @@ _ICON_STATUS: dict[str, int] = {
     "ICON_INVALID_IMAGE": 422,
     "ICON_DIMENSIONS_EXCEEDED": 422,
     "ICON_ANIMATED": 422,
+    # The one 408: the request never finished arriving, so there is nothing to judge.
+    "ICON_UPLOAD_TIMEOUT": 408,
 }
 
 #: `details` names **the limit that was breached**, read from `icons.py`'s constants —
@@ -94,13 +106,19 @@ _ICON_DETAILS: dict[str, dict] = {
         "max_pixels": icons.MAX_SOURCE_PIXELS,
     },
     "ICON_ANIMATED": {"max_frames": 1},
+    # Built at the raise site instead, from the deadline actually in force.
+    "ICON_UPLOAD_TIMEOUT": {},
 }
 
 ICON_RESPONSES: dict[int | str, dict] = {
+    408: {
+        "model": DeliveryErrorEnvelope,
+        "description": "`ICON_UPLOAD_TIMEOUT` — the body did not finish arriving within the read deadline.",
+    },
     413: {
         "model": DeliveryErrorEnvelope,
         "description": "`ICON_TOO_LARGE` — the body exceeded the 2 MiB cap.",
-    }
+    },
 }
 
 
@@ -121,27 +139,52 @@ def _icon_out(row: DeliveryProjectIcon) -> IconOut:
     )
 
 
-def _require_icon_authority(db: Session, user: User, project_id: int) -> None:
-    """Step 3: object authority, **before** the body is read.
+def _require_icon_authority(db: Session, user: User, project_id: int) -> int:
+    """Step 3: object authority, **before** the body is read. Returns the actor's id.
 
     Advisory in the same sense every pre-lock read is: `run_write` re-resolves the same
     authority under the locks before anything is stored. Its job here is that an
     unauthorized caller — including a project `member` — gets the generic 404 without a
     single byte of their upload being consumed.
+
+    It ends by **ending its own transaction**. The body read that follows can last up to
+    `ICON_READ_DEADLINE_SECONDS`, and holding a transaction across it would pin a
+    PostgreSQL snapshot (and, on SQLite, a shared read lock the write then has to
+    upgrade) for as long as the client cares to dawdle. The actor's id is returned
+    because reading it off an expired ORM instance afterwards would be a fresh `SELECT`
+    at best and `ObjectDeletedError` at worst.
     """
     project = db.get(DeliveryProject, project_id)
     if project is None:
         raise not_found()
     if project_authority(db, user, project) not in ("admin", "manager"):
         raise not_found()
+    actor_id = user.id
+    db.rollback()
+    return actor_id
 
 
-async def _read_bounded_body(request: Request) -> bytes:
-    """Step 4: the raw body, with a hard cap enforced by a running count.
+def _upload_timeout(deadline: float) -> DeliveryError:
+    """408 with the deadline that was breached — never how long this client took."""
+    return DeliveryError(
+        _ICON_STATUS["ICON_UPLOAD_TIMEOUT"],
+        "ICON_UPLOAD_TIMEOUT",
+        "The icon upload did not finish within the allowed time.",
+        {"max_seconds": deadline},
+    )
+
+
+async def _read_bounded_body(request: Request, *, deadline_seconds: float | None = None) -> bytes:
+    """Step 4: the raw body, with a hard cap on bytes **and** on total elapsed time.
 
     A `Content-Length` over the cap is refused immediately, but its absence or its
     dishonesty changes nothing — the running total is the enforcement, so a chunked body
     that understates itself is cut off at the first chunk that crosses the line.
+
+    The deadline bounds the *whole* read, not each chunk: a client dripping one byte at
+    a time never trips the cap and never stalls, so only a total deadline bounds it. On
+    expiry the collector is cancelled, nothing is stored (no write transaction has even
+    started) and the refusal is `408 ICON_UPLOAD_TIMEOUT`.
     """
     declared = request.headers.get("content-length")
     if declared is not None:
@@ -150,18 +193,36 @@ async def _read_bounded_body(request: Request) -> bytes:
             len(candidate) > _MAX_LENGTH_DIGITS or int(candidate) > MAX_ICON_BYTES
         ):
             raise icon_error("ICON_TOO_LARGE", "The icon upload is larger than the 2 MiB limit.")
-    chunks: list[bytes] = []
-    total = 0
-    async for chunk in request.stream():
-        total += len(chunk)
-        if total > MAX_ICON_BYTES:
-            raise icon_error("ICON_TOO_LARGE", "The icon upload is larger than the 2 MiB limit.")
-        chunks.append(chunk)
-    return b"".join(chunks)
+
+    async def collect() -> bytes:
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > MAX_ICON_BYTES:
+                raise icon_error("ICON_TOO_LARGE", "The icon upload is larger than the 2 MiB limit.")
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    deadline = ICON_READ_DEADLINE_SECONDS if deadline_seconds is None else deadline_seconds
+    try:
+        return await asyncio.wait_for(collect(), timeout=deadline)
+    except (TimeoutError, asyncio.TimeoutError) as exc:  # noqa: UP041 - aliased on 3.11+
+        raise _upload_timeout(deadline) from exc
 
 
-def _store_icon_write(request: Request, db: Session, user: User, project_id: int, raw: bytes):
-    """Steps 5-7, inside the W4 write transaction: receipt, then version, then store."""
+def _store_icon_write(request: Request, db: Session, actor_id: int, project_id: int, raw: bytes):
+    """Steps 5-7, inside the W4 write transaction: receipt, then version, then store.
+
+    Takes the actor's **id**, not the `User` the dependency resolved: the transaction
+    that loaded it was ended before the body was read, and `run_write` re-resolves the
+    account — and now the credential it authenticated with — from live rows anyway.
+    """
+    actor = db.get(User, actor_id)
+    if actor is None:
+        # Deleted while the body was in flight. The credential cannot outlive its
+        # account, so this is the auth dependency's own refusal, not a 404.
+        raise credential_unauthorized(request_credential(request))
 
     def perform(ctx: WriteContext) -> tuple[int, IconUploaded]:
         assert ctx.project is not None
@@ -200,7 +261,7 @@ def _store_icon_write(request: Request, db: Session, user: User, project_id: int
     return run_write(
         request=request,
         db=db,
-        actor=user,
+        actor=actor,
         perform=perform,
         project_id=project_id,
         idempotency="required",
@@ -232,10 +293,11 @@ async def put_project_icon(
     *project* version; the receipt is resolved before that version is checked (§7.4).
     """
     # Steps 1-2 (authenticate, CSRF) ran in `write_user`. Step 3 is this call, and it
-    # has to complete before `request.stream()` is touched.
-    await run_in_threadpool(_require_icon_authority, db, user, project_id)
+    # has to complete before `request.stream()` is touched. It also ends the read
+    # transaction, so no database transaction is open while the body arrives.
+    actor_id = await run_in_threadpool(_require_icon_authority, db, user, project_id)
     raw = await _read_bounded_body(request)
-    return await run_in_threadpool(_store_icon_write, request, db, user, project_id, raw)
+    return await run_in_threadpool(_store_icon_write, request, db, actor_id, project_id, raw)
 
 
 @router.delete(
