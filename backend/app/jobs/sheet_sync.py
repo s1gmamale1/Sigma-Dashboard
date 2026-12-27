@@ -46,8 +46,6 @@ MAX_POLL_BACKOFF_EXPONENT = max(
 #: lock, for a PostgreSQL row lock, for the server at all. Without it a renewal
 #: blocks without end and :func:`lease_heartbeat` can only hope its thread returns.
 RENEWAL_OP_TIMEOUT_SECONDS = 5.0
-#: How many times the heartbeat escalates (join, then cancel) before giving up.
-RENEWAL_STOP_ATTEMPTS = 3
 logger = logging.getLogger("uvicorn.error")
 
 
@@ -82,11 +80,11 @@ def _bound_renewal_waits(connection: Connection, seconds: float) -> None:
     the problem: a thread inside a driver call is not watching its stop event, so
     an unbounded wait is a thread that outlives the block that owns it.
 
-    This, not :func:`_cancel_inflight`, is what actually bounds a lock wait on
-    SQLite: ``sqlite3.Connection.interrupt`` does not break out of the busy
-    handler, so a ``BEGIN IMMEDIATE`` waiting on another writer runs to its
-    ``busy_timeout`` and nothing else can shorten it. Hence the timeout is set
-    before the thread starts rather than relied on at shutdown.
+    This is the *only* bound available: cancelling from another thread cannot
+    help, because ``sqlite3.Connection.interrupt`` does not break out of the busy
+    handler — a ``BEGIN IMMEDIATE`` waiting on another writer runs to its
+    ``busy_timeout`` and nothing else can shorten it. Hence the timeout is set on
+    the connection up front rather than relied on at shutdown.
 
     Both settings outlive the transaction that applies them — the ``SET``\\ s are
     committed below, and SQLite's ``busy_timeout`` is a property of the
@@ -140,36 +138,6 @@ def _heartbeat_connection(engine: Engine, op_timeout: float) -> Connection:
     return connection
 
 
-def _cancel_inflight(connection: Connection, timeout: float) -> None:
-    """Abort the statement the heartbeat is running, from this thread.
-
-    An escalation, not the primary bound — :func:`_bound_renewal_waits` is that.
-    It covers the case a timeout does not: a statement the server is *executing*
-    rather than waiting to start, which on PostgreSQL ``statement_timeout``
-    bounds only as generously as it is set. ``sqlite3.Connection.interrupt`` and
-    psycopg's cancel are both documented as callable from another thread, which
-    is the only way to reach a thread already inside a driver call: it is not
-    checking the stop event, so setting the event changes nothing for it.
-
-    ``timeout`` is passed to ``cancel_safe``, which opens its own connection to
-    the server and waits 30 seconds by default: this runs on the shutdown path,
-    where a blocking cancel is the problem it was called to solve.
-    """
-    try:
-        raw = connection.connection.driver_connection
-    except Exception:  # noqa: BLE001 — already closed by the thread: nothing in flight.
-        return
-    for name in ("cancel_safe", "cancel", "interrupt"):
-        method = getattr(raw, name, None)
-        if not callable(method):
-            continue
-        try:
-            method(timeout=timeout) if name == "cancel_safe" else method()
-        except Exception:  # noqa: BLE001 — best effort; the join below reports failure.
-            logger.warning("attendance sheet lease renewal could not be cancelled")
-        return
-
-
 @contextmanager
 def lease_heartbeat(
     engine: Engine, *, job_id: int, worker_id: str, lease_seconds: float,
@@ -180,28 +148,24 @@ def lease_heartbeat(
 
     Its own connection because the worker's session is mid-import: a renewal
     there would either join the import's transaction (and commit nothing until
-    the import does, which is far too late) or break it. The connection is
-    checked out *here*, in the caller's thread, and handed to the beat thread:
-    a heartbeat that checked out per beat could be blocked by pool exhaustion,
-    which is the one wait no statement timeout and no cancellation can reach.
+    the import does, which is far too late) or break it.
 
-    Three things keep the thread from outliving this block, in order: the thread
-    sleeps on an Event rather than ``time.sleep`` so exiting stops it at once
-    instead of after the current interval, every statement on that connection is
-    bounded (:func:`_bound_renewal_waits`) so a beat caught mid-renewal returns
-    within a known time, and a thread still inside a driver call has that call
-    cancelled (:func:`_cancel_inflight`) before each further join. A renewal
-    that was in flight when the block exited is rolled back rather than
-    committed: extending a lease for work that has already stopped only delays
-    the next worker's reclaim. It also stops for good the moment the lease is
-    gone — a worker that was taken over must never re-extend its claim.
+    The beat thread alone opens, uses and closes that connection — this block
+    never touches it. One owner is what makes cleanup provable: the thread's
+    ``finally`` discards the connection on every exit, so there is no handoff to
+    get wrong and no way for this block to close a connection a live thread is
+    still writing on. The cost is that this block cannot reach into the thread at
+    all, which is fine because it never needed to: every statement on that
+    connection gives up after ``op_timeout`` (:func:`_bound_renewal_waits`), so a
+    beat caught mid-renewal is back at the stop event within a known time —
+    cancelling from another thread could not shorten a SQLite busy wait anyway.
 
-    Should all of that still fail — a driver that honours neither its timeout nor
-    a cancel — the block reports it and leaves the connection to the thread.
-    Closing it here while that thread may still write on it is the one outcome
-    worse than waiting, so both sides hand it off instead: whichever finishes
-    with the connection last closes it (``_release``), so the cleanup happens
-    even when shutdown does not complete, and never happens early.
+    Shutdown is therefore just: set the stop event, wait ``join_seconds`` for the
+    thread, and if it is still running say so and return. A renewal that was in
+    flight when the block exited is rolled back rather than committed: extending
+    a lease for work that has already stopped only delays the next worker's
+    reclaim. The thread also stops for good the moment the lease is gone — a
+    worker that was taken over must never re-extend its claim.
 
     Yields one entry per committed renewal, which is what makes a thread whose
     whole job is a side effect observable without waiting out a real lease.
@@ -215,31 +179,22 @@ def lease_heartbeat(
         logger.warning("attendance sheet lease renewal needs a pool that is not shared; skipped")
         yield renewals
         return
-    connection: Connection | None = None
-    try:
-        connection = _heartbeat_connection(engine, op_timeout)
-    except Exception:  # noqa: BLE001 — an unbounded renewal is worse than none.
-        logger.warning("attendance sheet lease renewal has no bounded connection; skipped")
-    if connection is None:
-        yield renewals
-        return
-    # Two users of one connection: this block (which cancels in-flight statements
-    # on it) and the beat thread (which runs them). Each releases its share once
-    # it is finished with the connection; the second release closes it. Under the
-    # lock, so neither a double close nor — the actual bug — a connection nobody
-    # closes is reachable, whichever order the two finish in.
-    handoff = threading.Lock()
-    users = 2
-
-    def _release() -> None:
-        nonlocal users
-        with handoff:
-            users -= 1
-            last = users == 0
-        if last:
-            _discard(connection)
+    # Bound before the thread exists, so a thread that starts anyway — including
+    # one whose `start()` raised after launching it — sees a stop event it can
+    # honour and a period it can wait on.
+    stop = threading.Event()
+    period = interval if interval is not None else max(1.0, lease_seconds / 3.0)
 
     def beat() -> None:
+        if stop.is_set():
+            # Already shutting down: checking out a connection now would only
+            # create something to clean up.
+            return
+        try:
+            connection = _heartbeat_connection(engine, op_timeout)
+        except Exception:  # noqa: BLE001 — an unbounded renewal is worse than none.
+            logger.warning("attendance sheet lease renewal has no bounded connection; skipped")
+            return
         try:
             while not stop.wait(period):
                 try:
@@ -261,53 +216,35 @@ def lease_heartbeat(
                     continue
                 renewals.append(job_id)
         finally:
-            # Unconditional: this thread may be the last to finish with the
-            # connection (when the block below gave up waiting for it), and then
-            # nothing else is left to close it.
-            _release()
+            # Every exit, including a join this block gave up waiting for: the
+            # thread is the only owner, so nothing else can close this.
+            _discard(connection)
 
-    # Everything from here to a running thread is inside the try: until `beat` is
-    # actually running there is nobody to release the thread's share, so any
-    # failure here — `Event()`, a bad `interval`, `Thread(...)`, or a
-    # `start()` that cannot spawn a thread — would otherwise strand the
-    # connection checked out for the life of the process, with its renewal
-    # timeouts still set, and the caller would never learn it has no heartbeat.
-    # `stop` and `period` are read by `beat` only once it runs, which is after
-    # they are bound.
+    thread = threading.Thread(target=beat, name=f"sheet-sync-lease-{job_id}", daemon=True)
     try:
-        stop = threading.Event()
-        period = interval if interval is not None else max(1.0, lease_seconds / 3.0)
-        thread = threading.Thread(target=beat, name=f"sheet-sync-lease-{job_id}", daemon=True)
         thread.start()
     except BaseException:
-        # Drop both shares: the thread never reached `beat`, so its `finally`
-        # will never run. Going through `_release` rather than `_discard`
-        # directly keeps the close single and lock-guarded — a thread that did
-        # somehow begin and release later takes `users` below zero and closes
-        # nothing, instead of closing a connection twice.
-        _release()
-        _release()
+        # A raised `start()` does not prove the thread never ran: CPython launches
+        # it before waiting for startup confirmation, so an interruption during
+        # that wait lands here with `beat` already running. Signalling stop is
+        # what makes either case safe — the thread exits and discards whatever it
+        # opened — and re-raising tells the caller it has no heartbeat.
+        stop.set()
         raise
     try:
         yield renewals
     finally:
         stop.set()
-        for _ in range(RENEWAL_STOP_ATTEMPTS):
-            thread.join(timeout=join_seconds)
-            if not thread.is_alive():
-                break
-            # Safe while this block still holds its share: the thread's own
-            # release cannot close the connection out from under this call.
-            _cancel_inflight(connection, op_timeout)
+        thread.join(timeout=join_seconds)
         if thread.is_alive():
-            # A driver that ignored both its timeout and a cancel. Say so — the
-            # import's result is still correct, but a renewal is still running
-            # and its lease may move again before it stops.
+            # A driver that honoured neither its statement timeout nor its lock
+            # timeout. Say so — the import's result is still correct, but a
+            # renewal is still running and its lease may move again before it
+            # stops. The thread closes its own connection on the way out.
             logger.error(
                 "attendance sheet lease renewal for job %s did not stop; "
                 "its connection is closed when it does", job_id,
             )
-        _release()
 
 
 def _lease_heartbeat(**kwargs: object):

@@ -641,16 +641,15 @@ def test_renewal_connection_is_bounded_and_never_reused(race_engine):
 
 
 @pytest.mark.parametrize("fail_at", ["construct", "start"])
-def test_heartbeat_that_never_starts_its_thread_discards_the_connection(race_engine, monkeypatch, fail_at):
-    """A thread that cannot be started must not strand the connection.
+def test_heartbeat_that_never_starts_its_thread_raises_and_opens_nothing(race_engine, monkeypatch, fail_at):
+    """A thread that cannot be started must leave nothing behind, and must re-raise.
 
-    The connection is checked out before the thread exists, and only the thread
-    releases the thread's share of it, so a failure in between — `Thread(...)`
-    itself, or a `start()` that cannot spawn one, which is exactly what a process
-    out of threads does — left it checked out forever with the renewal's
-    timeouts still set. The block must discard it and re-raise: a caller that
-    believes it has a heartbeat and has none would hold a lease it stopped
-    renewing.
+    The connection now belongs to the thread, so a failure before `beat` ever
+    runs — `Thread(...)` itself, or a `start()` that cannot spawn one, which is
+    exactly what a process out of threads does — has nothing to clean up: no
+    connection was opened and no pool slot is held. What must still happen is the
+    re-raise: a caller that believes it has a heartbeat and has none would hold a
+    lease it stopped renewing.
     """
     job_id, _ = _claim(race_engine, "owner", lease_seconds=300)
     with race_engine.connect() as connection:
@@ -689,27 +688,108 @@ def test_heartbeat_that_never_starts_its_thread_discards_the_connection(race_eng
             pytest.fail("the heartbeat yielded despite having no thread")
 
     monkeypatch.undo()
-    connection, = opened
-    assert connection.closed, "the connection was left checked out"
+    assert opened == [], "a connection was checked out for a thread that never ran"
     assert race_engine.pool.checkedout() == checked_out, "a pool slot stayed checked out"
     assert not any(t.name == f"sheet-sync-lease-{job_id}" for t in threading.enumerate())
-    # Discarded, not recycled: the next borrower gets a clean connection.
+    # Nothing was recycled either: the next borrower gets a clean connection.
     with race_engine.connect() as fresh:
         assert _timeouts(fresh) == baseline, "the renewal's timeout leaked into the pool"
+
+
+def test_heartbeat_start_that_raises_after_launching_still_stops_its_thread(race_engine, monkeypatch):
+    """A raised `start()` does not prove the thread never ran.
+
+    CPython launches the thread before waiting for startup confirmation, so an
+    interruption during that wait raises out of `start()` with `beat` already
+    running and its own connection already open. The review's probe reproduced
+    exactly that: the old cleanup assumed the thread never reached `beat`,
+    released both shares and closed a connection the paused renewal then resumed
+    on. The handler must instead signal stop and leave the connection to its only
+    owner, which discards it on the way out.
+
+    `start()` here raises only once the thread has reached the point of having an
+    open connection, so the interleaving under test is the dangerous one rather
+    than a lucky early exit.
+    """
+    job_id, claimed_until = _claim(race_engine, "owner", lease_seconds=300)
+    name = f"sheet-sync-lease-{job_id}"
+    checked_out = race_engine.pool.checkedout()
+    launched = threading.Event()
+    real_connection = sheet_sync._heartbeat_connection
+    real_thread = threading.Thread
+    real_event = threading.Event
+    events: list = []
+    opened: list = []
+    stop_events: list = []
+
+    def recording_event():
+        event = real_event()
+        events.append(event)
+        return event
+
+    def spy(engine, op_timeout):
+        connection = real_connection(engine, op_timeout)
+        opened.append(connection)
+        launched.set()
+        return connection
+
+    class _LateFailureThread(real_thread):
+        def __init__(self, *args, **kwargs) -> None:
+            # Before `Thread.__init__`, which creates an Event of its own: the
+            # heartbeat's stop event is the last one made up to this point.
+            self.stop_event = events[-1]
+            stop_events.append(self.stop_event)
+            super().__init__(*args, **kwargs)
+
+        def start(self) -> None:
+            super().start()  # the thread really does launch
+            assert launched.wait(WAIT_SECONDS), "the heartbeat thread never opened a connection"
+            assert not self.stop_event.is_set()
+            raise RuntimeError("interrupted during thread startup")
+
+    def fake_thread(*args, **kwargs):
+        if not str(kwargs.get("name", "")).startswith("sheet-sync-lease-"):
+            return real_thread(*args, **kwargs)
+        return _LateFailureThread(*args, **kwargs)
+
+    monkeypatch.setattr(sheet_sync, "_heartbeat_connection", spy)
+    monkeypatch.setattr(threading, "Event", recording_event)
+    monkeypatch.setattr(threading, "Thread", fake_thread)
+
+    with pytest.raises(RuntimeError, match="interrupted during thread startup"):
+        with sheet_sync.lease_heartbeat(
+            # A period long enough that the thread is certainly waiting on the
+            # stop event, not mid-renewal, when `start()` raises.
+            race_engine, job_id=job_id, worker_id="owner", lease_seconds=300,
+            interval=WAIT_SECONDS, op_timeout=0.25,
+        ):
+            pytest.fail("the heartbeat yielded despite a failed start")
+
+    monkeypatch.undo()
+    stop_event, = stop_events
+    assert stop_event.is_set(), "the thread that launched anyway was never told to stop"
+    connection, = opened
+    _settle(
+        lambda: not any(t.name == name for t in threading.enumerate()),
+        what="the thread that launched anyway never exited",
+    )
+    _settle(lambda: connection.closed, what="the thread never discarded its own connection")
+    assert race_engine.pool.checkedout() == checked_out, "a pool slot stayed checked out"
+    with Session(race_engine) as session:
+        assert utc(session.get(BackgroundJob, job_id).lease_expires_at) == claimed_until
 
 
 def test_abandoned_heartbeat_releases_its_connection_when_it_finally_stops(
     race_engine, monkeypatch, caplog,
 ):
-    """Exhausting the joins must not abandon the connection, only defer it.
+    """A join that expires must not abandon the connection, only defer it.
 
     This is the driver-ignores-everything case: the block sets the stop event,
-    joins three times, cancels in between, and the renewal is still running. It
-    must not close the connection then — the thread may still write on it — so
-    ownership is handed to the thread, which closes it on its way out. Before the
-    fix nobody closed it: the thread had no cleanup at all, so the connection
-    stayed checked out for the life of the process and repeated failures could
-    exhaust the pool.
+    waits out its join, and the renewal is still running. It must not close the
+    connection then — the thread may still write on it — and it does not have to,
+    because the thread is its only owner and closes it on its way out. Before the
+    fix the thread had no cleanup at all, so the connection stayed checked out
+    for the life of the process and repeated failures could exhaust the pool.
     """
     job_id, claimed_until = _claim(race_engine, "owner", lease_seconds=300)
     name = f"sheet-sync-lease-{job_id}"
