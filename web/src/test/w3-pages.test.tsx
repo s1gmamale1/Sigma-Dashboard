@@ -1,4 +1,4 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, type Query } from "@tanstack/react-query";
 import { act, render, screen, within, waitFor, cleanup } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { RouterProvider, createMemoryRouter } from "react-router-dom";
@@ -16,6 +16,27 @@ class RouterRequest {
 }
 const person = { id: 71, slug: "synthetic-person", display_name: "Synthetic Person", active: true, sort_order: 1, created_at: "2026-12-20" };
 const platformUser = { id: 81, username: "synthetic_user", display_name: "Synthetic User", role: "viewer", active: true, must_change_password: false, created_at: "2026-12-20", last_login_at: null };
+/**
+ * The exact rows backend/app/platform/read_routes.py serializes: the
+ * `needs_attention` item from GET /home, the `_EVALUATION_FIELDS` and
+ * `_FEEDBACK_FIELDS` allowlists from GET /performance/{person_id}, and the flat
+ * `_performance_summary` those two sit beside. The field names are the
+ * contract: a page that cannot label them shows the visitor nothing real.
+ */
+const attention = { type: "attendance_followup", attendance_id: 91, person_id: 71, shift_date: "2026-12-22", chase_state: "needs_chase" };
+// `grade` is a closed set in backend/app/schemas.py: Over | Good | Average | Under.
+const evaluation = { id: 11, person_id: 71, period_start: "2026-12-01", period_end: "2026-12-31", grade: "Over", what: "Synthetic what", how: "Synthetic how", why: "Synthetic why", composite_score: 87, created_at: "2026-12-20T12:00:00Z", updated_at: "2026-12-21T12:00:00Z" };
+const feedbackRow = { id: 21, person_id: 71, feedback_date: "2026-12-18", note: "Synthetic feedback note", source: "weekly_review", grade_adjustment: 1, created_at: "2026-12-18T12:00:00Z" };
+const performanceSummary = { person_id: 71, slug: person.slug, display_name: person.display_name, active: true, evaluation_count: 1, latest_rating: 87, feedback_count: 1 };
+/** Per page, a record only the successful payload could have put on screen. */
+const marker: Record<string, string> = {
+  "/": attention.chase_state,
+  "/performance": person.display_name,
+  "/people": person.display_name,
+  "/administration": platformUser.display_name,
+  "/performance/71": evaluation.what,
+  "/people/71": person.display_name,
+};
 function setUser(role: AuthUser["role"]) {
   // The server is the sole authority on areas. It has no "lead" role of its own
   // (backend/app/permissions.py), so this fixture has it answer a lead with
@@ -25,12 +46,17 @@ function setUser(role: AuthUser["role"]) {
 }
 let payloads: Record<string, unknown>;
 let status: number;
+/** Per-endpoint overrides of `status`, so one read can be refused while its
+ * siblings keep answering 200. Keyed by path, so the two performance list
+ * filters (`?days=`) share one entry. */
+let statusFor: Record<string, number>;
 const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
   const path = new URL(String(input), "http://test").pathname.replace("/api/v1/platform", "");
-  return new Response(JSON.stringify({ data: status === 200 ? payloads[path] : null, meta: {}, error: status === 200 ? null : { code: "not_found", message: "Not found" } }), { status, headers: { "Content-Type": "application/json" } });
+  const code = statusFor[path] ?? status;
+  return new Response(JSON.stringify({ data: code === 200 ? payloads[path] : null, meta: {}, error: code === 200 ? null : { code: "not_found", message: "Not found" } }), { status: code, headers: { "Content-Type": "application/json" } });
 });
-function mount(path: string) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+function mount(path: string, gcTime = 0) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime } } });
   const router = createMemoryRouter(appRoutes, { initialEntries: [path] });
   render(<QueryClientProvider client={client}><ThemeProvider><RouterProvider router={router} /></ThemeProvider></QueryClientProvider>);
   return { router, client };
@@ -38,13 +64,13 @@ function mount(path: string) {
 beforeEach(() => {
   vi.stubGlobal("Request", RouterRequest);
   vi.stubGlobal("fetch", fetchMock); fetchMock.mockClear();
-  state.status = "authenticated"; state.isMocked = false; status = 200; setUser("admin");
+  state.status = "authenticated"; state.isMocked = false; status = 200; statusFor = {}; setUser("admin");
   payloads = {
-    "/home": { role: "admin", areas: state.user!.areas, summary: { active_people: 12, pending_attendance_followups: 2, recent_reports_7d: 8, users_total: 15 }, needs_attention: [{ title: "Synthetic follow-up", count: 2 }] },
+    "/home": { role: "admin", areas: state.user!.areas, summary: { active_people: 12, pending_attendance_followups: 2, recent_reports_7d: 8, users_total: 15 }, needs_attention: [attention] },
     "/performance": { items: [{ person_id: 71, slug: person.slug, display_name: person.display_name, active: true, evaluation_count: 4, latest_rating: 4.5, feedback_count: 6 }], totals: { people_count: 1, evaluation_count: 4, feedback_count: 6 } },
-    "/performance/71": { person, evaluations: [{ rating: 4.5, notes: "Synthetic evaluation" }], feedback: [{ content: "Synthetic feedback" }] },
+    "/performance/71": { ...performanceSummary, evaluations: [evaluation], feedback: [feedbackRow] },
     "/people": { items: [person], total: 1 },
-    "/people/71": { profile: person, activity_counts: { evaluations: 4, feedback: 6 } },
+    "/people/71": { ...person, activity_counts: { evaluations: 4, feedback: 6, reports: 8, attendance: 18 } },
     "/administration/overview": { users_total: 15, active_users: 14, admins_count: 2, active_sessions_count: 3, role_area_map: { admin: state.user!.areas } },
     "/administration/users": { items: [platformUser], total: 1 },
     "/administration/users/81": platformUser,
@@ -96,7 +122,15 @@ describe("W3 read pages", () => {
   it("renders home summary, attention, access and readable quick links", async () => {
     setUser("viewer"); payloads["/home"] = { ...(payloads["/home"] as object), role: "viewer", areas: state.user!.areas };
     mount("/");
-    expect(await screen.findByText("Synthetic follow-up")).toBeInTheDocument();
+    // Codex R2 Important 2: the attention row's own backend fields, not a
+    // placeholder standing where the page could not read them.
+    expect(await screen.findByText(attention.chase_state)).toBeInTheDocument();
+    const needsMe = screen.getByRole("region", { name: "What needs me" });
+    for (const [label, value] of [["Type", attention.type], ["Shift date", attention.shift_date], ["Chase state", attention.chase_state], ["Person", String(attention.person_id)], ["Attendance record", String(attention.attendance_id)]]) {
+      expect(within(needsMe).getByText(label)).toBeInTheDocument();
+      expect(within(needsMe).getByText(value)).toBeInTheDocument();
+    }
+    expect(screen.queryByText("Record details are unavailable.")).toBeNull();
     expect(screen.getByText("12")).toBeInTheDocument();
     expect(within(screen.getByRole("region", { name: "Quick links" })).queryByRole("link", { name: "Administration" })).toBeNull();
   });
@@ -106,8 +140,25 @@ describe("W3 read pages", () => {
     await userEvent.selectOptions(screen.getByLabelText("Period"), "90");
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining("days=90"), expect.objectContaining({ credentials: "include" })));
     await userEvent.click(await screen.findByRole("link", { name: person.display_name }));
-    expect(await screen.findByText("Synthetic evaluation")).toBeInTheDocument();
-    expect(screen.getByText("Synthetic feedback")).toBeInTheDocument();
+    // Codex R2 Important 3: every evaluation and feedback field the backend
+    // actually sends, under its own label.
+    expect(await screen.findByText(evaluation.what)).toBeInTheDocument();
+    const evaluations = screen.getByRole("region", { name: "Evaluations" });
+    for (const [label, value] of [["Period start", evaluation.period_start], ["Period end", evaluation.period_end], ["Grade", evaluation.grade], ["Composite score", String(evaluation.composite_score)], ["What", evaluation.what], ["How", evaluation.how], ["Why", evaluation.why]]) {
+      expect(within(evaluations).getByText(label)).toBeInTheDocument();
+      expect(within(evaluations).getByText(value)).toBeInTheDocument();
+    }
+    const feedbackSection = screen.getByRole("region", { name: "Feedback" });
+    for (const [label, value] of [["Date", feedbackRow.feedback_date], ["Note", feedbackRow.note], ["Source", feedbackRow.source], ["Grade adjustment", String(feedbackRow.grade_adjustment)]]) {
+      expect(within(feedbackSection).getByText(label)).toBeInTheDocument();
+      expect(within(feedbackSection).getByText(value)).toBeInTheDocument();
+    }
+    // The summary is flat on the detail payload, not nested under `person`.
+    const summary = screen.getByRole("region", { name: "Person" });
+    expect(summary).toHaveTextContent(person.display_name);
+    expect(summary).toHaveTextContent(person.slug);
+    expect(within(summary).getByText("Latest rating")).toBeInTheDocument();
+    expect(screen.queryByText("Record details are unavailable.")).toBeNull();
   });
   it("filters people locally, requests active-only, and opens real activity counts", async () => {
     mount("/people");
@@ -119,7 +170,10 @@ describe("W3 read pages", () => {
     await userEvent.click(screen.getByLabelText("Active only"));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining("active_only=true"), expect.anything()));
     await userEvent.click(await screen.findByRole("link", { name: person.display_name }));
-    expect(await screen.findByRole("region", { name: "Activity counts" })).toHaveTextContent("evaluations4feedback6");
+    // GET /people/{person_id} returns the profile flat with an `activity_counts`
+    // object keyed evaluations / feedback / reports / attendance.
+    expect(await screen.findByRole("region", { name: "Activity counts" })).toHaveTextContent("Evaluations4Feedback6Reports8Attendance18");
+    expect(screen.getByRole("region", { name: "Profile" })).toHaveTextContent(person.slug);
   });
   it("renders server permission matrix and inspects a user", async () => {
     mount("/administration");
@@ -192,15 +246,6 @@ describe("W3 read pages", () => {
  * not-found page, never stale rows beside an error banner.
  */
 describe("server denial after a successful load", () => {
-  /** A record only the successful payload could have produced, per page. */
-  const marker: Record<string, string> = {
-    "/": "Synthetic follow-up",
-    "/performance": "Synthetic Person",
-    "/people": "Synthetic Person",
-    "/administration": "Synthetic User",
-    "/performance/71": "Synthetic evaluation",
-    "/people/71": "Synthetic Person",
-  };
   const cases = Object.keys(marker).flatMap(path => [403, 404].map(code => [path, code] as const));
   it.each(cases)("conceals cached %s records when a refetch answers %i", async (path, code) => {
     const { client } = mount(path);
@@ -211,5 +256,113 @@ describe("server denial after a successful load", () => {
     expect(screen.queryByText(marker[path])).toBeNull();
     expect(screen.queryByRole("table")).toBeNull();
     expect(document.body.textContent).not.toMatch(/Synthetic|403|forbidden|unavailable/i);
+  });
+});
+
+/**
+ * Codex R2 Important 1: concealment may not depend on the denial still being the
+ * *latest* answer. React Query keeps the last successful payload through every
+ * later failure, so 200 -> 403/404 -> 503 would otherwise drop the pre-denial
+ * records back onto the page beside "Data is unavailable". They stay buried
+ * until an authorized 200 answers again.
+ */
+describe("a third answer after a denial", () => {
+  const cases = Object.keys(marker).flatMap(path => [403, 404].map(code => [path, code] as const));
+  it.each(cases)("keeps pre-denial %s records buried when %i is followed by 503", async (path, code) => {
+    const { client } = mount(path);
+    expect(await screen.findByText(marker[path])).toBeInTheDocument();
+    status = code;
+    await act(async () => { await client.invalidateQueries(); });
+    expect(await screen.findByRole("heading", { name: "Page not found" })).toBeInTheDocument();
+    status = 503;
+    await act(async () => { await client.invalidateQueries(); });
+    expect((await screen.findAllByText("Data is unavailable. Try again later.")).length).toBeGreaterThan(0);
+    expect(screen.queryByText(marker[path])).toBeNull();
+    expect(screen.queryByRole("table")).toBeNull();
+    expect(document.body.textContent).not.toMatch(/Synthetic|403|forbidden/i);
+  });
+  it.each(cases)("restores %s records when an authorized 200 follows the %i", async (path, code) => {
+    const { client } = mount(path);
+    expect(await screen.findByText(marker[path])).toBeInTheDocument();
+    status = code;
+    await act(async () => { await client.invalidateQueries(); });
+    expect(await screen.findByRole("heading", { name: "Page not found" })).toBeInTheDocument();
+    status = 200;
+    await act(async () => { await client.invalidateQueries(); });
+    expect(await screen.findByText(marker[path])).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/Page not found|unavailable/i);
+  });
+});
+
+/**
+ * The sentinel is written per cache key, but one page reads an area through
+ * several keys at once — Administration's overview, user table and user detail;
+ * Performance's and People's per-filter lists. A denial has to bury the
+ * siblings too, or the refused records come back from the neighbouring key the
+ * moment the denial stops being the server's latest answer, or the moment the
+ * visitor switches a filter back.
+ */
+describe("a denial buries its sibling cache keys", () => {
+  /** The inspected-user read alone: `includes` matches the key element exactly,
+   * so the user *table*'s "users" is left answering 200. */
+  const detailOnly = { predicate: (query: Query) => query.queryKey.includes("user") };
+  it.each([403, 404])("keeps the administration siblings buried when only the inspected user answers %i then 503", async code => {
+    const { client } = mount("/administration");
+    await userEvent.click(await screen.findByRole("button", { name: "Synthetic User" }));
+    expect(await screen.findByText("Password change required")).toBeInTheDocument();
+    statusFor["/administration/users/81"] = code;
+    await act(async () => { await client.refetchQueries(detailOnly); });
+    expect(await screen.findByRole("heading", { name: "Page not found" })).toBeInTheDocument();
+    // The overview and the user table answered 200 and are never re-asked here,
+    // so only the burial keeps their records off the page once the denial stops
+    // being the last word on the detail read.
+    statusFor["/administration/users/81"] = 503;
+    await act(async () => { await client.refetchQueries(detailOnly); });
+    expect(screen.getByRole("heading", { name: "Page not found" })).toBeInTheDocument();
+    expect(screen.queryByText("Synthetic User")).toBeNull();
+    expect(screen.queryByRole("table")).toBeNull();
+    // With both siblings freshly authorized again, the still-concealed detail
+    // read leaves the page the unavailable state and nothing else.
+    await act(async () => { await client.invalidateQueries(); });
+    expect((await screen.findAllByText("Data is unavailable. Try again later.")).length).toBeGreaterThan(0);
+    expect(screen.queryByText("Synthetic User")).toBeNull();
+    expect(screen.queryByRole("table")).toBeNull();
+    expect(document.body.textContent).not.toMatch(/Synthetic|403|forbidden/i);
+  });
+  it.each([403, 404])("buries the other performance period when the open one answers %i then 503", async code => {
+    const { client } = mount("/performance", 60_000);
+    expect(await screen.findByRole("link", { name: person.display_name })).toBeInTheDocument();
+    await userEvent.selectOptions(screen.getByLabelText("Period"), "90");
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining("days=90"), expect.anything()));
+    status = code;
+    await act(async () => { await client.refetchQueries({ type: "active" }); });
+    expect(await screen.findByRole("heading", { name: "Page not found" })).toBeInTheDocument();
+    status = 503;
+    await act(async () => { await client.refetchQueries({ type: "active" }); });
+    expect((await screen.findAllByText("Data is unavailable. Try again later.")).length).toBeGreaterThan(0);
+    // The 30-day rows loaded before the denial live under their own cache key.
+    // Switching back may not put them back on screen.
+    await userEvent.selectOptions(screen.getByLabelText("Period"), "30");
+    expect(screen.queryByText(person.display_name)).toBeNull();
+    expect(screen.queryByRole("table")).toBeNull();
+    await waitFor(() => expect(document.body.textContent).toMatch(/Page not found|Data is unavailable/));
+    expect(screen.queryByText(person.display_name)).toBeNull();
+  });
+  it.each([403, 404])("buries the full people directory when active-only answers %i then 503", async code => {
+    const { client } = mount("/people", 60_000);
+    expect(await screen.findByRole("link", { name: person.display_name })).toBeInTheDocument();
+    await userEvent.click(screen.getByLabelText("Active only"));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining("active_only=true"), expect.anything()));
+    status = code;
+    await act(async () => { await client.refetchQueries({ type: "active" }); });
+    expect(await screen.findByRole("heading", { name: "Page not found" })).toBeInTheDocument();
+    status = 503;
+    await act(async () => { await client.refetchQueries({ type: "active" }); });
+    expect((await screen.findAllByText("Data is unavailable. Try again later.")).length).toBeGreaterThan(0);
+    await userEvent.click(screen.getByLabelText("Active only"));
+    expect(screen.queryByText(person.display_name)).toBeNull();
+    expect(screen.queryByRole("table")).toBeNull();
+    await waitFor(() => expect(document.body.textContent).toMatch(/Page not found|Data is unavailable/));
+    expect(screen.queryByText(person.display_name)).toBeNull();
   });
 });

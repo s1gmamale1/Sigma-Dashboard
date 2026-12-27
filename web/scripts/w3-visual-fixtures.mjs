@@ -6,15 +6,23 @@ const areasFor = role => Object.fromEntries(keys.map(area => [area, {
 }]));
 const person = { id: 71, slug: "synthetic-person-with-a-long-handle-for-overflow-checks", display_name: "Synthetic Person / Long Display Name", active: true, sort_order: 1, created_at: "2026-12-20T12:00:00Z" };
 const user = { id: 81, username: "synthetic_user", display_name: "Synthetic User", role: "viewer", active: true, must_change_password: false, created_at: "2026-12-20T12:00:00Z", last_login_at: null };
+/** The flat `_performance_summary` both performance reads return. */
+const performanceSummary = { person_id: 71, slug: person.slug, display_name: person.display_name, active: true, evaluation_count: 4, latest_rating: 87, feedback_count: 6 };
 export async function installMockApi(context, signedIn) {
   const payloads = {
     "/auth/session": signedIn ? { username: "synthetic_admin", display_name: "Synthetic Admin", role: "admin", areas: areasFor("admin") } : null,
-    "/home": { role: "admin", areas: areasFor("admin"), summary: { active_people: 12, pending_attendance_followups: 2, recent_reports_7d: 8, users_total: 15 }, needs_attention: [{ title: "Synthetic attendance follow-up", message: "Synthetic fixture for layout verification only.", count: 2 }] },
-    "/performance": { items: [{ person_id: 71, slug: person.slug, display_name: person.display_name, active: true, evaluation_count: 4, latest_rating: 4.5, feedback_count: 6 }], totals: { people_count: 1, evaluation_count: 4, feedback_count: 6 } },
-    "/performance/71": { person, evaluations: [{ rating: 4.5, notes: "Synthetic evaluation for layout verification.", created_at: "2026-12-20T12:00:00Z" }], feedback: [{ content: "Synthetic feedback for layout verification.", created_at: "2026-12-20T12:00:00Z" }] },
+    "/home": { role: "admin", areas: areasFor("admin"), summary: { active_people: 12, pending_attendance_followups: 2, recent_reports_7d: 8, users_total: 15 }, needs_attention: [{ type: "attendance_followup", attendance_id: 91, person_id: 71, shift_date: "2026-12-22", chase_state: "needs_chase" }] },
+    "/performance": { items: [performanceSummary], totals: { people_count: 1, evaluation_count: 4, feedback_count: 6 } },
+    "/performance/71": {
+      ...performanceSummary,
+      // `grade` is a closed set in backend/app/schemas.py: Over | Good | Average | Under.
+      evaluations: [{ id: 11, person_id: 71, period_start: "2026-12-01", period_end: "2026-12-31", grade: "Over", what: "Synthetic what text, long enough to check how a full evaluation paragraph wraps inside the records column.", how: "Synthetic how text for layout verification.", why: "Synthetic why text for layout verification.", composite_score: 87, created_at: "2026-12-20T12:00:00Z", updated_at: "2026-12-21T12:00:00Z" }],
+      feedback: [{ id: 21, person_id: 71, feedback_date: "2026-12-18", note: "Synthetic feedback note for layout verification.", source: "weekly_review", grade_adjustment: 1, created_at: "2026-12-18T12:00:00Z" }],
+    },
     "/people": { items: [person], total: 1 },
-    "/people/71": { profile: person, activity_counts: { evaluations: 4, feedback: 6, attendance_records: 18, reports: 8 } },
-    "/administration/overview": { users_total: 15, active_users: 14, admins_count: 2, active_sessions_count: 3, role_area_map: Object.fromEntries(["admin", "manager", "viewer", "lead"].map(role => [role, areasFor(role)])) },
+    "/people/71": { ...person, activity_counts: { evaluations: 4, feedback: 6, reports: 8, attendance: 18 } },
+    // The server's own roles (backend/app/permissions.py). There is no `lead`.
+    "/administration/overview": { users_total: 15, active_users: 14, admins_count: 2, active_sessions_count: 3, role_area_map: Object.fromEntries(["admin", "manager", "viewer"].map(role => [role, areasFor(role)])) },
     "/administration/users": { items: [user], total: 1 },
     "/administration/users/81": user,
   };

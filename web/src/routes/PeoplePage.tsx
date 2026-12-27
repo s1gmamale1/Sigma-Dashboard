@@ -1,8 +1,20 @@
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { useW3Query, w3Api } from "../lib/w3Api";
+import { useW3Query, w3Api, type Person, type PersonActivity } from "../lib/w3Api";
 import { Empty, Facts, Metrics, PageHead, QueryState, Section, Table } from "../components/w3/primitives";
 import NotFoundPage from "./NotFoundPage";
+
+/**
+ * GET /people/{person_id} returns `_PERSON_FIELDS` flat beside an
+ * `activity_counts` object with these four all-time counts. Keyed off the
+ * parsed shapes so a renamed backend field fails the build.
+ */
+const profileLabels: Record<Exclude<keyof Person, "id">, string> = {
+  display_name: "Name", slug: "Handle", active: "Active", sort_order: "Directory order", created_at: "Created",
+};
+const activityLabels: Record<keyof PersonActivity, string> = {
+  evaluations: "Evaluations", feedback: "Feedback", reports: "Reports", attendance: "Attendance",
+};
 export default function PeoplePage() {
   const [activeOnly, setActiveOnly] = useState(false);
   const [search, setSearch] = useState("");
@@ -22,11 +34,12 @@ export function PersonPage() {
   const { personId = "" } = useParams();
   const query = useW3Query("people", ["detail", personId], signal => w3Api.person(personId, signal));
   if (query.denied) return <NotFoundPage />;
-  const profile = query.data && (query.data.profile ?? query.data.person ?? query.data) as Record<string, unknown> | undefined;
-  const counts = query.data && (query.data.activity_counts ?? query.data.counts ?? query.data.activity) as Record<string, unknown> | undefined;
   return <>
     <PageHead title="Person profile" description="Profile metadata and recorded activity." preview={query.preview}><Link className="action action--quiet" to="/people">Back to People</Link></PageHead>
     <QueryState query={query} />
-    {query.data && <div className="cols-2"><Section title="Profile"><Facts data={profile} labels={{ display_name: "Name", slug: "Handle", active: "Active", sort_order: "Directory order", created_at: "Created" }} /></Section><Section title="Activity counts">{counts && Object.keys(counts).length ? <Facts data={counts} labels={Object.fromEntries(Object.keys(counts).filter(key => typeof counts[key] === "number" && Number.isFinite(counts[key]) && (counts[key] as number) >= 0).map(key => [key, key.replace(/_/g, " ")]))} /> : <Empty>Activity counts are unavailable.</Empty>}</Section></div>}
+    {query.data && <div className="cols-2">
+      <Section title="Profile"><Facts data={{ ...query.data }} labels={profileLabels} /></Section>
+      <Section title="Activity counts"><Facts data={query.data.activity_counts} labels={activityLabels} /></Section>
+    </div>}
   </>;
 }

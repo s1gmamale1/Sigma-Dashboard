@@ -1,5 +1,4 @@
 import type { ReactNode } from "react";
-import { isDenial } from "../../lib/w3Api";
 import "./w3.css";
 
 export function PageHead({ title, description, preview, children }: { title: string; description: string; preview: boolean; children?: ReactNode }) {
@@ -17,7 +16,7 @@ export function Empty({ children = "No records to show." }: { children?: ReactNo
 export function QueryState({ query }: { query: { preview: boolean; isLoading: boolean; error: unknown; denied?: boolean } }) {
   if (query.preview) return <Empty>Preview only. No live data is loaded.</Empty>;
   if (query.isLoading) return <p className="empty" role="status">Loading records…</p>;
-  if (query.denied || isDenial(query.error)) return null;
+  if (query.denied) return null;
   if (query.error) return <div className="empty" role="status">Data is unavailable. Try again later.</div>;
   return null;
 }
