@@ -133,6 +133,23 @@ Added to each item (`ProjectSummary` → the existing `ProjectOut` plus):
 | `my_authority` | resolved from the page-scoped membership batch below, by the *same* rule as `project_authority` (`concurrency.py:243-265`) |
 | `allowed_actions` | §6 |
 
+**The collection's own capability is a typed `data` field, not `meta`.** `ProjectList` gains
+`allowed_actions: dict[str, ActionState]` beside its existing `items` and `total`, carrying the one
+collection-level key `project.create` (§6.1). It does **not** go in `meta`: `Envelope.meta` is an
+unrestricted `dict[str, Any]` (`backend/app/schemas.py:35`) that generates as
+`[key: string]: unknown` (`contracts/typescript/api.d.ts:1882`), so a capability placed there would
+get none of §8's field-level typing or drift protection — and §1's envelope rule already says `meta`
+carries nothing a screen may treat as business state. Putting it in the typed response model is what
+makes a removed or renamed key a compile error in `web/`.
+
+`allowed_actions` is **required** on `ProjectList`, not optional, so every `list_projects` return
+path must build it — **explicitly including the empty-list early return** for a caller whose visible
+set is empty (`delivery/routes.py:158-159`). That path is the one a Project Manager with no project
+assignments takes, and it is exactly the caller who most needs to be told they may create one: an
+absent or empty map there would hide the "New project" control from the only person who can use it.
+`project.create` depends on the caller's account tier alone, so it is computable without touching
+the (empty) page.
+
 **N+1 and the aggregate problem.** Per-item counts, progress **and authority** are the real risk
 here: 50 projects × 6 aggregates is 300 queries if written naively, and `my_authority` is the
 easiest one to miss — `project_authority` runs *one membership query per project* for every
@@ -408,7 +425,8 @@ to show an Accept button by reasoning about roles, membership, status and submit
 
 ### 6.1 The capability table — one authoritative map
 
-Every entry is `{authorized, eligible, reason}`:
+Every entry is one `ActionState` — `{authorized, eligible, reason}` — and `allowed_actions` is
+`dict[str, ActionState]` on whichever response model carries it:
 
 - `authorized` — may this actor perform this action on this object: role, area, project authority,
   assignment. Never depends on the object's status.
@@ -430,7 +448,7 @@ thing — the key is not in this table.
 
 | Object carrying it | Key | Kind | `eligible` is decided by |
 |---|---|---|---|
-| **Portfolio** (`GET /projects`, on `meta`) | `project.create` | authorization-only | slug collision is in the body |
+| **Portfolio** — typed `data.allowed_actions` on `ProjectList` (§3.1), never `meta` | `project.create` | authorization-only | slug collision is in the body |
 | **Project** | `project.update` | authorization-only | `INVALID_TRANSITION` depends on the requested `status` |
 | | `member.add` | authorization-only | eligibility depends on the requested `user_id` and `kind` |
 | | `milestone.create` | authorization-only | title collision is in the body |
@@ -456,30 +474,59 @@ Nothing else is published. `project.delete` is absent because there is no such r
 **Two sibling fields carry what `task.update` cannot.** A field set cannot predict a transition:
 with a task at `todo`, `{status: "todo"}` is refused `INVALID_TRANSITION` and
 `{status: "in_progress"}` succeeds, and both have the identical field set (`_PATCH_EDGES`,
-`delivery/tasks.py:584-591`). So the two things a board actually needs are published as **values,
-not verdicts**, beside `allowed_actions` on every task:
+`delivery/tasks.py:83`). So the two things a board actually needs are published as **values, not
+verdicts**, beside `allowed_actions` on every task.
+
+**One real task, fully worked.** Everything below is derived from the §6.1 table and the handler
+rules — not an illustration:
+
+> **The task:** `status = "in_progress"`, `committed = true`, no submitter yet.
+> **The caller:** a Project Manager assigned to this project (`manager` authority).
 
 ```jsonc
 "allowed_actions": {
   "task.update":   {"authorized": true, "eligible": null,  "reason": null},
-  "task.submit":   {"authorized": true, "eligible": false, "reason": "INVALID_TRANSITION"},
-  "task.accept":   {"authorized": true, "eligible": false, "reason": "SELF_ACCEPTANCE_FORBIDDEN"},
-  "task.reopen":   {"authorized": true, "eligible": true,  "reason": null},
-  "task.commit":   {"authorized": true, "eligible": true,  "reason": null},
-  "task.uncommit": {"authorized": true, "eligible": false, "reason": "SCOPE_UNCHANGED"}
+  "task.submit":   {"authorized": true, "eligible": true,  "reason": null},
+  "task.accept":   {"authorized": true, "eligible": false, "reason": "TASK_NOT_IN_REVIEW"},
+  "task.reopen":   {"authorized": true, "eligible": false, "reason": "INVALID_TRANSITION"},
+  "task.commit":   {"authorized": true, "eligible": false, "reason": "SCOPE_UNCHANGED"},
+  "task.uncommit": {"authorized": true, "eligible": true,  "reason": null}
 },
-"allowed_status_targets": ["in_progress"],
+"allowed_status_targets": ["todo"],
 "editable_fields": ["title", "milestone_id", "assignee_user_id", "description", "status"]
 ```
 
+Each value and where it comes from:
+
+| Field | Value | Derivation |
+|---|---|---|
+| `task.update` | `eligible: null` | authorization-only in §6.1 |
+| `task.submit` | `eligible: true` | only an `in_progress` task may be submitted (`delivery/tasks.py:703-709`); it is |
+| `task.accept` | `TASK_NOT_IN_REVIEW` | accept requires `in_review` (`delivery/tasks.py:797`). Not `SELF_ACCEPTANCE_FORBIDDEN` — there is no submitter yet |
+| `task.reopen` | `INVALID_TRANSITION` | only a submitted or accepted task may be reopened (`delivery/tasks.py:873-879`) |
+| `task.commit` | `SCOPE_UNCHANGED` | already `committed` (`delivery/tasks.py:962`) |
+| `task.uncommit` | `eligible: true` | committed and not `accepted`, so `CANNOT_UNCOMMIT_ACCEPTED` does not apply (`delivery/tasks.py:941`) |
+| `allowed_status_targets` | `["todo"]` | `_PATCH_EDGES` is `{(todo→in_progress), (in_progress→todo)}` (`delivery/tasks.py:83`); from `in_progress` the only edge is `todo` |
+| `editable_fields` | no `weight` | the task is `committed`, so `weight` would return `409 WEIGHT_IMMUTABLE` (`delivery/tasks.py:570-577`) |
+| `editable_fields` | keeps `status` | `allowed_status_targets` is non-empty, so a status edit can succeed |
+
+The two rules behind those last two rows:
+
 - `allowed_status_targets` — the statuses this actor may move this task to **from its current
-  status**, computed by filtering `_PATCH_EDGES` on the live status and the actor's authority.
+  status**, by filtering `_PATCH_EDGES` on the live status and the actor's authority. It is `[]` for
+  an `in_review` or `accepted` task: neither has an outgoing `PATCH` edge, and those transitions
+  belong to submit/accept/reopen, which record who did it.
 - `editable_fields` — the fields this actor may edit on **this** task now. Authority sets the
   baseline list (`{title, weight, milestone_id, assignee_user_id, description, status}` for manager
-  authority, `{description, status}` for an assignee), **and `weight` is omitted once the task is
-  `committed`**: a committed task refuses even a valid weight with `409 WEIGHT_IMMUTABLE`
-  (`delivery/tasks.py:570-577`), so leaving it in the list would offer an edit that always fails.
-  `committed` is a column on the row, so this costs nothing.
+  authority, `{description, status}` for an assignee), and the live state then removes two:
+  - **`weight` is omitted once the task is `committed`** — a committed task refuses even a valid
+    weight with `409 WEIGHT_IMMUTABLE` (`delivery/tasks.py:570-577`).
+  - **`status` is omitted whenever `allowed_status_targets` is empty** — with no reachable target,
+    every permitted value returns `409 INVALID_TRANSITION` (`delivery/tasks.py:584-591`), so keeping
+    it would offer an edit that cannot succeed. So an `in_review` or `accepted` task shows
+    `allowed_status_targets: []` and an `editable_fields` list with no `status`.
+
+  Both facts are columns on the row, so neither costs a query.
 
 Both lists are `[]` for an actor with no authority to patch at all.
 
@@ -582,7 +629,12 @@ a rollup the Milestones tab already runs, and nothing at all on task lists or th
    member, task, repo link, icon — a test asserts `set(allowed_actions.keys())` equals that object's
    row set in §6.1: no key missing, **and no key present that the table does not list**. Driven for
    every role and authority, so the key set is proven independent of the caller — a screen can rely
-   on reading `allowed_actions["task.accept"].authorized` without an existence check.
+   on reading `allowed_actions["task.accept"].authorized` without an existence check. **Including
+   the empty portfolio:** a `manager` with no project memberships calls `GET /projects`, gets
+   `{"items": [], "total": 0}`, and the test asserts `data.allowed_actions` is present on that
+   early-return path with `project.create` = `{authorized: true, eligible: null, reason: null}` —
+   and that it is in `data`, with `meta` carrying no capability key at all. A `viewer` on the same
+   empty list gets `project.create.authorized: false`.
 2. **Authorization-only keys are present with `eligible: null`.** For every key the table marks
    authorization-only, a test asserts the entry exists, `eligible is None` and `reason is None`,
    under every authority — including authorities that would succeed. This is the test that stops
@@ -606,14 +658,26 @@ a rollup the Milestones tab already runs, and nothing at all on task lists or th
    `count_project_managers` return the same number (2), and that `member.delete` reports
    `eligible: true` there — the read must not be stricter than the write.
 7. **`allowed_status_targets` is exactly the accepted set.** For each (authority, current status)
-   pair, every status in the list is accepted by `PATCH` and every status outside it is refused
-   `INVALID_TRANSITION` or `FIELD_NOT_PERMITTED`.
-8. **`editable_fields` is exactly the accepted set, including the committed case.** For each
-   authority, patching any single field in the list succeeds and any field outside it is refused
-   `FIELD_NOT_PERMITTED`. The committed-task case is asserted directly: a manager reading a
-   `committed` task gets a list **without** `weight`, and patching `weight` there returns
-   `409 WEIGHT_IMMUTABLE`; after an uncommit, `weight` is back in the list and the same patch
-   succeeds.
+   pair, every status in the list is accepted by `PATCH`, and every status outside it is refused —
+   `422 FIELD_NOT_PERMITTED` when authority is the reason, otherwise `409 INVALID_TRANSITION`. An
+   `in_review` and an `accepted` task both assert `[]`.
+8. **`editable_fields` is exactly the accepted set, and a field outside it expects the handler's
+   *actual* refusal.** For each authority, patching any single field in the list succeeds. For a
+   field outside it, the expected code follows the handler's own order
+   (`authorize_task_patch` → description → manager-only fields → status, `delivery/tasks.py:121-151,
+   565-591`):
+
+   | Field patched | Expected refusal | Why that code and not another |
+   |---|---|---|
+   | `status`, when omitted because `allowed_status_targets` is `[]` | **409 `INVALID_TRANSITION`** | `status` is not a manager-only field, so authorization passes; the edge check at `delivery/tasks.py:584-591` is what refuses |
+   | `weight`, when omitted because the task is `committed` (manager authority) | **409 `WEIGHT_IMMUTABLE`** | the committed check at `delivery/tasks.py:570-577` runs *before* the status check, and authorization already passed for a manager |
+   | any other omitted field (`title`, `weight`, `milestone_id`, `assignee_user_id` for an assignee) | **422 `FIELD_NOT_PERMITTED`** | `authorize_task_patch` refuses on the manager-only field set *before* the handler body runs (`delivery/tasks.py:138-151`) |
+
+   The committed and uncommitted halves are both asserted: a manager reading a `committed` task gets
+   a list **without** `weight` and patching `weight` returns `409 WEIGHT_IMMUTABLE`; after an
+   uncommit, `weight` is back in the list and the same patch succeeds. Likewise an `in_review` task
+   gets a list without `status` and patching `status` returns `409 INVALID_TRANSITION`; after a
+   reopen to `in_progress`, `status` is back and the patch to `todo` succeeds.
 9. The Reviews-queue SQL predicate (§4) is the one place an authorization rule *must* exist twice,
    because a cross-project filter cannot be a Python function. It gets a dedicated test: for a
    fixture matrix of roles × membership kinds × projects, the set of project ids the SQL returns
@@ -638,11 +702,18 @@ docs branch).
 
 ### 7.1 Storage (Donatello) — `delivery_project_icons`, migration `0004`
 
-One row per project (`project_id` unique, `ON DELETE CASCADE`). Columns: `content_type` (CHECK
-`'image/png'` only), `data` (bytea / BLOB, re-encoded PNG), `sha256`, `width`, `height` (CHECK 1–256),
-`byte_size` (CHECK > 0), `version` (≥ 1), `uploaded_by_user_id` (FK `users.id`, **`ON DELETE
-RESTRICT`**), `created_at`, `updated_at`. `sqlite_autoincrement` so a deleted icon id is never
-reused — the same fix being applied to milestones, members and `delivery_repo_links`.
+**`project_id` is the primary key** — it is both PK and FK to `delivery_projects.id` with
+`ON DELETE CASCADE`, and there is **no separate `id` column**. One project, one icon, one row,
+addressed by the project. Other columns: `content_type` (CHECK `'image/png'` only), `data`
+(bytea / BLOB, re-encoded PNG), `sha256`, `width`, `height` (CHECK 1–256), `byte_size` (CHECK > 0),
+`version` (≥ 1), `uploaded_by_user_id` (FK `users.id`, **`ON DELETE RESTRICT`**), `created_at`,
+`updated_at`.
+
+Because there is no surrogate id, the SQLite id-reuse class of bug cannot arise here at all — the key
+is the project id, which is never reused while the project exists. **Replacement safety comes from
+the project version instead:** `PUT` and `DELETE` both carry the project `If-Match` and bump that
+version (§7.3), so a stale request naming an icon that has since been replaced or deleted is refused
+by the version check, not by an id comparison.
 
 **`ON DELETE RESTRICT` on `uploaded_by_user_id` is a Leonardo obligation:** `delete_user`
 (`backend/app/routes.py:1168-1194`) hard-deletes accounts and SQLite does not enforce FKs, so
