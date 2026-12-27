@@ -5,6 +5,8 @@ through `run_write` (§3), which owns the lock order, the idempotency receipt, t
 bounded retry and the commit — a handler body here only decides and mutates.
 """
 
+from typing import Union
+
 from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -23,6 +25,7 @@ from ...routes import ok
 from ...schemas import Envelope
 from .concurrency import (
     ETAG_HEADER,
+    project_authority_only,
     WriteContext,
     audit,
     count_project_managers,
@@ -37,6 +40,7 @@ from .concurrency import (
 )
 from .errors import DeliveryError
 from .schemas import (
+    ValidationErrorEnvelope,
     DeletedOut,
     DeliveryErrorEnvelope,
     MemberCreate,
@@ -85,7 +89,15 @@ DELIVERY_ERROR_RESPONSES: dict[int | str, dict] = {
     400: {"model": DeliveryErrorEnvelope, "description": "Malformed `If-Match` or `Idempotency-Key`."},
     409: {"model": DeliveryErrorEnvelope, "description": "Business conflict on a visible object."},
     412: {"model": DeliveryErrorEnvelope, "description": "`If-Match` is stale; see `details.current_version`."},
-    422: {"model": DeliveryErrorEnvelope, "description": "Request validation, or a field this actor may not set."},
+    # Two different shapes really do arrive here: pydantic's `VALIDATION_ERROR`
+    # (unknown field, explicit null on a NOT NULL column, bad enum) and the coded
+    # delivery refusals (`FIELD_NOT_PERMITTED`, `WEIGHT_INVALID`,
+    # `MEMBER_ROLE_NOT_ELIGIBLE`). Declaring only one of them made real 422 bodies
+    # fail validation against the published schema.
+    422: {
+        "model": Union[ValidationErrorEnvelope, DeliveryErrorEnvelope],
+        "description": "Request validation, or a field this actor may not set.",
+    },
     428: {"model": DeliveryErrorEnvelope, "description": "`If-Match` is required on this write."},
     503: {"model": DeliveryErrorEnvelope, "description": "Write-lock contention; retry after `Retry-After`."},
 }
@@ -283,6 +295,9 @@ def create_project(
         project_id=None,
         idempotency="required",
         body=payload,
+        # No authorization beyond the project authority above; stated so that
+        # `grep route_authorize` finds every write and none can omit it.
+        route_authorize=project_authority_only,
     )
 
 
@@ -335,6 +350,9 @@ def patch_project(
         project_id=project_id,
         idempotency="optional",
         body=payload,
+        # No authorization beyond the project authority above; stated so that
+        # `grep route_authorize` finds every write and none can omit it.
+        route_authorize=project_authority_only,
     )
 
 
@@ -438,6 +456,9 @@ def add_member(
         user_ids=[payload.user_id],
         idempotency="required",
         body=payload,
+        # No authorization beyond the project authority above; stated so that
+        # `grep route_authorize` finds every write and none can omit it.
+        route_authorize=project_authority_only,
     )
 
 
@@ -512,6 +533,9 @@ def patch_member(
         user_ids=_member_user_id_for_lock(db, project_id, member_id),
         idempotency="optional",
         body=payload,
+        # No authorization beyond the project authority above; stated so that
+        # `grep route_authorize` finds every write and none can omit it.
+        route_authorize=project_authority_only,
     )
 
 
@@ -575,6 +599,9 @@ def delete_member(
         project_id=project_id,
         user_ids=_member_user_id_for_lock(db, project_id, member_id),
         idempotency="optional",
+        # No authorization beyond the project authority above; stated so that
+        # `grep route_authorize` finds every write and none can omit it.
+        route_authorize=project_authority_only,
     )
 
 
@@ -638,6 +665,9 @@ def create_milestone(
         project_id=project_id,
         idempotency="required",
         body=payload,
+        # No authorization beyond the project authority above; stated so that
+        # `grep route_authorize` finds every write and none can omit it.
+        route_authorize=project_authority_only,
     )
 
 
@@ -698,6 +728,9 @@ def patch_milestone(
         project_id=project_id,
         idempotency="optional",
         body=payload,
+        # No authorization beyond the project authority above; stated so that
+        # `grep route_authorize` finds every write and none can omit it.
+        route_authorize=project_authority_only,
     )
 
 
@@ -751,4 +784,7 @@ def delete_milestone(
         perform=perform,
         project_id=project_id,
         idempotency="optional",
+        # No authorization beyond the project authority above; stated so that
+        # `grep route_authorize` finds every write and none can omit it.
+        route_authorize=project_authority_only,
     )

@@ -471,7 +471,7 @@ def test_a_slug_conflict_replays_the_winning_receipt(env, monkeypatch):
         201,
     )
 
-    real_lookup = concurrency._lookup_replay
+    real_lookup = concurrency._read_receipt
     calls = {"n": 0}
 
     def late_winner(session, user_id_, key, fingerprint):
@@ -480,7 +480,7 @@ def test_a_slug_conflict_replays_the_winning_receipt(env, monkeypatch):
             return None
         return real_lookup(session, user_id_, key, fingerprint)
 
-    monkeypatch.setattr(concurrency, "_lookup_replay", late_winner)
+    monkeypatch.setattr(concurrency, "_read_receipt", late_winner)
     response = client.post(
         PREFIX, json={"slug": "alpha", "name": "Alpha"}, headers=headers(settings, "admin", key="c1")
     )

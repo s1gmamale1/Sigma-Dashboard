@@ -50,6 +50,22 @@ class DeliveryErrorEnvelope(StrictModel):
     error: DeliveryErrorBody
 
 
+class ValidationErrorBody(StrictModel):
+    """`error` on an ordinary request-validation 422, which is not a delivery code."""
+
+    code: Literal["VALIDATION_ERROR"]
+    message: str
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class ValidationErrorEnvelope(StrictModel):
+    """The envelope `main.validation_exception_handler` returns. OpenAPI only."""
+
+    data: None = None
+    meta: dict[str, Any] = Field(default_factory=dict)
+    error: ValidationErrorBody
+
+
 class NullRejectingPatch(StrictModel):
     """A PATCH body where `None` means *omitted*, never "set this column to null".
 

@@ -3264,6 +3264,36 @@ export interface components {
             /** Error Type */
             type: string;
         };
+        /**
+         * ValidationErrorBody
+         * @description `error` on an ordinary request-validation 422, which is not a delivery code.
+         */
+        ValidationErrorBody: {
+            /**
+             * Code
+             * @constant
+             */
+            code: "VALIDATION_ERROR";
+            /** Details */
+            details?: {
+                [key: string]: unknown;
+            };
+            /** Message */
+            message: string;
+        };
+        /**
+         * ValidationErrorEnvelope
+         * @description The envelope `main.validation_exception_handler` returns. OpenAPI only.
+         */
+        ValidationErrorEnvelope: {
+            /** Data */
+            data?: null;
+            error: components["schemas"]["ValidationErrorBody"];
+            /** Meta */
+            meta?: {
+                [key: string]: unknown;
+            };
+        };
         /** ViperAttendanceUpsert */
         ViperAttendanceUpsert: {
             /**
@@ -3625,6 +3655,8 @@ export type SchemaUserDeleted = components['schemas']['UserDeleted'];
 export type SchemaUserOut = components['schemas']['UserOut'];
 export type SchemaUserUpdate = components['schemas']['UserUpdate'];
 export type SchemaValidationError = components['schemas']['ValidationError'];
+export type SchemaValidationErrorBody = components['schemas']['ValidationErrorBody'];
+export type SchemaValidationErrorEnvelope = components['schemas']['ValidationErrorEnvelope'];
 export type SchemaViperAttendanceUpsert = components['schemas']['ViperAttendanceUpsert'];
 export type SchemaViperEvaluationUpsert = components['schemas']['ViperEvaluationUpsert'];
 export type SchemaViperFeedbackUpsert = components['schemas']['ViperFeedbackUpsert'];
@@ -5042,7 +5074,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `If-Match` is required on this write. */
@@ -5153,7 +5185,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `If-Match` is required on this write. */
@@ -5299,7 +5331,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `If-Match` is required on this write. */
@@ -5376,7 +5408,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `If-Match` is required on this write. */
@@ -5457,7 +5489,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `If-Match` is required on this write. */
@@ -5568,7 +5600,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `If-Match` is required on this write. */
@@ -5645,7 +5677,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `If-Match` is required on this write. */
@@ -5726,7 +5758,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `If-Match` is required on this write. */
@@ -5837,7 +5869,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `If-Match` is required on this write. */
@@ -5913,7 +5945,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `If-Match` is required on this write. */
@@ -5993,7 +6025,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `If-Match` is required on this write. */
@@ -6111,7 +6143,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `If-Match` is required on this write. */
@@ -6224,7 +6256,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `If-Match` is required on this write. */
@@ -6305,7 +6337,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `If-Match` is required on this write. */
@@ -6386,7 +6418,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `If-Match` is required on this write. */
@@ -6467,7 +6499,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `If-Match` is required on this write. */
@@ -6548,7 +6580,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `If-Match` is required on this write. */
@@ -6629,7 +6661,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `If-Match` is required on this write. */

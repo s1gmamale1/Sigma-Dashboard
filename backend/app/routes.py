@@ -1209,10 +1209,16 @@ def delete_user(
     cannot be deleted, because who submitted or accepted what must not be erasable.
     The success contract and response shape are unchanged.
     """
-    admin_id = admin.id  # read before the first rollback expires the instance
+    # Both are read **before the loop**: a rollback expires the ORM instance, and
+    # re-reading `admin.username` on a later attempt raises `ObjectDeletedError` when
+    # the actor was deleted in between — escaping as a 500 instead of the controlled
+    # 401 the revalidation below is there to give. The audit row uses the *revalidated*
+    # actor's username anyway; this value only has to survive the attempt loop.
+    admin_id = admin.id
+    admin_username = admin.username
     for attempt in range(1, _DELETE_USER_ATTEMPTS + 1):
         try:
-            return _delete_user_locked(db, admin_id, admin.username, user_id)
+            return _delete_user_locked(db, admin_id, admin_username, user_id)
         except delivery_cleanup.MembershipSetChanged:
             # A membership appeared on a project outside the locked set. A set
             # enumerated before the locks is only safe if a change is detected, so
@@ -1326,6 +1332,7 @@ def _delete_user_locked(db: Session, admin_id: int, admin_username: str, user_id
     # and a reused user id would otherwise let an old cookie resolve to a new account.
     db.execute(delete(AuthSession).where(AuthSession.user_id == user.id))
     db.delete(user)
-    _audit(db, admin_username, "delete_user", f"user:{user.username}", cleaned)
+    # From the revalidated row, not the caller's possibly-stale copy.
+    _audit(db, acting.username, "delete_user", f"user:{user.username}", cleaned)
     db.commit()
     return ok(UserDeleted(id=user_id))

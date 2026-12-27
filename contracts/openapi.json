@@ -5459,6 +5459,55 @@
         "title": "ValidationError",
         "type": "object"
       },
+      "ValidationErrorBody": {
+        "additionalProperties": false,
+        "description": "`error` on an ordinary request-validation 422, which is not a delivery code.",
+        "properties": {
+          "code": {
+            "const": "VALIDATION_ERROR",
+            "title": "Code",
+            "type": "string"
+          },
+          "details": {
+            "additionalProperties": true,
+            "title": "Details",
+            "type": "object"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "ValidationErrorBody",
+        "type": "object"
+      },
+      "ValidationErrorEnvelope": {
+        "additionalProperties": false,
+        "description": "The envelope `main.validation_exception_handler` returns. OpenAPI only.",
+        "properties": {
+          "data": {
+            "title": "Data",
+            "type": "null"
+          },
+          "error": {
+            "$ref": "#/components/schemas/ValidationErrorBody"
+          },
+          "meta": {
+            "additionalProperties": true,
+            "title": "Meta",
+            "type": "object"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "title": "ValidationErrorEnvelope",
+        "type": "object"
+      },
       "ViperAttendanceUpsert": {
         "additionalProperties": false,
         "properties": {
@@ -8148,7 +8197,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 Create Project Api V1 Platform Projects Post"
                 }
               }
             },
@@ -8300,7 +8357,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 Patch Project Api V1 Platform Projects  Project Id  Patch"
                 }
               }
             },
@@ -8540,7 +8605,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 Add Member Api V1 Platform Projects  Project Id  Members Post"
                 }
               }
             },
@@ -8646,7 +8719,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 Delete Member Api V1 Platform Projects  Project Id  Members  Member Id  Delete"
                 }
               }
             },
@@ -8760,7 +8841,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 Patch Member Api V1 Platform Projects  Project Id  Members  Member Id  Patch"
                 }
               }
             },
@@ -8912,7 +9001,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 Create Milestone Api V1 Platform Projects  Project Id  Milestones Post"
                 }
               }
             },
@@ -9018,7 +9115,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 Delete Milestone Api V1 Platform Projects  Project Id  Milestones  Milestone Id  Delete"
                 }
               }
             },
@@ -9132,7 +9237,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 Patch Milestone Api V1 Platform Projects  Project Id  Milestones  Milestone Id  Patch"
                 }
               }
             },
@@ -9276,7 +9389,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 Delete Repo Link Api V1 Platform Projects  Project Id  Repo Link Delete"
                 }
               }
             },
@@ -9382,7 +9503,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 Create Repo Link Api V1 Platform Projects  Project Id  Repo Link Post"
                 }
               }
             },
@@ -9490,7 +9619,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 Set Baseline Api V1 Platform Projects  Project Id  Scope Baseline Post"
                 }
               }
             },
@@ -9730,7 +9867,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 Create Task Api V1 Platform Projects  Project Id  Tasks Post"
                 }
               }
             },
@@ -9900,7 +10045,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 Patch Task Api V1 Platform Projects  Project Id  Tasks  Task Id  Patch"
                 }
               }
             },
@@ -10017,7 +10170,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 Accept Task Api V1 Platform Projects  Project Id  Tasks  Task Id  Accept Post"
                 }
               }
             },
@@ -10133,7 +10294,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 Commit Task Api V1 Platform Projects  Project Id  Tasks  Task Id  Commit Post"
                 }
               }
             },
@@ -10249,7 +10418,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 Reopen Task Api V1 Platform Projects  Project Id  Tasks  Task Id  Reopen Post"
                 }
               }
             },
@@ -10366,7 +10543,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 Submit Task Api V1 Platform Projects  Project Id  Tasks  Task Id  Submit Post"
                 }
               }
             },
@@ -10482,7 +10667,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 Uncommit Task Api V1 Platform Projects  Project Id  Tasks  Task Id  Uncommit Post"
                 }
               }
             },

@@ -655,10 +655,14 @@ def test_the_project_write_lock_is_the_first_statement_and_preserves_updated_at(
         headers=headers(settings, "admin", key="ms1"),
     )
     envelope(response, 201)
-    # Exactly one authority resolution before the lock (the replay gate) and one after
-    # it (the decision). Anything else would mean a pre-lock read reached the handler.
-    assert order == ["authority", "lock", "authority"], order
-    assert order[-1] == "authority" and order.index("lock") == 1, order
+    # Replay gate, lock, the decision, then the post-lock replay gate. Round 3 moved
+    # *every* receipt return behind one authorizing function, so the post-lock lookup
+    # re-resolves authority too — one extra read on keyed writes, in exchange for an
+    # exit that cannot be added without authorization. What matters is unchanged: the
+    # lock comes before any authority resolution that can decide the write.
+    assert order == ["authority", "lock", "authority", "authority"], order
+    assert order.index("lock") == 1, order
+    assert order[order.index("lock") + 1 :] == ["authority", "authority"], order
     db.expire_all()
     after = db.get(DeliveryProject, project["id"])
     assert after.write_seq == seq + 1

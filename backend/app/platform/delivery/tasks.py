@@ -31,6 +31,7 @@ from ...schemas import Envelope
 from .routes import write_envelope
 from .concurrency import (
     ETAG_HEADER,
+    project_authority_only,
     WriteContext,
     audit,
     etag,
@@ -525,6 +526,9 @@ def create_task(
         user_ids=[payload.assignee_user_id] if payload.assignee_user_id else [],
         idempotency="required",
         body=payload,
+        # No authorization beyond the project authority above; stated so that
+        # `grep route_authorize` finds every write and none can omit it.
+        route_authorize=project_authority_only,
     )
 
 
@@ -816,6 +820,9 @@ def accept_task(
         project_id=project_id,
         idempotency="optional",
         body=payload,
+        # No authorization beyond the project authority above; stated so that
+        # `grep route_authorize` finds every write and none can omit it.
+        route_authorize=project_authority_only,
     )
 
 
@@ -900,6 +907,9 @@ def reopen_task(
         project_id=project_id,
         idempotency="optional",
         body=payload,
+        # No authorization beyond the project authority above; stated so that
+        # `grep route_authorize` finds every write and none can omit it.
+        route_authorize=project_authority_only,
     )
 
 
@@ -981,6 +991,9 @@ def _commit_toggle(
         project_id=project_id,
         idempotency="optional",
         body=payload,
+        # No authorization beyond the project authority above; stated so that
+        # `grep route_authorize` finds every write and none can omit it.
+        route_authorize=project_authority_only,
     )
 
 
@@ -1110,6 +1123,9 @@ def set_baseline(
         project_id=project_id,
         idempotency="required",
         body=payload,
+        # No authorization beyond the project authority above; stated so that
+        # `grep route_authorize` finds every write and none can omit it.
+        route_authorize=project_authority_only,
     )
 
 
@@ -1185,6 +1201,9 @@ def create_repo_link(
         project_id=project_id,
         idempotency="required",
         body=payload,
+        # No authorization beyond the project authority above; stated so that
+        # `grep route_authorize` finds every write and none can omit it.
+        route_authorize=project_authority_only,
     )
 
 
@@ -1235,4 +1254,7 @@ def delete_repo_link(
         perform=perform,
         project_id=project_id,
         idempotency="optional",
+        # No authorization beyond the project authority above; stated so that
+        # `grep route_authorize` finds every write and none can omit it.
+        route_authorize=project_authority_only,
     )

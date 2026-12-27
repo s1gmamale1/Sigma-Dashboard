@@ -155,7 +155,9 @@ def parse_if_match(request: Request) -> int:
     candidate = raw.strip()
     if candidate.startswith('"') and candidate.endswith('"') and len(candidate) >= 2:
         candidate = candidate[1:-1]
-    if not candidate.isdigit():
+    # `str.isdigit()` is true for superscripts and other Unicode digits that `int()`
+    # then refuses — `If-Match: "\u00b2"` reached the driver as a ValueError and a 500.
+    if not (candidate.isascii() and candidate.isdigit()):
         raise DeliveryError(
             400, "IF_MATCH_INVALID", "If-Match must be a quoted integer version, not a wildcard or a list."
         )
@@ -549,8 +551,13 @@ def _json_response(status_code: int, body: dict, headers: dict[str, str] | None 
     return JSONResponse(status_code=status_code, content=body, headers=headers)
 
 
-def _lookup_replay(db: Session, user_id: int, key: str, fingerprint: str) -> JSONResponse | None:
-    """One stored receipt → the verbatim original response, or the reuse refusal."""
+def _read_receipt(db: Session, user_id: int, key: str, fingerprint: str) -> JSONResponse | None:
+    """One stored receipt → the verbatim original response, or the reuse refusal.
+
+    **Private to `authorized_replay`.** Returning a receipt without re-authorizing is
+    the bug this module has now been caught on twice, so this function is never called
+    directly: every receipt return goes through the one authorized path below.
+    """
     record = db.scalar(
         select(IdempotencyRecord).where(
             IdempotencyRecord.user_id == user_id, IdempotencyRecord.key == key
@@ -580,7 +587,7 @@ def authorize_attempt(
     project_id: int | None,
     require_authority: Sequence[str],
     area_write: bool,
-    route_authorize: "RouteAuthorize | None" = None,
+    route_authorize: "RouteAuthorize",
 ) -> tuple[User, DeliveryProject | None, str]:
     """The route's authorization, resolved from live rows. Generic 404 on any refusal.
 
@@ -614,16 +621,54 @@ def authorize_attempt(
     # (the one such route is `PATCH task`), but "not a member at all" is still a 404.
     if authority == "none" or (require_authority and authority not in require_authority):
         raise not_found()
-    if route_authorize is not None:
-        # Route-specific authorization — task assignment, the manager-only field set —
-        # is *the same function* the route's own handler calls, not a second copy of
-        # it. Project authority alone does not satisfy a route that authorizes by
-        # object: a replay gated only on membership is a hole, which is exactly how
-        # an unassigned viewer replayed a PATCH they could no longer make.
-        route_authorize(
-            WriteContext(db=db, actor=actor, project=project, authority=authority, now=utc_now())
-        )
+    # Route-specific authorization — task assignment, the manager-only field set — is
+    # *the same function* the route's own handler calls, not a second copy of it.
+    # Project authority alone does not satisfy a route that authorizes by object: a
+    # replay gated only on membership is a hole, which is exactly how an unassigned
+    # viewer replayed a PATCH they could no longer make. It is a required argument, so
+    # a route cannot silently omit it and no replay exit can skip it.
+    route_authorize(
+        WriteContext(db=db, actor=actor, project=project, authority=authority, now=utc_now())
+    )
     return actor, project, authority
+
+
+def project_authority_only(ctx: WriteContext) -> None:
+    """For routes whose authorization is fully expressed by `require_authority`.
+
+    Named and passed explicitly rather than defaulted, so "this route adds nothing" is
+    a visible decision in the route and `grep route_authorize` finds every write.
+    """
+
+
+def authorized_replay(
+    db: Session,
+    actor_id: int,
+    *,
+    project_id: int | None,
+    require_authority: Sequence[str],
+    area_write: bool,
+    route_authorize: "RouteAuthorize",
+    key: str,
+    fingerprint: str,
+) -> JSONResponse | None:
+    """**The only way a stored receipt is ever returned.**
+
+    Authorization always runs first and is never conditional: all four exits that can
+    replay — the early lookup, the post-lock lookup, the business-conflict rollback and
+    the `IntegrityError` rollback — call this one function, so a new exit cannot be
+    added that forgets to authorize. An authorization refusal propagates as itself and
+    is never converted into a replay.
+    """
+    authorize_attempt(
+        db,
+        actor_id,
+        project_id=project_id,
+        require_authority=require_authority,
+        area_write=area_write,
+        route_authorize=route_authorize,
+    )
+    return _read_receipt(db, actor_id, key, fingerprint)
 
 
 def run_write(
@@ -638,7 +683,7 @@ def run_write(
     idempotency: str = "none",
     body: Any = None,
     area_write: bool = True,
-    route_authorize: "RouteAuthorize | None" = None,
+    route_authorize: "RouteAuthorize",
 ) -> JSONResponse:
     """Run one delivery write as a bounded-retry, lock-ordered transaction.
 
@@ -664,15 +709,16 @@ def run_write(
         # Cheap early exit for the common retry: no lock, no effect, no audit row —
         # but authorization is re-resolved first, because a receipt is a response and
         # an unauthorized actor must not receive one.
-        authorize_attempt(
+        replay = authorized_replay(
             db,
             actor_id,
             project_id=project_id,
             require_authority=tuple(require_authority),
             area_write=area_write,
             route_authorize=route_authorize,
+            key=key,
+            fingerprint=fingerprint,
         )
-        replay = _lookup_replay(db, actor_id, key, fingerprint)
         if replay is not None:
             return replay
 
@@ -707,15 +753,16 @@ def run_write(
             # only after authorizing, and only for a business conflict: a 400/428
             # protocol error and a 503 are not "somebody else already did this".
             if key is not None and exc.status_code in _REPLAYABLE_AFTER_CONFLICT:
-                authorize_attempt(
+                replay = authorized_replay(
                     db,
                     actor_id,
                     project_id=project_id,
                     require_authority=tuple(require_authority),
                     area_write=area_write,
                     route_authorize=route_authorize,
+                    key=key,
+                    fingerprint=fingerprint,
                 )
-                replay = _lookup_replay(db, actor_id, key, fingerprint)
                 if replay is not None:
                     return replay
             raise
@@ -726,15 +773,19 @@ def run_write(
             # `uq_delivery_member_project_user` first, and a retry of a request that
             # already succeeded must never surface as a spurious 409 (§3.2).
             if key is not None:
-                # Same rule on the rollback path: authorize, then replay.
-                authorize_attempt(
+                # The single authorized path, route authorization included. This exit
+                # is the one round 3 caught: it authorized the project but not the
+                # route, so an unassigned viewer replayed a task PATCH after rollback.
+                replay = authorized_replay(
                     db,
                     actor_id,
                     project_id=project_id,
                     require_authority=tuple(require_authority),
                     area_write=area_write,
+                    route_authorize=route_authorize,
+                    key=key,
+                    fingerprint=fingerprint,
                 )
-                replay = _lookup_replay(db, actor_id, key, fingerprint)
                 if replay is not None:
                     return replay
                 if "uq_platform_idempotency_user_key" in str(getattr(exc, "orig", exc)):
@@ -786,7 +837,7 @@ def _attempt_write(
     project_id: int | None,
     require_authority: tuple[str, ...],
     area_write: bool,
-    route_authorize: "RouteAuthorize | None",
+    route_authorize: "RouteAuthorize",
     perform: Perform,
     key: str | None,
     fingerprint: str,
@@ -822,7 +873,16 @@ def _attempt_write(
         # the lock reaches us that duplicate has committed, so this is the lookup
         # that actually makes concurrent duplicates replay rather than double-apply.
         # It runs *after* authorization, for the same reason the early one does.
-        replay = _lookup_replay(db, actor.id, key, fingerprint)
+        replay = authorized_replay(
+            db,
+            actor.id,
+            project_id=project_id,
+            require_authority=require_authority,
+            area_write=area_write,
+            route_authorize=route_authorize,
+            key=key,
+            fingerprint=fingerprint,
+        )
         if replay is not None:
             db.rollback()
             return replay
@@ -876,6 +936,8 @@ __all__ = [
     "MAX_VERSION",
     "RouteAuthorize",
     "authorize_attempt",
+    "authorized_replay",
+    "project_authority_only",
     "sqlstate_of",
     "IDEMPOTENCY_REPLAYED_HEADER",
     "MAX_WRITE_ATTEMPTS",
