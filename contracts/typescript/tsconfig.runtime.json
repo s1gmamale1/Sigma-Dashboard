@@ -1,0 +1,10 @@
+{
+  "//": "The one program that is *run*: `client.runtime.ts` drives `client.ts` against a fake fetch. Same strict settings as tsconfig.json, but emitting CommonJS into an --outDir that typecheck.sh passes, so plain `node` can execute it. `typecheck.ts` is left out: nothing in it runs.",
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "module": "commonjs",
+    "moduleResolution": "node"
+  },
+  "files": ["api.d.ts", "client.ts", "client.runtime.ts"]
+}

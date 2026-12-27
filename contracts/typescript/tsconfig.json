@@ -11,5 +11,5 @@
     "skipLibCheck": true,
     "types": []
   },
-  "files": ["api.d.ts", "client.ts", "typecheck.ts"]
+  "files": ["api.d.ts", "client.ts", "typecheck.ts", "client.runtime.ts"]
 }

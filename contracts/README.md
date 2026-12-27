@@ -13,12 +13,14 @@ is no longer the contract.
 |---|---|
 | `openapi.json` | Snapshot of `create_app().openapi()`, sorted keys and 2-space indent so diffs are reviewable |
 | `typescript/api.d.ts` | Types generated from the snapshot by `openapi-typescript`. Types only — no runtime code |
-| `typescript/client.ts` | Thin hand-written fetch wrapper over those types: route/method/params/body type-checked against `api.d.ts`, envelope unwrapping, `ETag`→`If-Match` threading, `Idempotency-Key` generation, CSRF, typed `error.code` |
-| `typescript/typecheck.ts` | Compile-time proof of the above. Nothing runs: each `@ts-expect-error` asserts that a wrong route, verb, path parameter or body **fails to compile** |
-| `typescript/tsconfig.json` | `strict`, `noEmit`. The three files above are its whole program |
+| `typescript/client.ts` | Thin hand-written fetch wrapper over those types: route/method/params/**query**/body type-checked against `api.d.ts`, envelope unwrapping, `ETag`→`If-Match` threading, `Idempotency-Key` generation, CSRF, typed `error.code`, and the two binary icon routes |
+| `typescript/typecheck.ts` | Compile-time proof of the above. Nothing runs: each `@ts-expect-error` asserts that a wrong route, verb, path parameter, filter or body **fails to compile** |
+| `typescript/client.runtime.ts` | Runtime proof. Drives the client against a fake `fetch` and checks the query string, the binary upload and the binary download — behaviour no type can prove |
+| `typescript/tsconfig.json` | `strict`, `noEmit`. The four files above are its whole program |
+| `typescript/tsconfig.runtime.json` | The same settings emitting CommonJS, so `client.runtime.ts` can be compiled into a temp dir and executed by `node` |
 | `generate.sh` | Regenerates the snapshot and the types in place |
-| `typecheck.sh` | Type-checks `client.ts` + `typecheck.ts` against `api.d.ts` with a pinned `tsc`. Exits **2**, not 1, when `npx` is missing |
-| `check_drift.sh` | Regenerates into a temp dir, diffs against what is checked in, then type-checks the checked-in client against the *freshly generated* types. Prints the diff and exits **1** on any difference |
+| `typecheck.sh` | Type-checks `client.ts` + `typecheck.ts` against `api.d.ts` with a pinned `tsc`, then compiles and **runs** `client.runtime.ts` |
+| `check_drift.sh` | Regenerates into a temp dir, diffs against what is checked in, then type-checks and runs the checked-in client against the *freshly generated* types. Prints the diff and exits **1** on any difference |
 
 ## Running it
 
@@ -31,6 +33,57 @@ is no longer the contract.
 `check_drift.sh` runs `typecheck.sh` as its third artifact check. The client is not
 generated, so it cannot drift by diff — it drifts by no longer compiling against the
 generated types, which is why the compiler, not a diff, is the gate for it.
+
+## Exit codes
+
+A caller has to be able to tell **"nothing was checked"** from **"the check failed"**, and
+the second must never be readable as the first. All three scripts share one convention:
+
+| Code | Meaning |
+|---|---|
+| `0` | Everything checked matches the code |
+| `1` | A real failure: drift, a client that no longer compiles, a tool that was present and failed |
+| `2` | `npx` or `node` is missing — nothing beyond the Python-side checks was verified |
+| `3` | (`typecheck.sh` only) the client compiles but its **runtime** behaviour is wrong |
+
+This is load-bearing, not bookkeeping. `tsc` reports its own diagnostics as exit **2**,
+which is the code `typecheck.sh` reserves for a missing `npx`, so a genuine compile error
+used to come back from the gate as "install node" — and `check_drift.sh`'s two attempts to
+read that code were written as `$?` inside `if ! cmd; then`, where `$?` is the
+**negation's** status and is therefore always `0`. Every script now captures each tool's
+status into a variable and translates it; nothing propagates its own convention.
+`backend/tests/test_w5_client_contract.py` injects a compile error and a runtime-only
+regression into a *copy* of the artifacts and asserts the codes `1` and `3` come back, and
+that both fail `check_drift.sh`.
+
+## Query parameters and binary routes
+
+The client types `query` from each operation's declared query parameters and serializes it
+into the URL, skipping `undefined` and `null` — omitting a filter is how this API spells
+"no filter", and `?status=null` would fail the route's own pattern. A route with a
+*required* query parameter (`GET /api/v1/reports/daily`) requires it at compile time.
+
+The two project-icon routes move raw image bytes, so they have their own methods:
+
+```ts
+await client.putBinary("/api/v1/platform/projects/{project_id}/icon", {
+  params: { project_id: 7 }, body: pngBytes, contentType: "image/png", ifMatch: etag,
+});
+const image = await client.getBinary("/api/v1/platform/projects/{project_id}/icon", {
+  params: { project_id: 7 },
+});  // image.data is a Uint8Array
+```
+
+Both are restricted, by type, to the routes the snapshot declares as binary
+(`ApiBinaryUploadRoute` / `ApiBinaryDownloadRoute`), so neither can be aimed at a JSON
+route and a second binary route would be accepted without editing the client. `putBinary`
+always sends an `Idempotency-Key` because `PUT /icon` declares `idempotency="required"`,
+and *errors* on both routes are still parsed as the `{data, meta, error}` envelope.
+
+The `PUT /icon` request body is declared through FastAPI's `openapi_extra`, not a body
+parameter: a parameter would make the framework read and buffer the upload **before**
+authentication, CSRF and object authority run, which is the one ordering the icon route
+exists to protect. The document gains the body; the route still reads the stream itself.
 
 `check_drift.sh` is a **local gate**, run by the author and by Raphael. It is not a CI
 workflow: `.github/` is deliberately untouched in W4.

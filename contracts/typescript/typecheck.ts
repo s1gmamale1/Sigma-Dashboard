@@ -8,13 +8,19 @@
  */
 
 import {
+  type ApiBinaryDownloadRoute,
+  type ApiBinaryRequestBody,
+  type ApiBinaryResponse,
+  type ApiBinaryUploadRoute,
   type ApiData,
   type ApiMethod,
   type ApiPathParams,
+  type ApiQueryParams,
   type ApiRequestBody,
   type ApiRoute,
   PlatformClient,
   buildPath,
+  buildQuery,
 } from "./client";
 
 const client = new PlatformClient("http://localhost:8000");
@@ -50,6 +56,40 @@ export async function writes() {
   return created.data.id;
 }
 
+export async function queries() {
+  // Every declared filter, with the types the snapshot gives them.
+  const filtered = await client.get("/api/v1/platform/projects", {
+    query: { status: "active", limit: 10, offset: 20 },
+  });
+  // An all-optional query may be omitted entirely.
+  await client.get("/api/v1/platform/projects");
+  // `date` is required on this route, so `query` is required with it.
+  const daily = await client.get("/api/v1/reports/daily", { query: { date: "2026-12-28" } });
+  // Path and query parameters compose on the same call.
+  await client.get("/api/v1/platform/projects/{project_id}/tasks", {
+    params: { project_id: 7 },
+    query: { status: "in_review", committed: true, order: "review_age" },
+  });
+  return { total: filtered.data.total, daily: daily.data };
+}
+
+export async function binary() {
+  const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+  const uploaded = await client.putBinary("/api/v1/platform/projects/{project_id}/icon", {
+    params: { project_id: 7 },
+    body: bytes,
+    contentType: "image/png",
+    ifMatch: 3,
+  });
+  // The upload still answers the JSON envelope, so `data` is typed from the snapshot.
+  const iconVersion: number = uploaded.data.icon.version;
+  const image = await client.getBinary("/api/v1/platform/projects/{project_id}/icon", {
+    params: { project_id: 7 },
+  });
+  const raw: Uint8Array = image.data;
+  return { iconVersion, length: raw.length, contentType: image.contentType };
+}
+
 // --- The mistakes must not compile. ------------------------------------------------
 
 export async function mistakes() {
@@ -82,11 +122,62 @@ export async function mistakes() {
 
   // @ts-expect-error — the low-level call is narrowed too, not just the wrappers.
   await client.request("post", "/api/v1/platform/projects/{project_id}", { params: { project_id: 1 } });
+
+  // --- Query parameters ---
+
+  // @ts-expect-error — an invented filter is not a declared query parameter.
+  await client.get("/api/v1/platform/projects", { query: { colour: "red" } });
+
+  // @ts-expect-error — `limit` is an integer, not a string.
+  await client.get("/api/v1/platform/projects", { query: { limit: "10" } });
+
+  await client.get("/api/v1/platform/projects/{project_id}/tasks", {
+    params: { project_id: 1 },
+    // @ts-expect-error — `order` is an enum; `due_date` is not one of its values.
+    query: { order: "due_date" },
+  });
+
+  // @ts-expect-error — `date` is required on this route, so `query` cannot be omitted.
+  await client.get("/api/v1/reports/daily");
+
+  // @ts-expect-error — ...nor can the required parameter inside it.
+  await client.get("/api/v1/reports/daily", { query: {} });
+
+  await client.get("/api/v1/platform/projects/{project_id}", {
+    params: { project_id: 1 },
+    // @ts-expect-error — a route with no query parameters accepts none.
+    query: { status: "active" },
+  });
+
+  // --- Binary routes ---
+
+  // @ts-expect-error — `putBinary` refuses a route whose PUT takes no binary body.
+  await client.putBinary("/api/v1/platform/projects", { body: new Uint8Array() });
+
+  // @ts-expect-error — `getBinary` refuses a route that serves JSON.
+  await client.getBinary("/api/v1/platform/projects", {});
+
+  // @ts-expect-error — the body is required: an upload with no bytes is not a request.
+  await client.putBinary("/api/v1/platform/projects/{project_id}/icon", { params: { project_id: 1 } });
+
+  await client.putBinary("/api/v1/platform/projects/{project_id}/icon", {
+    params: { project_id: 1 },
+    body: new Uint8Array(),
+    // @ts-expect-error — `image/gif` is not one of the declared media types.
+    contentType: "image/gif",
+  });
+
+  await client.putBinary("/api/v1/platform/projects/{project_id}/icon", {
+    params: { project_id: 1 },
+    // @ts-expect-error — a JSON body is not raw bytes.
+    body: { icon: "data:image/png;base64,..." },
+  });
 }
 
 // --- The exported type helpers resolve to real shapes, not `any`. ------------------
 
 type ProjectRoute = "/api/v1/platform/projects/{project_id}";
+type IconRoute = "/api/v1/platform/projects/{project_id}/icon";
 export const assertions = {
   method: "get" satisfies ApiMethod<ProjectRoute>,
   params: { project_id: 1 } satisfies ApiPathParams<ProjectRoute, "get">,
@@ -95,4 +186,15 @@ export const assertions = {
   version: 1 satisfies ApiData<ProjectRoute, "get">["version"],
   route: "/api/v1/platform/projects" satisfies ApiRoute,
   url: buildPath("/api/v1/platform/projects/{project_id}", { project_id: 42 }),
+  // The query helpers resolve to the declared parameters, optional and required.
+  optionalQuery: { status: "active" } satisfies ApiQueryParams<"/api/v1/platform/projects", "get">,
+  requiredQuery: { date: "2026-12-28" } satisfies ApiQueryParams<"/api/v1/reports/daily", "get">,
+  query: buildQuery({ limit: 10, status: undefined }),
+  // The binary helpers resolve to the media types the snapshot declares, and the route
+  // unions contain the icon route — if the OpenAPI declaration were dropped these would
+  // collapse to `never` and these four lines would stop compiling.
+  uploadMedia: "image/png" satisfies ApiBinaryRequestBody<IconRoute, "put">,
+  downloadMedia: "image/png" satisfies ApiBinaryResponse<IconRoute, "get">,
+  uploadRoute: "/api/v1/platform/projects/{project_id}/icon" satisfies ApiBinaryUploadRoute,
+  downloadRoute: "/api/v1/platform/projects/{project_id}/icon" satisfies ApiBinaryDownloadRoute,
 };
