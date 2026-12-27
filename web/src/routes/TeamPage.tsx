@@ -18,8 +18,8 @@ import type { TeamTabId } from "../components/team/TeamTabs";
  * counts, no reports appear until the W2 import is reconciled.
  *
  * The section is held in ?tab= rather than component state, so a deep link
- * (and a screenshot run) can open any section directly, and Back steps
- * between sections the way it steps between pages.
+ * (and a screenshot run) can open any section directly. Tab switching replaces
+ * the current history entry, so Back returns to the previous page.
  */
 export default function TeamPage() {
   const [searchParams, setSearchParams] = useSearchParams();

@@ -1,90 +1,37 @@
 import { Link } from "react-router-dom";
+import { useAuth } from "../lib/auth";
+import { AREA_KEYS, canReadArea, getUserAreas } from "../lib/areas";
+import { useW3Query, w3Api, type AttendanceFollowup } from "../lib/w3Api";
+import { Empty, Metrics, PageHead, QueryState, Records, Section } from "../components/w3/primitives";
+import NotFoundPage from "./NotFoundPage";
 
-import { PendingSection } from "../app/AppShell";
-
+const links = { home: "/", team: "/team", performance: "/performance", people: "/people", administration: "/administration" };
+const labels = { home: "Home", team: "Team", performance: "Performance", people: "People", administration: "Administration" };
 /**
- * The operations home. Direction B's editorial split (work on the left, facts
- * on the right) is in place; every section is an honest empty state, because
- * inventing an attendance or acceptance figure here is exactly the failure
- * this screen exists to prevent.
+ * Every field GET /api/v1/platform/home puts on a `needs_attention` row, in
+ * reading order. Keyed off the parsed shape so a renamed backend field fails
+ * the build instead of quietly reducing the row to "details are unavailable".
  */
+const attentionLabels: Record<keyof AttendanceFollowup, string> = {
+  type: "Type", shift_date: "Shift date", chase_state: "Chase state",
+  person_id: "Person", attendance_id: "Attendance record",
+};
 export default function HomePage() {
-  return (
-    <>
-      <div className="page-head">
-        <div className="page-head__text">
-          <h1 className="page-title">Home</h1>
-          <p className="support">
-            The shell for the shift view. Nothing below is populated yet: no
-            attendance, no progress, no acceptance counts are shown until the
-            APIs that own them exist.
-          </p>
-        </div>
-        <div className="page-head__actions">
-          <span className="chip chip--mock">MOCKED</span>
-          <Link className="action action--quiet action--small" to="/team">
-            Team
-          </Link>
-          <Link className="action" to="/reviews">
-            Review queue
-          </Link>
-        </div>
-      </div>
-
-      <div className="editorial">
-        <div className="stack">
-          <PendingSection
-            overline="Oldest first"
-            title="Needs you"
-            waits="the W4 delivery API (reviews and acceptance)"
-          />
-          <PendingSection
-            overline="Portfolio"
-            title="Projects at a glance"
-            waits="the W4 delivery API (projects, scope, progress)"
-          />
-        </div>
-
-        <div className="rail">
-          <PendingSection
-            as="record"
-            overline="Tonight"
-            title="Shift facts"
-            waits="the W2 attendance API"
-          />
-          <PendingSection
-            as="record"
-            overline="Plumbing"
-            title="Sync"
-            waits="the W2 attendance import, with repository evidence in W7"
-          />
-          <section className="record" aria-labelledby="h-shell">
-            <div className="record__head">
-              <div>
-                <span className="overline">This build</span>
-                <h2 className="section-title" id="h-shell">
-                  What is real here
-                </h2>
-              </div>
-              <span className="chip chip--open">Shell only</span>
-            </div>
-            <dl className="facts">
-              <div>
-                <dt>Built</dt>
-                <dd>Tokens, app shell, routing, theme switching, empty states.</dd>
-              </div>
-              <div>
-                <dt>Mocked</dt>
-                <dd>Search, the account name, every figure a section would show.</dd>
-              </div>
-              <div>
-                <dt>Not here</dt>
-                <dd>Any live data. The sections stay empty by design.</dd>
-              </div>
-            </dl>
-          </section>
-        </div>
-      </div>
-    </>
-  );
+  const { user } = useAuth();
+  const query = useW3Query("home", ["summary"], signal => w3Api.home(signal));
+  // A 403/404 on the read conceals the whole page, cached records included:
+  // the generic not-found is the only thing the visitor may be told.
+  if (query.denied) return <NotFoundPage />;
+  const areas = query.data?.areas ?? getUserAreas(user);
+  return <>
+    <PageHead title="Home" description="What needs me. A clear view of the work and access available to you." preview={query.preview} />
+    <Metrics values={query.data?.summary} labels={{ active_people: "Active people", pending_attendance_followups: "Attendance follow-ups", recent_reports_7d: "Reports · last 7 days", users_total: "Users" }} />
+    <div className="editorial"><div className="stack">
+      <Section title="What needs me">
+        <QueryState query={query} />
+        {query.data && (query.data.needs_attention.length ? <Records items={query.data.needs_attention} labels={attentionLabels} /> : <Empty>Nothing needs attention.</Empty>)}
+      </Section>
+      <Section title="Quick links"><div className="w3-links">{AREA_KEYS.filter(area => area !== "home" && canReadArea(user, area) && areas[area].read).map(area => <Link key={area} className="action action--quiet" to={links[area]}>{labels[area]}</Link>)}</div></Section>
+    </div><div className="rail"><Section title="Your access"><p className="support">{query.data?.role ?? user?.role} · access reported for your session</p><dl className="w3-access">{AREA_KEYS.map(area => <div key={area}><dt>{labels[area]}</dt><dd>{areas[area].read ? areas[area].write ? "Read and write" : "Read only" : "No access"}</dd></div>)}</dl></Section></div></div>
+  </>;
 }

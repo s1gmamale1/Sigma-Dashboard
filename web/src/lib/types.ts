@@ -19,7 +19,11 @@ export interface ApiEnvelope<T> {
   error?: ApiErrorDetail | null;
 }
 
+export type AreaKey = "home" | "team" | "performance" | "people" | "administration";
+export type AreaMap = Record<AreaKey, { read: boolean; write: boolean }>;
+
 export interface AuthUser {
+  areas?: AreaMap;
   id: string;
   username: string;
   displayName: string;

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ApiError, setCsrfToken } from "../lib/api";
 import { AuthProvider, useAuth, type AuthContextValue } from "../lib/auth";
+import { serverAreas } from "./serverFixtures";
 
 /**
  * Mocks mirror the shape used by api.test.ts and login.test.tsx: a bare object
@@ -55,6 +56,8 @@ const ADMIN = {
   display_name: "Synthetic Admin",
   role: "admin",
   must_change_password: false,
+  // A live session/login payload must carry the server's complete areas map.
+  areas: serverAreas("admin"),
 };
 
 const SESSION_OK = () => jsonResponse(200, { data: ADMIN, meta: {}, error: null });
@@ -159,27 +162,29 @@ describe("logout vs refreshSession races", () => {
   it("stays signed out when a refresh in flight at logout time answers afterwards", async () => {
     await mountSignedIn();
 
-    // GET /session is in flight before logout() is ever called.
+    // Flush the queue so this is actually an in-flight read, not a queued one.
     const pendingSession = deferred<Response>();
     sessionHandler = () => pendingSession.promise;
     let refreshDone!: Promise<unknown>;
-    act(() => {
+    await act(async () => {
       refreshDone = auth.refreshSession();
     });
 
-    // logout() is requested while that check is still pending. The queue runs
-    // it after the check, so the POST can never be lapped by an older answer.
-    let logoutDone!: Promise<void>;
-    act(() => {
-      logoutDone = auth.logout();
+    // Revocation aborts that read. Any fresh reconciliation must observe the
+    // post-logout cookie, not reuse the old pending response fixture.
+    logoutHandler = () => {
+      sessionHandler = SESSION_401;
+      return LOGOUT_OK();
+    };
+    await act(async () => {
+      await auth.logout();
+      await refreshDone;
     });
+    expect(statusText()).toBe("unauthenticated");
 
-    // The check answers 200 with a valid user — which is honest, the logout has
-    // not been sent yet — and the logout then runs and wins.
+    // A transport that ignores cancellation may still settle afterwards.
     await act(async () => {
       pendingSession.resolve(SESSION_OK());
-      await refreshDone;
-      await logoutDone;
     });
 
     expect(statusText()).toBe("unauthenticated");
@@ -728,8 +733,8 @@ describe("a logout whose outcome is unknown", () => {
     expect(statusText()).toBe("loading");
     const callsBefore = sessionCalls();
 
-    // ...when a logout is requested. The queue runs it after that check, so no
-    // second probe may be started alongside it.
+    // ...when a logout is requested. It aborts that check before sending the
+    // POST; reconciliation will follow the mutation, never run alongside it.
     const reconcile = deferred<Response>();
     logoutHandler = () => jsonResponse(500, { detail: "Logout exploded" });
     let logoutDone!: Promise<unknown>;
@@ -741,8 +746,8 @@ describe("a logout whose outcome is unknown", () => {
     });
     expect(sessionCalls()).toBe(callsBefore);
 
-    // The check answers 200 — the logout POST has not been sent yet, so that is
-    // the truth at the time — and the logout then runs and fails.
+    // The cancelled transport answers late. Its answer must be ignored while
+    // the logout runs and fails, leaving reconciliation to decide the state.
     sessionHandler = () => reconcile.promise;
     let caught: unknown;
     await act(async () => {

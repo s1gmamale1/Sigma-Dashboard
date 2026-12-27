@@ -1,6 +1,9 @@
 import type { ReactNode } from "react";
 import { Navigate, Outlet, useLocation } from "react-router-dom";
 
+import NotFoundPage from "../routes/NotFoundPage";
+import { canReadArea } from "../lib/areas";
+import type { AreaKey } from "../lib/types";
 import { useAuth } from "../lib/auth";
 import { loginPathFor } from "../lib/redirect";
 
@@ -36,15 +39,13 @@ export function RequireSession() {
   return <Outlet />;
 }
 
-/**
- * /admin is limited to the "admin" role from GET /session (Leonardo's contract
- * returns `role` and `permissions`; only admin has the users area). The
- * mocked preview user is a viewer, so it does not see Admin either.
- */
-export function RequireAdmin() {
+/** All area denials are indistinguishable from unknown addresses. */
+export function RequireArea({ area }: { area: AreaKey }) {
   const { user } = useAuth();
-  if (!user || user.role !== "admin") return <Navigate to="/" replace />;
-  return <Outlet />;
+  return canReadArea(user, area) ? <Outlet /> : <NotFoundPage />;
+}
+export function RequireAdmin() {
+  return <RequireArea area="administration" />;
 }
 
 /**

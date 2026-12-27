@@ -202,8 +202,8 @@ export function MobileMenu({
                 <p className="mobile-menu__support mobile-menu__signedout">Not signed in</p>
               )}
               {showAdmin ? (
-                <NavLink to="/admin" className="mobile-menu__item" onClick={close}>
-                  Admin
+                <NavLink to={user?.areas ? "/administration" : "/admin"} className="mobile-menu__item" onClick={close}>
+                  {user?.areas ? "Administration" : "Admin"}
                 </NavLink>
               ) : null}
               <button type="button" className="mobile-menu__item" onClick={onToggleTheme}>

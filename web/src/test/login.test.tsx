@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthProvider } from "../lib/auth";
 import { setCsrfToken } from "../lib/api";
 import LoginPage from "../routes/LoginPage";
+import { serverAreas } from "./serverFixtures";
 
 function jsonResponse(status: number, body: unknown) {
   return {
@@ -108,6 +109,7 @@ describe("LoginPage real login", () => {
             display_name: "Leo",
             role: "admin",
             permissions: {},
+            areas: serverAreas("admin"),
             must_change_password: false,
             csrf_token: "csrf-abc",
           },

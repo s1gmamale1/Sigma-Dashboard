@@ -32,12 +32,13 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
+import { installMockApi } from "./w3-visual-fixtures.mjs";
 import axe from "axe-core";
 import { chromium } from "playwright-core";
 
 const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CHROME_PATH = "/usr/bin/google-chrome";
-const PREVIEW_PORT = 4175;
+const PREVIEW_PORT = Number(process.env.SIGMA_VISUAL_PORT ?? 4175);
 const PREVIEW_URL = `http://127.0.0.1:${PREVIEW_PORT}`;
 const THEME_STORAGE_KEY = "sigma-ui-theme";
 const DEFAULT_OUT = "/workspace/qa-receipts/sigma-w1-fe";
@@ -55,6 +56,11 @@ const ROUTES = [
   { name: "team-history", path: "/team?tab=history" },
   { name: "team-reports", path: "/team?tab=reports" },
   { name: "team-performance", path: "/team?tab=performance" },
+  { name: "performance", path: "/performance" },
+  { name: "performance-detail", path: "/performance/71" },
+  { name: "people", path: "/people" },
+  { name: "person-profile", path: "/people/71" },
+  { name: "administration", path: "/administration" },
   { name: "admin", path: "/admin" },
   { name: "login", path: "/login" },
 ];
@@ -86,10 +92,12 @@ function isExpectedNoise(text, url = "") {
 }
 
 function parseArgs(argv) {
-  const args = { url: null, out: DEFAULT_OUT };
+  const args = { url: null, out: DEFAULT_OUT, mockApi: false };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
-    if (flag === "--url") {
+    if (flag === "--mock-api") {
+      args.mockApi = true;
+    } else if (flag === "--url") {
       args.url = argv[i + 1];
       i += 1;
     } else if (flag === "--out") {
@@ -123,9 +131,10 @@ function probe(url) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function waitForServer(url, timeoutMs = 60000) {
+async function waitForServer(url, timeoutMs = 60000, hasExited = () => false) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    if (hasExited()) return false;
     if (await probe(url)) return true;
     await sleep(500);
   }
@@ -141,9 +150,10 @@ async function startPreview() {
     );
   }
 
+  if (await probe(PREVIEW_URL)) throw new Error(`Preview port ${PREVIEW_PORT} is already in use; set SIGMA_VISUAL_PORT to a free port.`);
   const child = spawn(
-    "npx",
-    ["vite", "preview", "--host", "127.0.0.1", "--port", String(PREVIEW_PORT)],
+    process.execPath,
+    [path.join(WEB_ROOT, "node_modules/vite/bin/vite.js"), "preview", "--host", "127.0.0.1", "--port", String(PREVIEW_PORT), "--strictPort"],
     { cwd: WEB_ROOT, stdio: ["ignore", "pipe", "pipe"] },
   );
   let log = "";
@@ -167,7 +177,7 @@ async function startPreview() {
     process.exit(143);
   });
 
-  const ready = await waitForServer(PREVIEW_URL);
+  const ready = await waitForServer(PREVIEW_URL, 15000, () => child.exitCode !== null);
   if (!ready) {
     stop();
     throw new Error(`vite preview did not come up on ${PREVIEW_URL}.\n${log}`);
@@ -262,7 +272,7 @@ async function signIn(context, baseUrl) {
   await context.addCookies(sharedSessionCookies);
 }
 
-async function checkCase({ browser, baseUrl, outDir, route, viewport, theme, menuOpen = false }) {
+async function checkCase({ browser, baseUrl, outDir, route, viewport, theme, menuOpen = false, mockApi = false }) {
   const label = `${route.name}-${viewport.width}x${viewport.height}-${theme}${menuOpen ? "-menu-open" : ""}`;
   const record = {
     name: label,
@@ -301,7 +311,11 @@ async function checkCase({ browser, baseUrl, outDir, route, viewport, theme, men
 
   const wantsSession = route.path !== "/login";
   record.signedIn = false;
-  if (wantsSession) {
+  if (mockApi) {
+    await installMockApi(context, wantsSession);
+    record.signedIn = wantsSession;
+    record.dataMode = "MOCKED synthetic API fixtures";
+  } else if (wantsSession) {
     if (!LOGIN_USER || !LOGIN_PASSWORD) {
       record.failures.push("SIGMA_E2E_USER / SIGMA_E2E_PASSWORD not set; guarded routes need a signed-in session");
     } else {
@@ -340,6 +354,13 @@ async function checkCase({ browser, baseUrl, outDir, route, viewport, theme, men
     record.status = response ? response.status() : null;
     await page.waitForLoadState("load");
     await page.waitForTimeout(400);
+    if (route.path === "/administration") {
+      await page.getByRole("heading", { level: 1, name: "Administration" }).waitFor();
+      if (mockApi) {
+        await page.getByRole("button", { name: "Synthetic User" }).click();
+        await page.getByText("Password change required").waitFor();
+      }
+    }
     /* Compared with the query string, not just the pathname: a Team case is
        only on the section it asked for if ?tab= survived the navigation. */
     const landed = new URL(page.url());
@@ -433,7 +454,7 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
     process.stdout.write(
-      "Usage: node scripts/contrast-check.mjs [--url <baseUrl>] [--out <dir>]\n",
+      "Usage: node scripts/contrast-check.mjs [--url <baseUrl>] [--out <dir>] [--mock-api]\n",
     );
     return 0;
   }
@@ -466,7 +487,7 @@ async function main() {
     for (const viewport of VIEWPORTS) {
       for (const theme of THEMES) {
         for (const route of ROUTES) {
-          const record = await checkCase({ browser, baseUrl, outDir, route, viewport, theme });
+          const record = await checkCase({ browser, baseUrl, outDir, route, viewport, theme, mockApi: args.mockApi });
           cases.push(record);
           process.stdout.write(`${record.ok ? "PASS" : "FAIL"}  ${record.name}\n`);
           for (const failure of record.failures) process.stdout.write(`        - ${failure}\n`);
@@ -484,6 +505,7 @@ async function main() {
         viewport: MOBILE_VIEWPORT,
         theme,
         menuOpen: true,
+        mockApi: args.mockApi,
       });
       cases.push(record);
       process.stdout.write(`${record.ok ? "PASS" : "FAIL"}  ${record.name}\n`);
@@ -501,6 +523,7 @@ async function main() {
           viewport: MOBILE_VIEWPORT,
           theme,
           menuOpen: true,
+          mockApi: args.mockApi,
         });
         cases.push(record);
         process.stdout.write(`${record.ok ? "PASS" : "FAIL"}  ${record.name}\n`);
@@ -532,6 +555,7 @@ async function main() {
     generatedAt: new Date().toISOString(),
     baseUrl,
     direction: "B (Paper Desk)",
+    dataMode: args.mockApi ? "MOCKED synthetic API fixtures; no backend verification" : "Live API",
     axeVersion: axe.version,
     rule: "color-contrast (WCAG 2 AA)",
     chromeExecutable: CHROME_PATH,
