@@ -90,6 +90,20 @@ def home(
         select(AttendanceRecord).where(AttendanceRecord.chase_state == "needs_chase")
         .order_by(AttendanceRecord.shift_date, AttendanceRecord.id)
     ).all()
+    # Home showed `Person #3` and a raw record id. The names come from **one** added
+    # query over the list's distinct person ids, never one per row — and they disclose
+    # nothing new: every role with `home: read` also has `people: read`, so all three can
+    # already read `display_name` and `slug` for every person from
+    # `GET /api/v1/platform/people`, from the same `_PERSON_FIELDS` allowlist. No user,
+    # session or password column is added here.
+    people = {
+        row[0]: row
+        for row in db.execute(
+            select(Person.id, Person.slug, Person.display_name).where(
+                Person.id.in_(sorted({row.person_id for row in followups}))
+            )
+        ).all()
+    }
     return ok({
         "role": user.role,
         "areas": areas_for_role(user.role),
@@ -103,6 +117,8 @@ def home(
         },
         "needs_attention": [
             {"type": "attendance_followup", "attendance_id": row.id, "person_id": row.person_id,
+             "person_slug": people[row.person_id][1] if row.person_id in people else None,
+             "person_display_name": people[row.person_id][2] if row.person_id in people else None,
              "shift_date": row.shift_date, "chase_state": row.chase_state}
             for row in followups
         ],

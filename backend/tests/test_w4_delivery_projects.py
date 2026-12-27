@@ -252,8 +252,15 @@ def test_reads_are_scoped_by_object_authority(env):
     envelope(client.get(f"{PREFIX}/{project_id}", headers=headers(settings, "manager2")), 404)
     envelope(client.get(f"{PREFIX}/{project_id}/members", headers=headers(settings, "manager2")), 404)
     envelope(client.get(f"{PREFIX}/{project_id}/milestones", headers=headers(settings, "viewer")), 404)
+    # W5 §6 adds the required collection capability, which the empty-list early return
+    # builds too: this caller is the one who most needs to be told they may create a
+    # project (see test_w5_allowed_actions.py).
     assert envelope(client.get(PREFIX, headers=headers(settings, "manager2")), 200)["data"] == {
-        "items": [], "total": 0
+        "items": [],
+        "total": 0,
+        "allowed_actions": {
+            "project.create": {"authorized": True, "eligible": None, "reason": None}
+        },
     }
     listed = envelope(client.get(PREFIX, headers=headers(settings, "admin")), 200)["data"]
     assert listed["total"] == 1 and listed["items"][0]["slug"] == "alpha"

@@ -21,6 +21,26 @@
         "title": "AbortRequest",
         "type": "object"
       },
+      "AcceptedTrendPoint": {
+        "additionalProperties": false,
+        "properties": {
+          "accepted_weight": {
+            "title": "Accepted Weight",
+            "type": "integer"
+          },
+          "week_start": {
+            "format": "date",
+            "title": "Week Start",
+            "type": "string"
+          }
+        },
+        "required": [
+          "week_start",
+          "accepted_weight"
+        ],
+        "title": "AcceptedTrendPoint",
+        "type": "object"
+      },
       "ActionRequest": {
         "properties": {
           "dry_run": {
@@ -37,12 +57,79 @@
         "title": "ActionRequest",
         "type": "object"
       },
+      "ActionState": {
+        "additionalProperties": false,
+        "description": "One capability.\n\n- `authorized` — may this actor perform this action on this object: role, area,\n  project authority, assignment. **Never** depends on the object's status.\n- `eligible` — would it succeed against this object's **current state**. `null` means\n  \"not decidable at read time\", because the outcome depends on the request body a\n  read does not have; the write's own error is the answer and the UI must not pretend\n  otherwise.\n- `reason` — when `eligible` is `false`, the exact stable `error.code` the write would\n  return. **An unauthorized action never carries a reason**: `authorized: false`\n  always comes with `reason: null`, so \"you are not a manager here\" and \"this is not\n  actionable\" are not distinguishable beyond what `my_authority` already says.",
+        "properties": {
+          "authorized": {
+            "title": "Authorized",
+            "type": "boolean"
+          },
+          "eligible": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Eligible"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "IF_MATCH_REQUIRED",
+                  "IF_MATCH_INVALID",
+                  "IDEMPOTENCY_KEY_REQUIRED",
+                  "IDEMPOTENCY_KEY_INVALID",
+                  "IDEMPOTENCY_KEY_REUSED",
+                  "IDEMPOTENCY_IN_PROGRESS",
+                  "VERSION_CONFLICT",
+                  "SLUG_TAKEN",
+                  "INVALID_TRANSITION",
+                  "ALREADY_MEMBER",
+                  "MEMBER_ROLE_NOT_ELIGIBLE",
+                  "LAST_MANAGER",
+                  "MEMBER_HAS_TASKS",
+                  "MILESTONE_TITLE_TAKEN",
+                  "MILESTONE_NOT_EMPTY",
+                  "ASSIGNEE_NOT_MEMBER",
+                  "FIELD_NOT_PERMITTED",
+                  "WEIGHT_INVALID",
+                  "WEIGHT_IMMUTABLE",
+                  "SCOPE_UNCHANGED",
+                  "CANNOT_UNCOMMIT_ACCEPTED",
+                  "BASELINE_UNCHANGED",
+                  "SELF_ACCEPTANCE_FORBIDDEN",
+                  "TASK_NOT_IN_REVIEW",
+                  "PROJECT_ALREADY_LINKED",
+                  "REPO_ALREADY_LINKED",
+                  "USER_HAS_DELIVERY_HISTORY",
+                  "WRITE_CONFLICT_RETRY"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "required": [
+          "authorized"
+        ],
+        "title": "ActionState",
+        "type": "object"
+      },
       "ActivityList": {
         "additionalProperties": false,
         "properties": {
           "items": {
             "items": {
-              "$ref": "#/components/schemas/ScopeEventOut"
+              "$ref": "#/components/schemas/ScopeEventItem"
             },
             "title": "Items",
             "type": "array"
@@ -57,6 +144,49 @@
           "total"
         ],
         "title": "ActivityList",
+        "type": "object"
+      },
+      "AgeBucket": {
+        "additionalProperties": false,
+        "description": "Lower bound inclusive, upper bound exclusive; the last `max_seconds` is `null`.",
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "key": {
+            "enum": [
+              "under_1d",
+              "1d_to_3d",
+              "3d_to_7d",
+              "over_7d"
+            ],
+            "title": "Key",
+            "type": "string"
+          },
+          "max_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Seconds"
+          },
+          "min_seconds": {
+            "title": "Min Seconds",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "key",
+          "min_seconds",
+          "max_seconds",
+          "count"
+        ],
+        "title": "AgeBucket",
         "type": "object"
       },
       "AttendanceCell": {
@@ -1426,6 +1556,38 @@
         "title": "Envelope[RepoLinkOut]",
         "type": "object"
       },
+      "Envelope_ReviewList_": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReviewList"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorBody"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "meta": {
+            "additionalProperties": true,
+            "title": "Meta",
+            "type": "object"
+          }
+        },
+        "title": "Envelope[ReviewList]",
+        "type": "object"
+      },
       "Envelope_SheetSyncResult_": {
         "additionalProperties": false,
         "properties": {
@@ -1456,6 +1618,38 @@
           }
         },
         "title": "Envelope[SheetSyncResult]",
+        "type": "object"
+      },
+      "Envelope_TaskDetail_": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorBody"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "meta": {
+            "additionalProperties": true,
+            "title": "Meta",
+            "type": "object"
+          }
+        },
+        "title": "Envelope[TaskDetail]",
         "type": "object"
       },
       "Envelope_TaskList_": {
@@ -2737,6 +2931,41 @@
         "title": "LoginResponse",
         "type": "object"
       },
+      "ManagerRef": {
+        "additionalProperties": false,
+        "description": "A project manager, addressable without a second call.\n\n`member_version` is here because `PATCH`/`DELETE` on a member take `If-Match`\nagainst the **membership's** version, not the project's — `member_id` alone would\nstill force a `GET /members` before any change (plan §3.2).",
+        "properties": {
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "member_id": {
+            "title": "Member Id",
+            "type": "integer"
+          },
+          "member_version": {
+            "title": "Member Version",
+            "type": "integer"
+          },
+          "user_id": {
+            "title": "User Id",
+            "type": "integer"
+          },
+          "username": {
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id",
+          "username",
+          "display_name",
+          "member_id",
+          "member_version"
+        ],
+        "title": "ManagerRef",
+        "type": "object"
+      },
       "MeOut": {
         "additionalProperties": false,
         "description": "The signed-in user plus the role's permission map (drives frontend gating).",
@@ -2783,6 +3012,23 @@
         "title": "MeOut",
         "type": "object"
       },
+      "MemberActions": {
+        "additionalProperties": false,
+        "properties": {
+          "member.delete": {
+            "$ref": "#/components/schemas/ActionState"
+          },
+          "member.update": {
+            "$ref": "#/components/schemas/ActionState"
+          }
+        },
+        "required": [
+          "member.update",
+          "member.delete"
+        ],
+        "title": "MemberActions",
+        "type": "object"
+      },
       "MemberCreate": {
         "additionalProperties": false,
         "properties": {
@@ -2812,7 +3058,7 @@
         "properties": {
           "items": {
             "items": {
-              "$ref": "#/components/schemas/MemberOut"
+              "$ref": "#/components/schemas/MemberListItem"
             },
             "title": "Items",
             "type": "array"
@@ -2827,6 +3073,70 @@
           "total"
         ],
         "title": "MemberList",
+        "type": "object"
+      },
+      "MemberListItem": {
+        "additionalProperties": false,
+        "description": "A membership as the members list reads it. The writes keep returning the plain\n`MemberOut`, so no write response owes a capability map.",
+        "properties": {
+          "account_role": {
+            "enum": [
+              "admin",
+              "manager",
+              "viewer"
+            ],
+            "title": "Account Role",
+            "type": "string"
+          },
+          "allowed_actions": {
+            "$ref": "#/components/schemas/MemberActions"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "manager",
+              "member"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "user_id": {
+            "title": "User Id",
+            "type": "integer"
+          },
+          "username": {
+            "title": "Username",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "user_id",
+          "username",
+          "display_name",
+          "account_role",
+          "kind",
+          "version",
+          "created_at",
+          "allowed_actions"
+        ],
+        "title": "MemberListItem",
         "type": "object"
       },
       "MemberOut": {
@@ -2906,6 +3216,23 @@
         "title": "MemberPatch",
         "type": "object"
       },
+      "MilestoneActions": {
+        "additionalProperties": false,
+        "properties": {
+          "milestone.delete": {
+            "$ref": "#/components/schemas/ActionState"
+          },
+          "milestone.update": {
+            "$ref": "#/components/schemas/ActionState"
+          }
+        },
+        "required": [
+          "milestone.update",
+          "milestone.delete"
+        ],
+        "title": "MilestoneActions",
+        "type": "object"
+      },
       "MilestoneCreate": {
         "additionalProperties": false,
         "properties": {
@@ -2952,7 +3279,7 @@
         "properties": {
           "items": {
             "items": {
-              "$ref": "#/components/schemas/MilestoneOut"
+              "$ref": "#/components/schemas/MilestoneListItem"
             },
             "title": "Items",
             "type": "array"
@@ -2967,6 +3294,88 @@
           "total"
         ],
         "title": "MilestoneList",
+        "type": "object"
+      },
+      "MilestoneListItem": {
+        "additionalProperties": false,
+        "description": "A milestone as the Milestones tab reads it, so the tab need not call `/progress`\nand re-match ids client-side.",
+        "properties": {
+          "allowed_actions": {
+            "$ref": "#/components/schemas/MilestoneActions"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "due_date": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Due Date"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "integer"
+          },
+          "rollup": {
+            "$ref": "#/components/schemas/MilestoneRollup"
+          },
+          "sort_order": {
+            "title": "Sort Order",
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "open",
+              "closed"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "project_id",
+          "title",
+          "description",
+          "due_date",
+          "sort_order",
+          "status",
+          "version",
+          "created_at",
+          "updated_at",
+          "rollup",
+          "allowed_actions"
+        ],
+        "title": "MilestoneListItem",
         "type": "object"
       },
       "MilestoneOut": {
@@ -3151,6 +3560,60 @@
           "complete"
         ],
         "title": "MilestoneProgress",
+        "type": "object"
+      },
+      "MilestoneRef": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title"
+        ],
+        "title": "MilestoneRef",
+        "type": "object"
+      },
+      "MilestoneRollup": {
+        "additionalProperties": false,
+        "description": "The same numbers `/progress` derives per milestone, over the committed set.\n\nA milestone with no committed task reports zeros and `complete: false`, matching the\nempty-scope rule.",
+        "properties": {
+          "accepted_task_count": {
+            "title": "Accepted Task Count",
+            "type": "integer"
+          },
+          "accepted_weight": {
+            "title": "Accepted Weight",
+            "type": "integer"
+          },
+          "committed_task_count": {
+            "title": "Committed Task Count",
+            "type": "integer"
+          },
+          "committed_weight": {
+            "title": "Committed Weight",
+            "type": "integer"
+          },
+          "complete": {
+            "title": "Complete",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "committed_weight",
+          "accepted_weight",
+          "committed_task_count",
+          "accepted_task_count",
+          "complete"
+        ],
+        "title": "MilestoneRollup",
         "type": "object"
       },
       "NoteBody": {
@@ -3421,6 +3884,20 @@
         "title": "PersonOut",
         "type": "object"
       },
+      "PortfolioActions": {
+        "additionalProperties": false,
+        "description": "The collection's own capability. It lives in a **typed `data` field, never\n`meta`**: `Envelope.meta` is an unrestricted `dict[str, Any]` that generates as\n`[key: string]: unknown`, so a capability placed there would get no field-level\ntyping and no drift protection.",
+        "properties": {
+          "project.create": {
+            "$ref": "#/components/schemas/ActionState"
+          }
+        },
+        "required": [
+          "project.create"
+        ],
+        "title": "PortfolioActions",
+        "type": "object"
+      },
       "ProgressBaseline": {
         "additionalProperties": false,
         "properties": {
@@ -3436,6 +3913,16 @@
             "format": "date-time",
             "title": "Created At",
             "type": "string"
+          },
+          "created_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "sequence": {
             "title": "Sequence",
@@ -3459,6 +3946,13 @@
             "title": "Accepted Task Count",
             "type": "integer"
           },
+          "accepted_trend": {
+            "items": {
+              "$ref": "#/components/schemas/AcceptedTrendPoint"
+            },
+            "title": "Accepted Trend",
+            "type": "array"
+          },
           "accepted_weight": {
             "title": "Accepted Weight",
             "type": "integer"
@@ -3472,6 +3966,13 @@
                 "type": "null"
               }
             ]
+          },
+          "by_status": {
+            "items": {
+              "$ref": "#/components/schemas/StatusBreakdown"
+            },
+            "title": "By Status",
+            "type": "array"
           },
           "committed_task_count": {
             "title": "Committed Task Count",
@@ -3626,6 +4127,40 @@
         "title": "Project",
         "type": "object"
       },
+      "ProjectActions": {
+        "additionalProperties": false,
+        "description": "Everything on this object is authorization-only: each outcome turns on a value in\nthe request body (a slug or title collision, the requested `status`, `user_id`,\n`kind`, weight, assignee, or the committed task-id set a baseline compares).",
+        "properties": {
+          "member.add": {
+            "$ref": "#/components/schemas/ActionState"
+          },
+          "milestone.create": {
+            "$ref": "#/components/schemas/ActionState"
+          },
+          "project.update": {
+            "$ref": "#/components/schemas/ActionState"
+          },
+          "repo_link.create": {
+            "$ref": "#/components/schemas/ActionState"
+          },
+          "scope.baseline_set": {
+            "$ref": "#/components/schemas/ActionState"
+          },
+          "task.create": {
+            "$ref": "#/components/schemas/ActionState"
+          }
+        },
+        "required": [
+          "project.update",
+          "member.add",
+          "milestone.create",
+          "task.create",
+          "scope.baseline_set",
+          "repo_link.create"
+        ],
+        "title": "ProjectActions",
+        "type": "object"
+      },
       "ProjectConditionOut": {
         "additionalProperties": false,
         "properties": {
@@ -3757,6 +4292,9 @@
         "additionalProperties": false,
         "description": "A single project read: the row plus what the caller may do with it.",
         "properties": {
+          "allowed_actions": {
+            "$ref": "#/components/schemas/ProjectActions"
+          },
           "archived_at": {
             "anyOf": [
               {
@@ -3777,6 +4315,16 @@
             "title": "Created At",
             "type": "string"
           },
+          "created_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "created_by_user_id": {
             "title": "Created By User Id",
             "type": "integer"
@@ -3788,6 +4336,13 @@
           "id": {
             "title": "Id",
             "type": "integer"
+          },
+          "managers": {
+            "items": {
+              "$ref": "#/components/schemas/ManagerRef"
+            },
+            "title": "Managers",
+            "type": "array"
           },
           "my_authority": {
             "enum": [
@@ -3806,7 +4361,7 @@
           "repo_link": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/RepoLinkOut"
+                "$ref": "#/components/schemas/RepoLinkDetail"
               },
               {
                 "type": "null"
@@ -3847,7 +4402,8 @@
           "created_at",
           "updated_at",
           "my_authority",
-          "counts"
+          "counts",
+          "allowed_actions"
         ],
         "title": "ProjectDetail",
         "type": "object"
@@ -3855,9 +4411,12 @@
       "ProjectList": {
         "additionalProperties": false,
         "properties": {
+          "allowed_actions": {
+            "$ref": "#/components/schemas/PortfolioActions"
+          },
           "items": {
             "items": {
-              "$ref": "#/components/schemas/ProjectOut"
+              "$ref": "#/components/schemas/ProjectSummary"
             },
             "title": "Items",
             "type": "array"
@@ -3869,7 +4428,8 @@
         },
         "required": [
           "items",
-          "total"
+          "total",
+          "allowed_actions"
         ],
         "title": "ProjectList",
         "type": "object"
@@ -4036,6 +4596,164 @@
         "title": "ProjectPatch",
         "type": "object"
       },
+      "ProjectProgress": {
+        "additionalProperties": false,
+        "description": "The portfolio's per-project progress, derived exactly as `/progress` derives it.\n\nScreens key completion on `complete`, **never** on the ratio: 60000/60001 rounds to\n100.00 % and is not complete, and zero committed units is \"nothing committed\", not\n\"everything accepted\".",
+        "properties": {
+          "complete": {
+            "title": "Complete",
+            "type": "boolean"
+          },
+          "ratio": {
+            "$ref": "#/components/schemas/Ratio"
+          }
+        },
+        "required": [
+          "ratio",
+          "complete"
+        ],
+        "title": "ProjectProgress",
+        "type": "object"
+      },
+      "ProjectRef": {
+        "additionalProperties": false,
+        "description": "The owning project of a queue row, from the page query's own join.",
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "slug": {
+            "title": "Slug",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "slug",
+          "name"
+        ],
+        "title": "ProjectRef",
+        "type": "object"
+      },
+      "ProjectSummary": {
+        "additionalProperties": false,
+        "description": "A portfolio item: the row plus the four batched rollups of plan §3.1.",
+        "properties": {
+          "allowed_actions": {
+            "$ref": "#/components/schemas/ProjectActions"
+          },
+          "archived_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Archived At"
+          },
+          "counts": {
+            "$ref": "#/components/schemas/ProjectCounts"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "created_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "created_by_user_id": {
+            "title": "Created By User Id",
+            "type": "integer"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "managers": {
+            "items": {
+              "$ref": "#/components/schemas/ManagerRef"
+            },
+            "title": "Managers",
+            "type": "array"
+          },
+          "my_authority": {
+            "enum": [
+              "admin",
+              "manager",
+              "member",
+              "none"
+            ],
+            "title": "My Authority",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "progress": {
+            "$ref": "#/components/schemas/ProjectProgress"
+          },
+          "slug": {
+            "title": "Slug",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "active",
+              "archived"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "slug",
+          "name",
+          "description",
+          "status",
+          "created_by_user_id",
+          "archived_at",
+          "version",
+          "created_at",
+          "updated_at",
+          "my_authority",
+          "counts",
+          "progress",
+          "allowed_actions"
+        ],
+        "title": "ProjectSummary",
+        "type": "object"
+      },
       "ProjectTask": {
         "additionalProperties": false,
         "description": "A single checklist item for a project. `done` toggles completion.",
@@ -4187,6 +4905,17 @@
           "task_id": {
             "title": "Task Id",
             "type": "integer"
+          },
+          "task_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Title"
           }
         },
         "required": [
@@ -4217,6 +4946,19 @@
           "tasks"
         ],
         "title": "Reopens",
+        "type": "object"
+      },
+      "RepoLinkActions": {
+        "additionalProperties": false,
+        "properties": {
+          "repo_link.delete": {
+            "$ref": "#/components/schemas/ActionState"
+          }
+        },
+        "required": [
+          "repo_link.delete"
+        ],
+        "title": "RepoLinkActions",
         "type": "object"
       },
       "RepoLinkCreate": {
@@ -4251,6 +4993,58 @@
           "provider_repo_id"
         ],
         "title": "RepoLinkCreate",
+        "type": "object"
+      },
+      "RepoLinkDetail": {
+        "additionalProperties": false,
+        "description": "The repo link as the project detail read returns it.\n\n`repo_link.delete` is published **on the link**, not on the project, because the\ndelete names the link in its path: `DELETE /{project_id}/repo-link/{repo_link_id}`.",
+        "properties": {
+          "allowed_actions": {
+            "$ref": "#/components/schemas/RepoLinkActions"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "provider": {
+            "title": "Provider",
+            "type": "string"
+          },
+          "provider_repo_id": {
+            "title": "Provider Repo Id",
+            "type": "string"
+          },
+          "provider_repo_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Repo Name"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "provider",
+          "provider_repo_id",
+          "provider_repo_name",
+          "version",
+          "created_at",
+          "allowed_actions"
+        ],
+        "title": "RepoLinkDetail",
         "type": "object"
       },
       "RepoLinkOut": {
@@ -4398,6 +5192,130 @@
         "title": "ResetPasswordRequest",
         "type": "object"
       },
+      "ReviewItem": {
+        "additionalProperties": false,
+        "properties": {
+          "project": {
+            "$ref": "#/components/schemas/ProjectRef"
+          },
+          "task": {
+            "$ref": "#/components/schemas/TaskRefs"
+          },
+          "waiting_since": {
+            "format": "date-time",
+            "title": "Waiting Since",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task",
+          "project",
+          "waiting_since"
+        ],
+        "title": "ReviewItem",
+        "type": "object"
+      },
+      "ReviewList": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ReviewItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "submitters": {
+            "items": {
+              "$ref": "#/components/schemas/SubmitterRef"
+            },
+            "title": "Submitters",
+            "type": "array"
+          },
+          "submitters_total": {
+            "default": 0,
+            "title": "Submitters Total",
+            "type": "integer"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/ReviewSummary"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "summary"
+        ],
+        "title": "ReviewList",
+        "type": "object"
+      },
+      "ReviewSummary": {
+        "additionalProperties": false,
+        "description": "Aggregates over **the same filtered, authorized set as `total`** — independent of\n`limit` and `offset`, so paging never changes a number on the screen.\n\nComputed as SQL aggregates, never by loading the set into Python, and against **one**\nrequest-time `now` so every bucket and the median agree with each other.",
+        "properties": {
+          "age_buckets": {
+            "items": {
+              "$ref": "#/components/schemas/AgeBucket"
+            },
+            "title": "Age Buckets",
+            "type": "array"
+          },
+          "median_wait_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Median Wait Seconds"
+          },
+          "oldest_submitted_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Oldest Submitted At"
+          },
+          "project_count": {
+            "title": "Project Count",
+            "type": "integer"
+          },
+          "reopened_count": {
+            "title": "Reopened Count",
+            "type": "integer"
+          },
+          "self_submitted_count": {
+            "title": "Self Submitted Count",
+            "type": "integer"
+          },
+          "total_weight": {
+            "title": "Total Weight",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total_weight",
+          "project_count",
+          "self_submitted_count",
+          "reopened_count",
+          "median_wait_seconds",
+          "oldest_submitted_at",
+          "age_buckets"
+        ],
+        "title": "ReviewSummary",
+        "type": "object"
+      },
       "ScopeChanges": {
         "additionalProperties": false,
         "properties": {
@@ -4459,9 +5377,20 @@
         "title": "ScopeDelta",
         "type": "object"
       },
-      "ScopeEventOut": {
+      "ScopeEventItem": {
         "additionalProperties": false,
+        "description": "A scope event with its actor named — `delivery_scope_events.actor_user_id` →\n`users`, hydrated by the single batched lookup. `task_title` is already on the row\n(the snapshot column that keeps a `SET NULL` row readable).",
         "properties": {
+          "actor": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "actor_user_id": {
             "title": "Actor User Id",
             "type": "integer"
@@ -4581,7 +5510,7 @@
           "reason",
           "created_at"
         ],
-        "title": "ScopeEventOut",
+        "title": "ScopeEventItem",
         "type": "object"
       },
       "Session": {
@@ -4744,6 +5673,71 @@
           "status"
         ],
         "title": "SheetSyncResult",
+        "type": "object"
+      },
+      "StatusBreakdown": {
+        "additionalProperties": false,
+        "description": "One row of `by_status`. Always present for every status, including zeros.",
+        "properties": {
+          "committed_weight": {
+            "title": "Committed Weight",
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "todo",
+              "in_progress",
+              "in_review",
+              "accepted"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "task_count": {
+            "title": "Task Count",
+            "type": "integer"
+          },
+          "weight": {
+            "title": "Weight",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "status",
+          "task_count",
+          "weight",
+          "committed_weight"
+        ],
+        "title": "StatusBreakdown",
+        "type": "object"
+      },
+      "SubmitterRef": {
+        "additionalProperties": false,
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "user_id": {
+            "title": "User Id",
+            "type": "integer"
+          },
+          "username": {
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id",
+          "username",
+          "display_name",
+          "count"
+        ],
+        "title": "SubmitterRef",
         "type": "object"
       },
       "Swarm": {
@@ -4923,6 +5917,39 @@
         "title": "Task",
         "type": "object"
       },
+      "TaskActions": {
+        "additionalProperties": false,
+        "properties": {
+          "task.accept": {
+            "$ref": "#/components/schemas/ActionState"
+          },
+          "task.commit": {
+            "$ref": "#/components/schemas/ActionState"
+          },
+          "task.reopen": {
+            "$ref": "#/components/schemas/ActionState"
+          },
+          "task.submit": {
+            "$ref": "#/components/schemas/ActionState"
+          },
+          "task.uncommit": {
+            "$ref": "#/components/schemas/ActionState"
+          },
+          "task.update": {
+            "$ref": "#/components/schemas/ActionState"
+          }
+        },
+        "required": [
+          "task.update",
+          "task.submit",
+          "task.accept",
+          "task.reopen",
+          "task.commit",
+          "task.uncommit"
+        ],
+        "title": "TaskActions",
+        "type": "object"
+      },
       "TaskCreate": {
         "additionalProperties": false,
         "properties": {
@@ -4972,12 +5999,235 @@
         "title": "TaskCreate",
         "type": "object"
       },
+      "TaskDetail": {
+        "additionalProperties": false,
+        "description": "Task detail: the hydrated row plus its own scope-change and reopen story.\n\n`history` is `delivery_scope_events` filtered to `task_id = :task_id`, newest first.\n**Baseline events are excluded by construction**: `baseline_set` rows are written\nwith `task_id = NULL` because a baseline is a project-level event. Task detail gets\nits baseline context from `GET /{project_id}/progress` and\n`GET /{project_id}/activity?kind=baseline_set`, not from this list — widening the\nfilter would pull unbounded project-wide rows into one task's list and could not use\n`ix_delivery_scope_events_task`.",
+        "properties": {
+          "accepted_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Accepted At"
+          },
+          "accepted_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "accepted_by_user_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Accepted By User Id"
+          },
+          "allowed_actions": {
+            "$ref": "#/components/schemas/TaskActions"
+          },
+          "allowed_status_targets": {
+            "items": {
+              "enum": [
+                "todo",
+                "in_progress",
+                "in_review",
+                "accepted"
+              ],
+              "type": "string"
+            },
+            "title": "Allowed Status Targets",
+            "type": "array"
+          },
+          "assignee": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "assignee_user_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Assignee User Id"
+          },
+          "committed": {
+            "title": "Committed",
+            "type": "boolean"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "editable_fields": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Editable Fields",
+            "type": "array"
+          },
+          "history": {
+            "items": {
+              "$ref": "#/components/schemas/ScopeEventItem"
+            },
+            "title": "History",
+            "type": "array"
+          },
+          "history_total": {
+            "default": 0,
+            "title": "History Total",
+            "type": "integer"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "milestone": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MilestoneRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "milestone_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Milestone Id"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "integer"
+          },
+          "reopen_count": {
+            "title": "Reopen Count",
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "todo",
+              "in_progress",
+              "in_review",
+              "accepted"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "submitted_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Submitted At"
+          },
+          "submitted_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "submitted_by_user_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Submitted By User Id"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          },
+          "weight": {
+            "title": "Weight",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "project_id",
+          "milestone_id",
+          "title",
+          "description",
+          "weight",
+          "committed",
+          "assignee_user_id",
+          "status",
+          "submitted_by_user_id",
+          "submitted_at",
+          "accepted_by_user_id",
+          "accepted_at",
+          "reopen_count",
+          "version",
+          "created_at",
+          "updated_at",
+          "allowed_actions"
+        ],
+        "title": "TaskDetail",
+        "type": "object"
+      },
       "TaskList": {
         "additionalProperties": false,
         "properties": {
           "items": {
             "items": {
-              "$ref": "#/components/schemas/TaskOut"
+              "$ref": "#/components/schemas/TaskRefs"
             },
             "title": "Items",
             "type": "array"
@@ -5221,6 +6471,217 @@
         "title": "TaskPatch",
         "type": "object"
       },
+      "TaskRefs": {
+        "additionalProperties": false,
+        "description": "A task with its four id columns resolved, via the §3.0 batch lookups.",
+        "properties": {
+          "accepted_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Accepted At"
+          },
+          "accepted_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "accepted_by_user_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Accepted By User Id"
+          },
+          "allowed_actions": {
+            "$ref": "#/components/schemas/TaskActions"
+          },
+          "allowed_status_targets": {
+            "items": {
+              "enum": [
+                "todo",
+                "in_progress",
+                "in_review",
+                "accepted"
+              ],
+              "type": "string"
+            },
+            "title": "Allowed Status Targets",
+            "type": "array"
+          },
+          "assignee": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "assignee_user_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Assignee User Id"
+          },
+          "committed": {
+            "title": "Committed",
+            "type": "boolean"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "editable_fields": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Editable Fields",
+            "type": "array"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "milestone": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MilestoneRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "milestone_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Milestone Id"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "integer"
+          },
+          "reopen_count": {
+            "title": "Reopen Count",
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "todo",
+              "in_progress",
+              "in_review",
+              "accepted"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "submitted_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Submitted At"
+          },
+          "submitted_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "submitted_by_user_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Submitted By User Id"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          },
+          "weight": {
+            "title": "Weight",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "project_id",
+          "milestone_id",
+          "title",
+          "description",
+          "weight",
+          "committed",
+          "assignee_user_id",
+          "status",
+          "submitted_by_user_id",
+          "submitted_at",
+          "accepted_by_user_id",
+          "accepted_at",
+          "reopen_count",
+          "version",
+          "created_at",
+          "updated_at",
+          "allowed_actions"
+        ],
+        "title": "TaskRefs",
+        "type": "object"
+      },
       "TaskStatus": {
         "enum": [
           "todo",
@@ -5377,6 +6838,31 @@
           "created_at"
         ],
         "title": "UserOut",
+        "type": "object"
+      },
+      "UserRef": {
+        "additionalProperties": false,
+        "description": "A person named on a read, from `users.username` / `users.display_name` only.\n\nNever a password, a session or an account flag: the W5 reads inherit the existing\nallowlist discipline rather than widening it.",
+        "properties": {
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "user_id": {
+            "title": "User Id",
+            "type": "integer"
+          },
+          "username": {
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id",
+          "username",
+          "display_name"
+        ],
+        "title": "UserRef",
         "type": "object"
       },
       "UserUpdate": {
@@ -8889,6 +10375,7 @@
     },
     "/api/v1/platform/projects/{project_id}/milestones": {
       "get": {
+        "description": "Unpaginated: a project's milestone count is bounded by human planning and the\nindex returns it in one scan. Each item carries the committed-set rollup, computed in\none grouped query, so the tab does not have to call `/progress` and re-match ids.",
         "operationId": "list_milestones_api_v1_platform_projects__project_id__milestones_get",
         "parameters": [
           {
@@ -9757,6 +11244,21 @@
           },
           {
             "in": "query",
+            "name": "order",
+            "required": false,
+            "schema": {
+              "default": "id",
+              "enum": [
+                "id",
+                "board",
+                "review_age"
+              ],
+              "title": "Order",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
             "name": "limit",
             "required": false,
             "schema": {
@@ -9927,6 +11429,7 @@
     },
     "/api/v1/platform/projects/{project_id}/tasks/{task_id}": {
       "get": {
+        "description": "`limit`/`offset` page `history` — the task's own scope and reopen events.\n\n`ETag` stays the task's `version`. The added fields (names, `history`) are **not**\npart of the concurrency token: they can change without the row's version changing,\nwhich is correct, because `If-Match` guards the row the write targets, not the\ncaller's view of other people's names.",
         "operationId": "read_task_api_v1_platform_projects__project_id__tasks__task_id__get",
         "parameters": [
           {
@@ -9946,6 +11449,29 @@
               "title": "Task Id",
               "type": "integer"
             }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
           }
         ],
         "responses": {
@@ -9953,7 +11479,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Envelope_TaskOut_"
+                  "$ref": "#/components/schemas/Envelope_TaskDetail_"
                 }
               }
             },
@@ -10720,6 +12246,180 @@
           }
         ],
         "summary": "Take a task out of committed scope",
+        "tags": [
+          "Delivery"
+        ]
+      }
+    },
+    "/api/v1/platform/reviews": {
+      "get": {
+        "description": "Oldest waiting first. A `project_id` the caller lacks manager authority on yields\nan empty list, never a 404 that would confirm the project exists; an unknown or\nunauthorized `submitted_by_user_id` or `assignee_user_id` does the same.",
+        "operationId": "list_reviews_api_v1_platform_reviews_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 2147483647,
+                  "minimum": -2147483648,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "assignee_user_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 2147483647,
+                  "minimum": -2147483648,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Assignee User Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "submitted_by_user_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 2147483647,
+                  "minimum": -2147483648,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Submitted By User Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_ReviewList_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 List Reviews Api V1 Platform Reviews Get"
+                }
+              }
+            },
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Tasks awaiting acceptance, across every project this actor manages",
         "tags": [
           "Delivery"
         ]

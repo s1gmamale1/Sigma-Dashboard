@@ -1,11 +1,25 @@
 # W5 — Delivery UI: backend read models, allowed actions and the icon contract
 
-**Status: Spec-only.** Nothing in this document is built. It plans the Leonardo (backend) lane of
-W5 against `main` `5af8858` (W4, PR #14). Every route, field and source named below was read in
-that tree before being written down; where a field has no existing source it is marked
+**Status: §3, §4, §5 and §6 are Built. §7 (icons) and §8 (`web/` adoption) are still
+Spec-only.** This document was written against `main` `5af8858` (W4, PR #14) as a plan for the
+Leonardo (backend) lane of W5; sections 3–6 have since been implemented on `wave5-leo-reads` and
+the section headings below say which parts are Built, with the pre-build state quoted where the
+agreed contract still has to be readable. Every route, field and source named below was read in
+the base tree before being written down; where a field has no existing source it is marked
 **requires new schema** and is not claimed as plannable detail.
 
-Labels used throughout: **Built** = exists and was read in this tree. **Spec-only** = planned here.
+What is Built, as of this revision:
+
+| Section | State | Note |
+|---|---|---|
+| §3 Read models for the existing screens | **Built** | All added fields, the `order` parameter, per-task `history`, and the two derived progress fields of §3.3 |
+| §4 The Reviews queue | **Built**, one gate open | The route, its SQL authority predicate, filters, `summary` and `submitters` are Built. The **`EXPLAIN` plan gate is not cleared**: it waits on Donatello's partial index, so the route's cost is proven only as a fixed query count |
+| §5 `/platform/home` names | **Built** | `person_display_name` and `person_slug` |
+| §6 `allowed_actions`, `allowed_status_targets`, `editable_fields` | **Built** | Minus the two icon keys, which land with §7 |
+| §7 Project icons | **Spec-only** (contract agreed) | Waits on Donatello's storage table, migration `0004` and `icons.py` |
+| §8 `web/` consumes `contracts/` | **Spec-only** | Held for phase 2 |
+
+Labels used throughout: **Built** = exists in the tree. **Spec-only** = planned here.
 **Proposed** = planned here *and* needs another lane's agreement before it is contract.
 
 Scope boundary: this file plans the API. Screens are Michelangelo's lane and are held for phase 2
@@ -225,8 +239,30 @@ Two **additive** fields, both from existing columns:
 - `baseline.created_by` / `original_baseline.created_by` as `{user_id, username, display_name}`
   from `delivery_scope_baselines.created_by_user_id` (`models.py:559`).
 
-Query cost is unchanged: the single `SELECT committed, status, milestone_id, weight` scan plus the
-two baseline lookups, plus one batched name lookup for at most two user ids.
+**Two further additive fields, both derived from the same single scan (Built).** The scan gains
+one column, `accepted_at`, and issues **no extra query**:
+
+- `by_status: [{status, task_count, weight, committed_weight}]` — one entry per
+  `DELIVERY_TASK_STATUSES` value (`models.py:23`), **in that order, always all four**. A status
+  with no tasks reports zeros rather than being omitted, so a screen never has to decide what an
+  absent status means. `weight` is every task at that status; `committed_weight` is only the
+  committed slice, which is the part that moves the ratio's denominator.
+- `accepted_trend: [{week_start, accepted_weight}]` — the weekly **cumulative** committed weight
+  of tasks *currently* accepted, bucketed by `accepted_at` into ISO weeks (Monday, UTC). The
+  window is at most the last **12** weeks ending with the current week, and never starts earlier
+  than the week of `delivery_projects.created_at`. Work accepted before the first published week
+  is still counted in every point, so **the last point equals `ratio.numerator`** by
+  construction.
+
+  **A reopen removes that task from the whole series**, not just from the week it was reopened
+  in: `reopen` sets `accepted_at = NULL` (`delivery/tasks.py` reopen's `versioned_update`), so the
+  task has no bucket at all and every cumulative point drops by its weight. The series answers
+  "what is accepted now, and when was it accepted" — never "what was accepted as of that week".
+  Stated here because it is the one way the series can move backwards, and a screen plotting it
+  has to know that.
+
+Query cost is unchanged: the single `SELECT committed, status, milestone_id, weight, accepted_at`
+scan plus the two baseline lookups, plus one batched name lookup for at most two user ids.
 
 ### 3.4 Milestones tab — `GET /{project_id}/milestones`
 
@@ -338,7 +374,11 @@ the same `/api/v1/platform` prefix, tags and error responses.
   **and that is a duplication, which §6.2 says how to keep honest.**
 - **Filters**: `project_id` (optional, narrows to one project; a project the caller lacks manager
   authority on yields an empty list, never a 404 that confirms it exists), `assignee_user_id`,
-  `limit`, `offset`.
+  `submitted_by_user_id`, `limit`, `offset`. Every id filter is bounded to the 32-bit id range
+  (`MIN_PLATFORM_ID`/`MAX_PLATFORM_ID`, `platform/ids.py`), the same range a path id is bounded to:
+  outside it is a 422, because no row can carry that id. An **unknown or unauthorized** id inside
+  the range yields an **empty list** — never a 404, and never a different shape — so the filter
+  discloses nothing about who exists or who submitted what.
 - **Ordering**: `submitted_at ASC, id ASC` — oldest waiting first, total-ordered.
 
   **This ordering has no index behind it today, and the backlog is not bounded.** The existing
@@ -364,6 +404,17 @@ the same `/api/v1/platform` prefix, tags and error responses.
   Donatello decides whether one composite or both is the right trade against write cost, since every
   submit and accept maintains it.
 
+- **`status` is compared against the SQL literal `'in_review'`, not a bind parameter (Built).**
+  The partial index above can only be matched when the planner can *see* the constant: under a
+  **generic** prepared plan a bound `$1` is opaque, so PostgreSQL cannot prove a row satisfies the
+  index predicate `WHERE status = 'in_review'` and falls back to a full scan plus a sort — which is
+  exactly the plan the index exists to remove. The queue therefore inlines the value with
+  `literal_column("'in_review'")` (`delivery/reviews.py`), a module constant with no user input
+  anywhere near it, so there is no injection surface. The page query and the count query share one
+  `_queue_conditions` builder so neither can drift, and
+  `test_the_queue_compares_status_against_a_sql_literal` compiles both statements and asserts the
+  literal appears in the SQL and in no bind parameter. Without this, Donatello's index would be
+  built and never used.
 - **Cost is validated, not asserted.** Fixed query *counts* say nothing about how much each query
   reads, so this route's definition of done includes an **`EXPLAIN` (PostgreSQL) / `EXPLAIN QUERY
   PLAN` (SQLite) check against a representative large backlog** — a synthetic fixture on the order
@@ -384,11 +435,55 @@ the same `/api/v1/platform` prefix, tags and error responses.
   being filtered out. The actor submitted it, so they demonstrably can see it; hiding it would be
   theatre, and the screen needs to explain *why* — the same reasoning the matrix uses for returning
   409 `SELF_ACCEPTANCE_FORBIDDEN` instead of 404 (`docs/authz-matrix.md:72-74`).
-- **Codes**: 200, 401, 404 (denied area), 422 (bad query). No new error code.
+- **`data.summary` — aggregates over the same filtered, authorized set as `total` (Built).**
+  Independent of `limit` and `offset`, so paging never changes a number on the screen, and
+  computed as **SQL aggregates**: nothing loads the set into Python. One request-time `now` is
+  used for every derived age, so the median, the oldest row and all four buckets agree with each
+  other instead of drifting across statements.
+
+  | Field | Source |
+  |---|---|
+  | `total_weight` | `sum(delivery_tasks.weight)` |
+  | `project_count` | `count(distinct project_id)` |
+  | `self_submitted_count` | `count` where `submitted_by_user_id = :actor` |
+  | `reopened_count` | `count` where `reopen_count > 0` |
+  | `median_wait_seconds` | `null` when the set is empty; otherwise the median of `now - submitted_at`, and with an even count the **mean of the two middle values, rounded down** |
+  | `oldest_submitted_at` | `min(submitted_at)`, or `null` |
+  | `age_buckets` | `[{key, min_seconds, max_seconds, count}]` for `under_1d`, `1d_to_3d`, `3d_to_7d`, `over_7d` — lower bound **inclusive**, upper bound **exclusive**, and the last `max_seconds` is `null` |
+
+  The counts, sums and buckets are **one** statement (`CASE WHEN` sums, because SQLite has no
+  `FILTER`). The median is the one thing SQL cannot express portably — PostgreSQL has
+  `percentile_cont`, SQLite has nothing — so it is read as `LIMIT 1 OFFSET (n-1)/2` for an odd
+  count and `LIMIT 2` from the same offset for an even one: that window is exactly the one or two
+  middle values, so the whole median costs **two rows**, not `n`.
+
+  One cross-engine trap this pays for: `utc_now()` is timezone-aware but SQLite's `DateTime` keeps
+  no offset, so an aware bind would both break the median's arithmetic and compare as a different
+  string in the bucket predicates. `request_now` returns the value in the representation the
+  **engine stores**, which is what makes a bucket mean the same thing on both.
+
+- **`data.submitters` — who has work waiting (Built).** The distinct submitters in the authorized
+  set under the `project_id` and `assignee_user_id` filters but **ignoring
+  `submitted_by_user_id`**, each `{user_id, username, display_name, count}`, ordered by `count`
+  descending then `user_id`, capped at **50**, with `submitters_total` carrying the uncapped
+  distinct count. Ignoring its own filter is the point: a picker built from a list already narrowed
+  by its own value could only ever offer the value that is already chosen. The cap exists because
+  an unbounded submitter list would be a second unbounded page; `submitters_total` is what makes a
+  capped list visibly capped. Two statements, both independent of `limit` and `offset`.
+
+  **Neither `summary` nor `submitters` may ever count a row the caller could not see as an item.**
+  They run through the same `queue_scope` builder as the page and the count, so there is one
+  authority predicate and not four — and `test_the_summary_and_submitters_exclude_unreviewable_projects`
+  asserts a manager's aggregates cover only their own projects while the admin's cover both.
+
+- **Codes**: 200, 401, 404 (denied area), 422 (bad query, including an id outside the 32-bit
+  range). No new error code.
 - **N+1**: one page query (with the project join, which also yields the caller's membership `kind`
   so no separate authority query is needed), one count, one batched `users` lookup, one batched
-  `delivery_milestones` lookup. **4 queries, fixed** — necessary, and per the plan check above not
-  sufficient.
+  `delivery_milestones` lookup, plus the summary's aggregate and bounded median and the two
+  submitter statements. **A fixed number of queries, independent of page size** — necessary, and
+  per the plan check above not sufficient. The assertion is the *equality* at page size 1 and 100,
+  not an absolute figure.
 
 ## 5. `/platform/home` — names for the items that send only ids
 
@@ -425,8 +520,21 @@ to show an Accept button by reasoning about roles, membership, status and submit
 
 ### 6.1 The capability table — one authoritative map
 
-Every entry is one `ActionState` — `{authorized, eligible, reason}` — and `allowed_actions` is
-`dict[str, ActionState]` on whichever response model carries it:
+Every entry is one `ActionState` — `{authorized, eligible, reason}`.
+
+**`allowed_actions` is a model with one explicit required property per key, not
+`dict[str, ActionState]` (r5 minor 2, Built).** A string-keyed dict types the *values* but leaves
+arbitrary keys valid, so removing or renaming `project.create` would **not** be a compile error in
+`web/` — the promise this section used to make was overstated. Each object therefore gets its own
+model (`PortfolioActions`, `ProjectActions`, `MilestoneActions`, `MemberActions`, `TaskActions`,
+`RepoLinkActions`) whose every key is a **required** field with `additionalProperties: false`, so a
+dropped or renamed key fails the generated types rather than silently becoming `undefined` at
+runtime. **The dotted names stay the wire format**: each field carries its dotted alias and FastAPI
+serializes by alias, so the JSON is byte-identical to the examples below.
+`test_the_snapshot_publishes_capabilities_as_required_properties` asserts the snapshot's
+`properties` *and* `required` sets equal the table's, per object.
+
+The three fields of each entry:
 
 - `authorized` — may this actor perform this action on this object: role, area, project authority,
   assignment. Never depends on the object's status.
@@ -455,7 +563,7 @@ thing — the key is not in this table.
 | | `task.create` | authorization-only | weight, milestone and assignee are in the body |
 | | `scope.baseline_set` | authorization-only | `BASELINE_UNCHANGED` compares the committed task-id set against the latest baseline's `task_ids_json` (`delivery/tasks.py:1065-1072`) — a per-project aggregate plus a JSON parse, not batchable across a page |
 | | `repo_link.create` | authorization-only | the provider repo id is in the body |
-| | `icon.upload` | authorization-only | the image bytes are the body |
+| | `icon.upload` | authorization-only | the image bytes are the body. **Not published yet** — lands with §7 |
 | **Milestone** | `milestone.update` | authorization-only | title collision is in the body |
 | | `milestone.delete` | **full** | `MILESTONE_NOT_EMPTY` — total task count per milestone (§6.3) |
 | **Member** | `member.update` | authorization-only | eligibility depends on the requested `kind` |
@@ -467,7 +575,7 @@ thing — the key is not in this table.
 | | `task.commit` | **full** | `committed` |
 | | `task.uncommit` | **full** | `committed` and status |
 | **Repo link** | `repo_link.delete` | **full** | existence — the row is loaded by the detail read. Targets `DELETE /projects/{project_id}/repo-link/{repo_link_id}` (§2.1) |
-| **Icon** (§7) | `icon.delete` | **full** | existence — whether the project has an icon row |
+| **Icon** (§7) | `icon.delete` | **full** | existence — whether the project has an icon row. **Not published yet** — lands with §7, and until then there is no Icon object on any read |
 
 Nothing else is published. `project.delete` is absent because there is no such route.
 
@@ -557,8 +665,8 @@ could never recover it. The same collapse would break the ordering rule the W4 r
 a stale `If-Match` must be reported **before** any business-state refusal, so a caller is never told
 about state it has already moved past.
 
-So W5 extracts **two families** into a new `backend/app/platform/delivery/authority.py`, and the
-separation is structural, not a convention:
+So W5 extracts **two families** into a new `backend/app/platform/delivery/authority.py` (Built),
+and the separation is structural, not a convention:
 
 1. **`authorize_*(actor, action, facts) -> None | Refusal`** — pure authorization. Role, area,
    project authority, task assignment, the manager-only field set. **No status, no version, ever.**
@@ -576,6 +684,16 @@ separation is structural, not a convention:
 
 Read models call *both* families, independently, and publish the two booleans of §6.1. That is the
 only place the two are combined, and it is combined into a response, not into a decision.
+
+**What was actually built, stated precisely.** `authority.py` holds both families as pure
+functions over preloaded facts, and the **read models** are their only callers. The W4 write path
+keeps its own guards where they are — inside the conditional `UPDATE` predicates, which is what
+makes them race-proof and is not a property a pure function can have — so this is a *mirror* of the
+write's rules for display, not a shared implementation of them. That makes §6.4.3's identity test
+load-bearing rather than decorative: it is the only thing holding the two in step, and it asserts
+the published verdict against the write's real outcome at every status rather than against a
+restatement of the predicate. The replay path reaches no `eligible_*` at all, which §6.4.4 asserts
+by spying on every `eligible_*` in the module and requiring zero calls during a replay.
 
 **Signature.** Each predicate takes `(actor, action, facts)`:
 
@@ -657,13 +775,22 @@ a rollup the Milestones tab already runs, and nothing at all on task lists or th
    `viewer` holding a stale `kind='manager'` row asserts the read's batched count and
    `count_project_managers` return the same number (2), and that `member.delete` reports
    `eligible: true` there — the read must not be stricter than the write.
-7. **`allowed_status_targets` is exactly the accepted set.** For each (authority, current status)
-   pair, every status in the list is accepted by `PATCH`, and every status outside it is refused —
-   `422 FIELD_NOT_PERMITTED` when authority is the reason, otherwise `409 INVALID_TRANSITION`. An
-   `in_review` and an `accepted` task both assert `[]`.
+7. **`allowed_status_targets` is exactly the accepted set — for an actor authorized to patch at
+   all.** For each (authority, current status) pair, every status in the list is accepted by
+   `PATCH`, and every status outside it is refused `409 INVALID_TRANSITION`. An `in_review` and an
+   `accepted` task both assert `[]`.
+
+   **The non-assignee member is a different case and is asserted separately (r5 minor 1).** A
+   project member who is not the task's assignee gets `allowed_status_targets: []` and
+   `editable_fields: []`, and a **valid** `status` or `title` `PATCH` is the generic **404**,
+   decided by `authorize_task_patch` (`delivery/tasks.py:137`) *before* any field-set or transition
+   check. So the 422/409 expectations in rows 7 and 8 are scoped to **authorized editors**: for an
+   unauthorized one there is no field refusal to expect, because the object refuses to admit it
+   exists. The same holds for `submit`.
 8. **`editable_fields` is exactly the accepted set, and a field outside it expects the handler's
-   *actual* refusal.** For each authority, patching any single field in the list succeeds. For a
-   field outside it, the expected code follows the handler's own order
+   *actual* refusal — again, for an authorized editor only.** For each authority that may patch,
+   patching any single field in the list succeeds. For a field outside it, the expected code follows
+   the handler's own order
    (`authorize_task_patch` → description → manager-only fields → status, `delivery/tasks.py:121-151,
    565-591`):
 
@@ -672,6 +799,7 @@ a rollup the Milestones tab already runs, and nothing at all on task lists or th
    | `status`, when omitted because `allowed_status_targets` is `[]` | **409 `INVALID_TRANSITION`** | `status` is not a manager-only field, so authorization passes; the edge check at `delivery/tasks.py:584-591` is what refuses |
    | `weight`, when omitted because the task is `committed` (manager authority) | **409 `WEIGHT_IMMUTABLE`** | the committed check at `delivery/tasks.py:570-577` runs *before* the status check, and authorization already passed for a manager |
    | any other omitted field (`title`, `weight`, `milestone_id`, `assignee_user_id` for an assignee) | **422 `FIELD_NOT_PERMITTED`** | `authorize_task_patch` refuses on the manager-only field set *before* the handler body runs (`delivery/tasks.py:138-151`) |
+   | **any** field, for a member who is **not** the assignee | **404 `HTTP_ERROR`** | non-assignment is checked first and is an existence-style refusal, so no field or transition code is ever reached |
 
    The committed and uncommitted halves are both asserted: a manager reading a `committed` task gets
    a list **without** `weight` and patching `weight` returns `409 WEIGHT_IMMUTABLE`; after an
@@ -900,7 +1028,9 @@ are not API shapes and are not generated; nothing in this section touches them.
 
 ## 9. Test plan (Spec-only)
 
-Backend tests for this lane, all on **PG17 and SQLite**:
+Backend tests for this lane, all on **PG17 and SQLite**. Rows 1–4 and 6–13 are **Built** in
+`backend/tests/test_w5_read_models.py` and `backend/tests/test_w5_allowed_actions.py`; **row 5 (the
+`EXPLAIN` plan gate) is not**, because it cannot pass before Donatello's partial index exists.
 
 1. **Field provenance** — for each added field, a test asserting the response value equals the
    named column for a fixture where that column differs from every other candidate. This is what
@@ -945,8 +1075,22 @@ Backend tests for this lane, all on **PG17 and SQLite**:
     `GET /{project_id}/activity?kind=baseline_set`, so §3.6's split is pinned rather than assumed.
 12. **Home names disclose nothing new** — a `viewer` gets the same `person_display_name` from
     `/home` and from `/people`, and no user/session column appears in either.
-13. **Contract snapshot** — `contracts/check_drift.sh` clean, and the new route present in the
-    snapshot with its codes.
+13. **Contract snapshot** — `contracts/check_drift.sh` clean, the new route present in the
+    snapshot with its codes, and every capability model published with its keys as **required**
+    properties under their dotted names (§6.1).
+14. **The status literal** — the Reviews queue's page and count statements are compiled and
+    asserted to contain `'in_review'` as SQL text and in **no** bind parameter (§4). Without it
+    Donatello's partial index would be built and never used, and nothing else in the suite would
+    notice.
+15. **The derived progress fields** (§3.3) — `by_status` carries all four statuses in
+    `DELIVERY_TASK_STATUSES` order including zeros; `accepted_trend` ends at `ratio.numerator`,
+    publishes Mondays only, spans at most 12 points, and **empties entirely after a reopen**; and
+    `/progress` issues the same number of statements for a 10-task project as for an empty one.
+16. **The Reviews aggregates** (§4) — `summary` is identical at page size 1 and 100; the median
+    averages the two middle values on an even count; `submitters` ignores `submitted_by_user_id`
+    while `items` honours it; an unknown submitter id is an empty list and an out-of-range one is a
+    422; and neither `summary` nor `submitters` counts a row from a project the caller cannot
+    review.
 
 **Icon tests (§7), Leonardo's half** — the contract is agreed, so these are in scope for this wave:
 
