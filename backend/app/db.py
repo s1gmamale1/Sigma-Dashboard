@@ -247,6 +247,35 @@ def _render(value) -> str:
     return str(value)
 
 
+def _index_shapes(conn: Connection, name: str) -> dict[str, str]:
+    """Every explicitly created index on ``name``, by index name.
+
+    Inventoried from ``sqlite_master`` and not from reflection alone, because
+    SQLAlchemy's SQLite dialect *skips* an index over an expression —
+    ``... ON delivery_milestones (project_id, lower(title))`` — with a warning
+    and no entry. A preflight built on ``get_indexes`` alone therefore reports
+    nothing for one, including for a ``UNIQUE`` one carrying an operator's own
+    uniqueness rule, and the rebuild below drops it with the old table.
+    (``get_unique_constraints`` skips it too, so there is no second chance.)
+
+    Reflected detail is used wherever reflection supports the index, so an
+    ordinary index is still compared structurally rather than by DDL text; an
+    index reflection could not describe falls back to its own ``CREATE INDEX``
+    text, whitespace-normalized. The models declare no expression index, so such
+    an index can only ever be an addition this command must refuse.
+    """
+    shapes = {index["name"]: _render(index) for index in inspect(conn).get_indexes(name)}
+    for index_name, sql in conn.execute(
+        text(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'index'"
+            " AND tbl_name = :name AND sql IS NOT NULL"
+        ),
+        {"name": name},
+    ):
+        shapes.setdefault(index_name, " ".join(str(sql).split()))
+    return shapes
+
+
 def _reflected_shape(conn: Connection, name: str) -> dict[str, dict[str, str]]:
     """Everything a rebuild of ``name`` would have to carry, by kind and by name:
     its columns, primary key, named constraints, indexes and triggers.
@@ -254,7 +283,9 @@ def _reflected_shape(conn: Connection, name: str) -> dict[str, dict[str, str]]:
     Reflected, not parsed out of ``CREATE TABLE`` text, because ``AUTOINCREMENT``
     legitimately moves the primary key from a table constraint into the column
     and reflection reports both spellings the same way. Triggers come from
-    ``sqlite_master``, which is the only place they appear.
+    ``sqlite_master``, which is the only place they appear, and indexes from
+    there as well (see :func:`_index_shapes`) because reflection drops the ones
+    built over an expression.
     """
     inspector = inspect(conn)
     return {
@@ -275,7 +306,7 @@ def _reflected_shape(conn: Connection, name: str) -> dict[str, dict[str, str]]:
             constraint["name"] or _render(constraint["constrained_columns"]): _render(constraint)
             for constraint in inspector.get_foreign_keys(name)
         },
-        "index": {index["name"]: _render(index) for index in inspector.get_indexes(name)},
+        "index": _index_shapes(conn, name),
         "trigger": {
             trigger: sql
             for trigger, sql in conn.execute(

@@ -372,7 +372,7 @@ def _objects(path: Path) -> set[tuple[str, str]]:
         engine.dispose()
 
 
-@pytest.mark.parametrize("case", ["column", "index", "check", "trigger"])
+@pytest.mark.parametrize("case", ["column", "index", "expression index", "check", "trigger"])
 def test_the_upgrade_refuses_a_file_carrying_more_than_the_models(
     case: str, tmp_path: Path
 ) -> None:
@@ -382,6 +382,11 @@ def test_the_upgrade_refuses_a_file_carrying_more_than_the_models(
 
     A rebuild cannot carry what it does not know about, so the command refuses
     before it writes anything, and names what it found.
+
+    The ``expression index`` case is the one reflection cannot see: SQLAlchemy's
+    SQLite dialect skips an index over an expression rather than reporting it, so
+    a preflight built on ``get_indexes`` alone passes clean and the rebuild then
+    drops an operator's *uniqueness rule* without a word.
     """
     target = tmp_path / "customized.db"
     _write_w4_sqlite(target, customize=_extra_check if case == "check" else None)
@@ -396,6 +401,13 @@ def test_the_upgrade_refuses_a_file_carrying_more_than_the_models(
     elif case == "index":
         _sql(target, f"CREATE INDEX ix_ops_milestone_title ON {MILESTONES} (title)")
         named = "ix_ops_milestone_title"
+    elif case == "expression index":
+        _sql(
+            target,
+            "CREATE UNIQUE INDEX uq_ops_milestone_title_ci"
+            f" ON {MILESTONES} (project_id, lower(title))",
+        )
+        named = "uq_ops_milestone_title_ci"
     elif case == "check":
         named = "ck_ops_milestone_title"
     else:
@@ -433,6 +445,20 @@ def test_the_upgrade_refuses_a_file_carrying_more_than_the_models(
                             f"INSERT INTO {MILESTONES} (project_id, title, created_at, updated_at)"
                             " VALUES (1, '', '2026-01-01 00:00:00', '2026-01-01 00:00:00')"
                         )
+                    )
+            if case == "expression index":
+                # The operator's case-insensitive uniqueness rule is still armed.
+                project_id, title = conn.execute(
+                    text(f"SELECT project_id, title FROM {MILESTONES} LIMIT 1")
+                ).one()
+                with pytest.raises(IntegrityError, match="uq_ops_milestone_title_ci"):
+                    conn.execute(
+                        text(
+                            f"INSERT INTO {MILESTONES} (project_id, title, created_at,"
+                            " updated_at) VALUES (:project_id, :title,"
+                            " '2026-01-01 00:00:00', '2026-01-01 00:00:00')"
+                        ),
+                        {"project_id": project_id, "title": title.upper()},
                     )
             if case == "trigger":
                 # RAISE(ABORT) comes back as an integrity failure, like a
