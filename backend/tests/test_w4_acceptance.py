@@ -123,3 +123,89 @@ def test_the_db_check_refuses_a_self_accepted_row_when_the_predicate_is_bypassed
         )
         db.flush()
     db.rollback()
+
+
+# --------------------------------------------------------------------------- #
+# The assignee-limited field set (§4.3): one route, two field sets.
+# --------------------------------------------------------------------------- #
+
+
+def test_a_member_authority_assignee_may_patch_description_and_park_the_task(reviewable):
+    client, db, settings, pid, task = reviewable
+    updated = patch_task(
+        client, settings, pid, task, {"description": "Started looking", "status": "in_progress"},
+        actor="viewer",
+    )
+    assert updated["description"] == "Started looking" and updated["status"] == "in_progress"
+    parked = patch_task(client, settings, pid, updated, {"status": "todo"}, actor="viewer")
+    assert parked["status"] == "todo"
+
+
+@pytest.mark.parametrize(
+    "field_body",
+    [
+        {"title": "Renamed"},
+        {"weight": 9},
+        {"milestone_id": None},
+        {"assignee_user_id": None},
+        {"description": "ok", "weight": 2},
+    ],
+)
+def test_a_manager_only_field_from_an_assignee_is_422_and_names_the_fields(reviewable, field_body):
+    client, db, settings, pid, task = reviewable
+    body = patch_task(
+        client, settings, pid, task, field_body,
+        actor="viewer", status_code=422, code="FIELD_NOT_PERMITTED",
+    )
+    assert body is None  # the envelope's `data` on any error
+    db.expire_all()
+    row = db.get(DeliveryTask, task["id"])
+    assert row.title == "Task" and row.weight == 5 and row.version == 1
+
+
+def test_the_422_lists_exactly_the_offending_fields(reviewable):
+    client, _, settings, pid, task = reviewable
+    response = client.patch(
+        f"{PREFIX}/{pid}/tasks/{task['id']}",
+        json={"description": "ok", "title": "Renamed", "weight": 3},
+        headers=headers(settings, "viewer", if_match=task["version"]),
+    )
+    assert response.status_code == 422, response.text
+    error = response.json()["error"]
+    assert error["code"] == "FIELD_NOT_PERMITTED"
+    # Named, never silently dropped — and `description` is not among them.
+    assert error["details"]["fields"] == ["title", "weight"]
+
+
+def test_a_member_who_is_not_the_assignee_gets_the_generic_404(reviewable):
+    client, db, settings, pid, task = reviewable
+    add_member(client, settings, pid, user_id(db, "viewer2"), key="m4")
+    # Non-assignment is an existence-style refusal: it discloses nothing about state.
+    patch_task(
+        client, settings, pid, task, {"description": "Not mine"}, actor="viewer2", status_code=404
+    )
+
+
+def test_a_manager_as_member_is_assignee_limited_on_the_same_route(reviewable):
+    """Assignee-limited updates apply to *any* member-authority actor, not only to
+    `viewer` accounts: project authority comes from the assignment (§4.3)."""
+    client, db, settings, pid, task = reviewable
+    manager_member = user_id(db, "viewer2")  # a `viewer` member, for the 404 half
+    assert manager_member is not None
+    reassigned = patch_task(
+        client, settings, pid, task, {"assignee_user_id": user_id(db, "manager2")}, actor="admin"
+    )
+    # `manager2` holds `kind='manager'`, so demote the row to plain membership first.
+    members = data_of(client.get(f"{PREFIX}/{pid}/members", headers=headers(settings, "admin")), 200)
+    row = next(item for item in members["items"] if item["user_id"] == user_id(db, "manager2"))
+    client.patch(
+        f"{PREFIX}/{pid}/members/{row['id']}",
+        json={"kind": "member"},
+        headers=headers(settings, "admin", if_match=row["version"]),
+    )
+    limited = patch_task(client, settings, pid, reassigned, {"description": "Mine now"}, actor="manager2")
+    assert limited["description"] == "Mine now"
+    patch_task(
+        client, settings, pid, limited, {"weight": 7},
+        actor="manager2", status_code=422, code="FIELD_NOT_PERMITTED",
+    )

@@ -239,3 +239,105 @@ def test_randomized_command_sequence_keeps_numerator_within_denominator(project)
             assert progress["committed_task_count"] > 0
             assert progress["accepted_task_count"] == progress["committed_task_count"]
             assert progress["accepted_weight"] == progress["committed_weight"]
+
+
+# --------------------------------------------------------------------------- #
+# The activity feed (§5.2) and the task-list filters.
+# --------------------------------------------------------------------------- #
+
+
+def activity(client, settings, pid, *, actor="admin", **params):
+    response = client.get(f"{PREFIX}/{pid}/activity", params=params, headers=headers(settings, actor))
+    return data_of(response, 200)
+
+
+def test_activity_is_newest_first_and_is_never_truncated_by_a_baseline(project):
+    client, db, settings, pid = project
+    viewer = user_id(db, "viewer")
+    task = make_task(client, settings, pid, weight=3, assignee=viewer)
+    committed = commit(client, settings, pid, task)
+    row = data_of(client.get(f"{PREFIX}/{pid}", headers=headers(settings, "admin")), 200)
+    data_of(
+        client.post(
+            f"{PREFIX}/{pid}/scope/baseline",
+            json={"reason": "Agreed"},
+            headers=headers(settings, "admin", key="b1", if_match=row["version"]),
+        ),
+        201,
+    )
+    accepted = accept(client, settings, pid, committed)
+    task_action(client, settings, pid, accepted, "reopen", body={"reason": "Bug found"})
+
+    feed = activity(client, settings, pid)
+    assert feed["total"] == 3
+    # Newest first, and the pre-baseline commit is still in the feed.
+    assert [item["kind"] for item in feed["items"]] == ["reopened", "baseline_set", "task_committed"]
+    assert feed["items"][0]["reason"] == "Bug found"
+    assert feed["items"][0]["task_id"] == task["id"]
+    assert feed["items"][0]["task_title"] == task["title"]
+    assert feed["items"][0]["actor_user_id"] == user_id(db, "admin")
+    assert feed["items"][-1]["committed_weight_after"] == 3
+    # §6's counters *are* reset by the baseline; the feed is not.
+    assert progress_of(client, settings, pid)["scope_changes"]["total"] == 0
+
+
+def test_activity_can_be_filtered_by_kind_and_paginated(project):
+    client, db, settings, pid = project
+    viewer = user_id(db, "viewer")
+    for index in range(3):
+        task = make_task(
+            client, settings, pid, weight=1, title=f"T{index}", assignee=viewer, key=f"t{index}"
+        )
+        commit(client, settings, pid, task)
+    only = activity(client, settings, pid, kind="task_committed")
+    assert only["total"] == 3 and {item["kind"] for item in only["items"]} == {"task_committed"}
+    assert activity(client, settings, pid, kind="reopened")["total"] == 0
+    page = activity(client, settings, pid, limit=2)
+    assert len(page["items"]) == 2 and page["total"] == 3
+    tail = activity(client, settings, pid, limit=2, offset=2)
+    assert len(tail["items"]) == 1
+    # An unknown kind is a query-validation 422, not a silent empty list.
+    assert client.get(
+        f"{PREFIX}/{pid}/activity", params={"kind": "invented"}, headers=headers(settings, "admin")
+    ).status_code == 422
+
+
+def test_activity_and_progress_are_scoped_by_object_authority(project):
+    client, db, settings, pid = project
+    for path in ("activity", "progress"):
+        # A member can read both...
+        assert client.get(f"{PREFIX}/{pid}/{path}", headers=headers(settings, "viewer")).status_code == 200
+        # ...and a non-member cannot tell the project exists.
+        assert client.get(f"{PREFIX}/{pid}/{path}", headers=headers(settings, "manager2")).status_code == 404
+
+
+def test_the_task_list_filters_narrow_by_milestone_status_assignee_and_committed(project):
+    client, db, settings, pid = project
+    viewer = user_id(db, "viewer")
+    milestone = data_of(
+        client.post(
+            f"{PREFIX}/{pid}/milestones", json={"title": "M1"}, headers=headers(settings, "admin", key="ms1")
+        ),
+        201,
+    )
+    assigned = make_task(
+        client, settings, pid, title="Assigned", assignee=viewer, milestone_id=milestone["id"], key="t1"
+    )
+    loose = make_task(client, settings, pid, title="Loose", key="t2")
+    commit(client, settings, pid, loose)
+
+    def listed(**params):
+        response = client.get(f"{PREFIX}/{pid}/tasks", params=params, headers=headers(settings, "admin"))
+        return data_of(response, 200)
+
+    assert listed()["total"] == 2
+    assert [item["id"] for item in listed(milestone_id=milestone["id"])["items"]] == [assigned["id"]]
+    assert [item["id"] for item in listed(assignee_user_id=viewer)["items"]] == [assigned["id"]]
+    assert [item["id"] for item in listed(committed=True)["items"]] == [loose["id"]]
+    assert [item["id"] for item in listed(committed=False)["items"]] == [assigned["id"]]
+    assert listed(status="todo")["total"] == 2
+    assert listed(status="accepted")["total"] == 0
+    # Paging is bounded the same way everywhere.
+    assert client.get(
+        f"{PREFIX}/{pid}/tasks", params={"limit": 0}, headers=headers(settings, "admin")
+    ).status_code == 422
