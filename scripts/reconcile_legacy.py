@@ -66,10 +66,10 @@ while the same row's ``created_at = 2026-06-15 16:00`` matches
 ``--sample-size 0`` disables the row-by-row comparison (0 rows sampled); the
 other six checks still run.
 
-``--json-out`` is an unconditional overwrite, so it is refused when it resolves
-to the ``--sqlite`` snapshot or one of its ``-wal`` / ``-shm`` / ``-journal``
-sidecars — directly, through a symlink or through a hard link. Read-only has to
-mean the tool's own output path too.
+``--json-out`` requires a fresh output path. Existing files and dangling output
+symlinks are refused, as are paths resolving to the ``--sqlite`` snapshot or one
+of its ``-wal`` / ``-shm`` / ``-journal`` sidecars (even absent sidecars).
+Read-only has to mean the tool's own output path too.
 
 Exit codes: ``0`` every check passed · ``1`` at least one discrepancy ·
 ``2`` the tool could not run (bad arguments, unusable URL, unopenable snapshot,
@@ -297,7 +297,7 @@ ALWAYS_EXCLUDED = ("alembic_version",)
 #: so its absence from a snapshot is expected, not a discrepancy. Skipped unless
 #: `--include-auth-sessions` is passed; when included it is reconciled like any
 #: other table, which means a snapshot without it fails loudly and on purpose.
-PG_ONLY_TABLES = ("auth_sessions",)
+PG_ONLY_TABLES = ("auth_sessions", "background_jobs")
 
 #: Shift boundary from `attendance_policy` defaults (`models.py:70-71`):
 #: 18:00 local start, 03:00 local end the next calendar day.
@@ -562,21 +562,43 @@ class ReconcileReport:
 # --------------------------------------------------------------------------- #
 
 
+class TimestampProvenanceError(ValueError):
+    """A naive wall clock cannot identify one instant in its declared timezone."""
+
+
 def canonical(value: Any, naive_tz: tzinfo) -> str:
     """Render one column value as a side-independent string.
 
     The only interesting case is ``datetime``: a naive value is read as wall
     clock in ``naive_tz`` and an aware one is taken as-is, and both end up as UTC
-    ISO-8601 with fixed-width microseconds. Booleans are normalized because
-    SQLite stores 0/1 where PostgreSQL stores true/false.
+    ISO-8601 with fixed-width microseconds. Naive DST folds/gaps are refused:
+    SQLite does not retain the offset/fold needed to resolve them. Booleans are
+    normalized because SQLite stores 0/1 where PostgreSQL stores true/false.
     """
     if value is None:
         return NULL_TOKEN
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, datetime):
-        aware = value.replace(tzinfo=naive_tz) if value.tzinfo is None else value
-        utc = aware.astimezone(timezone.utc)
+        if value.utcoffset() is None:
+            wall = value.replace(tzinfo=None, fold=0)
+            # Round-trip both possible offsets. A gap has no valid instant; a
+            # fold has two. Never let replace(tzinfo=...) silently pick one.
+            candidates = set()
+            for fold in (0, 1):
+                candidate = wall.replace(tzinfo=naive_tz, fold=fold).astimezone(timezone.utc)
+                if candidate.astimezone(naive_tz).replace(tzinfo=None) == wall:
+                    candidates.add(candidate)
+            if len(candidates) != 1:
+                reason = "ambiguous" if candidates else "nonexistent"
+                raise TimestampProvenanceError(
+                    f"{reason} naive timestamp in its declared timezone; explicit"
+                    " UTC offset provenance is required before reconciliation."
+                )
+            utc = candidates.pop()
+        else:
+            # An explicit offset is authoritative, even in a mixed-offset column.
+            utc = value.astimezone(timezone.utc)
         return utc.strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
     if isinstance(value, date):
         return value.isoformat()
@@ -636,7 +658,12 @@ class Side:
 
     def canon(self, table_name: str, column_name: str, value: Any) -> str:
         """Canonicalize one column value with that column's own naive-tz rule."""
-        return canonical(value, self.naive_tz_for(table_name, column_name))
+        try:
+            return canonical(value, self.naive_tz_for(table_name, column_name))
+        except TimestampProvenanceError as exc:
+            raise TimestampProvenanceError(
+                f"{self.label} {table_name}.{column_name}: {exc}"
+            ) from None
 
     def canon_row(
         self, table_name: str, columns: Sequence[Any], values: Sequence[Any]
@@ -652,7 +679,9 @@ class Side:
     def row_hash(
         self, table_name: str, columns: Sequence[Any], values: Sequence[Any]
     ) -> str:
-        joined = _FIELD_SEP.join(self.canon_row(table_name, columns, values))
+        # Frame cells as a JSON array: delimiters, backslashes and quotes in a
+        # cell cannot be mistaken for a boundary or another cell's escape bytes.
+        joined = json.dumps(self.canon_row(table_name, columns, values), separators=(",", ":"))
         return hashlib.sha256(joined.encode("utf-8")).hexdigest()
 
 
@@ -1214,12 +1243,17 @@ def reconcile_databases(
         right_present = set(inspect(right_conn).get_table_names())
 
         for table in domain_tables():
-            if table.name in PG_ONLY_TABLES and not include_auth_sessions:
-                report.skipped[table.name] = (
-                    "pg only by design: an ADR 0003 platform table, newer than the legacy"
-                    " app, so a legacy snapshot cannot have it. Pass"
-                    " --include-auth-sessions to demand it on both sides."
-                )
+            if table.name in PG_ONLY_TABLES and not (include_auth_sessions and table.name == "auth_sessions"):
+                if table.name == "auth_sessions":
+                    report.skipped[table.name] = (
+                        "pg only by design: an ADR 0003 platform table, newer than the legacy"
+                        " app, so a legacy snapshot cannot have it. Pass"
+                        " --include-auth-sessions to demand it on both sides."
+                    )
+                else:
+                    report.skipped[table.name] = (
+                        "pg only runtime table, newer than the legacy app; unconditionally skipped."
+                    )
                 continue
             absent = [
                 side.label
@@ -1259,6 +1293,12 @@ def reconcile_databases(
                             table, left, right, left_raw, right_raw, sample_size, sample_seed
                         )
                     )
+            except TimestampProvenanceError as exc:
+                # This diagnostic is ours and contains no row values. Preserve
+                # the provenance failure while continuing with other tables.
+                report.checks.append(
+                    CheckResult("table_checksums", table.name, False, errors=[str(exc)])
+                )
             except Exception as exc:  # noqa: BLE001 - one bad table must not hide the rest
                 report.checks.append(
                     CheckResult(
@@ -1401,28 +1441,40 @@ def _samefile(left: Path, right: Path) -> bool:
 
 
 def check_json_out_target(json_out: str, snapshot: Path) -> None:
-    """Refuse a ``--json-out`` path that would destroy the snapshot.
+    """Refuse overwrites and output paths belonging to the snapshot.
 
-    ``--json-out`` is an unconditional overwrite of a JSON blob. Pointed at the
-    SQLite snapshot — directly, through a symlink, or at one of its ``-wal`` /
-    ``-shm`` / ``-journal`` sidecars — it would truncate the one artefact in
-    this procedure that is irreplaceable (§1 of the runbook builds it from a
-    live database that may no longer be in that state). The tool promises the
-    snapshot is read-only; that promise has to cover its own output path.
+    Resolve the snapshot *before* appending SQLite's sidecar suffixes: an input
+    symlink can have a different basename and parent from the actual database.
+    Keep protecting suffixes of the input spelling too. Non-strict resolution
+    follows dangling final links and parent links without requiring a sidecar
+    to exist; hard links still need ``samefile``.
     """
     target = Path(json_out)
-    if _samefile(target, snapshot):
-        _fail(
-            "--json-out points at the --sqlite snapshot itself; writing the report"
-            " there would destroy it. Refusing to write anything."
-        )
-    for suffix in ("-wal", "-shm", "-journal"):
-        sidecar = snapshot.with_name(snapshot.name + suffix)
-        if _samefile(target, sidecar):
+    try:
+        try:
+            resolved_target = target.resolve(strict=True)
+        except FileNotFoundError:
+            resolved_target = target.resolve()
+        resolved_snapshot = snapshot.resolve(strict=True)
+        if _samefile(resolved_target, resolved_snapshot):
             _fail(
-                f"--json-out points at the snapshot's {suffix} sidecar, which belongs"
-                " to the SQLite database named by --sqlite. Refusing to write anything."
+                "--json-out points at the --sqlite snapshot itself; writing the report"
+                " there would destroy it. Refusing to write anything."
             )
+        for source in {snapshot, resolved_snapshot}:
+            for suffix in ("-wal", "-shm", "-journal"):
+                sidecar = source.with_name(source.name + suffix).resolve()
+                if _samefile(resolved_target, sidecar):
+                    _fail(
+                        f"--json-out points at the snapshot's {suffix} sidecar, which belongs"
+                        " to the SQLite database named by --sqlite. Refusing to write anything."
+                    )
+        if resolved_target.exists():
+            _fail("--json-out target already exists; refusing to overwrite it.")
+        if target.is_symlink():
+            _fail("--json-out is a dangling symlink; refusing to write through it.")
+    except (OSError, RuntimeError):
+        _fail("could not resolve --json-out or --sqlite safely; refusing to write anything.")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1447,7 +1499,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--json-out",
         default=None,
-        help="write the structured report here (refused if it resolves to --sqlite or a sidecar)",
+        help="write a new report here (existing paths, symlinks and snapshot sidecars refused)",
     )
     parser.add_argument(
         "--include-auth-sessions",
@@ -1513,6 +1565,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 " Check that the snapshot is a readable SQLite file and the PostgreSQL"
                 " target is reachable and migrated. Details withheld (may contain a URL)."
             )
+        if args.json_out:
+            # Recheck after the database reads; exclusive creation additionally
+            # refuses a file/symlink appearing between this check and open().
+            check_json_out_target(args.json_out, snapshot)
+            try:
+                with Path(args.json_out).open("x", encoding="utf-8") as output:
+                    output.write(json.dumps(report.to_dict(), indent=2))
+            except OSError:
+                _fail("could not create --json-out safely; refusing to overwrite any file.")
     except CliError as exc:
         # CliError messages are written here and never carry a URL; _redact is
         # the second line of defence, for anything that reached one by accident.
@@ -1526,7 +1587,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     print(render(report))
     if args.json_out:
-        Path(args.json_out).write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
         print(f"\nJSON report written to {args.json_out}")
     return 0 if report.ok else 1
 

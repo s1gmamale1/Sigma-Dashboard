@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -8,53 +8,16 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy.orm import Session
 
-from .attendance_sheet import import_attendance_sheet
 from .bootstrap import init_db
 from .config import get_settings, validate_runtime_secrets
-from .db import engine
+from .jobs.sheet_sync import run_attendance_sync_worker
 from .routes import router
 from .services import UnknownPersonError
 from .schemas import Envelope, ErrorBody
 
 # Use uvicorn's logger so scheduler + sync messages appear in the normal server output.
 logger = logging.getLogger("uvicorn.error")
-
-
-def _run_attendance_import_once() -> str:
-    settings = get_settings()
-    # expire_on_commit=False: import_attendance_sheet commits internally, and we read run.status
-    # afterward — without this, the read would issue a refresh SELECT that could itself error
-    # under DB contention and get misclassified as a failed sync.
-    with Session(engine, expire_on_commit=False) as db:
-        run = import_attendance_sheet(settings, db)  # commits internally under the import lock
-        logger.info("attendance sheet sync: %s — %s", run.status, run.error_message)
-        return run.status
-
-
-async def _attendance_sync_loop() -> None:
-    """Import the attendance sheet on a fixed short interval.
-
-    Previously this ran once per day at 19:00, so the History view could lag up to
-    ~24h behind the HR sheet. Importing every ``sheet_sync_interval_minutes`` keeps
-    History within minutes of the sheet. The import runs immediately on startup and
-    then every interval; a sync failure is logged but never kills the loop.
-    """
-    settings = get_settings()
-    interval_seconds = max(60.0, settings.sheet_sync_interval_minutes * 60)
-    failures = 0
-    while True:
-        try:
-            status = await asyncio.to_thread(_run_attendance_import_once)
-            failures = 0 if status == "success" else failures + 1
-        except Exception:  # noqa: BLE001 — never let a sync failure kill the loop
-            logger.exception("attendance sheet sync failed")
-            failures += 1
-        # A single transient failure retries at the base interval; only *consecutive*
-        # failures back off (exponentially, capped at 8x) so a persistently broken sheet
-        # or credentials can't pin the Sheets API while a one-off blip stays responsive.
-        await asyncio.sleep(interval_seconds * (2 ** min(max(0, failures - 1), 3)))
 
 
 API_DESCRIPTION = """\
@@ -102,7 +65,7 @@ async def lifespan(_: FastAPI):
     settings = get_settings()
     task: asyncio.Task | None = None
     if settings.sheet_sync_enabled and settings.google_credentials_path:
-        task = asyncio.create_task(_attendance_sync_loop())
+        task = asyncio.create_task(run_attendance_sync_worker(settings))
         logger.info(
             "attendance sheet auto-sync scheduled every %d min",
             max(1, settings.sheet_sync_interval_minutes),  # report the floored cadence the loop actually uses
@@ -112,6 +75,8 @@ async def lifespan(_: FastAPI):
     finally:
         if task is not None:
             task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
 
 
 # Pydantic's error dicts also carry "input" (the submitted value — for a `missing`
