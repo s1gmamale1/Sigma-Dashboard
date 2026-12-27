@@ -1,6 +1,6 @@
 # W3 Core — legacy structure, authorization, and GoalLog retries
 
-Date: 2026-12-27. Baseline: `072753e` (Wave 2).
+Date: 2026-12-27. Baseline: `072753e` (Wave 2). Updated with owner-locked Decisions 5 & 6 (`2026-12-27 10:02 UTC+3`).
 
 ## Product truth and boundaries
 
@@ -8,9 +8,9 @@ Date: 2026-12-27. Baseline: `072753e` (Wave 2).
 | --- | --- |
 | **Built** | Code present and verified in this checkout on `wave3`; local SQLite/PG17 tests are evidence, not deployment proof. |
 | **Mocked** | Synthetic fixtures or external-service substitutes in tests; no live integration or production-data claim. |
-| **Spec-only** | Architecture or future/held scope; not an available API or owner decision. |
+| **Spec-only** | Owner-confirmed architecture or scheduled W4+ scope; not an available API yet. |
 
-**Built:**
+**Built (W3 Core):**
 - Single server-side `role -> area` capability map (`PLATFORM_AREAS`, `areas_for_role`, `can_access_area`, `require_area`) in `backend/app/permissions.py`.
 - Platform identity `areas` payload in `POST /api/v1/platform/auth/login` and `GET /api/v1/platform/auth/session` (`backend/app/platform/routes.py`).
 - Eight unconditional W3 Core read endpoints in `backend/app/platform/read_routes.py` (mounted in `backend/app/main.py`).
@@ -19,23 +19,24 @@ Date: 2026-12-27. Baseline: `072753e` (Wave 2).
 
 **Mocked:** tests use synthetic rows and disposable SQLite/PG17 databases. The shared Viper fixture substitutes external sheet fetches. No mock W3 API is presented as live product.
 
-**Spec-only / HELD:** all Decision 5 and 6 gated surfaces listed below, plus production deployment, real-data migration, and legacy cutover (ADR 0004).
+**Spec-only (Confirmed, scheduled W4+):** simplified provider-configurable local Viper (OpenClaw MCP removed), full Administration user-management & global-config write flows, new project tracking (replacing dropped legacy project topics), plus production deployment, real-data migration, and legacy cutover (ADR 0004).
 
 Authority: [W3 scope in ROADMAP](../../ROADMAP.md#w3--legacy-structure),
 [ADR 0003](../adr/0003-server-side-sessions-csrf-cookie-auth.md), and
-[ADR 0004](../adr/0004-legacy-untouched-until-cutover.md). Decisions 5 and 6
-remain owner gates; this document does not resolve them.
+[ADR 0004](../adr/0004-legacy-untouched-until-cutover.md).
 
-## One server-side role-to-area map
+## One server-side role-to-area map & locked role tiers
 
 **Built:** `backend/app/permissions.py` exports `PLATFORM_AREAS = ("home", "team", "performance", "people", "administration")`, `areas_for_role(role)`, `can_access_area(role, area, *, write=False)`, and FastAPI dependency `require_area(area, *, write=False)`.
 
-| Role | `home` | `team` | `performance` | `people` | `administration` |
-| --- | --- | --- | --- | --- | --- |
-| `admin` | read (`write: false`) | read, write | read, write | read, write | read, write |
-| `manager` | read (`write: false`) | read, write | read, write | read, write | none |
-| `viewer` | read (`write: false`) | read (`write: false`) | read (`write: false`) | read (`write: false`) | none |
-| unknown | none | none | none | none | none |
+Owner-confirmed three-tier user model aligned to existing canonical backend role keys (zero breaking API churn for W3 Core):
+
+| Role key | Confirmed product tier | `home` | `team` | `performance` | `people` | `administration` |
+| --- | --- | --- | --- | --- | --- | --- |
+| `admin` | **Global Admin** | read (`write: false`) | read, write | read, write | read, write | read, write |
+| `manager` | **Project Manager** | read (`write: false`) | read, write | read, write | read, write | none |
+| `viewer` | **User** | read (`write: false`) | read (`write: false`) | read (`write: false`) | read (`write: false`) | none |
+| unknown | denied | none | none | none | none | none |
 
 - Both `POST /api/v1/platform/auth/login` and `GET /api/v1/platform/auth/session` return `"areas": areas_for_role(user.role)` alongside legacy `"permissions"` inside `data`, so navigation and API guards share one server-side source of truth.
 - Per ADR 0003, `require_area` raises generic **HTTP 404** (`{"detail": "Not found"}` in the `{data, meta, error}` envelope — never 403) when an authenticated caller lacks access to an area or object.
@@ -53,11 +54,11 @@ remain owner gates; this document does not resolve them.
 | `GET /api/v1/platform/performance/{person_id}` | `performance` / read | Single person summary + real `evaluations` and `feedback` lists; 404 if missing |
 | `GET /api/v1/platform/people` | `people` / read | `?active_only=<bool, default false>` → `{ items: [{ id, slug, display_name, active, sort_order, created_at }], total }` |
 | `GET /api/v1/platform/people/{person_id}` | `people` / read | Single person profile + real `activity_counts` (`evaluations`, `feedback`, `reports`, `attendance`); 404 if missing |
-| `GET /api/v1/platform/administration/overview` | `administration` / read (admin only; 404 otherwise) | `{ users_total, active_users, admins_count, active_sessions_count, role_area_map }` |
-| `GET /api/v1/platform/administration/users` | `administration` / read (admin only; 404 otherwise) | `{ items: [{ id, username, display_name, role, active, must_change_password, created_at, last_login_at }], total }` |
-| `GET /api/v1/platform/administration/users/{user_id}` | `administration` / read (admin only; 404 otherwise or if missing) | Single safe user record matching the `users` list shape |
+| `GET /api/v1/platform/administration/overview` | `administration` / read (Global Admin only; 404 otherwise) | `{ users_total, active_users, admins_count, active_sessions_count, role_area_map }` |
+| `GET /api/v1/platform/administration/users` | `administration` / read (Global Admin only; 404 otherwise) | `{ items: [{ id, username, display_name, role, active, must_change_password, created_at, last_login_at }], total }` |
+| `GET /api/v1/platform/administration/users/{user_id}` | `administration` / read (Global Admin only; 404 otherwise or if missing) | Single safe user record matching the `users` list shape |
 
-No read triggers a sync, mutates state, or exposes held Decision 5/6 panels. Sheet-sync scheduling belongs to Donatello's DB-backed job lane.
+No read triggers a sync or mutates state. Sheet-sync scheduling belongs to Donatello's DB-backed job lane.
 
 ## Idempotent GoalLog append contract
 
@@ -70,16 +71,17 @@ No read triggers a sync, mutates state, or exposes held Decision 5/6 panels. She
 
 Evidence: `backend/tests/test_goallog_idempotency.py` verifies sequential resends, whitespace normalization, blank bodies, per-goal isolation, `FOR UPDATE` lock order, and two-thread concurrent resends against live ephemeral PostgreSQL 17. Platform `If-Match` / `Idempotency-Key` write contracts remain W4 scope under ADR 0003.
 
-## Decision 5 and 6 surfaces — HELD
+## Confirmed Decisions 5 & 6 and W4+ Roadmap Mapping
 
-Every row below is **Spec-only / HELD — do not build yet**.
+Locked by owner (`2026-12-27 10:02 UTC+3`). Items below are **Spec-only (Confirmed, out of W3 Core PR #13)** so W3 Core ships cleanly to Raphael's QA gate without mid-wave churn:
 
-| Surface | Gate | Boundary |
-| --- | --- | --- |
-| HQ, including read-only carry-forward | Decision 5 | No W3 HQ route or page work before Leo's keep/drop decision. Control actions remain outside authorization. |
-| Ask Viper dock restyle | Decision 5 | No dock restyle or new integration. If retained later, admin/manager access and the read-only gateway default remain constraints. |
-| Goals UI | Decision 5 | No Goals page or navigation activation. The `GoalLog` resend repair is backend correctness work, not a UI keep decision. |
-| Legacy project topics | Decisions 5 and 6 | No topics view, import, migration, or assumed conversion into W4 delivery projects. Import/keep/drop needs Leo's decision. |
+| Surface / Capability | Decision | Target Wave | Contract & Boundary |
+| --- | --- | --- | --- |
+| Core operational surfaces (attendance, performance tracking, employee ranking, reports) | **Keep** (Confirmed) | W2–W3 (**Built** core reads/views); continued parity as needed | Keep all existing operational surfaces; zero invented data. |
+| Legacy project tracking / legacy project topics | **Drop** (Decision 6 Confirmed) | **Removed from rebuild scope** | No legacy topic view, import, or migration. Replaced cleanly by new delivery project tracking in **W4 (Delivery core)** and **W5 (Delivery UI)**. |
+| Local Viper assistant | **Keep & simplify — remove OpenClaw MCP** (Decision 5 Confirmed) | **W4+ / W8** (**Spec-only**) | Remove OpenClaw MCP extension from local Viper; rebuild as a simple chat assistant backed by provider adapters (**Codex**, **Claude**, or **Grok** subscription) configured by **Global Admin** users in website global settings (secrets never stored in repo or exposed in client bundles). |
+| Full user management & global configs | **Confirmed** | **W3 Core (Built read-only)** → **W4+ (Spec-only write/config)** | W3 Core ships read-only Administration (`/administration/overview`, `/administration/users`, `/administration/users/{user_id}`) + the 3-tier server-side `role -> area` map (**Global Admin** / **Project Manager** / **User**). Full platform user CRUD, role assignment, and website global-config endpoints (including Viper provider settings) land in W4+. |
+| HQ & Goals UI | **Out of W3 Core** | Re-evaluated only if explicitly scheduled | Not built in W3 Core PR #13; `GoalLog` idempotency remains backend correctness work. |
 
 ## Legacy isolation
 
