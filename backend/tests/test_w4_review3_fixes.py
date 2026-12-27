@@ -578,3 +578,168 @@ def test_every_if_match_write_checks_the_version_before_business_state():
     for name in ("routes.py", "tasks.py"):
         text = (delivery / name).read_text()
         assert text.count("parse_if_match(request)") == text.count("require_current_version("), name
+
+
+# --------------------------------------------------------------------------- #
+# Integration review — a refusal must never leak state through its status.
+# --------------------------------------------------------------------------- #
+
+
+def _if_match_writes(pid: int, member_id: int, milestone_id: int, task_id: int) -> list[tuple]:
+    """Every delivery write that takes `If-Match`, as `(method, path, body, extra)`.
+
+    `scope/baseline` is the one that also requires `Idempotency-Key`, because it bumps
+    the project row as well; without the key it would answer 400 before authorization
+    and the case under test would never be reached.
+    """
+    return [
+        ("PATCH", f"{PREFIX}/{pid}", {"name": "Renamed"}, {}),
+        ("PATCH", f"{PREFIX}/{pid}/members/{member_id}", {"kind": "member"}, {}),
+        ("DELETE", f"{PREFIX}/{pid}/members/{member_id}", None, {}),
+        ("PATCH", f"{PREFIX}/{pid}/milestones/{milestone_id}", {"title": "Renamed"}, {}),
+        ("DELETE", f"{PREFIX}/{pid}/milestones/{milestone_id}", None, {}),
+        ("PATCH", f"{PREFIX}/{pid}/tasks/{task_id}", {"description": "Peek"}, {}),
+        ("POST", f"{PREFIX}/{pid}/tasks/{task_id}/submit", {"note": ""}, {}),
+        ("POST", f"{PREFIX}/{pid}/tasks/{task_id}/accept", {"note": ""}, {}),
+        ("POST", f"{PREFIX}/{pid}/tasks/{task_id}/reopen", {"reason": "redo"}, {}),
+        ("POST", f"{PREFIX}/{pid}/tasks/{task_id}/commit", {}, {}),
+        ("POST", f"{PREFIX}/{pid}/tasks/{task_id}/uncommit", {"reason": "descope"}, {}),
+        ("POST", f"{PREFIX}/{pid}/scope/baseline", {}, {"key": "outsider-baseline"}),
+        ("DELETE", f"{PREFIX}/{pid}/repo-link", None, {}),
+    ]
+
+
+def _assert_generic_404(response, where: str) -> None:
+    """404 with the generic code and message, and no version anywhere in the body."""
+    assert response.status_code == 404, (where, response.status_code, response.text)
+    body = response.json()
+    assert set(body) == {"data", "meta", "error"}, (where, body)
+    assert body["data"] is None, (where, body)
+    assert body["error"]["code"] == "HTTP_ERROR", (where, body)
+    assert body["error"]["message"] == "Not found", (where, body)
+    assert body["error"]["details"] == {}, (where, body)
+    # The 412 leaks `current_version`; a 404 must leak nothing, in body or header.
+    assert "current_version" not in response.text, (where, response.text)
+    assert "version" not in response.text, (where, response.text)
+    assert "ETag" not in response.headers, where
+
+
+@pytest.fixture
+def two_projects(env):
+    """One populated project, plus a second with its own member, milestone and task."""
+    client, db, settings = env
+    first = make_project(client, settings, "admin", slug="alpha", key="p1")
+    second = make_project(client, settings, "admin", slug="beta", key="p2")
+    pid, other_pid = first["id"], second["id"]
+
+    member = add_member(client, settings, pid, user_id(db, "viewer"), key="m1")
+    add_member(client, settings, pid, user_id(db, "viewer2"), key="m2")
+    milestone = data_of(
+        client.post(
+            f"{PREFIX}/{pid}/milestones", json={"title": "M"}, headers=headers(settings, "admin", key="ms1")
+        ),
+        201,
+    )
+    task = make_task(client, settings, pid, assignee=user_id(db, "viewer"), key="t1")
+    data_of(
+        client.post(
+            f"{PREFIX}/{pid}/repo-link",
+            json={"provider": "github", "provider_repo_id": "R_alpha"},
+            headers=headers(settings, "admin", key="r1"),
+        ),
+        201,
+    )
+
+    foreign_member = add_member(client, settings, other_pid, user_id(db, "viewer"), key="m3")
+    foreign_milestone = data_of(
+        client.post(
+            f"{PREFIX}/{other_pid}/milestones",
+            json={"title": "Elsewhere"},
+            headers=headers(settings, "admin", key="ms2"),
+        ),
+        201,
+    )
+    foreign_task = make_task(client, settings, other_pid, title="Elsewhere", key="t2")
+    return {
+        "client": client,
+        "db": db,
+        "settings": settings,
+        "pid": pid,
+        "other_pid": other_pid,
+        "member_id": member["id"],
+        "milestone_id": milestone["id"],
+        "task_id": task["id"],
+        "foreign_member_id": foreign_member["id"],
+        "foreign_milestone_id": foreign_milestone["id"],
+        "foreign_task_id": foreign_task["id"],
+    }
+
+
+#: A version no row in these fixtures has reached, so every case below is *stale* as
+#: well as unauthorized — which is the whole point: the 404 must win.
+STALE = 99
+
+
+def test_a_stale_if_match_from_an_unauthorized_actor_is_the_generic_404_never_412(two_projects):
+    """r4-1 made staleness beat business refusals. It must **not** beat authorization:
+    a 412 would confirm the object exists and hand back its live `current_version`,
+    which is exactly what the generic 404 exists to withhold.
+
+    Three kinds of actor who may not make the write, against every `If-Match` route:
+    a Project Manager with no membership, a member who is not the assignee (on the two
+    routes that authorize by assignment), and an authorized admin reaching for a child
+    id that belongs to another project.
+    """
+    env_ = two_projects
+    client, settings = env_["client"], env_["settings"]
+    cases = _if_match_writes(env_["pid"], env_["member_id"], env_["milestone_id"], env_["task_id"])
+
+    # 1. `manager2` is a `manager` account with no membership on this project: it
+    #    cannot tell the project exists, so every route is the same 404.
+    for method, path, body, extra in cases:
+        response = client.request(
+            method, path, json=body, headers=headers(settings, "manager2", if_match=STALE, **extra)
+        )
+        _assert_generic_404(response, f"outsider {method} {path}")
+
+    # 2. A `viewer` member who is not the assignee, on the two routes that authorize by
+    #    assignment. Non-assignment is an existence-style refusal (§4.3).
+    for method, path, body in (
+        ("PATCH", f"{PREFIX}/{env_['pid']}/tasks/{env_['task_id']}", {"description": "Not mine"}),
+        ("POST", f"{PREFIX}/{env_['pid']}/tasks/{env_['task_id']}/submit", {"note": ""}),
+    ):
+        response = client.request(
+            method, path, json=body, headers=headers(settings, "viewer2", if_match=STALE)
+        )
+        _assert_generic_404(response, f"non-assignee {method} {path}")
+
+    # 3. An authorized admin, but the child id belongs to another project: containment
+    #    is checked before the version, so this is a 404 and not a 412 either.
+    foreign = [
+        ("PATCH", f"{PREFIX}/{env_['pid']}/members/{env_['foreign_member_id']}", {"kind": "member"}),
+        ("DELETE", f"{PREFIX}/{env_['pid']}/members/{env_['foreign_member_id']}", None),
+        ("PATCH", f"{PREFIX}/{env_['pid']}/milestones/{env_['foreign_milestone_id']}", {"title": "X"}),
+        ("DELETE", f"{PREFIX}/{env_['pid']}/milestones/{env_['foreign_milestone_id']}", None),
+        ("PATCH", f"{PREFIX}/{env_['pid']}/tasks/{env_['foreign_task_id']}", {"description": "X"}),
+        ("POST", f"{PREFIX}/{env_['pid']}/tasks/{env_['foreign_task_id']}/submit", {"note": ""}),
+        ("POST", f"{PREFIX}/{env_['pid']}/tasks/{env_['foreign_task_id']}/accept", {"note": ""}),
+        ("POST", f"{PREFIX}/{env_['pid']}/tasks/{env_['foreign_task_id']}/commit", {}),
+    ]
+    for method, path, body in foreign:
+        response = client.request(
+            method, path, json=body, headers=headers(settings, "admin", if_match=STALE)
+        )
+        _assert_generic_404(response, f"foreign child {method} {path}")
+
+
+def test_an_authorized_actor_with_a_stale_if_match_still_gets_412(two_projects):
+    """The control: the 404s above are authorization, not a blanket suppression of 412.
+    The same stale header from someone who *may* make the write still reports the
+    conflict, with the `current_version` the caller needs in order to re-read."""
+    env_ = two_projects
+    client, settings = env_["client"], env_["settings"]
+    response = client.patch(
+        f"{PREFIX}/{env_['pid']}", json={"name": "Renamed"}, headers=headers(settings, "admin", if_match=STALE)
+    )
+    body = envelope(response, 412, code="VERSION_CONFLICT")
+    assert body["error"]["details"]["current_version"] >= 1

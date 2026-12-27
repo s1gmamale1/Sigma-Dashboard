@@ -8,14 +8,30 @@ owner decisions override the ROADMAP W4 role list; [ADR 0002](../adr/0002-postgr
 
 ## 1. Status and scope
 
-**Status: Spec-only.** Nothing in this document is built. No table, column, migration, route,
-schema class or contract file named here exists in this checkout at `0efe330`. This file is the
-contract Donatello builds the schema from and Leonardo builds the API from; neither lane starts
-until both agree on §2 and §3.
+**Status (current, branch `wave4`): the delivery core described in this document is Built.** The
+schema, the `/api/v1/platform/projects/...` endpoints, the authorization matrix, the progress read
+model and `contracts/` all exist and are exercised by tests on SQLite and on PostgreSQL 17. The
+`projects` area is **Built** in `backend/app/permissions.py` — `read`+`write` for `admin` and
+`manager`, `read` for `viewer` (§4.1) — not Spec-only as the baseline paragraph below records it.
+
+**Still pending: QA sign-off and merge.** Raphael's gate on the folded tip has not run, and `wave4`
+is not merged. Those are *verification* items, not implementation ones: nothing in §2–§9 is waiting
+on code. The one design item still unbuilt is called out where it appears — the SQLite `audit_logs`
+column upgrade for an *existing* file (§2.9), which waits on the coordinator's approval and which no
+test in scope needs.
+
+**Baseline status, as written at `0efe330` — the pre-build state, kept for the record:** *"Spec-only.
+Nothing in this document is built. No table, column, migration, route, schema class or contract file
+named here exists in this checkout at `0efe330`. This file is the contract Donatello builds the
+schema from and Leonardo builds the API from; neither lane starts until both agree on §2 and §3."*
+That was true when the two lanes agreed §2 and §3, and the design sections below are unchanged from
+it — only this status block and the two status notes flagged in §1 have been updated.
 
 Labels used below: **Built** = code present and run in this checkout. **Mocked** = synthetic
-fixture or stand-in. **Spec-only** = designed, not implemented. Everything in §2–§9 is Spec-only
-unless a sentence cites an existing file, which is then **Built**.
+fixture or stand-in. **Spec-only** = designed, not implemented. **The §2–§9 labels are the ones
+written before the build and are left as they were**, so this file still reads as the contract the
+two lanes agreed; read them against the current status above, where everything they call Spec-only
+is now Built except the §2.9 SQLite upgrade.
 
 ### In scope (W4)
 
@@ -23,8 +39,9 @@ unless a sentence cites an existing file, which is then **Built**.
   reopen history, repo-link reservation, platform idempotency store, audit extension (Donatello).
 - `/api/v1/platform/projects/...` endpoints with `If-Match`/`Idempotency-Key` write conventions,
   object-level authorization and the derived progress read model (Leonardo).
-- A `projects` area in the single server-side role→area map (`backend/app/permissions.py`,
-  **Built** map; the new area is Spec-only).
+- A `projects` area in the single server-side role→area map (`backend/app/permissions.py`) —
+  **Built**: the area is in `PLATFORM_AREAS` and `_PLATFORM_ROLE_AREAS`, and the frontend reads it
+  from the same payload.
 - `docs/authz-matrix.md` plus a test fixture covering every role × action × object.
 - `contracts/`: OpenAPI snapshot, generated TypeScript client, local drift check.
 

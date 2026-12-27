@@ -1,6 +1,6 @@
 /**
  * W4 UI fixes on top of the W3 read pages, each one a QA finding from the W3
- * gate (screenshots under /workspace/agents/raphael/qa-receipts/sigma-w3-gate):
+ * gate (screenshots live with that gate's QA receipts, outside this repo):
  *
  * 1. Home's "What needs me" showed raw wire values (`attendance_followup`,
  *    `needs_chase`) and a bare `person_id`.

@@ -194,7 +194,10 @@ schema, an unverified pipeline, and an auth model we have already decided to ret
 
 # W2 — Legacy data and Team
 
-**Status: Built and merged**
+**Status: Built and merged — under revised scope.** The wave shipped the Team surfaces and the
+legacy read paths; the legacy *import* and the real-data migration this section describes were not
+done and remain open under **Decisions 2 and 9**. Read the wave description below as the original
+plan, not as what merged.
 Nov phase mapping: none directly (the Nov plan retained SQLite instead of migrating) — effort TBD at
 wave plan.
 
@@ -361,7 +364,12 @@ hybrid shell the plan rules out. The sheet importer also needs to become a real 
 
 # W4 — Delivery core
 
-**Status: Built**
+**Status: Built — under the revised scope in the coordinator's W4 brief,** whose owner decisions
+override this section in three places: **three account roles only** (`admin`, `manager`, `viewer`),
+not the six listed below, with project membership an assignment rather than a role; **legacy project
+topics dropped**, with no import or migration of them; and **contract drift checked locally** by
+`contracts/check_drift.sh`, with CI still SKIP and `.github/` untouched. QA sign-off and merge are
+still pending.
 Nov phase mapping: **P1** (data model, authorization, identity) + **P2 backend** (projects, tasks,
 milestones, scope, acceptance, progress).
 
