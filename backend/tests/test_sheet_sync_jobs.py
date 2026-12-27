@@ -3,8 +3,8 @@
 Only Google I/O is mocked; importer, audit persistence and queue use the real DB.
 """
 import asyncio
-import logging
 import json
+import logging
 import importlib.util
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
@@ -25,7 +25,7 @@ from backend.app.jobs import sheet_sync
 from backend.app.jobs.queue import LeaseLostError, claim_next_job, complete_job, enqueue_job, fail_job
 from backend.app.jobs.sheet_sync import enqueue_attendance_import, process_next_sheet_sync_job
 from backend.app.models import AttendanceRecord, BackgroundJob, Person, SheetSyncRun
-from backend.app.redaction import redact_credentials
+from backend.app.redaction import IMPORT_FAILED, UNCONFIGURED, controlled_failure, failure_message
 from backend.tests.conftest import assert_envelope, user_headers
 
 NOW = datetime(2026, 12, 27, tzinfo=timezone.utc)
@@ -665,6 +665,9 @@ def test_worker_redacts_credentials_when_failed_audit_cannot_persist(db, setting
     ("API_KEY=synthetic-key", "synthetic-key"),
     ("Authorization: Bearer synthetic-bearer", "synthetic-bearer"),
     ("Authorization: Basic c3ludGhldGlj", "c3ludGhldGlj"),
+    ("postgresql://admin:syn?thetic@db.invalid/sigma", "syn?thetic"),
+    ("postgresql://admin:syn/thetic@db.invalid/sigma", "syn/thetic"),
+    ("Google API error 403 syn-suffix", "syn-suffix"),
 ])
 def test_worker_redacts_error_at_boundary(db, settings, monkeypatch, message, secret):
     # Simulate an importer returning an unsanitized failure, independently of audit logging.
@@ -674,10 +677,36 @@ def test_worker_redacts_error_at_boundary(db, settings, monkeypatch, message, se
     ))
     enqueue_attendance_import(db, run_after=NOW)
     db.commit()
-    job, _ = process_next_sheet_sync_job(db, settings, worker_id="boundary", now=NOW)
-    assert secret not in job.last_error
-    assert "[redacted]" in job.last_error
-    assert redact_credentials(job.last_error) == job.last_error
+    job, run = process_next_sheet_sync_job(db, settings, worker_id="boundary", now=NOW)
+    assert secret not in job.last_error and secret not in run.error_message
+    assert job.last_error == run.error_message == IMPORT_FAILED
+    assert controlled_failure(job.last_error) == job.last_error
+
+
+@pytest.mark.parametrize("password", ["syn?thetic", "syn/thetic"])
+def test_import_withholds_unescaped_url_passwords(db, settings, monkeypatch, caplog, password):
+    def fetch(_):
+        raise RuntimeError(f"could not connect to postgresql://admin:{password}@db.invalid/sigma")
+
+    monkeypatch.setattr(attendance_sheet, "_fetch_attendance_rows", fetch)
+    run = attendance_sheet.import_attendance_sheet(settings, db)
+    assert run.status == "failed" and run.error_message == IMPORT_FAILED
+
+    def broken_commit():
+        raise RuntimeError("Synthetic audit write failure")
+
+    monkeypatch.setattr(db, "commit", broken_commit)
+    monkeypatch.setattr(attendance_sheet.logger, "disabled", False)
+    monkeypatch.setattr(attendance_sheet.logger, "propagate", True)
+    with caplog.at_level(logging.WARNING, logger="uvicorn.error"):
+        unpersisted = attendance_sheet._record_failed_run(db, NOW, f"postgresql://admin:{password}@db.invalid/sigma")
+    assert unpersisted.id is None and unpersisted.error_message == IMPORT_FAILED
+    assert "could not persist failed SheetSyncRun" in caplog.text
+    assert password not in caplog.text
+
+
+def test_known_configuration_failure_keeps_its_message():
+    assert failure_message(attendance_sheet.GoogleSheetError(UNCONFIGURED)) == UNCONFIGURED
 
 
 def test_periodic_history_cannot_go_stale_before_enqueue(db_engine, tmp_path, settings, monkeypatch):

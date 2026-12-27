@@ -1,19 +1,65 @@
-"""Remove common credential forms from external exception messages."""
+"""Controlled failure messages for the attendance import.
+
+Exception text from drivers and HTTP clients can embed credentials in forms no
+pattern reliably catches, so only these fixed messages are ever persisted or logged.
+"""
+from __future__ import annotations
+
 import re
 
-_URL_CREDENTIALS = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/?#]*@")
-_AUTH_CREDENTIALS = re.compile(r"(?i)\b(Bearer|Basic)\s+[^\s,;\"']+")
-_SECRET_VALUES = re.compile(
-    r"""(?ix)
-    (\b(?:password|passwd|secret|token|api[_-]?key|access[_-]?token|
-          refresh[_-]?token|client[_-]?secret)\b["']?\s*[:=]\s*)
-    (?:\[redacted\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,;}\]"']+)
-    """
-)
+from googleapiclient.errors import HttpError
+from sqlalchemy.exc import SQLAlchemyError
+
+from .google_sheets import GoogleSheetError
+
+UNCONFIGURED = "SIGMA_GOOGLE_CREDENTIALS_PATH is not configured"
+QUOTA_EXCEEDED = "Google Sheets read quota was exceeded. Wait about a minute and try again."
+SHEET_NOT_FOUND = "Could not find the configured Google spreadsheet shared with the service account"
+SHEET_AMBIGUOUS = "Found multiple matching Google spreadsheets; set SIGMA_GOOGLE_SHEET_ID explicitly"
+GOOGLE_FAILED = "Google Sheets request failed"
+DATABASE_FAILED = "Attendance import failed while writing to the database"
+IMPORT_FAILED = "Attendance import failed"
+UNEXPECTED = "Attendance import raised unexpectedly"
+
+_ALLOWED = frozenset({
+    UNCONFIGURED, QUOTA_EXCEEDED, SHEET_NOT_FOUND, SHEET_AMBIGUOUS,
+    GOOGLE_FAILED, DATABASE_FAILED, IMPORT_FAILED, UNEXPECTED,
+})
+_GOOGLE_STATUS = re.compile(r"Google API error [1-5][0-9]{2}")
 
 
-def redact_credentials(message: str) -> str:
-    """Keep useful error context without URL userinfo, secret values or auth tokens."""
-    message = _URL_CREDENTIALS.sub(r"\1[redacted]@", message)
-    message = _AUTH_CREDENTIALS.sub(r"\1 [redacted]", message)
-    return _SECRET_VALUES.sub(r"\1[redacted]", message)
+def controlled_failure(message: str | None) -> str:
+    """Return ``message`` only when it is one of the fixed failure messages."""
+    if isinstance(message, str) and (message in _ALLOWED or _GOOGLE_STATUS.fullmatch(message)):
+        return message
+    return IMPORT_FAILED
+
+
+def _google_status(exc: BaseException | None) -> str | None:
+    if not isinstance(exc, HttpError):
+        return None
+    status = getattr(exc.resp, "status", None)
+    if type(status) is int and 100 <= status <= 599:
+        return QUOTA_EXCEEDED if status == 429 else f"Google API error {status}"
+    return GOOGLE_FAILED
+
+
+def failure_message(exc: BaseException) -> str:
+    """Map an import exception onto a fixed message without copying its text."""
+    status = _google_status(exc) or _google_status(exc.__cause__)
+    if status is not None:
+        return status
+    if isinstance(exc, GoogleSheetError):
+        text = str(exc)
+        if text == UNCONFIGURED:
+            return UNCONFIGURED
+        if text == QUOTA_EXCEEDED:
+            return QUOTA_EXCEEDED
+        if text.startswith("Could not find a Google spreadsheet named "):
+            return SHEET_NOT_FOUND
+        if text.startswith("Found multiple spreadsheets named "):
+            return SHEET_AMBIGUOUS
+        return GOOGLE_FAILED
+    if isinstance(exc, SQLAlchemyError):
+        return DATABASE_FAILED
+    return IMPORT_FAILED

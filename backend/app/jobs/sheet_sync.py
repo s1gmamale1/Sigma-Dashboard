@@ -14,7 +14,7 @@ from ..attendance_sheet import import_attendance_sheet
 from ..config import Settings
 from ..db import utc_now
 from ..models import BackgroundJob, SheetSyncRun
-from ..redaction import redact_credentials
+from ..redaction import UNEXPECTED, controlled_failure
 from .queue import claim_next_job, complete_job, enqueue_job, fail_job
 
 JOB_TYPE_ATTENDANCE_IMPORT = "attendance_sheet_import"
@@ -84,10 +84,10 @@ def process_next_sheet_sync_job(
         db.rollback()
         run = SheetSyncRun(
             sync_type="attendance_import", status="failed", started_at=started,
-            finished_at=now or utc_now(), error_message="Attendance import raised unexpectedly",
+            finished_at=now or utc_now(), error_message=UNEXPECTED,
         )
-    if run.status != "success" and run.error_message:
-        run.error_message = redact_credentials(run.error_message)
+    if run.status != "success":
+        run.error_message = controlled_failure(run.error_message)
     # The importer can return an unpersisted failure if its best-effort audit
     # write failed. Retry that write; if the DB is still down, the lease recovers.
     if run.id is None:
