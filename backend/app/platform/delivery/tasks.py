@@ -96,14 +96,72 @@ def _event_out(event: DeliveryScopeEvent) -> ScopeEventOut:
     return ScopeEventOut.model_validate(event)
 
 
-def _committed_aggregate(db: Session, project_id: int) -> tuple[int, int, list[int]]:
-    """`(weight, count, task_ids)` over the committed set — the live denominator."""
+def _committed_aggregate(db: Session, project_id: int) -> tuple[int, int, list[int], dict[int, int]]:
+    """`(weight, count, task_ids, per-task weights)` over the committed set.
+
+    The first element is the live denominator; the last is what makes "the same tasks
+    at different weights" visible to the baseline comparison.
+    """
     rows = db.execute(
         select(DeliveryTask.id, DeliveryTask.weight).where(
             DeliveryTask.project_id == project_id, DeliveryTask.committed.is_(True)
         )
     ).all()
-    return sum(weight for _, weight in rows), len(rows), sorted(task_id for task_id, _ in rows)
+    weights = {task_id: weight for task_id, weight in rows}
+    return sum(weights.values()), len(weights), sorted(weights), weights
+
+
+def _weights_at_latest_baseline(
+    db: Session, project_id: int, current_weights: dict[int, int]
+) -> dict[int, int]:
+    """Each committed task's weight **as of the latest baseline**, from history alone.
+
+    The baseline row records only a *total* `committed_weight`, and its `task_ids_json`
+    is a documented array of ids whose shape is not ours to change — so offsetting
+    re-weights (2, 8) -> (3, 7) looked identical to it. The per-task weights are
+    recoverable without a schema change, because every weight change already writes a
+    `weight_changed` scope event carrying `from_weight`:
+
+    - the project's latest `baseline_set` event is the marker (events are ordered by
+      `id`, which is also the order they were appended in);
+    - for each committed task, the **earliest** `weight_changed` event after that marker
+      records, in `from_weight`, the weight the task was carrying when the marker was
+      written — later events describe later states and must not override it;
+    - a task with no such event has not been re-weighted since, so its current weight
+      *is* its baseline weight.
+
+    With no `baseline_set` event at all (a baseline row predating the history) there is
+    nothing to recover and the current weights are returned unchanged, which leaves the
+    cheaper total-weight comparison as the only guard for that case.
+    """
+    if not current_weights:
+        return {}
+    marker = db.scalar(
+        select(func.max(DeliveryScopeEvent.id)).where(
+            DeliveryScopeEvent.project_id == project_id,
+            DeliveryScopeEvent.kind == "baseline_set",
+        )
+    )
+    at_baseline = dict(current_weights)
+    if marker is None:
+        return at_baseline
+    rows = db.execute(
+        select(DeliveryScopeEvent.task_id, DeliveryScopeEvent.from_weight)
+        .where(
+            DeliveryScopeEvent.project_id == project_id,
+            DeliveryScopeEvent.kind == "weight_changed",
+            DeliveryScopeEvent.id > marker,
+            DeliveryScopeEvent.task_id.in_(current_weights),
+        )
+        .order_by(DeliveryScopeEvent.id)
+    ).all()
+    recovered: set[int] = set()
+    for task_id, from_weight in rows:
+        if task_id in recovered or from_weight is None:
+            continue
+        recovered.add(task_id)
+        at_baseline[task_id] = from_weight
+    return at_baseline
 
 
 def _committed_weight(db: Session, project_id: int) -> int:
@@ -1063,7 +1121,7 @@ def set_baseline(
         expected = parse_if_match(request)
         # The baseline's `If-Match` is on the *project* row, which this call bumps.
         require_current_version(ctx.project, expected)
-        weight, count, task_ids = _committed_aggregate(ctx.db, ctx.project.id)
+        weight, count, task_ids, weights = _committed_aggregate(ctx.db, ctx.project.id)
         current = ctx.db.scalar(
             select(DeliveryScopeBaseline)
             .where(DeliveryScopeBaseline.project_id == ctx.project.id)
@@ -1071,15 +1129,17 @@ def set_baseline(
             .limit(1)
         )
         # "Unchanged" means the committed *scope*, not just its membership: a
-        # re-weighted commitment is a scope change even when the same task ids carry
-        # it. Comparing ids alone kept `scope_delta` at zero after every weight-only
-        # change until the id set happened to move (QA W4, Important). The baseline
-        # records the snapshot weight, so the comparison is (ids, weight) on both
-        # sides — no stored shape changes and no contract field moves.
+        # re-weighted commitment is a scope change even when the same task ids carry it.
+        # Three comparisons, cheapest first, and all three must agree before a caller is
+        # told nothing moved: the id set, the total weight, and — because two offsetting
+        # re-weights leave the total alone — each task's own weight at the baseline,
+        # reconstructed from the scope history (review r1-1). No stored shape changes
+        # and no contract field moves.
         if (
             current is not None
             and json.loads(current.task_ids_json) == task_ids
             and current.committed_weight == weight
+            and _weights_at_latest_baseline(ctx.db, ctx.project.id, weights) == weights
         ):
             raise DeliveryError(
                 409,

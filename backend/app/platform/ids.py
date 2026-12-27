@@ -14,8 +14,11 @@ no route can be added without it and no handler has to remember it; a per-route
 `Path(le=...)` would also answer 422, which would tell an unauthorized caller that the
 route exists and its id was merely too large.
 
-A *non-numeric* segment is deliberately left alone: `/projects/abc` is a malformed
-request, not a lookup for an object, and FastAPI's 422 for it is unchanged. Only the
+A segment the route would *not* accept as an integer is deliberately left alone:
+`/projects/abc` is a malformed request, not a lookup for an object, and FastAPI's 422
+for it is unchanged. What counts as an integer is not re-derived here — the guard runs
+the same validation the route does and bounds the value that comes out, so every
+spelling FastAPI accepts is bounded and every spelling it rejects still 422s. Only the
 legacy `/api/v1` routes outside the `/api/v1/platform` prefix keep their old
 behaviour; they are out of this wave's scope.
 """
@@ -27,6 +30,7 @@ from typing import Any
 
 from fastapi import HTTPException
 from fastapi.routing import APIRoute
+from pydantic import TypeAdapter, ValidationError
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -36,19 +40,39 @@ from starlette.responses import Response
 MIN_PLATFORM_ID = -(2**31)
 MAX_PLATFORM_ID = 2**31 - 1
 
+#: The *same* validation FastAPI applies to a `project_id: int` path parameter, in the
+#: same lax mode. Reusing it is the whole point: a hand-written digit check has to
+#: re-derive what counts as an integer, and it got that wrong — lax `int` also accepts
+#: surrounding whitespace, a leading sign, `_` digit separators and a trailing `.0`, so
+#: `" 9223372036854775808 "` sailed past a digits-only guard and reached the driver as
+#: a number. Deciding on the value the route would actually parse closes that class by
+#: construction rather than one spelling at a time.
+_PATH_ID = TypeAdapter(int)
+
+
+def parsed_path_id(raw: str) -> int | None:
+    """The integer this path segment would be validated into, or `None` if it would not.
+
+    **Never raises.** A decimal past CPython's int/str conversion limit (4300 digits by
+    default) makes a bare `int(raw)` raise `ValueError` — which, from inside a route
+    handler wrapper, is exactly the 500 this module exists to prevent. Pydantic reports
+    the same input as a `ValidationError`, so it comes back as `None` here and stays the
+    422 that FastAPI's own validation was always going to give it.
+    """
+    try:
+        return _PATH_ID.validate_python(raw)
+    except ValidationError:
+        return None
+
 
 def path_id_in_range(raw: str) -> bool:
-    """True when `raw` is not a decimal integer outside the 32-bit column range.
+    """True unless `raw` parses to an integer outside the 32-bit column range.
 
-    Non-numeric input is *in range* by this predicate: it is not this guard's business
-    and stays FastAPI's 422. `str.isdigit()` alone is not enough — it is True for
-    `'²'` and `'١'`, which `int()` then rejects — so the digits are required to be
-    ASCII as well.
+    Input the route would not accept as an integer is *in range* by this predicate: it
+    is not this guard's business and stays FastAPI's 422.
     """
-    digits = raw[1:] if raw[:1] in ("-", "+") else raw
-    if not digits or not (digits.isascii() and digits.isdigit()):
-        return True
-    return MIN_PLATFORM_ID <= int(raw) <= MAX_PLATFORM_ID
+    value = parsed_path_id(raw)
+    return value is None or MIN_PLATFORM_ID <= value <= MAX_PLATFORM_ID
 
 
 class BoundedIdRoute(APIRoute):
@@ -70,4 +94,10 @@ class BoundedIdRoute(APIRoute):
         return bounded_id_handler
 
 
-__all__ = ["BoundedIdRoute", "MAX_PLATFORM_ID", "MIN_PLATFORM_ID", "path_id_in_range"]
+__all__ = [
+    "BoundedIdRoute",
+    "MAX_PLATFORM_ID",
+    "MIN_PLATFORM_ID",
+    "parsed_path_id",
+    "path_id_in_range",
+]

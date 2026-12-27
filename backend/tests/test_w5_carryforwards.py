@@ -20,7 +20,7 @@ from sqlalchemy import delete, select
 
 from backend.app.models import DeliveryProject, DeliveryProjectMember, DeliveryRepoLink
 from backend.app.platform.delivery import concurrency
-from backend.app.platform.ids import MAX_PLATFORM_ID, path_id_in_range
+from backend.app.platform.ids import MAX_PLATFORM_ID, parsed_path_id, path_id_in_range
 from backend.app.platform.sessions import CSRF_HEADER
 from backend.tests.conftest import cookie_login
 from backend.tests._w4_helpers import (  # noqa: PLC0414 -- pytest fixture exports
@@ -255,6 +255,95 @@ def test_an_identical_scope_is_still_baseline_unchanged(env):
     assert body["error"]["details"]["sequence"] == first["baseline"]["sequence"] == 1
 
 
+def _reweight(client, settings, pid, task_id, weight):
+    """Uncommit, re-weight, re-commit — the only way a committed task's weight moves.
+
+    Each step is read back, because every one of them bumps the task's version.
+    """
+    def read():
+        return data_of(
+            client.get(f"{PREFIX}/{pid}/tasks/{task_id}", headers=headers(settings, "admin")), 200
+        )
+
+    task_action(client, settings, pid, read(), "uncommit", body={"reason": "Re-size"})
+    patch_task(client, settings, pid, read(), {"weight": weight})
+    return task_action(client, settings, pid, read(), "commit")
+
+
+def _project_version(client, settings, pid):
+    return data_of(client.get(f"{PREFIX}/{pid}", headers=headers(settings, "admin")), 200)["version"]
+
+
+def test_offsetting_reweights_are_a_scope_change_even_at_the_same_total(env):
+    """Review r1-1. `(2, 8)` -> `(3, 7)` keeps the id set *and* the total weight, so
+    both of the cheap comparisons say "unchanged". The per-task weights at the baseline,
+    recovered from the `weight_changed` events' `from_weight`, are what disagree."""
+    client, _, settings = env
+    pid = make_project(client, settings, "admin")["id"]
+    a = make_task(client, settings, pid, weight=2, title="A", key="t-a")
+    b = make_task(client, settings, pid, weight=8, title="B", key="t-b")
+    task_action(client, settings, pid, a, "commit")
+    task_action(client, settings, pid, b, "commit")
+
+    first = _baseline(client, settings, pid, _project_version(client, settings, pid), key="b1")["data"]
+    assert first["baseline"]["committed_weight"] == 10
+    assert first["baseline"]["task_ids"] == sorted([a["id"], b["id"]])
+
+    _reweight(client, settings, pid, a["id"], 3)
+    _reweight(client, settings, pid, b["id"], 7)
+
+    second = _baseline(client, settings, pid, _project_version(client, settings, pid), key="b2")["data"]
+    assert second["baseline"]["sequence"] == 2
+    # Identical ids, identical total — and still a new baseline.
+    assert second["baseline"]["committed_weight"] == first["baseline"]["committed_weight"] == 10
+    assert second["baseline"]["task_ids"] == first["baseline"]["task_ids"]
+
+
+def test_reweighting_and_restoring_the_original_weights_is_still_unchanged(env):
+    """The other half, and the one a naive "any weight_changed event since the baseline"
+    rule would get wrong: the *earliest* event's `from_weight` is the baseline weight, so
+    a round trip back to it is correctly reported as no change at all."""
+    client, _, settings = env
+    pid = make_project(client, settings, "admin")["id"]
+    a = make_task(client, settings, pid, weight=2, title="A", key="t-a")
+    b = make_task(client, settings, pid, weight=8, title="B", key="t-b")
+    task_action(client, settings, pid, a, "commit")
+    task_action(client, settings, pid, b, "commit")
+    first = _baseline(client, settings, pid, _project_version(client, settings, pid), key="b1")["data"]
+
+    # Two changes each, ending exactly where the baseline left them.
+    _reweight(client, settings, pid, a["id"], 5)
+    _reweight(client, settings, pid, a["id"], 2)
+    _reweight(client, settings, pid, b["id"], 1)
+    _reweight(client, settings, pid, b["id"], 8)
+
+    body = _baseline(
+        client, settings, pid, _project_version(client, settings, pid), key="b2",
+        status_code=409, code="BASELINE_UNCHANGED",
+    )
+    assert body["error"]["details"]["sequence"] == first["baseline"]["sequence"] == 1
+
+
+def test_a_single_task_reweighted_after_the_second_baseline_is_measured_against_it(env):
+    """The marker is the *latest* `baseline_set` event, not the first: history before it
+    must not leak into the comparison."""
+    client, _, settings = env
+    pid = make_project(client, settings, "admin")["id"]
+    a = make_task(client, settings, pid, weight=2, title="A", key="t-a")
+    task_action(client, settings, pid, a, "commit")
+    _baseline(client, settings, pid, _project_version(client, settings, pid), key="b1")
+
+    _reweight(client, settings, pid, a["id"], 9)
+    second = _baseline(client, settings, pid, _project_version(client, settings, pid), key="b2")["data"]
+    assert second["baseline"]["sequence"] == 2 and second["baseline"]["committed_weight"] == 9
+
+    # Nothing has moved *since baseline 2*, even though plenty moved before it.
+    _baseline(
+        client, settings, pid, _project_version(client, settings, pid), key="b3",
+        status_code=409, code="BASELINE_UNCHANGED",
+    )
+
+
 # --------------------------------------------------------------------------- #
 # 3. A create receipt is authorized against the project it created.
 # --------------------------------------------------------------------------- #
@@ -383,6 +472,67 @@ def test_the_range_predicate_leaves_non_numeric_and_in_range_ids_alone():
     # Not this guard's business: still FastAPI's 422.
     for raw in ("abc", "", "1.5", "١٢٣", "²", "1e9", " 1"):
         assert path_id_in_range(raw), raw
+
+
+def test_the_guard_bounds_every_spelling_the_route_would_accept(env):
+    """Review r1-2. The guard decides on the value the route would *parse*, so the
+    spellings lax `int` validation also accepts — surrounding whitespace, a leading
+    sign, `_` separators, a trailing `.0`, leading zeros — are bounded too. A digits-only
+    check missed all five, and `" 9223372036854775808 "` reached the driver as a number.
+    """
+    for raw in (" 1 ", "+1", "-1", "1_000", "1.0", "0000000001", "\t1\n", "2147483647"):
+        assert path_id_in_range(raw), raw
+        assert parsed_path_id(raw) is not None, raw
+    for raw in (
+        " 9223372036854775808 ",
+        "+9223372036854775808",
+        "2_147_483_648",
+        "2147483648.0",
+        "\t-2147483649\n",
+    ):
+        assert not path_id_in_range(raw), raw
+
+
+def test_a_very_long_digit_string_never_raises(env):
+    """A 4,301-digit decimal is past CPython's int/str conversion limit: a bare
+    `int(raw)` raises `ValueError` inside the route wrapper, which was a 500. The route
+    does not accept it as an integer either, so it is the same 422 any unparseable
+    segment gets — and the guard must reach that answer without raising."""
+    enormous = "9" * 4301
+    assert parsed_path_id(enormous) is None
+    assert path_id_in_range(enormous), "not an integer the route would accept: not ours to bound"
+
+
+def test_a_4301_digit_path_id_is_422_not_500(env):
+    client, _, settings = env
+    enormous = "9" * 4301
+    for path in (
+        f"{PREFIX}/{enormous}",
+        f"{PREFIX}/1/tasks/{enormous}",
+        f"/api/v1/platform/people/{enormous}",
+    ):
+        response = client.get(path, headers=headers(settings, "admin"))
+        assert response.status_code != 500, (path, response.text[:200])
+        envelope(response, 422, code="VALIDATION_ERROR")
+
+
+def test_a_whitespace_padded_out_of_range_path_id_is_the_generic_404(env):
+    """`%20`-padded, so Starlette hands the guard a value with the whitespace still on
+    it. Integer validation strips it and overflows; the guard has to see the same value.
+    """
+    client, _, settings = env
+    pid = make_project(client, settings, "admin")["id"]
+    padded = "%209223372036854775808%20"
+    cases = (
+        ("GET", f"{PREFIX}/{padded}", None, {}),
+        ("GET", f"{PREFIX}/{pid}/tasks/{padded}", None, {}),
+        ("DELETE", f"{PREFIX}/{pid}/repo-link/{padded}", None, {"if_match": 1}),
+        ("GET", f"/api/v1/platform/administration/users/{padded}", None, {}),
+    )
+    for method, path, body, extra in cases:
+        response = client.request(method, path, json=body, headers=headers(settings, "admin", **extra))
+        assert response.status_code != 500, (path, response.text[:200])
+        envelope(response, 404)
 
 
 def test_an_out_of_range_project_id_is_404_on_every_delivery_shape(env):
