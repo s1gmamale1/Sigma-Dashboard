@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import traceback
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
@@ -114,6 +115,30 @@ def error_response(
 # a credential or a row's contents, and Starlette's default 500 body is plaintext, which
 # would also break the envelope contract the SPA parses.
 PLATFORM_INTERNAL_ERROR = "Something went wrong. Try again."
+PLATFORM_LOG_PREFIX = "/api/v1/platform"
+
+
+def _log_route(request: Request) -> str:
+    """The matched route *template* (never the concrete path, which carries row ids).
+
+    FastAPI records the matched APIRoute in `scope["route"]` before it solves dependencies,
+    so it is set for the failures this handler sees; when it is not, fall back to the fixed
+    prefix rather than echoing the request path.
+    """
+    path = getattr(request.scope.get("route"), "path", None)
+    return path if isinstance(path, str) else PLATFORM_LOG_PREFIX
+
+
+def _safe_frames(exc: BaseException) -> str:
+    """The traceback as `file:line:function` only.
+
+    `logger.exception` / `exc_info` would write the exception's own message and its whole
+    `__cause__`/`__context__` chain into the log — a DSN, a bound SQL parameter or a row's
+    contents. The frame list says where the failure happened without reproducing any value,
+    and only this exception's own traceback is walked, never the chain.
+    """
+    frames = traceback.extract_tb(exc.__traceback__)
+    return " < ".join(f"{frame.filename}:{frame.lineno}:{frame.name}" for frame in frames) or "no frames"
 
 
 def create_app() -> FastAPI:
@@ -173,15 +198,22 @@ def create_app() -> FastAPI:
         is_platform = request.url.path.startswith(platform_read_router.prefix)
         try:
             response = await call_next(request)
-        except Exception:
+        except Exception as exc:
             # An exception escaping call_next would otherwise reach Starlette's
             # ServerErrorMiddleware, which answers with a plaintext "Internal Server Error"
             # outside this middleware — so no envelope and no cache headers. Convert it
-            # here instead, for platform routes only: the traceback goes to the server log,
-            # the client gets one fixed message. Non-platform routes keep the old behaviour.
+            # here instead, for platform routes only: the client gets one fixed message and
+            # the log gets class name + frames, no exception text and no exc_info. Non-platform
+            # routes keep the old behaviour.
             if not is_platform:
                 raise
-            logger.exception("unhandled error on %s %s", request.method, request.url.path)
+            logger.error(
+                "unhandled error on %s %s: %s at %s",
+                request.method,
+                _log_route(request),
+                type(exc).__name__,
+                _safe_frames(exc),
+            )
             response = error_response(500, "INTERNAL_ERROR", PLATFORM_INTERNAL_ERROR)
         if is_platform:
             response.headers["Cache-Control"] = "no-store"

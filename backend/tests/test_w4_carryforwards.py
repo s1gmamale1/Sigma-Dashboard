@@ -6,14 +6,16 @@ thread), because the in-memory `db_engine` fixture shares a single connection th
 `StaticPool` and therefore cannot reproduce a two-transaction race at all.
 """
 
-import logging
+import re
 import threading
 import time
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import create_engine, event, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.app import main, routes, services
@@ -68,27 +70,48 @@ def test_platform_validation_and_forbidden_errors_are_no_store(w3_env):
     assert denied.headers["cache-control"] == "no-store"
 
 
-def test_unhandled_platform_failure_is_a_controlled_no_store_envelope(w3_env, caplog):
+def test_unhandled_platform_failure_is_a_controlled_no_store_envelope(w3_env, monkeypatch):
     """An exception escaping a platform dependency must not leak as Starlette's plaintext
-    "Internal Server Error" with no cache headers: the client gets the envelope with one
-    fixed message, the traceback goes to the server log only."""
+    "Internal Server Error" with no cache headers, and must not put the exception's own text
+    into the server log either — only its class name and `file:line:function` frames.
+
+    The log call is captured by patching `main.logger.error` rather than through `caplog`:
+    `migrations/env.py` runs `fileConfig()` at import time with the default
+    `disable_existing_loggers=True`, which switches `uvicorn.error` off for the rest of the
+    session, so a caplog-based assertion passes alone and fails in the full suite.
+    """
     client, _, settings = w3_env
-    secret = "postgresql://synthetic-user:synthetic-password@db.internal:5432/sigma"
+    canary = "synthetic-canary-value"
+    calls: list[tuple[tuple, dict]] = []
 
     def exploding_db():
-        raise RuntimeError(f"connection failed: {secret}")
+        raise RuntimeError(f"connection failed: {canary}")
 
+    monkeypatch.setattr(main.logger, "error", lambda *args, **kwargs: calls.append((args, kwargs)))
     client.app.dependency_overrides[get_db] = exploding_db
-    with caplog.at_level(logging.ERROR, logger="uvicorn.error"):
-        response = client.get(PREFIX + "/home", headers=user_headers(settings, "admin"))
+    response = client.get(PREFIX + "/home", headers=user_headers(settings, "admin"))
+
     body = assert_envelope(response, 500, message=main.PLATFORM_INTERNAL_ERROR, code="INTERNAL_ERROR")
     assert body["data"] is None
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["pragma"] == "no-cache"
-    assert secret not in response.text
+    assert canary not in response.text
     assert "RuntimeError" not in response.text
-    # Logged server-side, with the traceback, so the failure is still diagnosable.
-    assert any(record.exc_info and secret in record.exc_text for record in caplog.records)
+
+    # Exactly one controlled log line, rendered the way logging would render it.
+    assert len(calls) == 1, calls
+    args, kwargs = calls[0]
+    rendered = args[0] % args[1:]
+    assert kwargs == {}  # no exc_info=True, no stack_info, no extra
+    assert "exc_info" not in rendered
+    assert "GET" in rendered
+    assert "/api/v1/platform/home" in rendered  # the route template, not a concrete id path
+    assert "RuntimeError" in rendered  # the class name is kept: still diagnosable
+    assert f"{Path(__file__).name}:" in rendered  # at least one file:line:function frame
+    assert re.search(r"\.py:\d+:\w+", rendered)
+    # The exception's own text — and anything it carried — never reaches the log.
+    assert canary not in rendered
+    assert "connection failed" not in rendered
 
 
 def test_unhandled_failure_outside_platform_is_unchanged(w3_env):
@@ -495,49 +518,60 @@ def test_concurrent_new_slug_insert_recovers_in_its_savepoint_on_postgres(db_eng
     """
     assert db_engine.dialect.name == "postgresql"
     slug = "pg-race-goal"
-    blocked = threading.Event()
+    started = threading.Event()
     result: dict = {}
+    unique_violations: list[str] = []
 
-    with Session(db_engine, autoflush=False) as writer_a:
-        goal_a = services.upsert_goal(db=writer_a, payload=ViperGoalUpsert(
-            slug=slug, title="Writer A", progress_log="Log A",
-        ))
-        writer_a.flush()
-        a_id = goal_a.id  # inserted, NOT yet committed: invisible to writer B
+    def _record_error(context):
+        """Proof that the INSERT really hit the unique index, not just that the row is one."""
+        if isinstance(context.sqlalchemy_exception, IntegrityError):
+            unique_violations.append(type(context.original_exception).__name__)
 
-        def writer_b():
-            with Session(db_engine, autoflush=False) as db:
-                blocked.set()
-                goal = services.upsert_goal(db, ViperGoalUpsert(
-                    slug=slug, title="Writer B", progress_log="Log B",
-                ))
-                result["id"] = goal.id
-                db.commit()
+    event.listen(db_engine, "handle_error", _record_error)
+    try:
+        with Session(db_engine, autoflush=False) as writer_a:
+            a_pid = writer_a.execute(text("SELECT pg_backend_pid()")).scalar_one()
+            goal_a = services.upsert_goal(db=writer_a, payload=ViperGoalUpsert(
+                slug=slug, title="Writer A", progress_log="Log A",
+            ))
+            writer_a.flush()
+            a_id = goal_a.id  # inserted, NOT yet committed: invisible to writer B
 
-        thread = threading.Thread(target=writer_b)
-        thread.start()
-        try:
-            # Wait until B's INSERT is actually parked on A's uncommitted index entry, so
-            # the commit below is what releases it (bounded: a missing wait would make the
-            # test racy again, never hang it).
-            assert blocked.wait(10)
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline:
-                waiting = writer_a.execute(
-                    text("SELECT count(*) FROM pg_locks WHERE NOT granted")
-                ).scalar_one()
-                if waiting:
-                    break
-                time.sleep(0.1)
-            else:  # pragma: no cover - diagnosed by the assertions below
-                pytest.fail("writer B never blocked on the unique index")
-            writer_a.commit()
-        finally:
-            thread.join(timeout=30)
-        assert not thread.is_alive(), "writer B never finished"
+            def writer_b():
+                with Session(db_engine, autoflush=False) as db:
+                    result["pid"] = db.execute(text("SELECT pg_backend_pid()")).scalar_one()
+                    started.set()
+                    goal = services.upsert_goal(db, ViperGoalUpsert(
+                        slug=slug, title="Writer B", progress_log="Log B",
+                    ))
+                    result["id"] = goal.id
+                    db.commit()
 
-    # B did not get its own row: it adopted A's, which is only reachable through the
-    # IntegrityError -> savepoint rollback -> re-read branch.
+            thread = threading.Thread(target=writer_b)
+            thread.start()
+            try:
+                # Wait until *this* backend is parked on *A's* backend — not merely until
+                # some ungranted lock exists somewhere in the cluster — so A's commit below
+                # is demonstrably what releases B's INSERT.
+                assert started.wait(10)
+                blocking = text("SELECT :a_pid = ANY(pg_blocking_pids(:b_pid))")
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    if writer_a.execute(blocking, {"a_pid": a_pid, "b_pid": result["pid"]}).scalar_one():
+                        break
+                    time.sleep(0.1)
+                else:  # pragma: no cover - diagnosed by the assertions below
+                    pytest.fail("writer B never blocked on writer A")
+                writer_a.commit()
+            finally:
+                thread.join(timeout=30)
+            assert not thread.is_alive(), "writer B never finished"
+    finally:
+        event.remove(db_engine, "handle_error", _record_error)
+
+    # The savepoint recovery path ran: B's INSERT was rejected by the unique index and B
+    # adopted A's row instead of creating its own.
+    assert unique_violations, "writer B's INSERT never conflicted — the savepoint path was skipped"
     assert result["id"] == a_id
     with Session(db_engine) as db:
         goals = db.scalars(select(Goal).where(Goal.slug == slug)).all()
