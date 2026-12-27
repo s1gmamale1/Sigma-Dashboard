@@ -3,6 +3,26 @@
 .w3-metrics > div { min-width: 0; gap: var(--sp-2); }
 .w3-number { margin: 0; font-size: 28px; line-height: 1.2; font-weight: 600; font-variant-numeric: tabular-nums; }
 .w3-section { min-width: 0; display: grid; gap: var(--sp-4); align-content: start; }
+/* The QueryState host, mounted in every state so its live region exists before
+   the text does and so focus has somewhere to stand when Retry goes away. With
+   nothing to say it must cost the page nothing: its parents (.workarea,
+   .w3-section) are gapped grids, so a host that stays a grid item adds an empty
+   gap to every loaded page. Out of flow is how it leaves — `display: none` and
+   `visibility: hidden` would both drop it from the accessibility tree, which
+   would silence the announcement and refuse the focus. An absolutely positioned
+   child of a grid is not a grid item, and with both offsets auto it sits at its
+   own static position, so nothing above or below it moves. The outline is off
+   because focus parked here is a bookmark in the reading order, not something
+   to draw a ring around a 1px box for. */
+.w3-state:not(.empty) {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  outline: none;
+}
 .w3-table-wrap { min-width: 0; max-width: 100%; display: grid; gap: var(--sp-2); }
 .w3-table { min-width: 0; max-width: 100%; overflow-x: auto; border: 1px solid var(--divider); border-radius: var(--r-record); background: var(--surface); }
 .w3-table:focus-visible { outline: var(--focus-ring); outline-offset: calc(var(--focus-offset) * -1); }

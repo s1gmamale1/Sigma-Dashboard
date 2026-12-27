@@ -104,7 +104,12 @@ export function QueryState({ query }: { query: { preview: boolean; isLoading: bo
       {canRetry && <button type="button" className="action action--quiet" ref={retryControl}
         aria-disabled={retrying || undefined} onClick={retry}>Retry</button>}
     </> : query.isLoading ? <p>Loading records…</p> : null;
-  return <div className={content ? "empty" : undefined} role="status" tabIndex={-1} ref={host}>{content}</div>;
+  // `.w3-state` is on the host in every state; `.empty` is the padded record
+  // block, and only belongs there when there is something inside it to pad.
+  // Empty, the host leaves the layout (w3.css) so the gapped grids above it do
+  // not keep a track for a box with nothing in it — while staying rendered, and
+  // so still announcing and still focusable.
+  return <div className={content ? "w3-state empty" : "w3-state"} role="status" tabIndex={-1} ref={host}>{content}</div>;
 }
 export function Metrics({ values, labels }: { values?: Record<string, unknown>; labels: Record<string, string> }) {
   return <dl className="w3-metrics">{Object.entries(labels).map(([key, label]) => <div className="record" key={key}><dt className="support">{label}</dt><dd className="w3-number">{typeof values?.[key] === "number" ? String(values[key]) : "—"}</dd></div>)}</dl>;
