@@ -147,3 +147,66 @@ def test_service_retries_before_commit_with_autoflush_disabled(db_engine):
         db.rollback()
         assert list(db.scalars(select(GoalLog.body))) == []
         assert list(db.scalars(select(Goal))) == []
+
+
+def test_upsert_goal_locks_goal_row_for_update(db_engine):
+    """Existing-goal resend must emit FOR UPDATE on goals before checking goal_logs."""
+    from sqlalchemy import event
+
+    with Session(db_engine) as db:
+        upsert_goal(db, ViperGoalUpsert(**payload(None)))
+        db.commit()
+
+    statements: list[str] = []
+
+    def _record(_conn, _cursor, statement, _params, _ctx, _execmany):
+        statements.append(statement)
+
+    event.listen(db_engine, "before_cursor_execute", _record)
+    try:
+        with Session(db_engine) as db:
+            upsert_goal(db, ViperGoalUpsert(**payload()))
+            db.commit()
+    finally:
+        event.remove(db_engine, "before_cursor_execute", _record)
+
+    goal_selects = [s for s in statements if "FROM goals" in s]
+    log_selects = [s for s in statements if "FROM goal_logs" in s]
+    assert goal_selects and log_selects
+    assert statements.index(goal_selects[0]) < statements.index(log_selects[0])
+    if db_engine.dialect.name == "postgresql":
+        assert "FOR UPDATE" in goal_selects[0].upper()
+
+
+def test_concurrent_resends_create_single_log_on_postgres(db_engine):
+    """Two overlapping identical progress_log-only resends serialize on Goal FOR UPDATE."""
+    if db_engine.dialect.name != "postgresql":
+        pytest.skip("Row-level FOR UPDATE concurrency requires PostgreSQL")
+
+    import threading
+
+    with Session(db_engine) as db:
+        seeded = upsert_goal(db, ViperGoalUpsert(**payload(None)))
+        goal_id = seeded.id
+        db.commit()
+
+    barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+
+    def _worker():
+        try:
+            with Session(db_engine) as db:
+                barrier.wait(timeout=5)
+                upsert_goal(db, ViperGoalUpsert(**payload("Concurrent milestone")))
+                db.commit()
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker) for _ in range(2)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=15)
+
+    assert not errors, errors
+    assert [row.body for row in logs(db_engine, goal_id)] == ["Concurrent milestone"]

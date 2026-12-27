@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from ..db import get_db, utc_now
 from ..models import AttendanceRecord, AuthSession, Evaluation, Feedback, Person, Report, User
-from ..permissions import areas_for_role, require_area
+from ..permissions import areas_for_role, can_access_area, require_area
 from ..routes import ok
 from ..schemas import Envelope
 
@@ -77,7 +77,7 @@ def home(user: User = Depends(require_area("home")), db: Session = Depends(get_d
             "recent_reports_7d": _count(
                 db, Report, Report.report_date >= today - timedelta(days=6), Report.report_date <= today,
             ),
-            "users_total": _count(db, User),
+            "users_total": _count(db, User) if can_access_area(user.role, "administration") else None,
         },
         "needs_attention": [
             {"type": "attendance_followup", "attendance_id": row.id, "person_id": row.person_id,

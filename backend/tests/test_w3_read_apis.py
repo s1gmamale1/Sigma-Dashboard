@@ -150,7 +150,12 @@ def test_seeded_people_performance_and_home(seeded, role, auth):
     home = get(client, "/home", headers)
     assert home["role"] == role
     assert home["areas"] == expected_areas(role)
-    assert home["summary"] == {"active_people": 1, "pending_attendance_followups": 1, "recent_reports_7d": 2, "users_total": 3}
+    assert home["summary"] == {
+        "active_people": 1,
+        "pending_attendance_followups": 1,
+        "recent_reports_7d": 2,
+        "users_total": 3 if role == "admin" else None,
+    }
     pending = db.scalar(select(AttendanceRecord).where(AttendanceRecord.chase_state == "needs_chase"))
     assert home["needs_attention"] == [{"type": "attendance_followup", "attendance_id": pending.id,
                                        "person_id": first_id, "shift_date": pending.shift_date.isoformat(),

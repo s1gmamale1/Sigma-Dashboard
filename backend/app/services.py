@@ -157,7 +157,7 @@ def upsert_goal(db: Session, payload: ViperGoalUpsert) -> Goal:
     owner_id = None
     if payload.owner_slug:
         owner_id = require_known_person(db, payload.owner_slug).id
-    goal = db.scalar(select(Goal).where(Goal.slug == payload.slug))
+    goal = db.scalar(select(Goal).where(Goal.slug == payload.slug).with_for_update())
     if goal is None:
         goal = Goal(slug=payload.slug, title=payload.title)
         db.add(goal)
