@@ -5,7 +5,8 @@ from zoneinfo import ZoneInfo
 
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .config import get_settings
@@ -157,10 +158,34 @@ def upsert_goal(db: Session, payload: ViperGoalUpsert) -> Goal:
     owner_id = None
     if payload.owner_slug:
         owner_id = require_known_person(db, payload.owner_slug).id
+    # Take the write lock on this slug *before* reading anything about it. `FOR UPDATE`
+    # below holds the row on PostgreSQL but is a plain SELECT on SQLite, where this no-op
+    # UPDATE (SET title = title, zero rows matched when the goal is new) is what starts a
+    # write transaction. Doing it first matters: a SQLite transaction that reads first and
+    # upgrades to a write later deadlocks against a concurrent writer instead of queueing,
+    # so the read-then-insert of the dedupe check below only serializes if the lock is held
+    # from the start.
+    db.execute(update(Goal).where(Goal.slug == payload.slug).values(title=Goal.title))
     goal = db.scalar(select(Goal).where(Goal.slug == payload.slug).with_for_update())
     if goal is None:
-        goal = Goal(slug=payload.slug, title=payload.title)
-        db.add(goal)
+        # Two concurrent first-time sends of the same slug both see "no row"; the loser's
+        # INSERT violates the unique index. Inside a SAVEPOINT that violation is
+        # recoverable, so the loser continues as an update of the winner's row instead of
+        # failing the whole request with a 500.
+        try:
+            with db.begin_nested():
+                goal = Goal(slug=payload.slug, title=payload.title)
+                db.add(goal)
+                db.flush()
+        except IntegrityError:
+            # The savepoint rollback discarded the pending INSERT and expunged the instance;
+            # re-read the winner's row (populate_existing in case it is already loaded).
+            goal = db.scalar(
+                select(Goal).where(Goal.slug == payload.slug).with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if goal is None:  # pragma: no cover - the conflict was not this slug
+                raise
     goal.title = payload.title
     goal.owner_person_id = owner_id
     goal.topic_id = payload.topic_id
@@ -170,12 +195,14 @@ def upsert_goal(db: Session, payload: ViperGoalUpsert) -> Goal:
     goal.last_update_at = payload.last_update_at
     goal.next_nudge_at = payload.next_nudge_at
     db.flush()
-    # A resend is the same normalized body on the same goal, even if another
-    # update arrived in between. Compare old rows without rewriting history.
     progress_log = " ".join((payload.progress_log or "").split())
     if progress_log:
-        existing_bodies = db.scalars(select(GoalLog.body).where(GoalLog.goal_id == goal.id))
-        if not any(" ".join(body.split()) == progress_log for body in existing_bodies):
+        # A resend is the same normalized body as the *latest* log on this goal: A, B, A is
+        # three genuine updates, A, A is one. Older rows are never compared or rewritten.
+        latest = db.scalar(
+            select(GoalLog.body).where(GoalLog.goal_id == goal.id).order_by(GoalLog.id.desc()).limit(1)
+        )
+        if latest is None or " ".join(latest.split()) != progress_log:
             db.add(GoalLog(goal_id=goal.id, body=progress_log))
     db.flush()
     return goal
@@ -351,12 +378,27 @@ def attendance_range(db: Session, start: date, end: date) -> list[AttendanceReco
     )
 
 
+class SheetSyncUnconfigured(RuntimeError):
+    """No credentials path / sheet id is configured for the attendance sync."""
+
+
+def _failure_message(exc: BaseException) -> str:
+    """redaction's fixed messages, imported late to avoid the google_sheets import cycle."""
+    from .redaction import UNCONFIGURED, failure_message
+
+    # Raised by this module, not a driver: it carries no text to redact, and the ops
+    # surface needs "unconfigured" told apart from a real import failure.
+    if isinstance(exc, SheetSyncUnconfigured):
+        return UNCONFIGURED
+    return failure_message(exc)
+
+
 def sync_attendance_to_sheet(db: Session) -> SheetSyncRun:
     started = utc_now()
     settings = get_settings()
     try:
         if not settings.google_credentials_path or not settings.google_sheet_id:
-            raise RuntimeError("Google Sheets is not configured")
+            raise SheetSyncUnconfigured("Google Sheets is not configured")
         rows = list(
             db.scalars(
                 select(AttendanceRecord)
@@ -415,7 +457,12 @@ def sync_attendance_to_sheet(db: Session) -> SheetSyncRun:
             status="failed",
             started_at=started,
             finished_at=finished,
-            error_message=str(exc),
+            # Driver and HTTP-client exception text can embed credentials, so only the
+            # fixed messages in redaction.py are ever stored or returned (the response
+            # shape is unchanged — error_message is still a non-null string on failure).
+            # Imported here, not at module scope: google_sheets imports this module, so a
+            # top-level `from .redaction import ...` closes an import cycle through it.
+            error_message=_failure_message(exc),
         )
     db.add(run)
     db.flush()

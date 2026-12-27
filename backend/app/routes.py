@@ -3,7 +3,7 @@ import logging
 from datetime import date, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from . import ratelimit
@@ -1017,6 +1017,17 @@ def change_password(
     user: User = Depends(get_current_user),
 ) -> Envelope:
     """Set a new password, clear the temp-password flag, and require a fresh login."""
+    return ok(me_out(apply_password_change(db, user, payload)))
+
+
+def apply_password_change(db: Session, user: User, payload: ChangePasswordRequest) -> User:
+    """Verify the current password, write the new one, and revoke every session.
+
+    Shared by `POST /api/v1/auth/change-password` (legacy bearer) and
+    `POST /api/v1/platform/auth/change-password` (cookie + CSRF) so the two can never
+    drift. Returns the refreshed `User`; raises 400 on a wrong current password, 422 on a
+    new password bcrypt cannot take, and 401 when the row moved under us.
+    """
     # Serialize with resets/deletes before checking the password. Auth may already
     # have loaded this identity, so refresh it after acquiring the row lock.
     user = db.scalar(
@@ -1025,23 +1036,34 @@ def change_password(
     )
     if user is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
-    if not check_password(payload.current_password, user.password_hash):
+    # The hash bcrypt is about to verify. `FOR UPDATE` holds the row on PostgreSQL but is a
+    # plain SELECT on SQLite, so the ~300ms bcrypt check below is a window in which an admin
+    # reset can land; the conditional UPDATE re-asserts this exact hash at write time.
+    previous_hash = user.password_hash
+    if not check_password(payload.current_password, previous_hash):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Current password is incorrect")
-    user.password_hash = _hash_or_422(payload.new_password)
-    user.must_change_password = False
-    # Flush before revoking: production's SessionLocal has autoflush off (db.py), so the
-    # Core UPDATE inside revoke_user_sessions would otherwise reach the server *first* and
-    # the password write only at commit. An in-flight login locks `users.id` (claim_login)
-    # before writing auth_sessions, so this transaction must take that lock in the same
-    # order or the two stop serializing on one row on PostgreSQL.
-    db.flush()
+    new_hash = _hash_or_422(payload.new_password)
+    # Compare-and-swap, not a blind ORM write: a reset that committed while bcrypt ran has
+    # already changed `password_hash`, so this matches 0 rows and the self-change loses the
+    # race (401) instead of silently reinstating the password the admin just retired. The
+    # Core UPDATE also reaches the server before `revoke_user_sessions` regardless of
+    # autoflush (off in production, see db.py), keeping the users -> auth_sessions lock
+    # order that `claim_login`, `reset_user_password` and `delete_user` all take.
+    result = db.execute(
+        update(User)
+        .where(User.id == user.id, User.password_hash == previous_hash)
+        .values(password_hash=new_hash, must_change_password=False)
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
     # Same transaction as the password write: a changed password must not leave any
     # session issued against the old one usable (this one included — sign in again).
     revoked = revoke_user_sessions(db, user.id)
     _audit(db, user.username, "change_password", f"user:{user.username}", {"sessions_revoked": revoked})
     db.commit()
     db.refresh(user)
-    return ok(me_out(user))
+    return user
 
 
 @router.get(

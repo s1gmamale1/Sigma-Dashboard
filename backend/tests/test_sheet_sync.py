@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
-from backend.app import services
+from backend.app import redaction, services
 from backend.app.bootstrap import seed_db
 from backend.app.config import Settings
 from backend.app.db import Base
@@ -72,8 +72,9 @@ def test_sync_records_failed_run_when_unconfigured(monkeypatch) -> None:
 
 
 def test_sync_records_failed_run_when_sheets_api_raises(monkeypatch) -> None:
-    """A mid-flight Google API error is swallowed into a failed run with the
-    original message preserved for the ops surface."""
+    """A mid-flight Google API error is swallowed into a failed run carrying one of
+    redaction.py's fixed messages — never the driver's own text, which can embed
+    credentials (W3 review carry-forward)."""
     db = make_db()
     _seed_record(db)
     monkeypatch.setattr(
@@ -91,7 +92,8 @@ def test_sync_records_failed_run_when_sheets_api_raises(monkeypatch) -> None:
     run = sync_attendance_to_sheet(db)
 
     assert run.status == "failed"
-    assert "quota exceeded" in run.error_message
+    assert run.error_message == redaction.IMPORT_FAILED
+    assert "quota exceeded" not in run.error_message
 
 
 def test_sync_success_pushes_header_plus_rows(monkeypatch) -> None:

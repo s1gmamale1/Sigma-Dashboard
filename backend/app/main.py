@@ -9,6 +9,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from .auth import AUTH_STATE_HEADER
 from .bootstrap import init_db
 from .config import get_settings, validate_runtime_secrets
 from .jobs.sheet_sync import run_attendance_sync_worker
@@ -94,13 +95,19 @@ def safe_validation_errors(exc: RequestValidationError) -> list[dict]:
     ]
 
 
-def error_response(status_code: int, code: str, message: str, details: dict | None = None) -> JSONResponse:
+def error_response(
+    status_code: int,
+    code: str,
+    message: str,
+    details: dict | None = None,
+    headers: dict | None = None,
+) -> JSONResponse:
     envelope = Envelope(
         data=None,
         meta={},
         error=ErrorBody(code=code, message=message, details=details or {}),
     )
-    return JSONResponse(status_code=status_code, content=jsonable_encoder(envelope))
+    return JSONResponse(status_code=status_code, content=jsonable_encoder(envelope), headers=headers)
 
 
 def create_app() -> FastAPI:
@@ -119,7 +126,10 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(HTTPException)
     async def http_exception_handler(_: Request, exc: HTTPException) -> JSONResponse:
-        return error_response(exc.status_code, "HTTP_ERROR", str(exc.detail))
+        # Keep the exception's own headers: the temp-password gate carries
+        # `X-Sigma-Auth-State: password-change-required` on its 403, and WWW-Authenticate
+        # rides along the same way. Without this they are dropped by the envelope handler.
+        return error_response(exc.status_code, "HTTP_ERROR", str(exc.detail), headers=exc.headers)
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
@@ -149,13 +159,17 @@ def create_app() -> FastAPI:
     app.include_router(platform_read_router)
 
     @app.middleware("http")
-    async def _no_store_platform_auth(request, call_next):
-        # Session/login/logout responses (including 401/403/429) must never be
-        # cached, so Back after logout cannot replay an authenticated response.
+    async def _no_store_platform(request, call_next):
+        # Every /api/v1/platform response — auth *and* the per-area reads, successes and
+        # errors alike (401/403/404/422/429) — must never be cached: Back after logout must
+        # not replay an authenticated response, and a shared cache must not serve one
+        # user's area data to the next. The read router's prefix covers the auth router's.
         response = await call_next(request)
-        if request.url.path.startswith(platform_auth_router.prefix):
+        if request.url.path.startswith(platform_read_router.prefix):
             response.headers["Cache-Control"] = "no-store"
             response.headers["Pragma"] = "no-cache"
+            # Browser JS can only read this header cross-origin if it is exposed.
+            response.headers["Access-Control-Expose-Headers"] = AUTH_STATE_HEADER
         return response
 
     dist = Path(settings.frontend_dist_path)
