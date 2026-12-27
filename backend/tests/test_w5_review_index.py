@@ -1,29 +1,41 @@
-"""W5 reviews queue: the partial index `0005_review_queue_index` adds.
+"""W5 reviews queue: the partial indexes `0005_review_queue_index` adds.
 
 The reviews page is the one cross-project delivery read, and it is ordered —
 `ORDER BY submitted_at, id LIMIT/OFFSET` over `status = 'in_review'`. An index on
 the ordering columns alone would be maintained by every task write; a *partial*
 one is maintained only by a submit or an accept, and `in_review` is a small slice
-of a large table. Four things have to hold, and each is one test below:
+of a large table. There are two of them:
 
-1. The index exists, over `(submitted_at, id)`, **with the predicate** — on both
+* `ix_delivery_tasks_review_queue (submitted_at, id)` serves the unfiltered page.
+* `ix_delivery_tasks_review_queue_submitter (submitted_by_user_id, submitted_at,
+  id)` serves the same page under the route's `submitted_by_user_id` filter —
+  without it that filter is applied *while* walking the first index, discarding
+  every non-matching row, on four of the route's eight statements.
+
+Four things have to hold, and each is one test below:
+
+1. Both indexes exist, over their columns, **with the predicate** — on both
    engines. A partial index that quietly lost its `WHERE` would still serve the
    query and would silently cost what the partial one was chosen to avoid.
 2. `0005` goes up, down and up on PostgreSQL without disturbing a `delivery_tasks`
    row, and leaves no model/migration drift behind.
-3. A genuine W4 SQLite file (frozen W4 DDL, so it predates the index) gains it
+3. A genuine W4 SQLite file (frozen W4 DDL, so it predates the indexes) gains them
    through the operator's `upgrade-sqlite` command.
-4. A fresh SQLite file has it from `create_all`.
+4. A fresh SQLite file has them from `create_all`.
 
-Plus a plan test: on a modest fixture the page query must be *served* by the
-index rather than sorting the whole `in_review` set. The 100,000-row measurement
-that decided against a second `(project_id, submitted_at, id)` index lives in
-`receipts/w5-combined/review-index-plans.md`, not here — a suite that builds a
+Plus two plan tests: on a modest fixture the page query must be *served* by the
+queue index rather than sorting the whole `in_review` set, and the
+submitter-filtered page must be a lookup in the submitter index rather than a
+filtered walk of the queue index. The 100,000-row measurement behind both — and
+behind the rejection of a third index on `(project_id, submitted_at, id)` — lives
+in `receipts/w5-combined/review-index-plans.md`, not here: a suite that builds a
 synthetic backlog is a suite nobody runs.
 """
 
 from __future__ import annotations
 
+import random
+import re
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -43,8 +55,13 @@ from backend.app.models import DeliveryProject, DeliveryTask, User
 from backend.app.sqlite_w4_schema import W4_SQLITE_SCHEMA
 from backend.tests._pg_helper import ALEMBIC_INI, requires_pg, throwaway_database
 
-#: The index this revision adds, and the revisions either side of it.
+#: The indexes this revision adds, name -> columns, and the revisions either side.
 INDEX = "ix_delivery_tasks_review_queue"
+SUBMITTER_INDEX = "ix_delivery_tasks_review_queue_submitter"
+INDEXES: dict[str, list[str]] = {
+    INDEX: ["submitted_at", "id"],
+    SUBMITTER_INDEX: ["submitted_by_user_id", "submitted_at", "id"],
+}
 HEAD_REVISION = "0005_review_queue_index"
 PRIOR_REVISION = "0004_project_icons"
 
@@ -56,21 +73,25 @@ PREDICATE_TERMS = ("status", "in_review")
 SYNTHETIC_HASH = "$2b$12$syntheticsyntheticsyntheticsyntheticsyntheticsyntheticsynt"
 BASE_TIME = datetime(2026, 3, 1, tzinfo=timezone.utc)
 
+#: Fixed, so a plan that only holds for one draw of the fixture fails every run
+#: rather than one in twenty.
+SEED = 20261227
+
 
 # --------------------------------------------------------------------------- #
 # Helpers.
 # --------------------------------------------------------------------------- #
 
 
-def _review_index(engine: Engine) -> dict[str, object]:
+def _review_index(engine: Engine, name: str) -> dict[str, object]:
     """The reflected `delivery_tasks` index, or fail naming what was found."""
     __tracebackhide__ = True
     found = {ix["name"]: ix for ix in inspect(engine).get_indexes("delivery_tasks")}
-    assert INDEX in found, f"{INDEX} missing; delivery_tasks has {sorted(found)}"
-    return found[INDEX]
+    assert name in found, f"{name} missing; delivery_tasks has {sorted(found)}"
+    return found[name]
 
 
-def _predicate(engine: Engine) -> str:
+def _predicate(engine: Engine, name: str) -> str:
     """The index's `WHERE`, straight from the engine's own catalog.
 
     Reflection does not report a partial index's predicate on either dialect, so
@@ -84,35 +105,71 @@ def _predicate(engine: Engine) -> str:
                     "SELECT pg_get_expr(indpred, indrelid) FROM pg_index"
                     " WHERE indexrelid = CAST(:name AS regclass)"
                 ),
-                {"name": INDEX},
+                {"name": name},
             ).scalar_one()
         sql = conn.execute(
             text("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = :name"),
-            {"name": INDEX},
+            {"name": name},
         ).scalar_one()
         return sql.split(" WHERE ", 1)[1]
 
 
 def _assert_review_index(engine: Engine) -> None:
+    """Both indexes, their columns **in order**, and their predicates."""
     __tracebackhide__ = True
-    index = _review_index(engine)
-    assert list(index["column_names"]) == ["submitted_at", "id"]
-    assert not index["unique"]
-    predicate = _predicate(engine)
-    assert predicate, f"{INDEX} is not partial on {engine.dialect.name}"
-    for term in PREDICATE_TERMS:
-        assert term in predicate, f"{term!r} missing from {INDEX} predicate {predicate!r}"
+    for name, columns in INDEXES.items():
+        index = _review_index(engine, name)
+        assert list(index["column_names"]) == columns, name
+        assert not index["unique"], name
+        predicate = _predicate(engine, name)
+        assert predicate, f"{name} is not partial on {engine.dialect.name}"
+        for term in PREDICATE_TERMS:
+            assert term in predicate, f"{term!r} missing from {name} predicate {predicate!r}"
 
 
-def _seed(db: Session, waiting: int = 2_000, other: int = 2_000) -> None:
-    """A backlog of `waiting` rows `in_review` and `other` rows not.
+def _plan(engine: Engine, query: str) -> str:
+    """The engine's plan for `query`, as text, after bringing statistics up to date."""
+    postgres = engine.dialect.name == "postgresql"
+    with engine.connect() as conn:
+        conn.execute(text("ANALYZE delivery_tasks" if postgres else "ANALYZE"))
+        conn.commit()
+        prefix = "EXPLAIN " if postgres else "EXPLAIN QUERY PLAN "
+        return "\n".join(
+            str(row[0] if len(row) == 1 else row)
+            for row in conn.execute(text(prefix + query))
+        )
+
+
+def _assert_no_full_sort(engine: Engine, plan: str) -> None:
+    """The index exists to make the page an ordered walk stopped by `LIMIT`, not a
+    sort of the whole matching set. On SQLite that is the absence of
+    `USE TEMP B-TREE FOR ORDER BY`; on PostgreSQL the absence of a `Sort` node."""
+    __tracebackhide__ = True
+    marker = "Sort" if engine.dialect.name == "postgresql" else "TEMP B-TREE"
+    assert marker not in plan, plan
+
+
+def _seed(db: Session, waiting: int = 2_000, other: int = 2_000) -> int:
+    """A backlog of `waiting` rows `in_review` and `other` rows not. Returns the id
+    of the submitter the submitter-filtered plan test queries.
 
     Deliberately modest — this is a *plan* fixture, not a benchmark — but
     `waiting` has to exceed the page's `LIMIT` by a wide margin or there is
     nothing for the index to save: sorting fewer rows than the limit is free, and
     the planner would be right to do it. Bulk-inserted through Core so four
     thousand rows cost a fraction of a second on both engines.
+
+    **Nothing here is derived from the row counter.** An earlier version set
+    `project_id` to `n % len(projects)` and gave every waiting row the same
+    submitter, which made the project a function of the ordering key and the
+    submitter a constant — a filtered plan over that fixture measures either
+    nothing or everything, never a realistic selectivity. `project_id`,
+    `submitted_by_user_id` and `assignee_user_id` are drawn from one seeded PRNG
+    instead, independently of `n` and of each other; only `submitted_at` keeps a
+    strictly increasing component, because the queue's total order is the thing
+    under test.
     """
+    rng = random.Random(SEED)
     actor = User(
         username="w5-review-index",
         display_name="W5 Review Index",
@@ -121,23 +178,37 @@ def _seed(db: Session, waiting: int = 2_000, other: int = 2_000) -> None:
     )
     db.add(actor)
     db.flush()
+    people = [
+        User(
+            username=f"w5-review-submitter-{n}",
+            display_name=f"W5 Review Submitter {n}",
+            role="manager",
+            password_hash=SYNTHETIC_HASH,
+        )
+        for n in range(8)
+    ]
+    db.add_all(people)
+    db.flush()
+    user_ids = [actor.id, *(person.id for person in people)]
     projects = [
         DeliveryProject(slug=f"rq-{n}", name=f"Review Queue {n}", created_by_user_id=actor.id)
         for n in range(4)
     ]
     db.add_all(projects)
     db.flush()
+    project_ids = [project.id for project in projects]
     db.execute(
         DeliveryTask.__table__.insert(),
         [
             {
-                "project_id": projects[n % len(projects)].id,
+                "project_id": rng.choice(project_ids),
                 "title": f"Task {n}",
                 "description": "",
                 "weight": 1,
                 "committed": True,
+                "assignee_user_id": rng.choice(user_ids),
                 "status": "in_review" if n < waiting else "todo",
-                "submitted_by_user_id": actor.id if n < waiting else None,
+                "submitted_by_user_id": rng.choice(user_ids) if n < waiting else None,
                 "submitted_at": BASE_TIME + timedelta(seconds=n) if n < waiting else None,
                 "reopen_count": 0,
                 "version": 1,
@@ -148,6 +219,7 @@ def _seed(db: Session, waiting: int = 2_000, other: int = 2_000) -> None:
         ],
     )
     db.commit()
+    return user_ids[1]
 
 
 #: The page query, written the way `platform/delivery/reviews.py` builds it: the
@@ -160,6 +232,20 @@ JOIN delivery_projects dp ON dp.id = dt.project_id
 LEFT OUTER JOIN delivery_project_members m
   ON m.project_id = dt.project_id AND m.user_id = 1
 WHERE dt.status = 'in_review'
+ORDER BY dt.submitted_at ASC, dt.id ASC
+LIMIT 50 OFFSET 0
+"""
+
+#: The same page under the route's `submitted_by_user_id` filter. `{submitter}` is
+#: interpolated, not bound: the route inlines the status literal for exactly this
+#: reason, and a bound filter value would let the planner reach for a generic plan.
+SUBMITTER_PAGE_QUERY = """
+SELECT dt.id
+FROM delivery_tasks dt
+JOIN delivery_projects dp ON dp.id = dt.project_id
+LEFT OUTER JOIN delivery_project_members m
+  ON m.project_id = dt.project_id AND m.user_id = 1
+WHERE dt.status = 'in_review' AND dt.submitted_by_user_id = {submitter}
 ORDER BY dt.submitted_at ASC, dt.id ASC
 LIMIT 50 OFFSET 0
 """
@@ -187,15 +273,17 @@ def test_a_fresh_sqlite_file_has_the_review_queue_index(tmp_path: Path) -> None:
         engine.dispose()
 
 
-def test_the_models_declare_the_predicate_for_both_dialects() -> None:
+@pytest.mark.parametrize("name", list(INDEXES))
+def test_the_models_declare_the_predicate_for_both_dialects(name: str) -> None:
     """The index object itself, before any engine renders it: a missing
     `sqlite_where` is invisible on a PostgreSQL-only run, and vice versa."""
     index = next(
-        ix for ix in Base.metadata.tables["delivery_tasks"].indexes if ix.name == INDEX
+        ix for ix in Base.metadata.tables["delivery_tasks"].indexes if ix.name == name
     )
+    assert [column.name for column in index.columns] == INDEXES[name]
     for dialect in ("sqlite", "postgresql"):
         where = index.dialect_options[dialect]["where"]
-        assert where is not None, f"{INDEX} has no {dialect}_where"
+        assert where is not None, f"{name} has no {dialect}_where"
         assert "in_review" in str(where)
 
 
@@ -350,19 +438,55 @@ def test_the_page_query_is_served_by_the_index_without_a_full_sort(
     """
     with Session(db_engine) as db:
         _seed(db)
+    plan = _plan(db_engine, PAGE_QUERY)
+    _assert_no_full_sort(db_engine, plan)
+    assert INDEX in plan, plan
+
+
+def test_the_submitter_filtered_page_is_a_lookup_not_a_filtered_walk(
+    db_engine: Engine,
+) -> None:
+    """The second index exists because `submitted_by_user_id` is a *filter* without
+    it: the planner walks `ix_delivery_tasks_review_queue` in `submitted_at` order
+    and throws away every row with another submitter — on the route that is the
+    count, the page, the summary aggregate and the median lookup each re-reading the
+    whole `in_review` slice. With the index the submitter becomes an *access path*,
+    which is the whole claim: at 10,000 waiting rows it took PostgreSQL from 1,470
+    shared buffers to 226 on each of those four statements.
+
+    The fixture spreads the backlog over nine submitters, so this asserts a
+    *selective* lookup; under the old fixture every waiting row had one submitter
+    and the filter selected all of them, which no index can improve on.
+
+    Deliberately **not** asserted here: the absence of a sort. Around a hundred
+    matching rows under `LIMIT 50` is cheaper to sort than to walk in order, and
+    PostgreSQL is right to sort them — that assertion only becomes true at backlog
+    scale, where the receipt records the ordered scan. Asserting it on this fixture
+    would be asserting a fixture size, not a design.
+    """
+    with Session(db_engine) as db:
+        submitter = _seed(db)
+    query = SUBMITTER_PAGE_QUERY.format(submitter=submitter)
     with db_engine.connect() as conn:
-        if db_engine.dialect.name == "postgresql":
-            conn.execute(text("ANALYZE delivery_tasks"))
-            conn.commit()
-            plan = "\n".join(
-                str(row[0]) for row in conn.execute(text("EXPLAIN " + PAGE_QUERY))
-            )
-            assert "Sort" not in plan, plan
-        else:
-            conn.execute(text("ANALYZE"))
-            conn.commit()
-            plan = "\n".join(
-                str(row) for row in conn.execute(text("EXPLAIN QUERY PLAN " + PAGE_QUERY))
-            )
-            assert "TEMP B-TREE" not in plan, plan
-        assert INDEX in plan, plan
+        matching = conn.execute(
+            text(
+                "SELECT count(*) FROM delivery_tasks WHERE status = 'in_review'"
+                " AND submitted_by_user_id = :submitter"
+            ),
+            {"submitter": submitter},
+        ).scalar_one()
+    # Selective, but still far more than the page's LIMIT — the two things that make
+    # the assertion below mean something.
+    assert 50 < matching < 2_000, matching
+
+    plan = _plan(db_engine, query)
+    assert SUBMITTER_INDEX in plan, plan
+    # Not merely "the index appears": the queue index must be *gone* from this plan,
+    # which is what says the submitter stopped being a filter over it. Matched with a
+    # boundary because the submitter index's name has the other one as a prefix.
+    assert not re.search(rf"{INDEX}(?!_)", plan), plan
+    # And the unfiltered page still belongs to the queue index: a submitter index the
+    # planner preferred everywhere would mean the first one was the redundant half.
+    unfiltered = _plan(db_engine, PAGE_QUERY)
+    assert re.search(rf"{INDEX}(?!_)", unfiltered), unfiltered
+    _assert_no_full_sort(db_engine, unfiltered)

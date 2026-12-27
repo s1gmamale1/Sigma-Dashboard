@@ -1,4 +1,10 @@
-"""W5 reviews queue: one partial index for the cross-project review page.
+"""W5 reviews queue: two partial indexes for the cross-project review page.
+
+One index serves the page's order (`submitted_at, id`); the second serves the same
+page under its `submitted_by_user_id` filter, which without it is a filter applied
+while walking the first index rather than a lookup. The measurement that chose this
+pair — and rejected a third on `(project_id, submitted_at, id)` — is
+`receipts/w5-combined/review-index-plans.md`.
 
 Index-only, so the upgrade cannot rewrite or revalidate a delivery row and the
 downgrade is a plain drop. The predicate is the literal the route filters on
@@ -17,6 +23,7 @@ branch_labels = None
 depends_on = None
 
 _REVIEW_QUEUE = "ix_delivery_tasks_review_queue"
+_REVIEW_QUEUE_SUBMITTER = "ix_delivery_tasks_review_queue_submitter"
 _WHERE = "status = 'in_review'"
 
 
@@ -27,7 +34,14 @@ def upgrade() -> None:
         ["submitted_at", "id"],
         postgresql_where=sa.text(_WHERE),
     )
+    op.create_index(
+        _REVIEW_QUEUE_SUBMITTER,
+        "delivery_tasks",
+        ["submitted_by_user_id", "submitted_at", "id"],
+        postgresql_where=sa.text(_WHERE),
+    )
 
 
 def downgrade() -> None:
+    op.drop_index(_REVIEW_QUEUE_SUBMITTER, table_name="delivery_tasks")
     op.drop_index(_REVIEW_QUEUE, table_name="delivery_tasks")

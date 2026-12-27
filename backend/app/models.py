@@ -515,6 +515,23 @@ class DeliveryTask(TimestampMixin, Base):
             sqlite_where=text("status = 'in_review'"),
             postgresql_where=text("status = 'in_review'"),
         ),
+        # The same queue under its `submitted_by_user_id` filter — the submitter picker
+        # the route builds from `_submitters` exists to set it. Without this index that
+        # filter is a *filter*, not a lookup: the queue index is walked in submitted_at
+        # order and the non-matching rows are discarded, which is four of the route's
+        # eight statements re-reading the whole `in_review` slice. Measured at 10k
+        # in_review over 200 projects (`receipts/w5-combined/review-index-plans.md`):
+        # PG17 1,470 -> 226 shared buffers and 19.6 -> 14.2 ms per request, SQLite
+        # 5.1 -> 0.16 ms on the filtered count. A `(project_id, submitted_at, id)`
+        # partial index was measured beside it and rejected — see the same receipt.
+        Index(
+            "ix_delivery_tasks_review_queue_submitter",
+            "submitted_by_user_id",
+            "submitted_at",
+            "id",
+            sqlite_where=text("status = 'in_review'"),
+            postgresql_where=text("status = 'in_review'"),
+        ),
         SQLITE_AUTOINCREMENT,
     )
 
