@@ -22,8 +22,11 @@ from __future__ import annotations
 
 import io
 import struct
+import threading
+import warnings
 import zlib
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from alembic import command as alembic_command
@@ -38,6 +41,13 @@ from backend.app import icons
 from backend.app.icons import IconRejected, NormalizedIcon, normalize_icon
 from backend.app.models import DeliveryProject, DeliveryProjectIcon, User
 from backend.tests._pg_helper import ALEMBIC_INI, requires_pg, throwaway_database
+from backend.tests._w4_helpers import (  # noqa: PLC0414 -- pytest fixture exports
+    env as env,
+    envelope,
+    headers,
+    make_project,
+    user_id,
+)
 
 #: The revision this file adds, and the one it revises.
 W5_REVISION = "0004_project_icons"
@@ -120,6 +130,24 @@ def _png_claiming_size(width: int, height: int) -> bytes:
     crc = struct.pack(">I", zlib.crc32(chunk_type + bytes(payload)) & 0xFFFFFFFF)
     end = start + 8 + length + 4
     return raw[: start + 8] + bytes(payload) + crc + raw[end:]
+
+
+def _webp_claiming_canvas(width: int, height: int) -> bytes:
+    """A tiny WebP whose VP8X *canvas* claims ``width`` x ``height``.
+
+    The same trick as `_png_claiming_size`, for the format where it matters most:
+    `Image.open` hands the declared canvas straight to the native decoder, so a
+    200-byte header claiming 6000x6000 is an allocation the validator must refuse
+    before Pillow ever sees it. The real bitstream below stays 8x8.
+    """
+    body = _webp((8, 8))
+    canvas = (
+        b"\x00\x00\x00\x00"
+        + (width - 1).to_bytes(3, "little")
+        + (height - 1).to_bytes(3, "little")
+    )
+    payload = b"VP8X" + struct.pack("<I", len(canvas)) + canvas + body[12:]
+    return b"RIFF" + struct.pack("<I", len(payload) + 4) + b"WEBP" + payload
 
 
 def _oriented_jpeg(orientation: int = 6) -> bytes:
@@ -436,6 +464,86 @@ def test_a_header_only_png_is_rejected() -> None:
     _rejects(_png((8, 8))[:8], "ICON_UNSUPPORTED_FORMAT")
 
 
+def test_a_png_with_a_bad_idat_crc_is_rejected() -> None:
+    """Every byte is a real PNG's except one checksum. Pillow decodes it happily
+    and the re-encode would launder the corruption into a valid output, so only a
+    chunk-level integrity walk can refuse it."""
+    raw = bytearray(_png((64, 64)))
+    start = raw.index(b"IDAT") - 4  # back up over the length field
+    length = struct.unpack(">I", bytes(raw[start : start + 4]))[0]
+    raw[start + 8 + length] ^= 0xFF  # first byte of that chunk's CRC
+    _rejects(bytes(raw), "ICON_INVALID_IMAGE")
+
+
+def test_a_png_whose_iend_is_missing_is_rejected() -> None:
+    """Truncation at a chunk boundary: every chunk still present is intact and
+    its CRC checks out, so the absent terminator is the only difference from a
+    complete file — and Pillow does not care about it."""
+    raw = _png((64, 64))
+    iend = struct.pack(">I", 0) + b"IEND" + struct.pack(">I", zlib.crc32(b"IEND"))
+    assert raw.endswith(iend)
+    _rejects(raw[: -len(iend)], "ICON_INVALID_IMAGE")
+
+
+def test_an_oversized_webp_header_never_reaches_image_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The WebP canvas is parsed out of the RIFF header by this module, because
+    `Image.open` reserves the declared canvas inside the native decoder before any
+    application-level bound would get a say."""
+    raw = _webp_claiming_canvas(6000, 6000)
+    assert len(raw) < 1024, "the fixture must stay tiny — that is the point"
+
+    def _forbidden(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("Image.open was reached for an oversized WebP canvas")
+
+    monkeypatch.setattr(Image, "open", _forbidden)
+    _rejects(raw, "ICON_DIMENSIONS_EXCEEDED")
+
+
+def test_an_oversized_webp_frame_is_rejected_from_the_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sane canvas with an outsized ANMF frame: frame dimensions are declared
+    separately, so bounding the canvas alone is not enough."""
+    canvas = b"\x00\x00\x00\x00" + (8).to_bytes(3, "little") + (8).to_bytes(3, "little")
+    frame = (
+        b"\x00" * 6  # frame offset x, y
+        + (5999).to_bytes(3, "little")
+        + (5999).to_bytes(3, "little")
+        + b"\x00" * 4  # duration and flags
+    )
+    payload = (
+        b"VP8X" + struct.pack("<I", len(canvas)) + canvas
+        + b"ANMF" + struct.pack("<I", len(frame)) + frame
+    )
+    raw = b"RIFF" + struct.pack("<I", len(payload) + 4) + b"WEBP" + payload
+
+    def _forbidden(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("Image.open was reached for an oversized WebP frame")
+
+    monkeypatch.setattr(Image, "open", _forbidden)
+    _rejects(raw, "ICON_DIMENSIONS_EXCEEDED")
+
+
+@pytest.mark.parametrize(
+    ("name", "mutate"),
+    [
+        ("riff_length_lies", lambda raw: raw[:4] + struct.pack("<I", len(raw) * 4) + raw[8:]),
+        ("no_image_chunk", lambda raw: raw[:12]),
+        ("chunk_body_truncated", lambda raw: raw[:-8]),
+    ],
+)
+def test_a_malformed_webp_header_is_rejected(name: str, mutate: object) -> None:
+    _rejects(mutate(_webp((64, 64))), "ICON_INVALID_IMAGE")  # type: ignore[operator]
+
+
+def test_a_webp_with_a_corrupt_bitstream_signature_is_rejected() -> None:
+    raw = _webp((64, 64))
+    assert raw[12:16] == b"VP8L" and raw[20] == 0x2F, "fixture: a lossless WebP"
+    _rejects(raw[:20] + b"\x00" + raw[21:], "ICON_INVALID_IMAGE")
+
+
 def test_rejection_messages_never_quote_the_decoder_or_the_payload() -> None:
     """The message is rendered to end users and written to logs, so it must be
     one of this module's own fixed strings — never Pillow's, which name plugins,
@@ -478,27 +586,76 @@ def test_normalize_icon_touches_neither_the_filesystem_nor_the_network(
     _rejects(b"<svg/>" + b"\x00" * 40, "ICON_UNSUPPORTED_FORMAT")
 
 
-def test_the_decompression_bomb_limit_is_not_mutated_globally() -> None:
-    """The warning is turned into an error with a scoped `warnings` filter, not
-    by lowering `Image.MAX_IMAGE_PIXELS`, which every thread in the process
-    shares and a concurrent upload would see half-applied."""
-    before = Image.MAX_IMAGE_PIXELS
+def test_no_process_wide_decoder_state_is_mutated() -> None:
+    """Neither `Image.MAX_IMAGE_PIXELS` nor the warning filters are touched: both
+    are process-wide, so a concurrent upload would see them half-applied. The
+    header check, not a filter, is what refuses an oversized image."""
+    before_pixels, before_filters = Image.MAX_IMAGE_PIXELS, list(warnings.filters)
     _rejects(_png_claiming_size(10_000, 10_000), "ICON_DIMENSIONS_EXCEEDED")
     normalize_icon(_png((32, 32)))
-    assert Image.MAX_IMAGE_PIXELS == before
+    assert Image.MAX_IMAGE_PIXELS == before_pixels
+    assert list(warnings.filters) == before_filters
 
 
-def test_a_bomb_warning_is_not_left_as_an_error_for_the_rest_of_the_process(
-    recwarn: pytest.WarningsRecorder,
+def test_overlapping_calls_leave_the_warning_filters_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The filter is scoped to the call: afterwards a bomb warning is a warning
-    again, so an unrelated caller is not turned into a raising one."""
-    _rejects(_png_claiming_size(10_000, 10_000), "ICON_DIMENSIONS_EXCEEDED")
-    import warnings as _warnings
+    """Two calls held *deliberately* overlapping inside the decode region.
 
-    with _warnings.catch_warnings(record=True) as caught:
-        _warnings.simplefilter("always")
-        _warnings.warn("probe", Image.DecompressionBombWarning, stacklevel=1)
+    A sequential before/after check cannot see the bug this guards, and neither
+    can a plain barrier: a per-call `catch_warnings` leaks only in one specific
+    interleaving — the call that entered *first* also exits first, so the second
+    call's saved snapshot already contains the first call's filter and restoring
+    it puts that filter back permanently. The three sync points below pin exactly
+    that order instead of racing for it.
+    """
+    before = list(warnings.filters)
+    first_in, second_in, first_out = (threading.Event() for _ in range(3))
+    real_frames, real_mode = icons._check_single_frame, icons._output_mode
+    real_frombytes = Image.frombytes
+    is_second = threading.local()
+
+    def ordered_frames(image: Image.Image) -> None:
+        """Entry into the decode region. The first call in waits for the second."""
+        if getattr(is_second, "yes", False):
+            second_in.set()
+        else:
+            first_in.set()
+            assert second_in.wait(30), "the second call never entered the region"
+        return real_frames(image)
+
+    def ordered_mode(image: Image.Image) -> str:
+        """Still inside the region: the second call waits for the first to leave."""
+        if getattr(is_second, "yes", False):
+            assert first_out.wait(30), "the first call never left the region"
+        return real_mode(image)
+
+    def marking_frombytes(*args: object, **kwargs: object) -> Image.Image:
+        """The first statement *after* the region — reaching it means it was left."""
+        first_out.set()
+        return real_frombytes(*args, **kwargs)
+
+    monkeypatch.setattr(icons, "_check_single_frame", ordered_frames)
+    monkeypatch.setattr(icons, "_output_mode", ordered_mode)
+    monkeypatch.setattr(Image, "frombytes", marking_frombytes)
+
+    raw = _png((48, 48))
+
+    def second_call() -> NormalizedIcon:
+        # Entering only once the first call is already inside pins the order that
+        # leaks: the *inner* scope is the one holding the polluted snapshot.
+        is_second.yes = True
+        assert first_in.wait(30), "the first call never entered the region"
+        return normalize_icon(raw)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = [pool.submit(second_call), pool.submit(normalize_icon, raw)]
+        assert [done.result(timeout=60).width for done in pending] == [48, 48]
+
+    assert list(warnings.filters) == before
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        warnings.warn("probe", Image.DecompressionBombWarning, stacklevel=1)
     assert len(caught) == 1
 
 
@@ -726,7 +883,41 @@ def test_deleting_the_project_takes_its_icon_with_it(
 
 
 # --------------------------------------------------------------------------- #
-# 4. The migration, on PostgreSQL only (env.py refuses any other URL).
+# 4. The deletion guard. An icon upload is delivery history like any other, so
+# the uploader must not be hard-deletable — on either engine.
+# --------------------------------------------------------------------------- #
+
+
+def test_an_icon_upload_alone_blocks_deleting_the_uploader(env) -> None:
+    """`uploaded_by_user_id` is `ON DELETE RESTRICT`, which SQLite does not enforce
+    and PostgreSQL turns into an uncaught `IntegrityError`, so the refusal has to
+    come from `delivery_history_references`.
+
+    The uploader holds *no other* history: the project is `admin`'s and `manager`
+    is not a member of it, so a single reference coming back is the whole proof.
+    """
+    client, db, settings = env
+    project_id = make_project(client, settings, "admin")["id"]
+    uploader = user_id(db, "manager")
+    icons.store_icon(db, project_id, normalize_icon(_png((40, 40))), uploader)
+    db.commit()
+
+    body = envelope(
+        client.delete(f"/api/v1/users/{uploader}", headers=headers(settings, "admin")),
+        409,
+        code="USER_HAS_DELIVERY_HISTORY",
+    )
+    assert body["error"]["details"]["references"] == [
+        "delivery_project_icon.uploaded_by_user_id"
+    ]
+
+    db.expire_all()
+    assert db.get(User, uploader) is not None
+    assert icons.load_icon(db, project_id) is not None
+
+
+# --------------------------------------------------------------------------- #
+# 5. The migration, on PostgreSQL only (env.py refuses any other URL).
 # --------------------------------------------------------------------------- #
 
 ICON_FK_ONDELETE = {"project_id": "CASCADE", "uploaded_by_user_id": "RESTRICT"}

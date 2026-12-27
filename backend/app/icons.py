@@ -26,7 +26,8 @@ from __future__ import annotations
 
 import hashlib
 import io
-import warnings
+import struct
+import zlib
 from dataclasses import dataclass
 
 from PIL import Image, ImageOps
@@ -128,6 +129,101 @@ def _check_header_dimensions(size: tuple[int, int]) -> None:
         raise IconRejected("ICON_DIMENSIONS_EXCEEDED")
 
 
+#: Largest PNG chunk payload the walk will consider. The spec caps a chunk length
+#: at 2**31-1; anything above that is a corrupt length field, not a big chunk.
+_MAX_PNG_CHUNK = 0x7FFFFFFF
+
+
+def _validate_png_chunks(raw: bytes) -> None:
+    """Walk a PNG's chunk stream and reject corruption before any decoding.
+
+    Pillow is lenient where the contract is not: a wrong IDAT CRC or a stream that
+    simply stops before IEND both decode "successfully" enough that re-encoding
+    produces a valid output image. Rejecting them here is a structural check on
+    attacker-controlled bytes only — lengths, chunk names and CRC32s, no inflate.
+
+    Bytes *after* a complete IEND are deliberately tolerated: the re-encode drops
+    them, and that behaviour already has its own tests.
+    """
+    offset = 8  # Past the signature, which `_sniff_format` already matched.
+    seen_ihdr = False
+    while offset + 8 <= len(raw):
+        (length,) = struct.unpack(">I", raw[offset : offset + 4])
+        chunk_type = raw[offset + 4 : offset + 8]
+        if length > _MAX_PNG_CHUNK or not chunk_type.isalpha():
+            raise IconRejected("ICON_INVALID_IMAGE")
+        end = offset + 8 + length
+        if end + 4 > len(raw):  # Truncated payload or a missing CRC.
+            raise IconRejected("ICON_INVALID_IMAGE")
+        (stored_crc,) = struct.unpack(">I", raw[end : end + 4])
+        if zlib.crc32(raw[offset + 4 : end]) & 0xFFFFFFFF != stored_crc:
+            raise IconRejected("ICON_INVALID_IMAGE")
+        if not seen_ihdr and chunk_type != b"IHDR":
+            raise IconRejected("ICON_INVALID_IMAGE")
+        seen_ihdr = True
+        if chunk_type == b"IEND":
+            return
+        offset = end + 4
+    raise IconRejected("ICON_INVALID_IMAGE")  # Ran out of bytes before IEND.
+
+
+def _webp_sizes(raw: bytes) -> list[tuple[int, int]]:
+    """Every canvas and frame size a WebP's RIFF header declares.
+
+    Parsed from the container rather than from Pillow, because `Image.open`
+    constructs the native decoder — and so reserves the declared canvas — before
+    this module's own dimension bounds would ever get a say. A 204-byte VP8X can
+    claim 6000x6000.
+    """
+    (riff_size,) = struct.unpack("<I", raw[4:8])
+    # The RIFF length counts everything after it; a longer one is a lying header.
+    if riff_size + 8 > len(raw) or riff_size < 4:
+        raise IconRejected("ICON_INVALID_IMAGE")
+    sizes: list[tuple[int, int]] = []
+    offset = 12
+    limit = min(len(raw), riff_size + 8)
+    while offset + 8 <= limit:
+        chunk_type = raw[offset : offset + 4]
+        (length,) = struct.unpack("<I", raw[offset + 4 : offset + 8])
+        body = raw[offset + 8 : offset + 8 + length]
+        if len(body) < length:
+            raise IconRejected("ICON_INVALID_IMAGE")
+        if chunk_type == b"VP8X" and length >= 10:
+            # 4 flag bytes, then canvas width-1 and height-1 as 24-bit LE.
+            sizes.append(
+                (
+                    int.from_bytes(body[4:7], "little") + 1,
+                    int.from_bytes(body[7:10], "little") + 1,
+                )
+            )
+        elif chunk_type == b"ANMF" and length >= 12:
+            # 3+3 bytes of offset, then frame width-1 and height-1 as 24-bit LE.
+            sizes.append(
+                (
+                    int.from_bytes(body[6:9], "little") + 1,
+                    int.from_bytes(body[9:12], "little") + 1,
+                )
+            )
+        elif chunk_type == b"VP8 " and length >= 10:
+            if body[3:6] != b"\x9d\x01\x2a":  # Keyframe sync code.
+                raise IconRejected("ICON_INVALID_IMAGE")
+            sizes.append(
+                (
+                    struct.unpack("<H", body[6:8])[0] & 0x3FFF,
+                    struct.unpack("<H", body[8:10])[0] & 0x3FFF,
+                )
+            )
+        elif chunk_type == b"VP8L" and length >= 5:
+            if body[0] != 0x2F:
+                raise IconRejected("ICON_INVALID_IMAGE")
+            bits = int.from_bytes(body[1:5], "little")
+            sizes.append(((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1))
+        offset += 8 + length + (length & 1)  # Chunks are padded to even length.
+    if not sizes:
+        raise IconRejected("ICON_INVALID_IMAGE")
+    return sizes
+
+
 def _check_single_frame(image: Image.Image) -> None:
     """Reject APNG, animated WebP and anything else multi-frame.
 
@@ -176,36 +272,44 @@ def normalize_icon(raw: bytes) -> NormalizedIcon:
 
     expected_format = _sniff_format(raw)
 
-    # Pillow's own decompression-bomb check fires inside `Image.open`, and below
-    # its `DecompressionBombError` threshold it only *warns*. The warning is
-    # turned into an exception for the duration of this call instead of lowering
-    # the module-global `Image.MAX_IMAGE_PIXELS`, which every thread in the
-    # process shares and which a concurrent upload would see half-applied.
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", Image.DecompressionBombWarning)
-        try:
-            with Image.open(io.BytesIO(raw), formats=list(ALLOWED_FORMATS)) as image:
-                if image.format != expected_format:
-                    raise IconRejected("ICON_UNSUPPORTED_FORMAT")
-                _check_header_dimensions(image.size)
-                _check_single_frame(image)
-                try:
-                    image.load()  # Full decode: truncation and corruption surface here.
-                    oriented = ImageOps.exif_transpose(image) or image
-                    converted = oriented.convert(_output_mode(oriented))
-                except IconRejected:
-                    raise
-                except Exception:
-                    raise IconRejected("ICON_INVALID_IMAGE") from None
-        except IconRejected:
-            raise
-        except Image.DecompressionBombWarning:
-            raise IconRejected("ICON_DIMENSIONS_EXCEEDED") from None
-        except Image.DecompressionBombError:
-            raise IconRejected("ICON_DIMENSIONS_EXCEEDED") from None
-        except Exception:
-            # Unreadable header, wrong plugin, truncated stream, bad palette.
-            raise IconRejected("ICON_INVALID_IMAGE") from None
+    # Container-level checks, before `Image.open` builds a decoder: PNG chunk
+    # integrity, and the WebP canvas and frame sizes, which Pillow would otherwise
+    # allocate for while still inside `open`.
+    if expected_format == "PNG":
+        _validate_png_chunks(raw)
+    elif expected_format == "WEBP":
+        for size in _webp_sizes(raw):
+            _check_header_dimensions(size)
+
+    # No process-wide warning state is touched here. `Image.open` may still emit a
+    # `DecompressionBombWarning`, but it is only a warning and the header check
+    # below is the decision; above twice `MAX_IMAGE_PIXELS` Pillow raises
+    # `DecompressionBombError` instead, which maps to the same contract code.
+    try:
+        with Image.open(io.BytesIO(raw), formats=list(ALLOWED_FORMATS)) as image:
+            if image.format != expected_format:
+                raise IconRejected("ICON_UNSUPPORTED_FORMAT")
+            _check_header_dimensions(image.size)
+            _check_single_frame(image)
+            try:
+                image.load()  # Full decode: truncation and corruption surface here.
+                oriented = ImageOps.exif_transpose(image) or image
+                converted = oriented.convert(_output_mode(oriented))
+            except IconRejected:
+                raise
+            except Exception:
+                raise IconRejected("ICON_INVALID_IMAGE") from None
+    except IconRejected:
+        raise
+    except Image.DecompressionBombError:
+        raise IconRejected("ICON_DIMENSIONS_EXCEEDED") from None
+    except Image.DecompressionBombWarning:
+        # Only reachable when a *caller* has made the warning an error; the bound
+        # it reports is still a dimension bound.
+        raise IconRejected("ICON_DIMENSIONS_EXCEEDED") from None
+    except Exception:
+        # Unreadable header, wrong plugin, truncated stream, bad palette.
+        raise IconRejected("ICON_INVALID_IMAGE") from None
 
     # Never upscales: `thumbnail` is a no-op when the image already fits.
     converted.thumbnail((TARGET_SIDE, TARGET_SIDE), Image.Resampling.LANCZOS)
