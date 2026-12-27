@@ -204,6 +204,50 @@ def test_every_contract_script_is_executable_and_documents_its_exit_codes():
         assert "EXIT_NO_TOOL=2" in text, name
 
 
+def test_the_json_methods_exclude_the_binary_operations():
+    """The reciprocal of the binary helpers, as a cheap non-node guard.
+
+    `putBinary`/`getBinary` being typed is only half of it: the JSON methods have to
+    refuse the same operations, or a caller can still parse a PNG as JSON (`client.get`)
+    or send an empty body for a required upload (`client.request("put", ...)`). The
+    compile-time half is proven by the `@ts-expect-error` lines in `typecheck.ts`, which
+    `typecheck.sh` enforces; this asserts the machinery exists and is derived from the
+    snapshot rather than keyed on a hard-coded route string.
+    """
+    client = (CONTRACTS / "typescript" / "client.ts").read_text()
+    assert "ApiJsonMethod" in client and "ApiJsonRoutesWith" in client
+    # The wrappers take the JSON-only route unions, not the unfiltered ones.
+    for wrapper in ("get<", "create<", "update<", "remove<"):
+        line = next(ln for ln in client.splitlines() if ln.strip().startswith(wrapper))
+        assert "ApiJsonRoutesWith" in line, line
+    # `request` narrows its method the same way.
+    assert "M extends ApiJsonMethod<P>" in client
+    # And the runtime refusal runs before the fetch, with the fix named in the message.
+    assert "refuseBinaryOperation(verb, path);" in client
+    assert "putBinary()/getBinary()" in client
+
+    proof = (CONTRACTS / "typescript" / "typecheck.ts").read_text()
+    assert proof.count("@ts-expect-error") >= 20
+    # The two calls from the review, each immediately under an expect-error directive.
+    for call in ('client.get("/api/v1/platform/projects/{project_id}/icon"', 'client.request("put"'):
+        index = proof.find(call)
+        assert index != -1, call
+        preceding = proof[:index].rsplit("\n", 2)[-2]
+        assert "@ts-expect-error" in preceding, f"{call}: {preceding}"
+
+
+def test_a_generated_idempotency_key_is_limited_to_creates_and_the_binary_upload():
+    """A generated key on every `PUT` would reach future PUT routes that never asked.
+
+    `PUT /icon` declares `idempotency="required"`, so `putBinary` passes the flag itself;
+    the generic path reads `CREATE_METHODS`, which is `POST` only — as it was at 97e3dd7.
+    """
+    client = (CONTRACTS / "typescript" / "client.ts").read_text()
+    create_methods = [ln for ln in client.splitlines() if ln.startswith("const CREATE_METHODS")]
+    assert create_methods == ['const CREATE_METHODS = new Set(["POST"]);'], create_methods
+    assert "KEY_REQUIRED_METHODS" not in client
+
+
 def test_the_runtime_client_test_is_part_of_the_checked_in_contract():
     """`check_drift.sh` copies the hand-written sources into its temp dir; a file left
     out of that list would be type-checked in place against stale types, or not at all."""

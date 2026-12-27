@@ -15,7 +15,7 @@ is no longer the contract.
 | `typescript/api.d.ts` | Types generated from the snapshot by `openapi-typescript`. Types only — no runtime code |
 | `typescript/client.ts` | Thin hand-written fetch wrapper over those types: route/method/params/**query**/body type-checked against `api.d.ts`, envelope unwrapping, `ETag`→`If-Match` threading, `Idempotency-Key` generation, CSRF, typed `error.code`, and the two binary icon routes |
 | `typescript/typecheck.ts` | Compile-time proof of the above. Nothing runs: each `@ts-expect-error` asserts that a wrong route, verb, path parameter, filter or body **fails to compile** |
-| `typescript/client.runtime.ts` | Runtime proof. Drives the client against a fake `fetch` and checks the query string, the binary upload and the binary download — behaviour no type can prove |
+| `typescript/client.runtime.ts` | Runtime proof. Drives the client against a fake `fetch` and checks the query string, the binary upload and download, the JSON client's refusal of a binary operation, and which methods generate an `Idempotency-Key` — behaviour no type can prove |
 | `typescript/tsconfig.json` | `strict`, `noEmit`. The four files above are its whole program |
 | `typescript/tsconfig.runtime.json` | The same settings emitting CommonJS, so `client.runtime.ts` can be compiled into a temp dir and executed by `node` |
 | `generate.sh` | Regenerates the snapshot and the types in place |
@@ -76,9 +76,34 @@ const image = await client.getBinary("/api/v1/platform/projects/{project_id}/ico
 
 Both are restricted, by type, to the routes the snapshot declares as binary
 (`ApiBinaryUploadRoute` / `ApiBinaryDownloadRoute`), so neither can be aimed at a JSON
-route and a second binary route would be accepted without editing the client. `putBinary`
-always sends an `Idempotency-Key` because `PUT /icon` declares `idempotency="required"`,
-and *errors* on both routes are still parsed as the `{data, meta, error}` envelope.
+route and a second binary route would be accepted without editing the client. *Errors* on
+both routes are still parsed as the `{data, meta, error}` envelope.
+
+**The exclusion is reciprocal, and that half matters just as much.** Dedicated binary
+helpers do not stop the JSON methods from accepting the same operations, and both of these
+used to compile:
+
+```ts
+client.get(iconRoute, { params: { project_id: 7 } });           // parses a PNG as JSON
+client.request("put", iconRoute, { params: { project_id: 7 } }); // sends no body at all
+```
+
+The first throws a bare `SyntaxError` on a *successful* response; the second omits the
+upload entirely, because `ApiRequestBody` only ever looks at `application/json` and so
+reports "no body" for a body the server declares as required. So `request` narrows its
+method to `ApiJsonMethod<P>` and the four wrappers take `ApiJsonRoutesWith<M>` — both
+computed from the snapshot, both the exact complement of the binary helpers' route unions.
+`DELETE /icon` stays available to `client.remove`: only the icon's `GET` and `PUT` move
+bytes. A caller that reaches a JSON method through a cast or plain JavaScript is refused at
+runtime too, **before anything is sent**, by `BINARY_OPERATIONS` — a runtime map whose type
+is computed from the snapshot, so a route that gains or loses a binary operation makes its
+initializer a compile error rather than letting it go stale.
+
+An `Idempotency-Key` is generated automatically on `POST` and on `putBinary` (because
+`PUT /icon` declares `idempotency="required"`), and **nowhere else**. The flag is passed
+into the header builder rather than read off the verb: deriving it from `PUT` would hand a
+generated key to every future `PUT` route as well. A caller's own `idempotencyKey` is still
+forwarded on any method.
 
 The `PUT /icon` request body is declared through FastAPI's `openapi_extra`, not a body
 parameter: a parameter would make the framework read and buffer the upload **before**

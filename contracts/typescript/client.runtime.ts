@@ -267,6 +267,74 @@ async function aNonEnvelopeRefusalStillSurfaces() {
   if (caught instanceof ApiError) equal("it falls back to HTTP_ERROR", caught.code, "HTTP_ERROR");
 }
 
+// --- 4. The JSON methods refuse a binary operation before sending anything. --------
+
+async function theJsonClientRefusesABinaryOperation() {
+  const fake = recorder(() => jsonEnvelope(null));
+  const client = new PlatformClient("", fake.impl);
+  // The compile-time exclusion is the real guard (`typecheck.ts` asserts both of the
+  // reviewed calls fail to compile); this is the same refusal for a caller that arrived
+  // through a cast or plain JavaScript. A successful PNG reaching `response.json()`
+  // throws a bare `SyntaxError` that names neither the route nor the fix.
+  const escaped = client as unknown as {
+    get(path: string, options: unknown): Promise<unknown>;
+    request(method: string, path: string, options: unknown): Promise<unknown>;
+  };
+
+  for (const [what, call] of [
+    ["get", () => escaped.get(ICON_ROUTE, { params: { project_id: 7 } })],
+    ["request put", () => escaped.request("put", ICON_ROUTE, { params: { project_id: 7 } })],
+  ] as const) {
+    let caught: unknown;
+    try {
+      await call();
+    } catch (error) {
+      caught = error;
+    }
+    check(`the JSON client refuses ${what} on a binary route`, caught instanceof Error, String(caught));
+    check(
+      `the refusal of ${what} names the fix`,
+      caught instanceof Error && caught.message.includes("putBinary()/getBinary()"),
+      caught instanceof Error ? caught.message : String(caught),
+    );
+  }
+  // The point of refusing *before* sending: nothing reached the network.
+  equal("nothing was sent", fake.calls.length, 0);
+}
+
+async function theJsonClientStillServesTheIconDelete() {
+  const fake = recorder(() => jsonEnvelope({ deleted: true }, 200, { ETag: '"5"' }));
+  const client = new PlatformClient("", fake.impl, "csrf");
+  // Only the icon's GET and PUT move bytes. Refusing the whole *route* would break this.
+  const removed = await client.remove(ICON_ROUTE, { params: { project_id: 7 }, ifMatch: 4 });
+  equal("the icon delete is an ordinary enveloped write", removed.data.deleted, true);
+  equal("and it is sent", fake.calls[0]?.method, "DELETE");
+}
+
+// --- 5. A generic PUT gets no automatic Idempotency-Key. ---------------------------
+
+async function aGenericPutDoesNotGenerateAnIdempotencyKey() {
+  const fake = recorder(() => jsonEnvelope({ deleted: true }));
+  const client = new PlatformClient("", fake.impl, "csrf");
+  // `putBinary` generates one because `PUT /icon` declares `idempotency="required"`.
+  // Reading that off the *verb* would hand a key to every future PUT route as well, and
+  // a key the caller never chose cannot be reused to retry safely.
+  const escaped = client as unknown as {
+    request(method: string, path: string, options: unknown): Promise<unknown>;
+  };
+  await escaped.request("delete", ICON_ROUTE, { params: { project_id: 7 }, ifMatch: 4 });
+  check(
+    "a non-create write sends no generated key",
+    fake.calls[0]?.headers["Idempotency-Key"] === undefined,
+    String(fake.calls[0]?.headers["Idempotency-Key"]),
+  );
+  // A caller's own key is still forwarded, on any method.
+  const second = recorder(() => jsonEnvelope({ deleted: true }));
+  const client2 = new PlatformClient("", second.impl, "csrf");
+  await client2.remove(ICON_ROUTE, { params: { project_id: 7 }, ifMatch: 4, idempotencyKey: "k" });
+  equal("an explicit key is forwarded", second.calls[0]?.headers["Idempotency-Key"], "k");
+}
+
 const CASES = [
   optionalQueryIsSerialized,
   nullIsSkippedToo,
@@ -280,6 +348,9 @@ const CASES = [
   binaryDownloadReturnsBytes,
   binaryDownloadErrorsAreTheJsonEnvelope,
   aNonEnvelopeRefusalStillSurfaces,
+  theJsonClientRefusesABinaryOperation,
+  theJsonClientStillServesTheIconDelete,
+  aGenericPutDoesNotGenerateAnIdempotencyKey,
 ];
 
 async function main(): Promise<void> {
@@ -291,7 +362,7 @@ async function main(): Promise<void> {
     }
   }
   // A traversal that silently stopped running cases would otherwise "pass".
-  if (checks < 25) failures.push(`only ${checks} assertions ran — the harness did not execute`);
+  if (checks < 35) failures.push(`only ${checks} assertions ran — the harness did not execute`);
   if (failures.length > 0) {
     for (const failure of failures) console.error(`FAIL ${failure}`);
     console.error(`${failures.length} of ${checks} client runtime assertions failed`);

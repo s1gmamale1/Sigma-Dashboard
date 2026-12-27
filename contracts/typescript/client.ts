@@ -46,7 +46,10 @@ export type ApiMethod<P extends ApiRoute> = {
   [M in HttpMethod]-?: [NonNullable<ApiPaths[P][M & keyof ApiPaths[P]]>] extends [never] ? never : M;
 }[HttpMethod];
 
-type Operation<P extends ApiRoute, M extends ApiMethod<P>> = ApiPaths[P][M & keyof ApiPaths[P]];
+/** `M` is deliberately unconstrained: the intersection narrows it, and demanding
+ *  `M extends ApiMethod<P>` would make this unusable from `ApiJsonMethod<P>`, which the
+ *  checker cannot prove is a subset of `ApiMethod<P>` while `P` is still generic. */
+type Operation<P extends ApiRoute, M> = ApiPaths[P][M & keyof ApiPaths[P]];
 
 /** The same operation, reachable **without** first proving `M extends ApiMethod<P>`.
  *
@@ -164,6 +167,41 @@ export type ApiBinaryDownloadRoute = {
     ? never
     : P;
 }[ApiRoutesWith<"get">];
+
+/** True when *either* half of this operation moves raw bytes. Both halves matter and for
+ *  different reasons: a binary **response** handed to the JSON client parses a PNG as
+ *  JSON and throws `SyntaxError`, and a binary **request body** sent through it is
+ *  omitted entirely, because `ApiRequestBody` only ever looks at `application/json` and
+ *  so reports "no body" for an upload the server declares as required. */
+type OpIsBinary<Op> = [OpBinaryRequestBody<Op>] extends [never]
+  ? [OpBinaryResponse<Op>] extends [never]
+    ? false
+    : true
+  : true;
+
+/** The methods of this route that the **JSON** client may be used on: every declared
+ *  method except the binary ones. This is the reciprocal of `ApiBinaryUploadRoute` /
+ *  `ApiBinaryDownloadRoute` — dedicated binary helpers are only half the guarantee, the
+ *  generic methods have to refuse what the helpers exist for. */
+export type ApiJsonMethod<P extends ApiRoute> = {
+  [M in HttpMethod]-?: [NonNullable<ApiPaths[P][M & keyof ApiPaths[P]]>] extends [never]
+    ? never
+    : OpIsBinary<OperationFor<P, M>> extends true
+      ? never
+      : M;
+}[HttpMethod];
+
+/** The binary methods of a route, i.e. exactly what `ApiJsonMethod` removes. */
+export type ApiBinaryMethod<P extends ApiRoute> = Exclude<ApiMethod<P>, ApiJsonMethod<P>>;
+
+/** The routes the JSON wrappers accept for `M`. `DELETE /icon` stays in this set: only
+ *  the icon's `GET` and `PUT` move bytes, its delete is an ordinary enveloped write. */
+export type ApiJsonRoutesWith<M extends HttpMethod> = {
+  [P in ApiRoute]: M extends ApiJsonMethod<P> ? P : never;
+}[ApiRoute];
+
+/** Every route with at least one binary operation. */
+export type ApiBinaryRoute = ApiBinaryUploadRoute | ApiBinaryDownloadRoute;
 
 type OpSuccessEnvelope<Op> = Op extends { responses: infer R }
   ? R extends { 200: { content: { "application/json": infer E } } }
@@ -391,9 +429,41 @@ export function newIdempotencyKey(): string {
   return `idem-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
-/** Methods whose routes declare `idempotency="required"` server-side: every create, and
- *  the lane's one `PUT` (the icon upload), which refuses a keyless request outright. */
-const KEY_REQUIRED_METHODS = new Set(["POST", "PUT"]);
+const CREATE_METHODS = new Set(["POST"]);
+
+/**
+ * The binary operations, as runtime data — and **exhaustively checked against the
+ * snapshot**, which is what keeps it from becoming a second source of truth.
+ *
+ * The type is computed: the keys are every route with a binary operation and each value's
+ * keys are exactly that route's binary methods. So a route that gains a binary operation,
+ * loses one, or stops being binary altogether makes this initializer a compile error until
+ * it is updated — a hand-maintained list with no such tie would silently go stale, and
+ * this one has to exist because the generated types are erased at runtime.
+ *
+ * `DELETE /icon` is deliberately absent: only the icon's `GET` and `PUT` move bytes.
+ */
+const BINARY_OPERATIONS: {
+  readonly [P in ApiBinaryRoute]: { readonly [M in ApiBinaryMethod<P>]: true };
+} = {
+  "/api/v1/platform/projects/{project_id}/icon": { get: true, put: true },
+};
+
+/** The JSON client's runtime refusal, thrown **before** anything is sent.
+ *
+ *  The compile-time exclusion above is the real guard; this is for a caller that reached
+ *  the method through `any`, a cast, or plain JavaScript. Without it the two failures are
+ *  silent and confusing: a successful PNG arrives at `response.json()` as a `SyntaxError`
+ *  with no mention of the route, and an upload is sent with no body at all. */
+function refuseBinaryOperation(method: string, path: string): void {
+  const binary = (BINARY_OPERATIONS as Record<string, Record<string, true> | undefined>)[path];
+  if (binary?.[method.toLowerCase()]) {
+    throw new Error(
+      `${method.toUpperCase()} ${path} moves raw image bytes, not JSON: ` +
+        "use putBinary()/getBinary() instead of the JSON client",
+    );
+  }
+}
 
 export class PlatformClient {
   constructor(
@@ -410,12 +480,17 @@ export class PlatformClient {
 
   /** Everything every request sends, so the JSON and the binary paths cannot drift on
    *  `If-Match` quoting, the idempotency key or CSRF. `contentType` is `undefined` for a
-   *  request with no body at all. */
+   *  request with no body at all.
+   *
+   *  `keyRequired` is passed in rather than derived from the verb: the routes that refuse
+   *  a keyless request are the creates **and** the one binary upload, and reading that off
+   *  `PUT` would hand a generated key to every future `PUT` route as well. */
   private commonHeaders(
     verb: string,
     options: CommonOptions,
     contentType: string | undefined,
     accept: string,
+    keyRequired: boolean,
   ): Record<string, string> {
     const headers: Record<string, string> = { Accept: accept };
     if (contentType !== undefined) headers["Content-Type"] = contentType;
@@ -424,7 +499,7 @@ export class PlatformClient {
       const raw = String(options.ifMatch);
       headers["If-Match"] = raw.startsWith('"') ? raw : `"${raw}"`;
     }
-    if (KEY_REQUIRED_METHODS.has(verb)) {
+    if (keyRequired) {
       headers["Idempotency-Key"] = options.idempotencyKey ?? newIdempotencyKey();
     } else if (options.idempotencyKey) {
       // Optional on updates, and resolved *before* `If-Match`: a retry of a request that
@@ -441,14 +516,21 @@ export class PlatformClient {
   }
 
   /** `method` and `path` are checked against the snapshot, and so are `params`, `query`,
-   *  `body` and the `data` this resolves to. */
-  async request<P extends ApiRoute, M extends ApiMethod<P>>(
+   *  `body` and the `data` this resolves to.
+   *
+   *  `M` is narrowed to this route's **JSON** methods, so the icon's `GET` and `PUT` are
+   *  not reachable from here: one would parse a PNG as JSON, the other would send no body
+   *  at all for a body the server declares as required. */
+  async request<P extends ApiRoute, M extends ApiJsonMethod<P>>(
     method: M,
     path: P,
     ...rest: OptionsArgs<Operation<P, M>>
-  ): Promise<Result<ApiData<P, M>>> {
-    const options = (rest[0] ?? {}) as RequestOptions<P, M>;
-    const verb = method.toUpperCase();
+  ): Promise<Result<OpData<Operation<P, M>>>> {
+    type Op = Operation<P, M>;
+    const options = (rest[0] ?? {}) as OptionsOf<Op>;
+    const verb = (method as string).toUpperCase();
+    // Belt and braces for a caller that arrived through `any`, a cast or plain JS.
+    refuseBinaryOperation(verb, path);
     const url =
       buildPath(path, options.params as Record<string, string | number> | undefined) +
       buildQuery(options.query as Record<string, unknown> | undefined);
@@ -457,6 +539,7 @@ export class PlatformClient {
       options,
       options.body === undefined ? undefined : "application/json",
       "application/json",
+      CREATE_METHODS.has(verb),
     );
 
     const response = await this.fetchImpl(`${this.baseUrl}${url}`, {
@@ -467,10 +550,10 @@ export class PlatformClient {
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
     });
 
-    const envelope = (await response.json()) as Envelope<ApiData<P, M>>;
+    const envelope = (await response.json()) as Envelope<OpData<Op>>;
     if (!response.ok || envelope.error) throw apiErrorFrom(response, envelope);
     return {
-      data: envelope.data as ApiData<P, M>,
+      data: envelope.data as OpData<Op>,
       etag: response.headers.get("ETag") ?? undefined,
       replayed: response.headers.get("Idempotency-Replayed") === "true",
     };
@@ -497,6 +580,9 @@ export class PlatformClient {
       options,
       (options.contentType as string | undefined) ?? "image/png",
       "application/json",
+      // This route declares `idempotency="required"`, which is why the key is generated
+      // here and not off the verb: a generic `PUT` gets no automatic key.
+      true,
     );
 
     const response = await this.fetchImpl(`${this.baseUrl}${url}`, {
@@ -554,22 +640,23 @@ export class PlatformClient {
     };
   }
 
-  /** The four convenience wrappers keep their old shape; only `path` and `options` are
-   *  now tied to the snapshot, so each one refuses a route that does not declare its
-   *  method. */
-  get<P extends ApiRoutesWith<"get">>(path: P, ...rest: WrapperArgs<P, "get">) {
-    return this.request("get" as Extract<"get", ApiMethod<P>>, path, ...(rest as [never]));
+  /** The four convenience wrappers keep their old shape; `path` and `options` are tied to
+   *  the snapshot, so each one refuses a route that does not declare its method — and,
+   *  through `ApiJsonRoutesWith`, a route whose operation for that method is binary.
+   *  `client.get(iconRoute, ...)` is therefore a compile error, not a `SyntaxError`. */
+  get<P extends ApiJsonRoutesWith<"get">>(path: P, ...rest: WrapperArgs<P, "get">) {
+    return this.request("get" as Extract<"get", ApiJsonMethod<P>>, path, ...(rest as [never]));
   }
 
-  create<P extends ApiRoutesWith<"post">>(path: P, ...rest: WrapperArgs<P, "post">) {
-    return this.request("post" as Extract<"post", ApiMethod<P>>, path, ...(rest as [never]));
+  create<P extends ApiJsonRoutesWith<"post">>(path: P, ...rest: WrapperArgs<P, "post">) {
+    return this.request("post" as Extract<"post", ApiJsonMethod<P>>, path, ...(rest as [never]));
   }
 
-  update<P extends ApiRoutesWith<"patch">>(path: P, ...rest: WrapperArgs<P, "patch">) {
-    return this.request("patch" as Extract<"patch", ApiMethod<P>>, path, ...(rest as [never]));
+  update<P extends ApiJsonRoutesWith<"patch">>(path: P, ...rest: WrapperArgs<P, "patch">) {
+    return this.request("patch" as Extract<"patch", ApiJsonMethod<P>>, path, ...(rest as [never]));
   }
 
-  remove<P extends ApiRoutesWith<"delete">>(path: P, ...rest: WrapperArgs<P, "delete">) {
-    return this.request("delete" as Extract<"delete", ApiMethod<P>>, path, ...(rest as [never]));
+  remove<P extends ApiJsonRoutesWith<"delete">>(path: P, ...rest: WrapperArgs<P, "delete">) {
+    return this.request("delete" as Extract<"delete", ApiJsonMethod<P>>, path, ...(rest as [never]));
   }
 }

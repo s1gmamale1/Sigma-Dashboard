@@ -11,8 +11,10 @@ import {
   type ApiBinaryDownloadRoute,
   type ApiBinaryRequestBody,
   type ApiBinaryResponse,
+  type ApiBinaryMethod,
   type ApiBinaryUploadRoute,
   type ApiData,
+  type ApiJsonMethod,
   type ApiMethod,
   type ApiPathParams,
   type ApiQueryParams,
@@ -87,7 +89,18 @@ export async function binary() {
     params: { project_id: 7 },
   });
   const raw: Uint8Array = image.data;
-  return { iconVersion, length: raw.length, contentType: image.contentType };
+  // `DELETE /icon` is *not* binary — it is an ordinary enveloped write — so the JSON
+  // wrapper must keep accepting it. Excluding the whole route would break this.
+  const removed = await client.remove("/api/v1/platform/projects/{project_id}/icon", {
+    params: { project_id: 7 },
+    ifMatch: 4,
+  });
+  return {
+    iconVersion,
+    length: raw.length,
+    contentType: image.contentType,
+    deleted: removed.data.deleted,
+  };
 }
 
 // --- The mistakes must not compile. ------------------------------------------------
@@ -172,6 +185,27 @@ export async function mistakes() {
     // @ts-expect-error — a JSON body is not raw bytes.
     body: { icon: "data:image/png;base64,..." },
   });
+
+  // --- The JSON methods must refuse the binary operations (the reciprocal rule) ---
+  //
+  // Dedicated binary helpers are only half the guarantee. Both calls below used to
+  // compile: the first parses a successful PNG as JSON and throws `SyntaxError`, the
+  // second sends no body at all for a body the server declares as required, because
+  // `ApiRequestBody` only ever looks at `application/json`.
+
+  // @ts-expect-error — the icon's GET serves `image/png`: use `getBinary`.
+  await client.get("/api/v1/platform/projects/{project_id}/icon", { params: { project_id: 7 } });
+
+  // @ts-expect-error — the icon's PUT takes raw bytes: use `putBinary`.
+  await client.request("put", "/api/v1/platform/projects/{project_id}/icon", {
+    params: { project_id: 7 },
+    ifMatch: 3,
+  });
+
+  // @ts-expect-error — and the low-level call is narrowed on the download too.
+  await client.request("get", "/api/v1/platform/projects/{project_id}/icon", {
+    params: { project_id: 7 },
+  });
 }
 
 // --- The exported type helpers resolve to real shapes, not `any`. ------------------
@@ -197,4 +231,8 @@ export const assertions = {
   downloadMedia: "image/png" satisfies ApiBinaryResponse<IconRoute, "get">,
   uploadRoute: "/api/v1/platform/projects/{project_id}/icon" satisfies ApiBinaryUploadRoute,
   downloadRoute: "/api/v1/platform/projects/{project_id}/icon" satisfies ApiBinaryDownloadRoute,
+  // The reciprocal: the icon's binary methods are gone from its JSON method set, and its
+  // `delete` is still in it. These two lines are what keep the exclusion precise.
+  iconJsonMethods: "delete" satisfies ApiJsonMethod<IconRoute>,
+  iconBinaryMethods: ["get", "put"] satisfies ApiBinaryMethod<IconRoute>[],
 };
