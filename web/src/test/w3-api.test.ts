@@ -67,11 +67,13 @@ describe("all eight W3 endpoint transports", () => {
     body = { data: { ...data, needs_attention: [row] }, meta: {}, error: null };
     await expect(w3Api.home()).resolves.toMatchObject({ needs_attention: [{ person_display_name: null, person_slug: null }] });
 
-    // A non-string name is not a name: never coerced into one on screen.
+    // A non-string name is not a name: never coerced into one on screen, and
+    // never worth the page either. The row is identified by `person_id`
+    // regardless, so an out-of-contract join field costs that field alone.
     body = { data: { ...data, needs_attention: [{ ...row, person_display_name: 71 }] }, meta: {}, error: null };
-    await expect(w3Api.home()).rejects.toMatchObject({ code: "malformed_response" });
+    await expect(w3Api.home()).resolves.toMatchObject({ needs_attention: [{ person_id: 71, person_display_name: null }] });
     body = { data: { ...data, needs_attention: [{ ...row, person_slug: 71 }] }, meta: {}, error: null };
-    await expect(w3Api.home()).rejects.toMatchObject({ code: "malformed_response" });
+    await expect(w3Api.home()).resolves.toMatchObject({ needs_attention: [{ person_id: 71, person_slug: null }] });
   });
   it("encodes the performance person filter", async () => {
     body = { data: { items: [], totals: { people_count: 0, evaluation_count: 0, feedback_count: 0 } }, meta: {}, error: null };

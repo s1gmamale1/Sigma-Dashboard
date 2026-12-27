@@ -655,3 +655,61 @@ describe("returning to the front", () => {
     await act(async () => { release(); });
   });
 });
+
+/* -------------------------------------------------------------------------- */
+/* 5. W5 gate carry: a join field out of contract, and a blank directory name  */
+/* -------------------------------------------------------------------------- */
+
+describe("A join field the server sends out of contract costs its own row only", () => {
+  it("keeps the whole Home read when person_display_name is not a string", async () => {
+    // Out of contract: GET /home promises `string | null`. The row is still
+    // identified by `person_id`, so the name is the only thing that is lost.
+    w3Payloads["/home"] = homeWith({ ...NAMED_ATTENTION, person_display_name: 12345 });
+    renderAt("/");
+    expect(within(await personRow()).getByRole("link", { name: "Person #71" })).toHaveAttribute("href", "/people/71");
+    // The page itself is intact: the metrics loaded and nothing failed.
+    expect(screen.getByText("12")).toBeTruthy();
+    expect(screen.queryByText(/Data is unavailable/i)).toBeNull();
+    expect(screen.queryByText("12345")).toBeNull();
+  });
+
+  it("keeps the whole Home read when person_slug is not a string", async () => {
+    w3Payloads["/home"] = homeWith({ ...NAMED_ATTENTION, person_slug: { handle: "synthetic" } });
+    renderAt("/");
+    const row = await personRow();
+    expect(within(row).getByRole("link", { name: NAMED_ATTENTION.person_display_name })).toBeTruthy();
+    expect(screen.queryByText(/Data is unavailable/i)).toBeNull();
+  });
+});
+
+/** A directory row whose `display_name` is blank: in contract (a string), and
+ * the row Home's `Person #6` reference lands on. */
+const BLANK_PERSON = { id: 6, slug: "synthetic-blank", display_name: "   ", active: true, sort_order: 2, created_at: "2026-12-20T20:26:47.620615+03:00" };
+
+describe("A blank display_name still names its link", () => {
+  it("renders the People directory row as the same id reference Home uses", async () => {
+    w3Payloads["/people"] = { items: [BLANK_PERSON], total: 1 };
+    renderAt("/people");
+    const link = await screen.findByRole("link", { name: "Person #6" });
+    expect(link).toHaveAttribute("href", "/people/6");
+    // An empty link is one with no text to click: this one has text.
+    expect(link.textContent?.trim()).toBe("Person #6");
+  });
+
+  it("renders the Performance list row as the same id reference", async () => {
+    w3Payloads["/performance"] = {
+      items: [{ person_id: 6, slug: "synthetic-blank", display_name: "", active: true, evaluation_count: 0, latest_rating: null, feedback_count: 0 }],
+      totals: { people_count: 1, evaluation_count: 0, feedback_count: 0 },
+    };
+    renderAt("/performance");
+    const link = await screen.findByRole("link", { name: "Person #6" });
+    expect(link).toHaveAttribute("href", "/performance/6");
+    expect(link.textContent?.trim()).toBe("Person #6");
+  });
+
+  it("leaves a name the server really sent alone in both lists", async () => {
+    w3Payloads["/people"] = { items: [MARKER_PERSON], total: 1 };
+    renderAt("/people");
+    expect(await screen.findByRole("link", { name: MARKER_PERSON.display_name })).toHaveAttribute("href", "/people/71");
+  });
+});

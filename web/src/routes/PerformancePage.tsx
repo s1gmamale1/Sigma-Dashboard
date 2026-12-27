@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { useW3Query, w3Api, type Evaluation, type Feedback, type PerformanceItem } from "../lib/w3Api";
-import { Empty, Facts, Metrics, PageHead, QueryState, Records, Section, Table, formatDate, formatTimestamp, isRecordId, isUnusableId, valueText, type ValueRenderers } from "../components/w3/primitives";
+import { Empty, Facts, Metrics, PageHead, QueryState, Records, Section, Table, formatDate, formatTimestamp, isRecordId, isUnusableId, personLabel, valueText, type ValueRenderers } from "../components/w3/primitives";
 import NotFoundPage from "./NotFoundPage";
 
 /**
@@ -43,7 +43,7 @@ export default function PerformancePage() {
     <div className="w3-controls"><label>Period<select className="field" value={days} onChange={event => setDays(Number(event.target.value))}>{[7, 30, 90].map(n => <option key={n} value={n}>{n} days</option>)}</select></label></div>
     <Metrics values={query.data?.totals} labels={{ people_count: "People", evaluation_count: "Evaluations", feedback_count: "Feedback" }} />
     <QueryState query={query} />
-    {query.data && (query.data.items.length ? <Table caption="Performance by person" headings={["Person", "Status", "Evaluations", "Latest rating", "Feedback"]}>{query.data.items.map(p => <tr key={p.person_id}><th scope="row"><Link to={`/performance/${encodeURIComponent(p.person_id)}`}>{p.display_name}</Link></th><td>{p.active ? "Active" : "Inactive"}</td><td>{p.evaluation_count}</td><td>{valueText(p.latest_rating)}</td><td>{p.feedback_count}</td></tr>)}</Table> : <Empty>No performance records for this period.</Empty>)}
+    {query.data && (query.data.items.length ? <Table caption="Performance by person" headings={["Person", "Status", "Evaluations", "Latest rating", "Feedback"]}>{query.data.items.map(p => <tr key={p.person_id}><th scope="row"><Link to={`/performance/${encodeURIComponent(p.person_id)}`}>{personLabel(p.display_name, p.person_id)}</Link></th><td>{p.active ? "Active" : "Inactive"}</td><td>{p.evaluation_count}</td><td>{valueText(p.latest_rating)}</td><td>{p.feedback_count}</td></tr>)}</Table> : <Empty>No performance records for this period.</Empty>)}
   </>;
 }
 export function PerformanceDetailPage() {

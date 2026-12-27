@@ -277,6 +277,16 @@ export function isUnusableId(error: unknown): boolean {
   return error instanceof ApiError && error.status === 422;
 }
 /**
+ * What a link to a person is called. A name the server really sent is the
+ * label; a blank one is no name, so the id reference stands in — the same one
+ * Home's follow-up uses, which is where a visitor arriving in the directory has
+ * just read it. Never blank: an unnamed link has no text to click and reads as
+ * an empty entry in a screen reader's link list.
+ */
+export function personLabel(name: unknown, id: string | number): string {
+  return typeof name === "string" && name.trim().length ? name.trim() : `Person #${id}`;
+}
+/**
  * A value rendered by the field's own renderer, or as plain text. The row the
  * value came from is handed over too, so one field can be shown using another
  * the same record carries — Home's Person value reads the name beside the id —

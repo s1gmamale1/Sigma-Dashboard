@@ -3,7 +3,7 @@ import { useAuth } from "../lib/auth";
 import { AREA_KEYS, canReadArea, getUserAreas } from "../lib/areas";
 import { useW3Query, w3Api, type AttendanceFollowup } from "../lib/w3Api";
 import type { AreaKey } from "../lib/types";
-import { Empty, Metrics, PageHead, QueryState, Records, Section, formatDate, isRecordId, readableValue, type ValueRenderers } from "../components/w3/primitives";
+import { Empty, Metrics, PageHead, QueryState, Records, Section, formatDate, isRecordId, personLabel, readableValue, type ValueRenderers } from "../components/w3/primitives";
 import NotFoundPage from "./NotFoundPage";
 
 const links: Record<AreaKey, string> = { home: "/", team: "/team", performance: "/performance", people: "/people", projects: "/projects", administration: "/administration" };
@@ -34,7 +34,7 @@ function personReference(value: unknown, canOpen: boolean, name: unknown) {
   const id = String(value);
   // Link text that still names the person reference when read on its own, out
   // of the row, the way a screen reader's link list presents it.
-  const text = typeof name === "string" && name.trim().length ? name.trim() : `Person #${id}`;
+  const text = personLabel(name, id);
   return canOpen && isRecordId(id) ? <Link to={`/people/${encodeURIComponent(id)}`}>{text}</Link> : text;
 }
 export default function HomePage() {
