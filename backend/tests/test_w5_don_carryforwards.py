@@ -25,14 +25,24 @@ from __future__ import annotations
 
 import hashlib
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from time import monotonic, sleep
 
 import pytest
-from sqlalchemy import MetaData, TextClause, create_engine, func, inspect, select, text
+from sqlalchemy import (
+    CheckConstraint,
+    MetaData,
+    TextClause,
+    create_engine,
+    func,
+    inspect,
+    select,
+    text,
+)
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.app import bootstrap
@@ -174,16 +184,20 @@ def test_deleting_the_highest_row_does_not_hand_its_id_to_the_next_insert(
 # --- the upgrade path for a file that already exists ------------------------ #
 
 
-def _write_w4_sqlite(path: Path) -> None:
+def _write_w4_sqlite(path: Path, customize: Callable[[MetaData], None] | None = None) -> None:
     """A file shaped like one this app wrote in W4: today's schema, but with
     every integer primary key created *without* ``AUTOINCREMENT``.
 
     Built from a copy of the metadata with the dialect keyword cleared, which is
-    exactly what the W4 DDL was.
+    exactly what the W4 DDL was. ``customize`` stands in for an operator who
+    added something to that file which the models do not know about — the only
+    way to get a table-level constraint in, since SQLite has no ``ADD CHECK``.
     """
     stale = MetaData()
     for table in Base.metadata.sorted_tables:
         table.to_metadata(stale).dialect_kwargs["sqlite_autoincrement"] = False
+    if customize is not None:
+        customize(stale)
     engine = create_engine(f"sqlite:///{path}")
     try:
         stale.create_all(engine)
@@ -320,6 +334,141 @@ def test_the_upgrade_command_rebuilds_a_w4_file_and_stops_the_reuse(tmp_path: Pa
 
     # Idempotent: a second run has nothing left to do.
     assert app_db.upgrade_sqlite_audit_columns(target) == ()
+
+
+# --- a file the operator has added to -------------------------------------- #
+
+MILESTONES = "delivery_milestones"
+
+
+def _extra_check(stale: MetaData) -> None:
+    stale.tables[MILESTONES].append_constraint(
+        CheckConstraint("title <> ''", name="ck_ops_milestone_title")
+    )
+
+
+def _sql(path: Path, *statements: str) -> None:
+    engine = create_engine(f"sqlite:///{path}")
+    try:
+        with engine.begin() as conn:
+            for statement in statements:
+                conn.exec_driver_sql(statement)
+    finally:
+        engine.dispose()
+
+
+def _objects(path: Path) -> set[tuple[str, str]]:
+    """Every explicitly created schema object in the file, as (type, name) —
+    tables, indexes, triggers and views alike, which reflection does not cover."""
+    engine = create_engine(f"sqlite:///{path}")
+    try:
+        with engine.connect() as conn:
+            return set(
+                conn.execute(
+                    text("SELECT type, name FROM sqlite_master WHERE sql IS NOT NULL")
+                ).all()
+            )
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("case", ["column", "index", "check", "trigger"])
+def test_the_upgrade_refuses_a_file_carrying_more_than_the_models(
+    case: str, tmp_path: Path
+) -> None:
+    """The rebuild recreates a table from ``Base.metadata``, so anything in the
+    file that the models do not declare would be dropped with the old table: an
+    operator's column (and its data), index, CHECK constraint or trigger.
+
+    A rebuild cannot carry what it does not know about, so the command refuses
+    before it writes anything, and names what it found.
+    """
+    target = tmp_path / "customized.db"
+    _write_w4_sqlite(target, customize=_extra_check if case == "check" else None)
+    ids = _populate(target)
+    if case == "column":
+        _sql(
+            target,
+            f"ALTER TABLE {MILESTONES} ADD COLUMN ops_note TEXT",
+            f"UPDATE {MILESTONES} SET ops_note = 'keep me'",
+        )
+        named = "ops_note"
+    elif case == "index":
+        _sql(target, f"CREATE INDEX ix_ops_milestone_title ON {MILESTONES} (title)")
+        named = "ix_ops_milestone_title"
+    elif case == "check":
+        named = "ck_ops_milestone_title"
+    else:
+        _sql(
+            target,
+            f"CREATE TRIGGER trg_ops_no_delete BEFORE DELETE ON {MILESTONES}"
+            " BEGIN SELECT RAISE(ABORT, 'ops keeps these'); END",
+        )
+        named = "trg_ops_no_delete"
+    before, objects, schema = _digest(target), _objects(target), _sqlite_schema(target)
+
+    with pytest.raises(app_db.SqliteUpgradeError) as err:
+        app_db.upgrade_sqlite_audit_columns(target)
+
+    message = str(err.value)
+    assert MILESTONES in message and named in message, message
+    assert "Nothing has been written" in message, message
+    assert _digest(target) == before, "a refused upgrade must not write to the file"
+    assert _objects(target) == objects
+    assert _sqlite_schema(target) == schema
+    assert _autoincrement_ddl(target) == set(), "nothing was rebuilt"
+
+    engine = create_engine(f"sqlite:///{target}")
+    try:
+        with engine.connect() as conn:  # No commit: the probes below stay out.
+            kept = [row[0] for row in conn.execute(text(f"SELECT id FROM {MILESTONES} ORDER BY id"))]
+            assert kept == sorted(ids[MILESTONES])
+            if case == "column":
+                notes = {row[0] for row in conn.execute(text(f"SELECT ops_note FROM {MILESTONES}"))}
+                assert notes == {"keep me"}, "the operator's column lost its data"
+            if case == "check":
+                with pytest.raises(IntegrityError, match="ck_ops_milestone_title"):
+                    conn.execute(
+                        text(
+                            f"INSERT INTO {MILESTONES} (project_id, title, created_at, updated_at)"
+                            " VALUES (1, '', '2026-01-01 00:00:00', '2026-01-01 00:00:00')"
+                        )
+                    )
+            if case == "trigger":
+                # RAISE(ABORT) comes back as an integrity failure, like a
+                # constraint — the trigger is still guarding the table.
+                with pytest.raises(IntegrityError, match="ops keeps these"):
+                    conn.execute(text(f"DELETE FROM {MILESTONES}"))
+    finally:
+        engine.dispose()
+
+
+def test_the_upgrade_ignores_additions_outside_the_tables_it_rebuilds(tmp_path: Path) -> None:
+    """The refusal above is scoped to the tables being rebuilt: an operator's own
+    table, or an index on a table the command only adds columns to, is no reason
+    to refuse — nothing drops them."""
+    target = tmp_path / "ops-extras.db"
+    _write_w4_sqlite(target)
+    _populate(target)
+    _sql(
+        target,
+        "CREATE TABLE ops_notes (id INTEGER PRIMARY KEY, note TEXT)",
+        "INSERT INTO ops_notes (note) VALUES ('keep me')",
+        "CREATE INDEX ix_ops_audit_action ON audit_logs (action)",
+    )
+
+    applied = app_db.upgrade_sqlite_audit_columns(target)
+
+    assert {change.split()[1] for change in applied if change.startswith("rebuilt")} == (
+        EXPECTED_AUTOINCREMENT_TABLES
+    )
+    assert {"ops_notes", "ix_ops_audit_action"} <= {name for _, name in _objects(target)}
+    engine = create_engine(f"sqlite:///{target}")
+    try:
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT note FROM ops_notes")).scalars().all() == ["keep me"]
+    finally:
+        engine.dispose()
 
 
 def test_the_upgrade_command_still_refuses_the_default_database(

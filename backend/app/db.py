@@ -233,6 +233,108 @@ def sqlite_tables_missing_autoincrement(target: Engine | Connection) -> tuple[st
     )
 
 
+def _render(value) -> str:
+    """A reflected value as comparable text.
+
+    Rendered rather than compared structurally because a partial index reflects
+    its ``WHERE`` as a ``TextClause``, whose repr carries the object's address —
+    two reflections of the same index would never compare equal.
+    """
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{key}: {_render(item)}" for key, item in sorted(value.items())) + "}"
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_render(item) for item in value) + "]"
+    return str(value)
+
+
+def _reflected_shape(conn: Connection, name: str) -> dict[str, dict[str, str]]:
+    """Everything a rebuild of ``name`` would have to carry, by kind and by name:
+    its columns, primary key, named constraints, indexes and triggers.
+
+    Reflected, not parsed out of ``CREATE TABLE`` text, because ``AUTOINCREMENT``
+    legitimately moves the primary key from a table constraint into the column
+    and reflection reports both spellings the same way. Triggers come from
+    ``sqlite_master``, which is the only place they appear.
+    """
+    inspector = inspect(conn)
+    return {
+        "column": {
+            column["name"]: _render((column["type"], column["nullable"], column["default"]))
+            for column in inspector.get_columns(name)
+        },
+        "primary key": {"definition": _render(inspector.get_pk_constraint(name))},
+        "unique constraint": {
+            constraint["name"] or _render(constraint): _render(constraint)
+            for constraint in inspector.get_unique_constraints(name)
+        },
+        "check constraint": {
+            constraint["name"] or _render(constraint): _render(constraint)
+            for constraint in inspector.get_check_constraints(name)
+        },
+        "foreign key": {
+            constraint["name"] or _render(constraint["constrained_columns"]): _render(constraint)
+            for constraint in inspector.get_foreign_keys(name)
+        },
+        "index": {index["name"]: _render(index) for index in inspector.get_indexes(name)},
+        "trigger": {
+            trigger: sql
+            for trigger, sql in conn.execute(
+                text(
+                    "SELECT name, sql FROM sqlite_master"
+                    " WHERE type = 'trigger' AND tbl_name = :name"
+                ),
+                {"name": name},
+            )
+        },
+    }
+
+
+def _model_shapes(names: tuple[str, ...]) -> dict[str, dict[str, dict[str, str]]]:
+    """:func:`_reflected_shape` for each named table as the *models* define it.
+
+    The models are turned into DDL in a scratch in-memory database and that is
+    reflected back, so both sides of the comparison below come from the same
+    reflection code and only a real difference can show up.
+    """
+    _register_models()
+    scratch = create_engine("sqlite://")
+    try:
+        Base.metadata.create_all(scratch, tables=[Base.metadata.tables[name] for name in names])
+        with scratch.connect() as conn:
+            return {name: _reflected_shape(conn, name) for name in names}
+    finally:
+        scratch.dispose()
+
+
+def unrecognized_sqlite_schema(conn: Connection, names: tuple[str, ...]) -> tuple[str, ...]:
+    """What the named tables carry that this app's models do not account for.
+
+    The rebuild below recreates a table from ``Base.metadata``, so it can only
+    carry what the models know about: an operator's extra column (and its data),
+    index, CHECK constraint or trigger would be dropped with the old table and
+    never come back. Nothing can infer that intent, so the command refuses on
+    anything it finds here rather than rebuilding over it.
+
+    Scoped to the tables being rebuilt. Another table of the operator's own, or
+    an index on a table this command only adds columns to, is untouched by the
+    rebuild and is therefore not reported.
+    """
+    expected = _model_shapes(names)
+    problems: list[str] = []
+    for name in names:
+        found = _reflected_shape(conn, name)
+        for kind, wanted in expected[name].items():
+            actual = found[kind]
+            problems += [f"{name} has an unexpected {kind} {key}" for key in sorted(set(actual) - set(wanted))]
+            problems += [f"{name} is missing the {kind} {key}" for key in sorted(set(wanted) - set(actual))]
+            problems += [
+                f"{name} has a {kind} {key} that does not match the models"
+                for key in sorted(set(wanted) & set(actual))
+                if actual[key] != wanted[key]
+            ]
+    return tuple(problems)
+
+
 def _register_models() -> None:
     """Import ``models`` for its side effect of registering the tables.
 
@@ -348,6 +450,12 @@ def upgrade_sqlite_audit_columns(path: str | Path) -> tuple[str, ...]:
     * a path that does not exist, or is not a regular file;
     * a file that is not a SQLite database, by its own header.
 
+    And one refusal inside the transaction, which rolls back before writing: a
+    table to be rebuilt that carries something the models do not describe
+    (:func:`unrecognized_sqlite_schema`). The rebuild recreates a table from the
+    models, so it cannot carry an operator's own column, index, constraint or
+    trigger, and dropping those silently is worse than stopping.
+
     The foreign keys are added as column-level ``CONSTRAINT ... REFERENCES``
     clauses, which is the only form SQLite's ``ALTER TABLE ADD COLUMN`` accepts
     and therefore the only form that preserves the rows. They carry the same
@@ -390,6 +498,19 @@ def upgrade_sqlite_audit_columns(path: str | Path) -> tuple[str, ...]:
                     f"{target} has no audit_logs table, so it is not a Sigma Dashboard"
                     " database. Refusing rather than guessing."
                 )
+            # Preflight, before the first write: a table the models no longer
+            # describe cannot be rebuilt from them without losing the
+            # difference, so the whole command stops here.
+            rebuild = sqlite_tables_missing_autoincrement(conn)
+            unrecognized = unrecognized_sqlite_schema(conn, rebuild)
+            if unrecognized:
+                raise SqliteUpgradeError(
+                    f"{target}: rebuilding with AUTOINCREMENT recreates a table from this"
+                    " app's own models, which would drop anything else it carries —"
+                    f" {'; '.join(unrecognized)}. Nothing has been written. Reconcile the"
+                    " file with the application schema (or rebuild those tables yourself,"
+                    " keeping your additions) and run this command again."
+                )
             for name in missing_audit_delivery_columns(conn):
                 column = audit_logs.columns[name]
                 (foreign_key,) = column.foreign_keys
@@ -407,7 +528,7 @@ def upgrade_sqlite_audit_columns(path: str | Path) -> tuple[str, ...]:
             if AUDIT_DELIVERY_INDEX not in existing:
                 conn.execute(CreateIndex(index))
                 applied.append(f"created index {AUDIT_DELIVERY_INDEX}")
-            for name in sqlite_tables_missing_autoincrement(conn):
+            for name in rebuild:
                 rows = conn.execute(text(f'SELECT COUNT(*) FROM "{name}"')).scalar()
                 _rebuild_with_autoincrement(conn, name)
                 carried = conn.execute(text(f'SELECT COUNT(*) FROM "{name}"')).scalar()
@@ -463,8 +584,9 @@ def main(argv: list[str] | None = None) -> int:
             "Adds the W4 audit_logs delivery columns and their index to an"
             " existing SQLite database, and rebuilds the W5 delivery tables with"
             " AUTOINCREMENT so no id is reused.\n"
-            "Refuses the application's default database, a missing path and a"
-            " non-SQLite file. Idempotent.",
+            "Refuses the application's default database, a missing path, a"
+            " non-SQLite file, and a table to be rebuilt that carries anything"
+            " this app's models do not describe. Idempotent.",
             file=sys.stderr,
         )
         return 2
