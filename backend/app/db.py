@@ -1,10 +1,13 @@
+import sqlite3
 from collections.abc import Generator
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
-from sqlalchemy import Connection, DateTime, create_engine, inspect, make_url, text
+from sqlalchemy import Connection, DateTime, create_engine, event, inspect, make_url, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+from sqlalchemy.pool import NullPool
 from sqlalchemy.schema import CreateIndex
 
 from .config import Settings, get_settings
@@ -125,6 +128,45 @@ def _is_the_default_database(target: Path) -> bool:
         return False
 
 
+def _open_exactly(target: Path) -> Engine:
+    """An engine bound to *exactly* the file ``target`` names, read-write, with
+    real transactions.
+
+    Three things this does not do, each of which was a way to write to the wrong
+    file or to leave half a change behind:
+
+    * **It never interpolates the path into a URL.** ``sqlite:///{target}`` looks
+      harmless until the path contains a character the URL grammar claims: a file
+      genuinely named ``dashboard.db?copy`` parses back out as the database
+      ``dashboard.db``, so the command would pass its own default-database
+      refusal and then upgrade the live database anyway. The path goes in as a
+      percent-encoded `SQLite URI filename
+      <https://sqlite.org/uri.html>`_ handed straight to the driver instead, so
+      ``?``, ``#``, ``%`` and spaces are data.
+    * **It never creates a file.** ``mode=rw`` opens an existing database and
+      fails if it is not there, which is a second lock on the existence check
+      above — the default ``mode=rwc`` is what would quietly create one.
+    * **It leaves transaction control to us.** ``isolation_level=None`` turns off
+      pysqlite's legacy implicit ``BEGIN``, which it emits for DML only and never
+      for DDL or ``SELECT``; without this, ``engine.begin()`` opens no driver
+      transaction at all and each ``ALTER TABLE`` commits on its own. The
+      ``begin`` handler then issues ``BEGIN IMMEDIATE``, so the write lock is
+      taken before the first read and ``COMMIT``/``ROLLBACK`` mean what they say.
+    """
+    uri = f"file:{quote(str(target))}?mode=rw"
+
+    def connect() -> sqlite3.Connection:
+        return sqlite3.connect(uri, uri=True, isolation_level=None)
+
+    engine = create_engine("sqlite://", creator=connect, poolclass=NullPool)
+
+    @event.listens_for(engine, "begin")
+    def _begin_immediate(conn: sqlite3.Connection) -> None:  # pragma: no branch
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+
+    return engine
+
+
 def missing_audit_delivery_columns(target: Engine | Connection) -> tuple[str, ...]:
     """Which of :data:`AUDIT_DELIVERY_COLUMNS` an existing ``audit_logs`` table
     is missing, in declaration order.
@@ -161,10 +203,12 @@ def upgrade_sqlite_audit_columns(path: str | Path) -> tuple[str, ...]:
     the file was already up to date. Idempotent, so re-running it is a no-op
     rather than an error.
 
-    Everything happens in a single transaction — SQLite's DDL is transactional —
-    so the file is either fully upgraded or untouched. Existing rows are
-    preserved: nullable ``ADD COLUMN`` with no default rewrites nothing, and the
-    table is never rebuilt (a rebuild is what would put the rows at risk).
+    Everything happens in a single ``BEGIN IMMEDIATE`` transaction — SQLite's DDL
+    is transactional, and :func:`_open_exactly` is what makes the transaction
+    real — so the file is either fully upgraded or untouched, inspection
+    included. Existing rows are preserved: nullable ``ADD COLUMN`` with no
+    default rewrites nothing, and the table is never rebuilt (a rebuild is what
+    would put the rows at risk).
 
     Refusals, all before any connection is opened so no file is ever created or
     clobbered by the attempt:
@@ -174,11 +218,11 @@ def upgrade_sqlite_audit_columns(path: str | Path) -> tuple[str, ...]:
     * a path that does not exist, or is not a regular file;
     * a file that is not a SQLite database, by its own header.
 
-    The foreign keys are added as column-level ``REFERENCES`` clauses, which is
-    the only form SQLite's ``ALTER TABLE ADD COLUMN`` accepts and therefore the
-    only form that preserves the rows. They are consequently unnamed here, where
-    the PostgreSQL migration names them; SQLite does not enforce foreign keys in
-    this app in any case, so they are documentation on that engine.
+    The foreign keys are added as column-level ``CONSTRAINT ... REFERENCES``
+    clauses, which is the only form SQLite's ``ALTER TABLE ADD COLUMN`` accepts
+    and therefore the only form that preserves the rows. They carry the same
+    names the models and the PostgreSQL migration give them, read off the model
+    rather than spelled again here.
     """
     target = Path(path)
 
@@ -204,8 +248,11 @@ def upgrade_sqlite_audit_columns(path: str | Path) -> tuple[str, ...]:
     index = next(ix for ix in audit_logs.indexes if ix.name == AUDIT_DELIVERY_INDEX)
 
     applied: list[str] = []
-    target_engine = create_engine(f"sqlite:///{target}")
+    target_engine = _open_exactly(target)
     try:
+        # `begin()` here is a genuine BEGIN IMMEDIATE, so a failure anywhere
+        # below — including on the index, after both columns are added — rolls
+        # the whole thing back and leaves the file as it was found.
         with target_engine.begin() as conn:
             inspector = inspect(conn)
             if not inspector.has_table("audit_logs"):
@@ -220,6 +267,7 @@ def upgrade_sqlite_audit_columns(path: str | Path) -> tuple[str, ...]:
                     text(
                         f'ALTER TABLE audit_logs ADD COLUMN "{name}"'
                         f" {column.type.compile(target_engine.dialect)}"
+                        f" CONSTRAINT {foreign_key.constraint.name}"
                         f" REFERENCES {foreign_key.column.table.name}"
                         f"({foreign_key.column.name}) ON DELETE {foreign_key.ondelete}"
                     )

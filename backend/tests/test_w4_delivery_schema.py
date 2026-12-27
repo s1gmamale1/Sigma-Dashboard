@@ -38,6 +38,7 @@ import sys
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 from alembic import command as alembic_command
@@ -54,7 +55,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.engine import URL, Engine
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from backend.app import bootstrap
@@ -1095,7 +1096,10 @@ def _write_pre_w4_sqlite(path: Path) -> None:
     `bootstrap.migrate_off_day` does its own legacy rebuilds and avoids SQLite's
     restrictions on dropping an indexed or referenced column.
     """
-    engine = create_engine(f"sqlite:///{path}")
+    # Not `sqlite:///{path}`: one test below names its file `dashboard.db?copy`
+    # on purpose, and that URL would send the fixture to `dashboard.db` instead.
+    uri = f"file:{quote(str(path))}?mode=rwc"
+    engine = create_engine("sqlite://", creator=lambda: sqlite3.connect(uri, uri=True))
     try:
         Base.metadata.create_all(engine)
         with engine.begin() as conn:
@@ -1114,8 +1118,17 @@ def _write_pre_w4_sqlite(path: Path) -> None:
         engine.dispose()
 
 
+def _read_only(path: Path) -> sqlite3.Connection:
+    """A read-only connection to exactly ``path``.
+
+    The path is percent-encoded rather than pasted into the URI, because one of
+    the tests below deliberately uses a filename containing a ``?``.
+    """
+    return sqlite3.connect(f"file:{quote(str(path))}?mode=ro", uri=True)
+
+
 def _audit_logs_contents(path: Path) -> tuple[list[str], list[tuple]]:
-    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    connection = _read_only(path)
     try:
         columns = [row[1] for row in connection.execute("PRAGMA table_info(audit_logs)")]
         rows = connection.execute(
@@ -1149,7 +1162,7 @@ def test_sqlite_upgrade_adds_both_columns_and_the_index_preserving_rows(tmp_path
     assert columns[-2:] == ["actor_user_id", "project_id"]
     # The pre-existing row is still there, verbatim, with the new columns NULL.
     assert rows == [_PRE_W4_AUDIT_ROW]
-    connection = sqlite3.connect(f"file:{target}?mode=ro", uri=True)
+    connection = _read_only(target)
     try:
         assert connection.execute(
             "SELECT actor_user_id, project_id FROM audit_logs"
@@ -1160,6 +1173,14 @@ def test_sqlite_upgrade_adds_both_columns_and_the_index_preserving_rows(tmp_path
             "SELECT \"table\", \"from\" FROM pragma_foreign_key_list('audit_logs')"
         ).fetchall()
         assert set(references) == {("users", "actor_user_id"), ("delivery_projects", "project_id")}
+        # ...and under the names the models and `0003_delivery_core` use, so the
+        # upgraded file does not describe its own schema differently from one
+        # `create_all` built or from PostgreSQL.
+        sql = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE name = 'audit_logs'"
+        ).fetchone()[0]
+        assert "CONSTRAINT fk_audit_logs_actor_user_id REFERENCES users(id)" in sql
+        assert "CONSTRAINT fk_audit_logs_project_id REFERENCES delivery_projects(id)" in sql
     finally:
         connection.close()
 
@@ -1263,6 +1284,183 @@ def test_sqlite_upgrade_refuses_a_database_with_no_audit_logs(tmp_path: Path) ->
         app_db.upgrade_sqlite_audit_columns(target)
 
     assert _digest(target) == before
+
+
+# --- the target is the file that was named, and nothing else ---------------- #
+
+
+@pytest.mark.parametrize("name", ["dashboard.db?copy", "dashboard.db#1", "dash board.db", "a%2fb.db"])
+def test_sqlite_upgrade_writes_to_the_named_file_not_a_url_reading_of_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """A filename is a filename, not a URL.
+
+    `sqlite:///{path}` reads a literal `?`, `#` or `%` in the path as URL
+    punctuation: a genuine file named `dashboard.db?copy` parses back out as the
+    database `dashboard.db`. That file is a *different* inode, so it passes the
+    default-database refusal honestly — and the connection then went to the live
+    default anyway, reporting the named file as upgraded while leaving it
+    untouched. Both files here are synthetic and live in `tmp_path`.
+    """
+    default = tmp_path / "dashboard.db"
+    _write_pre_w4_sqlite(default)
+    target = tmp_path / name
+    _write_pre_w4_sqlite(target)
+    monkeypatch.chdir(tmp_path)  # makes `default` the app's default database
+    default_before = _digest(default)
+
+    applied = app_db.upgrade_sqlite_audit_columns(target)
+
+    assert applied[:2] == (
+        "added column audit_logs.actor_user_id",
+        "added column audit_logs.project_id",
+    )
+    assert _audit_logs_contents(target)[0][-2:] == ["actor_user_id", "project_id"]
+    assert _audit_logs_contents(target)[1] == [_PRE_W4_AUDIT_ROW]
+    # The default database is byte-identical: it was never opened.
+    assert _digest(default) == default_before
+    assert _audit_logs_contents(default)[0] == [
+        "id", "actor", "action", "resource", "detail_json", "created_at"
+    ]
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(["dashboard.db", name])
+
+
+@pytest.mark.parametrize("name", ["ghost.db", "ghost.db?mode=rwc", "ghost.db#1"])
+def test_sqlite_upgrade_creates_no_file_whatever_the_path_looks_like(
+    tmp_path: Path, name: str
+) -> None:
+    """`mode=rw` on top of the existence check: the driver is never allowed to
+    create the database, so a mistyped path cannot leave a stray empty file
+    behind — nor a file under some *other* name a URL reading would have picked
+    out of this one."""
+    with pytest.raises(app_db.SqliteUpgradeError, match="not an existing file"):
+        app_db.upgrade_sqlite_audit_columns(tmp_path / name)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+# --- all of it, or none of it ----------------------------------------------- #
+
+
+class _FailAfterStatements:
+    """Stand-in for `app_db.text` that raises once `allowed` statements have been
+    built, so the upgrade can be interrupted part-way through its ALTERs."""
+
+    def __init__(self, allowed: int) -> None:
+        self.allowed = allowed
+        self.seen = 0
+
+    def __call__(self, statement: str):
+        self.seen += 1
+        if self.seen > self.allowed:
+            raise RuntimeError("injected failure")
+        return text(statement)
+
+
+@pytest.mark.parametrize("allowed", [0, 1])
+def test_sqlite_upgrade_rolls_back_a_failure_part_way_through_the_alters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allowed: int
+) -> None:
+    """`allowed=0` fails before the first ALTER, `allowed=1` after it.
+
+    pysqlite's legacy transaction handling emits its implicit BEGIN for DML
+    only — never for DDL — so `engine.begin()` alone opened no driver
+    transaction and each ALTER committed on its own. `BEGIN IMMEDIATE` is what
+    makes the rollback real, and a half-upgraded file is exactly what the boot
+    guard cannot see: it checks for the columns, and the columns would be there.
+    """
+    target = tmp_path / "legacy.db"
+    _write_pre_w4_sqlite(target)
+    before = _digest(target)
+    monkeypatch.setattr(app_db, "text", _FailAfterStatements(allowed))
+
+    with pytest.raises(RuntimeError, match="injected failure"):
+        app_db.upgrade_sqlite_audit_columns(target)
+
+    assert _audit_logs_contents(target) == (
+        ["id", "actor", "action", "resource", "detail_json", "created_at"],
+        [_PRE_W4_AUDIT_ROW],
+    )
+    assert _digest(target) == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["legacy.db"]
+
+
+def test_sqlite_upgrade_rolls_back_a_failure_creating_the_index(tmp_path: Path) -> None:
+    """The failure the boot guard would otherwise accept, injected without a
+    mock: SQLite index names are database-wide, so an index of that name on
+    another table makes `CREATE INDEX` fail *after* both ALTERs have run while
+    `get_indexes('audit_logs')` still reports it absent."""
+    target = tmp_path / "legacy.db"
+    _write_pre_w4_sqlite(target)
+    engine = create_engine(f"sqlite:///{target}")
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("CREATE INDEX ix_audit_logs_project_created ON users (id)"))
+    finally:
+        engine.dispose()
+    before = _digest(target)
+
+    with pytest.raises(OperationalError, match="already exists"):
+        app_db.upgrade_sqlite_audit_columns(target)
+
+    assert _audit_logs_contents(target) == (
+        ["id", "actor", "action", "resource", "detail_json", "created_at"],
+        [_PRE_W4_AUDIT_ROW],
+    )
+    assert _digest(target) == before
+    # And the boot guard still refuses the file, instead of being told the
+    # upgrade landed.
+    engine = create_engine(f"sqlite:///{target}")
+    try:
+        assert app_db.missing_audit_delivery_columns(engine) == ("actor_user_id", "project_id")
+    finally:
+        engine.dispose()
+
+
+def test_sqlite_upgrade_holds_a_write_lock_for_every_statement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The guarantee under the two rollback tests, observed from outside.
+
+    `BEGIN IMMEDIATE` takes the write lock up front, before the inspection that
+    decides what to do, so no other writer can slip a change in between deciding
+    and doing. A second connection with no busy timeout therefore gets
+    `SQLITE_BUSY` at every point during the upgrade — and succeeds once it is
+    over, so the lock really was released.
+    """
+    target = tmp_path / "legacy.db"
+    _write_pre_w4_sqlite(target)
+    real_text = app_db.text
+    outcomes: list[str] = []
+
+    def write_from_another_connection() -> str:
+        other = sqlite3.connect(f"file:{quote(str(target))}?mode=rw", uri=True, timeout=0)
+        try:
+            other.execute(
+                "INSERT INTO audit_logs (actor, action, resource, detail_json, created_at)"
+                " VALUES ('other', 'a', 'b', '{}', '2026-02-02 00:00:00')"
+            )
+            other.commit()
+            return "wrote"
+        except sqlite3.OperationalError as exc:
+            return str(exc)
+        finally:
+            other.close()
+
+    def spy_text(statement: str):
+        outcomes.append(write_from_another_connection())
+        return real_text(statement)
+
+    monkeypatch.setattr(app_db, "text", spy_text)
+    app_db.upgrade_sqlite_audit_columns(target)
+
+    assert outcomes == ["database is locked", "database is locked"]
+    monkeypatch.undo()
+    assert write_from_another_connection() == "wrote"
+    # Only the row the released lock allowed in; nothing leaked from the attempts.
+    assert [row[0] for row in _audit_logs_contents(target)[1]] == [
+        _PRE_W4_AUDIT_ROW[0], "other"
+    ]
 
 
 def test_sqlite_upgrade_command_is_runnable_as_a_module(tmp_path: Path) -> None:
