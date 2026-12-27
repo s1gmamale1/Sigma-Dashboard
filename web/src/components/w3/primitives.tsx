@@ -9,16 +9,49 @@ export function Empty({ children = "No records to show." }: { children?: ReactNo
   return <div className="empty"><p>{children}</p></div>;
 }
 /**
+ * The read ran out of time: nobody answered, nothing was refused, and asking
+ * again is the whole remedy. `w3Api` raises it as a neutral 408 for exactly
+ * that reason.
+ */
+function isTimedOut(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 408;
+}
+/**
+ * May this error be offered a Retry? A 401, 403 or 404 is the server refusing
+ * the session or the area, so a button inviting the visitor to ask again would
+ * both misdescribe what happened and knock on a door that is shut — and the
+ * records behind it are buried, which `concealed` is how a page learns. Nothing
+ * else is a verdict: a timeout, a 5xx, a dropped connection or a malformed
+ * payload are all "ask again".
+ */
+function isRetryable(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return true;
+  return error.status !== 401 && error.status !== 403 && error.status !== 404;
+}
+/**
  * Inline state for one read. It never speaks for a 403/404: a denial conceals
  * the whole page, so the route renders <NotFoundPage /> at its boundary before
  * this is reached. An inline not-found line here would have sat beside the
  * cached records it was supposed to replace.
+ *
+ * The Retry control is a real `<button>` in the flow of the page, so a keyboard
+ * reaches it in reading order and a screen reader announces it with the message
+ * it belongs to. It stays mounted — disabled — while the refetch runs, because
+ * unmounting the control that was just pressed drops focus to `<body>`.
  */
-export function QueryState({ query }: { query: { preview: boolean; isLoading: boolean; error: unknown; denied?: boolean } }) {
+export function QueryState({ query }: { query: { preview: boolean; isLoading: boolean; error: unknown; denied?: boolean; concealed?: boolean; isFetching?: boolean; refetch?: () => void } }) {
   if (query.preview) return <Empty>Preview only. No live data is loaded.</Empty>;
   if (query.isLoading) return <p className="empty" role="status">Loading records…</p>;
   if (query.denied) return null;
-  if (query.error) return <div className="empty" role="status">Data is unavailable. Try again later.</div>;
+  if (query.error) {
+    const canRetry = !query.concealed && isRetryable(query.error) && !!query.refetch;
+    return <div className="empty" role="status">
+      <p>{isTimedOut(query.error)
+        ? "This read timed out before the server answered."
+        : canRetry ? "Data is unavailable." : "Data is unavailable. Try again later."}</p>
+      {canRetry && <button type="button" className="action action--quiet" disabled={query.isFetching === true} onClick={() => query.refetch?.()}>Retry</button>}
+    </div>;
+  }
   return null;
 }
 export function Metrics({ values, labels }: { values?: Record<string, unknown>; labels: Record<string, string> }) {
@@ -90,6 +123,50 @@ export function humanize(value: string): string {
 export function readableValue(value: unknown): string {
   if (typeof value !== "string") return valueText(value);
   return VALUE_LABELS[value] ?? humanize(value);
+}
+/**
+ * A date with no time of day, as the platform API serializes `shift_date`,
+ * `period_start`, `period_end` and `feedback_date`: `2026-01-05`.
+ */
+const DATE_ONLY = /^(\d{4})-(\d{2})-(\d{2})$/;
+/** An instant: a date followed by a time, with or without an offset. */
+const TIMESTAMP = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/;
+/**
+ * A date the reader can read, with no clock attached.
+ *
+ * Formatted **in UTC from its own three numbers**, never through the local
+ * clock: `new Date("2026-01-05")` is midnight UTC, and a reader west of UTC
+ * renders that as the 4th. A shift date is the day it is written on, in every
+ * time zone, so the day may not move. Anything that is not a real calendar date
+ * (`2026-02-31`, a sentence, a number the server sent as text) is handed back
+ * exactly as it arrived rather than guessed at or hidden.
+ */
+export function formatDate(value: unknown): string {
+  if (typeof value !== "string") return valueText(value);
+  const parts = DATE_ONLY.exec(value.trim());
+  // A value in a date field that carries a time is still an instant.
+  if (!parts) return formatTimestamp(value);
+  const [, year, month, day] = parts.map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  // `Date.UTC` rolls February 31st into March; that is not this date.
+  if (Number.isNaN(date.getTime()) || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return value;
+  return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeZone: "UTC" }).format(date);
+}
+/**
+ * An instant the reader can read, in their own clock. The platform API
+ * serializes these with an offset (`2026-12-20T20:26:47.620615+03:00`), so the
+ * conversion is the server's own, not an assumption. A date-only value reaching
+ * a timestamp field keeps the no-shift rule above; anything unparseable is
+ * handed back as it arrived.
+ */
+export function formatTimestamp(value: unknown): string {
+  if (typeof value !== "string") return valueText(value);
+  const text = value.trim();
+  if (DATE_ONLY.test(text)) return formatDate(text);
+  if (!TIMESTAMP.test(text)) return valueText(value);
+  const date = new Date(text);
+  if (Number.isNaN(date.getTime())) return valueText(value);
+  return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
 }
 /**
  * A row id the platform read routes accept: a positive integer. `/people/abc`

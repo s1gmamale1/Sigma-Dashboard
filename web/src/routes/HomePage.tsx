@@ -3,7 +3,7 @@ import { useAuth } from "../lib/auth";
 import { AREA_KEYS, canReadArea, getUserAreas } from "../lib/areas";
 import { useW3Query, w3Api, type AttendanceFollowup } from "../lib/w3Api";
 import type { AreaKey } from "../lib/types";
-import { Empty, Metrics, PageHead, QueryState, Records, Section, isRecordId, readableValue, type ValueRenderers } from "../components/w3/primitives";
+import { Empty, Metrics, PageHead, QueryState, Records, Section, formatDate, isRecordId, readableValue, type ValueRenderers } from "../components/w3/primitives";
 import NotFoundPage from "./NotFoundPage";
 
 const links: Record<AreaKey, string> = { home: "/", team: "/team", performance: "/performance", people: "/people", projects: "/projects", administration: "/administration" };
@@ -42,6 +42,8 @@ export default function HomePage() {
   const canOpenPerson = canReadArea(user, "people") && areas.people.read;
   const attentionRender: ValueRenderers = {
     type: readableValue, chase_state: readableValue,
+    // Date-only: the day a shift was worked, which may not move with the clock.
+    shift_date: formatDate,
     person_id: value => personReference(value, canOpenPerson),
   };
   /**

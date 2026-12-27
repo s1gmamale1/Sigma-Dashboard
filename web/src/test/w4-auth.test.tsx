@@ -395,8 +395,10 @@ describe.each(["fetch", "body"] as const)("W4-4 W3 read deadline (%s)", (phase) 
     await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
 
     expect(w3Signals[0]?.aborted).toBe(true);
-    // Not a denial: the page is still the page, with a retryable message.
-    expect(screen.getByText(/data is unavailable/i)).toBeInTheDocument();
+    // Not a denial: the page is still the page, with a retryable message — and
+    // from W5 a Retry control that asks this same read again.
+    expect(screen.getByText(/timed out before the server answered/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { level: 1, name: "People" })).toBeInTheDocument();
     expect(loc()).toBe("/people");
     expect(authProbe.status).toBe("authenticated");

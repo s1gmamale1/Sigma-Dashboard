@@ -102,6 +102,14 @@ import type { AreaMap, AuthState, AuthUser, ServerSessionKnowledge } from "./typ
 
 /** Bound the complete session read (headers plus JSON), not just fetch(). */
 const SESSION_TIMEOUT_MS = 10_000;
+/**
+ * Bound the complete change-password POST (headers plus JSON) the same way. A
+ * hung request otherwise leaves the one screen a temp-password account can act
+ * on stuck on "Changing password…" with nothing to do (QA `sigma-w4-gate`
+ * Minor). Longer than the session read's deadline: this request hashes a
+ * password and revokes every session for the account before it answers.
+ */
+const CHANGE_PASSWORD_TIMEOUT_MS = 15_000;
 
 const AUTH_BASE = "/api/v1/platform/auth";
 /** The server's own three roles (backend/app/permissions.py). There is no `lead`. */
@@ -533,7 +541,13 @@ function AuthFeedbackBanner({
     >
       {alerts}
       {unverified ? (
-        <div style={bannerStyles.notice}>
+        /* A live region, so a visitor who is not watching this corner still
+           hears that the session could not be verified — and that there is a
+           retry here. `status` rather than `alert`: it is a state of affairs
+           with something to do about it, not an error, so it is announced
+           politely, after whatever the screen reader is already saying. Matches
+           the sign-in screen's own notices. */
+        <div role="status" style={bannerStyles.notice}>
           <span>{timedOut ? SESSION_TIMED_OUT_MESSAGE : SESSION_UNVERIFIED_MESSAGE}</span>
           <button
             type="button"
@@ -564,6 +578,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const queueRef = useRef<Promise<unknown>>(Promise.resolve());
   /** A read must never prevent a requested server revocation. */
   const sessionControllerRef = useRef<AbortController | null>(null);
+  /**
+   * The change-password POST in flight, so its own deadline — and a sign-out —
+   * can stop waiting for it. A password change may not prevent a requested
+   * revocation either: the queue is serialized, so a sign-out can only take its
+   * turn once this POST has given up.
+   */
+  const changePasswordControllerRef = useRef<AbortController | null>(null);
+  /**
+   * Sign-outs *requested* over this provider's lifetime, monotonic. A password
+   * change that settles after one of these started may not publish anything:
+   * the visitor asked to leave, and the sign-out owns the state from then on.
+   */
+  const signOutRequestsRef = useRef(0);
   /** Logins and logouts requested but not yet settled (queued *or* running). */
   const pendingMutationsRef = useRef(0);
   /** Reads queued before a sign-out must yield to server revocation too. */
@@ -576,6 +603,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const recheckQueuedRef = useRef(false);
   /** The mount check is reserved once per provider lifetime, effect replay or not. */
   const mountCheckStartedRef = useRef(false);
+  /**
+   * Is this tab at the front? A mount happens in the tab the visitor is looking
+   * at, and it has just asked the server, so it starts there. A ref rather than
+   * an effect-local, so an effect replay cannot forget that the tab is away.
+   */
+  const atFrontRef = useRef(true);
   /** Numbers each login/logout, so feedback can tell older from newer. */
   const mutationSeqRef = useRef(0);
   /** An uncertain login awaiting the session check that may vindicate it. */
@@ -1042,6 +1075,76 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("pageshow", onPageShow);
   }, [refreshSession]);
 
+  /**
+   * A tab brought back to the front *without* a persisted `pageshow` — switched
+   * away from and back, or left for another application — keeps every byte of
+   * its React state and its query cache. Inside the client's 30s staleTime
+   * window nothing re-asks the server, so a session revoked, expired or put
+   * under a password-change obligation while the tab was in the background
+   * stayed invisible, and the records read under it stayed on screen (W4 gate,
+   * *Minor*).
+   *
+   * The revalidation is deliberately *quiet*: it does not raise an ask, so the
+   * derived gate stays open and the page does not blank to "Checking your
+   * session…" on every tab switch. Concealment does not depend on the gate —
+   * `writeKnowledge` clears the whole query cache the moment the answer is a
+   * confirmed absence or an account that owes a password change, and the guards
+   * then move the visitor to `/login` or `/change-password`. A persisted
+   * `pageshow` keeps its gate-closing ask: a restored page is an unverified
+   * render, while a tab that merely lost focus has been running all along.
+   */
+  useEffect(() => {
+    const revalidateFront = () => {
+      // A login or logout owns the queue: its own answer is the authority on the
+      // session, and a read sent now could sit in front of a revocation.
+      if (pendingMutationsRef.current > 0) return;
+      // A change-password POST renders its own form and is in flight; nothing
+      // here may queue work in front of it or re-ask the session it is about to
+      // invalidate itself.
+      if (changePasswordControllerRef.current) return;
+      // An answer is already owed (the mount check, a pageshow, a 401
+      // reconciliation): that check will speak for this moment too.
+      if (gateIsClosed() || recheckQueuedRef.current) return;
+      const { user } = knowledgeRef.current;
+      // Nobody is signed in, or the viewer is a preview standing over no claim
+      // about the server. Preview is entered deliberately and may not be ended
+      // by a tab switch.
+      if (!user || user.isMocked) return;
+      void enqueueSessionCheck();
+      // The visible reads, not just the session: a 403 the backend would now
+      // give is only seen by asking. `refetchType: "active"` refetches the
+      // mounted observers whatever their staleTime, and leaves the rest to be
+      // re-asked by whichever page mounts them next.
+      void queryClient?.invalidateQueries({ queryKey: ["w3"], refetchType: "active" });
+    };
+    /**
+     * One revalidation per return to the front. Switching tabs fires `blur`
+     * then `visibilitychange`, and coming back fires `visibilitychange` then
+     * `focus`; switching applications fires only `blur` / `focus`. Tracking
+     * whether this tab is *away* is what coalesces the pair — the first event to
+     * find it away revalidates and marks it back, and the second finds nothing
+     * to do.
+     */
+    const onHidden = () => { atFrontRef.current = false; };
+    const onVisible = () => {
+      if (atFrontRef.current) return;
+      atFrontRef.current = true;
+      revalidateFront();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") onHidden();
+      else onVisible();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("blur", onHidden);
+    window.addEventListener("focus", onVisible);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("blur", onHidden);
+      window.removeEventListener("focus", onVisible);
+    };
+  }, [enqueueSessionCheck, gateIsClosed, queryClient]);
+
   /* ---------------------------------------------------------------------- */
   /* Mutations                                                               */
   /* ---------------------------------------------------------------------- */
@@ -1171,7 +1274,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logout = useCallback((): Promise<void> => {
     pendingLogoutsRef.current += 1;
+    signOutRequestsRef.current += 1;
     sessionControllerRef.current?.abort();
+    // A change-password POST holds the serialized queue, so a hung one would
+    // hold the sign-out behind it for its whole deadline. Signing out wins:
+    // the POST is given up here and whatever it says afterwards publishes
+    // nothing (see `changePassword`).
+    changePasswordControllerRef.current?.abort();
     const id = (mutationSeqRef.current += 1);
     pendingMutationsRef.current += 1;
     syncGate();
@@ -1276,17 +1385,53 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // Cleared here rather than inside the queued body, so the form's own
       // message is not outranked by a stale explanation while it waits a turn.
       setPasswordChangeMessage(null);
+      /**
+       * Sign-outs already requested when the visitor pressed Change password.
+       * Captured *here*, not inside the body: the queue may be held by someone
+       * else (a return-to-front revalidation, a session check), and a sign-out
+       * pressed while this waits its turn has no controller to abort yet — read
+       * at execution time it would already be counted, and the POST would go
+       * out behind the sign-out and hold revocation for its whole deadline.
+       * Any later sign-out is the visitor leaving, and it decides where they
+       * land, so nothing below may publish knowledge, copy or a reconciliation
+       * over it; that is read at settle time, because that is when this POST
+       * would write.
+       */
+      const signOutsAtRequest = signOutRequestsRef.current;
+      const signOutIntervened = () => signOutRequestsRef.current !== signOutsAtRequest;
       // Queued like every other auth call, so it cannot interleave with a
       // session check — but deliberately *not* counted as a pending mutation:
       // the derived gate would unmount the form mid-submit, and the form owns
       // its own pending state (and its own fields, which are the password).
       return enqueue(async () => {
         const forced = mockAuthForced();
+        if (signOutIntervened()) {
+          // They asked to leave while this sat in the queue. Nothing has been
+          // sent, so there is nothing to confirm, reconcile or give up: the
+          // request is discarded unsent and the sign-out behind it runs next.
+          // 408 is the neutral status — this proves nothing about the password
+          // and claims nothing about the API (see the deadline below).
+          throw new ApiError("The password change was not sent: you asked to sign out.", {
+            status: 408,
+            code: "change_password_cancelled",
+          });
+        }
+        const controller = new AbortController();
+        changePasswordControllerRef.current = controller;
+        /** Our deadline fired, as opposed to a sign-out giving this POST up. */
+        let timedOut = false;
+        const deadline = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, CHANGE_PASSWORD_TIMEOUT_MS);
         try {
           const { data } = await apiFetch<{ password_changed?: boolean } | null>(
             `${AUTH_BASE}/change-password`,
             {
               method: "POST",
+              // One signal for fetch *and* the body read (api.ts `withAbort`),
+              // so a response whose body never arrives is bounded too.
+              signal: controller.signal,
               // apiFetch attaches X-CSRF-Token from the cookie, then the
               // in-memory login token. The passwords are arguments and nothing
               // keeps them: no storage, no provider state, no log.
@@ -1296,6 +1441,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
               }),
             },
           );
+          // A response already queued as a microtask may race the abort.
+          controller.signal.throwIfAborted();
           // A 2xx that does not confirm is not a change — same rule as logout.
           if (data?.password_changed !== true) {
             throw new ApiError("The password change was not confirmed.", {
@@ -1303,7 +1450,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
               code: "malformed_change_password_response",
             });
           }
-        } catch (error) {
+        } catch (cause) {
+          /**
+           * Our own deadline is *nobody's* answer, so it may not be reported as
+           * the unreachable API an aborted `fetch()` looks like (api.ts wraps
+           * every transport failure as status 0). 408 is the neutral status the
+           * reconciliation below already reads as "this proves nothing":
+           * `changePasswordWasRefused` excludes it deliberately, and
+           * `apiWasUnreachable` leaves it alone.
+           */
+          const error =
+            timedOut && !signOutIntervened()
+              ? new ApiError("The password change timed out.", {
+                  status: 408,
+                  code: "change_password_timeout",
+                })
+              : cause;
+          if (signOutIntervened()) {
+            // Signing out wins. The sign-out publishes its own outcome — a
+            // confirmed absence, or its own reconciliation — and this POST may
+            // not reopen the change-password screen behind it, claim a failure
+            // it cannot prove, or start a second session check. The caller
+            // still hears about it, and no POST is ever sent again.
+            throw error;
+          }
           if (error instanceof ApiError && error.status === 401) {
             // Normal session handling: a mutation's 401 is not an answer about
             // the cookie, so hold nothing and let GET /session have the word.
@@ -1324,6 +1494,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             void askForSessionCheck();
           }
           throw error;
+        } finally {
+          clearTimeout(deadline);
+          if (changePasswordControllerRef.current === controller) {
+            changePasswordControllerRef.current = null;
+          }
         }
         // Confirmed. The backend revoked every session for this account and
         // cleared the cookies, so this browser is signed out: the memory token
@@ -1333,6 +1508,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setRefusedForPasswordChange(false);
         setPasswordChangedNotice(true);
         setPasswordChangeMessage(null);
+        if (signOutIntervened()) {
+          // The change went through, so the visitor is told which password to
+          // use next — but the *session* state belongs to the sign-out they
+          // asked for, which is about to publish its own answer.
+          return;
+        }
         writeKnowledge({
           user: null,
           serverSession: "confirmed-absent",

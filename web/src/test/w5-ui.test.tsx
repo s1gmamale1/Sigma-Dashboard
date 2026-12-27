@@ -1,0 +1,431 @@
+/**
+ * W5 UI fixes, each one a Minor finding from the W4 gate:
+ *
+ * 1. "Timed-out reads have no retry control" — a read that hit this app's own
+ *    15s deadline ended on "Data is unavailable. Try again later." with nothing
+ *    to act on. A concealed 401/403/404 still gets no retry: the server refused
+ *    it, and a button inviting the visitor to ask again would both lie about
+ *    what happened and knock on a door that is shut.
+ * 2. "Shift date and other timestamps render as raw ISO strings" — including
+ *    `shift_date`, a date with no time of day, which may not move a day because
+ *    the reader's clock is west of UTC.
+ * 3. "A tab brought back to the front without a persisted `pageshow` keeps
+ *    showing pre-reset records until the next read" — inside the client's 30s
+ *    staleTime window nothing re-asks the server, so a session revoked while
+ *    the tab was in the background stays invisible.
+ */
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { RouterProvider, createMemoryRouter } from "react-router-dom";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { appRoutes } from "../app/router";
+import { ThemeProvider } from "../app/theme";
+import { ApiError, setCsrfToken } from "../lib/api";
+import { AuthProvider } from "../lib/auth";
+import { QueryState, formatDate, formatTimestamp } from "../components/w3/primitives";
+import { serverAreas, w3ReadData } from "./serverFixtures";
+
+/** Node's undici Request rejects jsdom's AbortSignal; the router only needs this. */
+class RouterRequest {
+  readonly url: string;
+  readonly method: string;
+  readonly signal?: AbortSignal;
+  constructor(input: string | URL, init: { method?: string; signal?: AbortSignal } = {}) {
+    this.url = String(input);
+    this.method = init.method ?? "GET";
+    this.signal = init.signal;
+  }
+}
+vi.stubGlobal("Request", RouterRequest);
+
+function json(status: number, body: unknown) {
+  return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+}
+
+const ADMIN = {
+  username: "synth_admin",
+  display_name: "Synthetic Admin",
+  role: "admin",
+  must_change_password: false,
+  areas: serverAreas("admin"),
+};
+/** The session the *server* holds, whatever this tab still believes. */
+let signedIn: (typeof ADMIN & { must_change_password: boolean }) | null = null;
+/** Status for every W3 read, so a refusal can arrive after a good load. */
+let w3Status = 200;
+/** W3 reads this suite answers itself; the rest get empty-but-valid payloads. */
+let w3Payloads: Record<string, unknown> = {};
+/** A read whose response never arrives, so the read's own deadline is what ends it. */
+let hangReads = false;
+/** Per-call `POST /auth/login` overrides, consumed in request order. */
+let loginQueue: Array<() => Response | Promise<Response>> = [];
+
+/**
+ * A row only an authorized 200 could have put on screen, so "the records read
+ * under the old session are gone" is provable rather than asserted about an
+ * empty payload. `created_at` carries the offset the platform API serializes.
+ */
+const MARKER_PERSON = {
+  id: 71, slug: "synthetic-marker", display_name: "Synthetic Marker Person",
+  active: true, sort_order: 1, created_at: "2026-12-20T20:26:47.620615+03:00",
+};
+/** `shift_date` is date-only — the field the gate found rendered as `2026-01-05`. */
+const ATTENTION = {
+  type: "attendance_followup", attendance_id: 91, person_id: 71,
+  shift_date: "2026-01-05", chase_state: "needs_chase",
+};
+
+const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+  const url = String(input);
+  const method = (init?.method ?? "GET").toUpperCase();
+  if (url.includes("/auth/session")) {
+    return signedIn
+      ? json(200, { data: signedIn, meta: {}, error: null })
+      : json(200, { data: null, meta: {}, error: null });
+  }
+  if (url.includes("/auth/login") && method === "POST") {
+    const override = loginQueue.shift();
+    if (override) return override();
+    signedIn = { ...ADMIN };
+    return json(200, { data: { ...ADMIN, csrf_token: "csrf-synth" }, meta: {}, error: null });
+  }
+  if (url.includes("/auth/logout") && method === "POST") {
+    signedIn = null;
+    return json(200, { data: { logged_out: true }, meta: {}, error: null });
+  }
+  if (url.includes("/auth/change-password")) return json(200, { data: { changed: true }, meta: {}, error: null });
+  const path = url.replace(/^.*\/api\/v1\/platform/, "").replace(/\?.*$/, "");
+  if (hangReads) {
+    // Rejects only when somebody aborts it: the read's deadline is the only
+    // thing that ends this, which is the case the retry control exists for.
+    return new Promise<Response>((_, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+    });
+  }
+  const w3 = path in w3Payloads ? w3Payloads[path] : w3ReadData(url);
+  if (w3 !== undefined) {
+    return w3Status === 200
+      ? json(200, { data: w3, meta: {}, error: null })
+      : json(w3Status, { data: null, meta: {}, error: { code: "unavailable", message: "Unavailable" } });
+  }
+  return json(404, { detail: "Not found" });
+});
+
+const callsTo = (fragment: string) =>
+  fetchMock.mock.calls.filter(([input]) => String(input).includes(fragment)).length;
+/** Every record the query cache still holds: concealment that only reaches the
+ * DOM is undone by the next mount, which reads the cache before the server. */
+const cachedRecords = (client: QueryClient) =>
+  client.getQueryCache().getAll().map(q => JSON.stringify(q.state.data ?? null)).join(" ");
+
+/** The client default the gate measured: 30s in which nothing re-asks a read. */
+function renderAt(path: string, staleTime = 30_000) {
+  const router = createMemoryRouter(appRoutes, { initialEntries: [path] });
+  const queryClient = new QueryClient({ defaultOptions: { queries: { staleTime, retry: false, refetchOnWindowFocus: false } } });
+  render(
+    <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <AuthProvider>
+          <RouterProvider router={router} />
+        </AuthProvider>
+      </ThemeProvider>
+    </QueryClientProvider>,
+  );
+  return { router, queryClient };
+}
+
+/** The tab goes to the background: Chrome blurs the window, then hides it. */
+async function leaveTab() {
+  await act(async () => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    window.dispatchEvent(new Event("blur"));
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+}
+/** ...and comes back: visible first, then the window takes focus. */
+async function showTab() {
+  await act(async () => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+}
+async function focusTab() {
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+}
+
+/**
+ * A reader west of UTC is where a date-only value loses a day: parsed as an
+ * instant and rendered locally, `2026-01-05` is the 4th of January.
+ */
+// `web/tsconfig` carries no node types, so the runner's env is reached through
+// a narrow cast rather than `process` itself. Node re-reads TZ per `Date`, so
+// setting it here really does move this file's clock, and only this file's.
+const runner = globalThis as unknown as { process?: { env: Record<string, string | undefined> } };
+const realTimeZone = runner.process?.env.TZ;
+beforeAll(() => { if (runner.process) runner.process.env.TZ = "America/Los_Angeles"; });
+afterAll(() => { if (runner.process) runner.process.env.TZ = realTimeZone; });
+
+beforeEach(() => {
+  window.localStorage.clear();
+  signedIn = { ...ADMIN };
+  w3Status = 200;
+  hangReads = false;
+  loginQueue = [];
+  w3Payloads = {
+    "/people": { items: [MARKER_PERSON], total: 1 },
+    "/home": { role: "admin", areas: serverAreas("admin"), summary: { active_people: 12, pending_attendance_followups: 1, recent_reports_7d: 3, users_total: 15 }, needs_attention: [ATTENTION] },
+  };
+  fetchMock.mockClear();
+  vi.stubGlobal("fetch", fetchMock);
+  Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+  setCsrfToken(null);
+});
+afterEach(() => {
+  vi.useRealTimers();
+  setCsrfToken(null);
+});
+
+/* -------------------------------------------------------------------------- */
+/* 1. Retry for a read that ran out of time                                    */
+/* -------------------------------------------------------------------------- */
+
+describe("a timed-out read", () => {
+  it("offers a keyboard-reachable Retry that asks the same read again", async () => {
+    vi.useFakeTimers();
+    hangReads = true;
+    renderAt("/people");
+    // Let the mount's session check settle and the read go out, then run out
+    // the read's own 15s deadline: it is the only thing that can end a response
+    // nobody sends, because React Query cannot time out a fetch nobody aborts.
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(callsTo("/people")).toBe(1);
+    expect(screen.getByText(/Loading records/)).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    // React Query notifies its observers from a `setTimeout(0)` scheduler, so
+    // the render that shows the error is itself a queued timer: dropping to real
+    // timers before it runs would discard it.
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    vi.useRealTimers();
+    const user = userEvent.setup();
+    const retry = await screen.findByRole("button", { name: /retry/i });
+    expect(retry.tagName).toBe("BUTTON");
+    expect(screen.queryByText(/Synthetic Marker Person/)).toBeNull();
+
+    hangReads = false;
+    const before = callsTo("/people");
+    retry.focus();
+    expect(document.activeElement).toBe(retry);
+    await user.click(retry);
+    await waitFor(() => expect(callsTo("/people")).toBe(before + 1));
+    await screen.findByText(/Synthetic Marker Person/);
+    expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
+  });
+
+  it("says the read timed out and keeps the control mounted while it refetches", () => {
+    const refetch = vi.fn();
+    render(<QueryState query={{ preview: false, isLoading: false, isFetching: true, error: new ApiError("too slow", { status: 408, code: "read_timeout" }), concealed: false, denied: false, refetch }} />);
+    expect(screen.getByText(/timed out/i)).toBeTruthy();
+    // Still mounted, so the keyboard focus that pressed it has somewhere to be.
+    const retry = screen.getByRole("button", { name: /retry/i }) as HTMLButtonElement;
+    expect(retry.disabled).toBe(true);
+  });
+});
+
+describe("a concealed refusal", () => {
+  it("offers no retry once a later error replaces the denial", () => {
+    const refetch = vi.fn();
+    render(<QueryState query={{ preview: false, isLoading: false, isFetching: false, error: new ApiError("down", { status: 503, code: "unavailable" }), concealed: true, denied: false, refetch }} />);
+    expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
+    expect(refetch).not.toHaveBeenCalled();
+  });
+
+  it("offers no retry for a 401, 403 or 404 error of its own", () => {
+    for (const status of [401, 403, 404]) {
+      render(<QueryState query={{ preview: false, isLoading: false, isFetching: false, error: new ApiError("refused", { status, code: "refused" }), concealed: false, denied: false, refetch: vi.fn() }} />);
+      expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
+      screen.getByText(/unavailable/i);
+      cleanupRender();
+    }
+  });
+});
+/** `cleanup` runs per test, not per loop iteration. */
+function cleanupRender() {
+  document.body.innerHTML = "";
+}
+
+/* -------------------------------------------------------------------------- */
+/* 2. Dates a reader can read                                                  */
+/* -------------------------------------------------------------------------- */
+
+describe("dates", () => {
+  it("keeps a date-only value on its own day west of UTC", () => {
+    const shown = formatDate("2026-01-05");
+    expect(shown).not.toBe("2026-01-05");
+    expect(shown).toMatch(/\b5\b/);
+    expect(shown).not.toMatch(/\b4\b/);
+    // The same value reaching a timestamp field may not shift either.
+    expect(formatTimestamp("2026-01-05")).toBe(shown);
+  });
+
+  it("reads an instant in the reader's own clock", () => {
+    // 20:26 at +03:00 is 09:26 in Los Angeles, on the same day.
+    expect(formatTimestamp("2026-12-20T20:26:47.620615+03:00")).toMatch(/9:26/);
+    expect(formatTimestamp("2026-12-20T20:26:47.620615+03:00")).toMatch(/\b20\b/);
+  });
+
+  it("hands back anything it cannot parse, and an em dash for nothing", () => {
+    expect(formatTimestamp("not a date")).toBe("not a date");
+    expect(formatDate("2026-02-31")).toBe("2026-02-31");
+    expect(formatTimestamp(null)).toBe("—");
+    expect(formatDate(undefined)).toBe("—");
+  });
+
+  it("renders Home's shift date and People's created date as dates", async () => {
+    renderAt("/");
+    await screen.findByText("Shift date");
+    expect(screen.queryByText("2026-01-05")).toBeNull();
+    const row = screen.getByText("Shift date").closest("div");
+    expect(within(row as HTMLElement).getByText(formatDate("2026-01-05"))).toBeTruthy();
+  });
+
+  it("renders the People directory's Created column as a date", async () => {
+    renderAt("/people");
+    await screen.findByText(/Synthetic Marker Person/);
+    expect(screen.queryByText("2026-12-20T20:26:47.620615+03:00")).toBeNull();
+    expect(screen.getByText(formatTimestamp(MARKER_PERSON.created_at))).toBeTruthy();
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* 3. A tab brought back to the front                                          */
+/* -------------------------------------------------------------------------- */
+
+describe("returning to the front", () => {
+  it("re-asks the session and the visible read inside the staleTime window", async () => {
+    const { queryClient } = renderAt("/people");
+    await screen.findByText(/Synthetic Marker Person/);
+    const sessions = callsTo("/auth/session");
+    const reads = callsTo("/people");
+
+    await leaveTab();
+    await showTab();
+    await waitFor(() => expect(callsTo("/auth/session")).toBe(sessions + 1));
+    await waitFor(() => expect(callsTo("/people")).toBe(reads + 1));
+    // Nothing was concealed: the session is still good.
+    expect(cachedRecords(queryClient)).toContain("Synthetic Marker Person");
+    await screen.findByText(/Synthetic Marker Person/);
+  });
+
+  it("coalesces the visibility and focus events into one revalidation", async () => {
+    renderAt("/people");
+    await screen.findByText(/Synthetic Marker Person/);
+    const sessions = callsTo("/auth/session");
+    const reads = callsTo("/people");
+
+    await leaveTab();
+    await showTab();
+    await focusTab();
+    await waitFor(() => expect(callsTo("/auth/session")).toBe(sessions + 1));
+    expect(callsTo("/auth/session")).toBe(sessions + 1);
+    expect(callsTo("/people")).toBe(reads + 1);
+  });
+
+  it("revalidates once when only the window takes focus back", async () => {
+    renderAt("/people");
+    await screen.findByText(/Synthetic Marker Person/);
+    const sessions = callsTo("/auth/session");
+
+    // Another application had focus; this tab was never hidden.
+    await act(async () => { window.dispatchEvent(new Event("blur")); });
+    await focusTab();
+    await waitFor(() => expect(callsTo("/auth/session")).toBe(sessions + 1));
+    expect(callsTo("/auth/session")).toBe(sessions + 1);
+  });
+
+  it("asks nothing when the tab never left the front", async () => {
+    renderAt("/people");
+    await screen.findByText(/Synthetic Marker Person/);
+    const sessions = callsTo("/auth/session");
+    const reads = callsTo("/people");
+    await showTab();
+    await focusTab();
+    expect(callsTo("/auth/session")).toBe(sessions);
+    expect(callsTo("/people")).toBe(reads);
+  });
+
+  it("conceals at once when the session was revoked while the tab was away", async () => {
+    const { router, queryClient } = renderAt("/people");
+    await screen.findByText(/Synthetic Marker Person/);
+
+    signedIn = null;
+    await leaveTab();
+    await showTab();
+    await waitFor(() => expect(router.state.location.pathname).toBe("/login"));
+    expect(screen.queryByText(/Synthetic Marker Person/)).toBeNull();
+    expect(cachedRecords(queryClient)).not.toContain("Synthetic Marker Person");
+  });
+
+  it("conceals at once when the account now owes a password change", async () => {
+    const { router, queryClient } = renderAt("/people");
+    await screen.findByText(/Synthetic Marker Person/);
+
+    signedIn = { ...ADMIN, must_change_password: true };
+    await leaveTab();
+    await showTab();
+    await waitFor(() => expect(router.state.location.pathname).toBe("/change-password"));
+    expect(screen.queryByText(/Synthetic Marker Person/)).toBeNull();
+    expect(cachedRecords(queryClient)).not.toContain("Synthetic Marker Person");
+  });
+
+  it("does not interrupt a sign-in that is still in flight", async () => {
+    signedIn = null;
+    let release!: () => void;
+    loginQueue = [() => new Promise<Response>(resolve => {
+      release = () => { signedIn = { ...ADMIN }; resolve(json(200, { data: { ...ADMIN, csrf_token: "csrf-synth" }, meta: {}, error: null })); };
+    })];
+    renderAt("/login");
+    const user = userEvent.setup();
+    await screen.findByLabelText(/username/i);
+    await user.type(screen.getByLabelText(/username/i), "synth_admin");
+    await user.type(screen.getByLabelText(/password/i), "synthetic-pass");
+    await user.click(screen.getByRole("button", { name: /sign in/i }));
+    await waitFor(() => expect(callsTo("/auth/login")).toBe(1));
+    const sessions = callsTo("/auth/session");
+
+    await leaveTab();
+    await showTab();
+    await focusTab();
+    // The queue belongs to the sign-in; a return to the front may not put a read
+    // in front of it, and may not leave an ask the login's own answer satisfies.
+    expect(callsTo("/auth/session")).toBe(sessions);
+    await act(async () => { release(); });
+    await waitFor(() => expect(callsTo("/auth/session")).toBe(sessions));
+  });
+
+  it("does not interrupt a change-password that is still in flight", async () => {
+    signedIn = { ...ADMIN, must_change_password: true };
+    renderAt("/people");
+    await screen.findByLabelText(/current password/i);
+    const user = userEvent.setup();
+    let release!: () => void;
+    const held = new Promise<Response>(resolve => {
+      release = () => resolve(json(200, { data: { changed: true }, meta: {}, error: null }));
+    });
+    fetchMock.mockImplementationOnce(async () => held);
+    await user.type(screen.getByLabelText(/current password/i), "synthetic-temp");
+    await user.type(screen.getByLabelText(/^new password/i), "synthetic-new-pass");
+    await user.type(screen.getByLabelText(/confirm new password/i), "synthetic-new-pass");
+    await user.click(screen.getByRole("button", { name: /change password/i }));
+    const sessions = callsTo("/auth/session");
+
+    await leaveTab();
+    await showTab();
+    await focusTab();
+    expect(callsTo("/auth/session")).toBe(sessions);
+    // The form is still the visitor's to submit: nothing unmounted it.
+    expect(screen.getByLabelText(/current password/i)).toBeTruthy();
+    await act(async () => { release(); });
+  });
+});
