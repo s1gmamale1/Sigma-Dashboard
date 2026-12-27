@@ -1,0 +1,218 @@
+"""Unconditional W3 core reads over existing DB models, guarded by platform areas.
+
+Date windows use UTC calendar dates, including today and the previous days - 1
+dates (never future dates). Person detail activity is all-time. Report is the
+existing daily-report model. No seeds, mock rows, or feature flags are used here.
+"""
+
+from datetime import timedelta
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from ..db import get_db, utc_now
+from ..models import AttendanceRecord, AuthSession, Evaluation, Feedback, Person, Report, User
+from ..permissions import areas_for_role, require_area
+from ..routes import ok
+from ..schemas import Envelope
+
+router = APIRouter(prefix="/api/v1/platform", tags=["Platform reads"])
+
+_PERSON_FIELDS = ("id", "slug", "display_name", "active", "sort_order", "created_at")
+_USER_FIELDS = (
+    "id", "username", "display_name", "role", "active", "must_change_password",
+    "created_at", "last_login_at",
+)
+_EVALUATION_FIELDS = (
+    "id", "person_id", "period_start", "period_end", "grade", "what", "how", "why",
+    "composite_score", "created_at", "updated_at",
+)
+_FEEDBACK_FIELDS = (
+    "id", "person_id", "feedback_date", "note", "source", "grade_adjustment", "created_at",
+)
+
+
+def _fields(row, names: tuple[str, ...]) -> dict:
+    """Explicit allowlists keep auth hashes and future internal columns off the wire."""
+    return {name: getattr(row, name) for name in names}
+
+
+def _count(db: Session, model, *conditions) -> int:
+    return db.scalar(select(func.count()).select_from(model).where(*conditions)) or 0
+
+
+def _get_or_404(db: Session, model, row_id: int):
+    row = db.get(model, row_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Not found")
+    return row
+
+
+def _performance_summary(person: Person, evaluation_count: int, latest_rating: int | None, feedback_count: int) -> dict:
+    return {
+        "person_id": person.id,
+        "slug": person.slug,
+        "display_name": person.display_name,
+        "active": person.active,
+        "evaluation_count": evaluation_count,
+        "latest_rating": float(latest_rating) if latest_rating is not None else None,
+        "feedback_count": feedback_count,
+    }
+
+
+@router.get("/home", response_model=Envelope)
+def home(user: User = Depends(require_area("home")), db: Session = Depends(get_db)) -> Envelope:
+    today = utc_now().date()
+    followups = db.scalars(
+        select(AttendanceRecord).where(AttendanceRecord.chase_state == "needs_chase")
+        .order_by(AttendanceRecord.shift_date, AttendanceRecord.id)
+    ).all()
+    return ok({
+        "role": user.role,
+        "areas": areas_for_role(user.role),
+        "summary": {
+            "active_people": _count(db, Person, Person.active.is_(True)),
+            "pending_attendance_followups": len(followups),
+            "recent_reports_7d": _count(
+                db, Report, Report.report_date >= today - timedelta(days=6), Report.report_date <= today,
+            ),
+            "users_total": _count(db, User),
+        },
+        "needs_attention": [
+            {"type": "attendance_followup", "attendance_id": row.id, "person_id": row.person_id,
+             "shift_date": row.shift_date, "chase_state": row.chase_state}
+            for row in followups
+        ],
+    })
+
+
+@router.get("/performance", response_model=Envelope)
+def performance(
+    person_id: int | None = None,
+    days: int = Query(default=30, ge=1, le=365),
+    _: User = Depends(require_area("performance")),
+    db: Session = Depends(get_db),
+) -> Envelope:
+    today = utc_now().date()
+    since = today - timedelta(days=days - 1)
+    people_query = select(Person).order_by(Person.sort_order, Person.id)
+    if person_id is not None:
+        people_query = people_query.where(Person.id == person_id)
+    people = db.scalars(people_query).all()
+    items = []
+    if people:
+        # Count and select the latest score in SQL, with a fixed number of queries
+        # regardless of the number of people. Period end defines evaluation recency.
+        person_ids = select(people_query.subquery().c.id)
+        ranked = select(
+            Evaluation.person_id, Evaluation.composite_score,
+            func.count().over(partition_by=Evaluation.person_id).label("evaluation_count"),
+            func.row_number().over(
+                partition_by=Evaluation.person_id,
+                order_by=(Evaluation.period_end.desc(), Evaluation.period_start.desc(), Evaluation.id.desc()),
+            ).label("position"),
+        ).where(
+            Evaluation.person_id.in_(person_ids), Evaluation.period_end >= since, Evaluation.period_end <= today,
+        ).subquery()
+        evaluations = {
+            row.person_id: row for row in db.execute(select(ranked).where(ranked.c.position == 1))
+        }
+        feedback_counts = dict(db.execute(
+            select(Feedback.person_id, func.count()).where(
+                Feedback.person_id.in_(person_ids), Feedback.feedback_date >= since, Feedback.feedback_date <= today,
+            ).group_by(Feedback.person_id)
+        ).all())
+        for person in people:
+            evaluation = evaluations.get(person.id)
+            items.append(_performance_summary(
+                person, evaluation.evaluation_count if evaluation else 0,
+                evaluation.composite_score if evaluation else None, feedback_counts.get(person.id, 0),
+            ))
+    return ok({"items": items, "totals": {
+        "people_count": len(items),
+        "evaluation_count": sum(item["evaluation_count"] for item in items),
+        "feedback_count": sum(item["feedback_count"] for item in items),
+    }})
+
+
+@router.get("/performance/{person_id}", response_model=Envelope)
+def person_performance(
+    person_id: int, _: User = Depends(require_area("performance")), db: Session = Depends(get_db),
+) -> Envelope:
+    person = _get_or_404(db, Person, person_id)
+    evaluations = db.scalars(
+        select(Evaluation).where(Evaluation.person_id == person_id)
+        .order_by(Evaluation.period_end.desc(), Evaluation.period_start.desc(), Evaluation.id.desc())
+    ).all()
+    feedback = db.scalars(
+        select(Feedback).where(Feedback.person_id == person_id)
+        .order_by(Feedback.feedback_date.desc(), Feedback.id.desc())
+    ).all()
+    return ok({
+        **_performance_summary(
+            person, len(evaluations), evaluations[0].composite_score if evaluations else None, len(feedback),
+        ),
+        "evaluations": [_fields(row, _EVALUATION_FIELDS) for row in evaluations],
+        "feedback": [_fields(row, _FEEDBACK_FIELDS) for row in feedback],
+    })
+
+
+@router.get("/people", response_model=Envelope)
+def people(
+    active_only: bool = False, _: User = Depends(require_area("people")), db: Session = Depends(get_db),
+) -> Envelope:
+    query = select(Person).order_by(Person.sort_order, Person.id)
+    if active_only:
+        query = query.where(Person.active.is_(True))
+    items = [_fields(person, _PERSON_FIELDS) for person in db.scalars(query)]
+    return ok({"items": items, "total": len(items)})
+
+
+@router.get("/people/{person_id}", response_model=Envelope)
+def person_profile(
+    person_id: int, _: User = Depends(require_area("people")), db: Session = Depends(get_db),
+) -> Envelope:
+    person = _get_or_404(db, Person, person_id)
+    return ok({
+        **_fields(person, _PERSON_FIELDS),
+        "activity_counts": {
+            "evaluations": _count(db, Evaluation, Evaluation.person_id == person_id),
+            "feedback": _count(db, Feedback, Feedback.person_id == person_id),
+            "reports": _count(db, Report, Report.person_id == person_id),
+            "attendance": _count(db, AttendanceRecord, AttendanceRecord.person_id == person_id),
+        },
+    })
+
+
+@router.get("/administration/overview", response_model=Envelope)
+def administration_overview(
+    _: User = Depends(require_area("administration")), db: Session = Depends(get_db),
+) -> Envelope:
+    active_sessions = db.scalar(
+        select(func.count()).select_from(AuthSession).join(User, User.id == AuthSession.user_id).where(
+            AuthSession.revoked_at.is_(None), AuthSession.expires_at > utc_now(), User.active.is_(True),
+        )
+    ) or 0
+    return ok({
+        "users_total": _count(db, User),
+        "active_users": _count(db, User, User.active.is_(True)),
+        "admins_count": _count(db, User, User.role == "admin"),
+        "active_sessions_count": active_sessions,
+        "role_area_map": {role: areas_for_role(role) for role in ("admin", "manager", "viewer")},
+    })
+
+
+@router.get("/administration/users", response_model=Envelope)
+def administration_users(
+    _: User = Depends(require_area("administration")), db: Session = Depends(get_db),
+) -> Envelope:
+    items = [_fields(user, _USER_FIELDS) for user in db.scalars(select(User).order_by(User.id))]
+    return ok({"items": items, "total": len(items)})
+
+
+@router.get("/administration/users/{user_id}", response_model=Envelope)
+def administration_user(
+    user_id: int, _: User = Depends(require_area("administration")), db: Session = Depends(get_db),
+) -> Envelope:
+    return ok(_fields(_get_or_404(db, User, user_id), _USER_FIELDS))

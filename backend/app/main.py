@@ -180,6 +180,9 @@ def create_app() -> FastAPI:
     from .platform.routes import router as platform_auth_router
     app.include_router(platform_auth_router)
 
+    from .platform.read_routes import router as platform_read_router
+    app.include_router(platform_read_router)
+
     @app.middleware("http")
     async def _no_store_platform_auth(request, call_next):
         # Session/login/logout responses (including 401/403/429) must never be
