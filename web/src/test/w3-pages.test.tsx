@@ -8,7 +8,12 @@ import { ThemeProvider } from "../app/theme";
 import type { AuthUser } from "../lib/types";
 import { serverAreas } from "./serverFixtures";
 
-const state = vi.hoisted(() => ({ user: null as AuthUser | null, status: "authenticated", isMocked: false }));
+const state = vi.hoisted(() => ({
+  user: null as AuthUser | null, status: "authenticated", isMocked: false,
+  // A 401 on a protected read reconciles through the real provider's
+  // `refreshSession`; these page tests only need to count the asks.
+  refreshSession: vi.fn(async () => null),
+}));
 vi.mock("../lib/auth", () => ({ useAuth: () => ({ ...state, logout: vi.fn() }) }));
 class RouterRequest {
   url: string; method: string; signal?: AbortSignal;
@@ -53,7 +58,10 @@ let statusFor: Record<string, number>;
 const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
   const path = new URL(String(input), "http://test").pathname.replace("/api/v1/platform", "");
   const code = statusFor[path] ?? status;
-  return new Response(JSON.stringify({ data: code === 200 ? payloads[path] : null, meta: {}, error: code === 200 ? null : { code: "not_found", message: "Not found" } }), { status: code, headers: { "Content-Type": "application/json" } });
+  const error = code === 401
+    ? { code: "unauthenticated", message: "Not authenticated" }
+    : { code: "not_found", message: "Not found" };
+  return new Response(JSON.stringify({ data: code === 200 ? payloads[path] : null, meta: {}, error: code === 200 ? null : error }), { status: code, headers: { "Content-Type": "application/json" } });
 });
 function mount(path: string, gcTime = 0) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime } } });
@@ -64,7 +72,11 @@ function mount(path: string, gcTime = 0) {
 beforeEach(() => {
   vi.stubGlobal("Request", RouterRequest);
   vi.stubGlobal("fetch", fetchMock); fetchMock.mockClear();
-  state.status = "authenticated"; state.isMocked = false; status = 200; statusFor = {}; setUser("admin");
+  state.status = "authenticated"; state.isMocked = false;
+  // Reset, not just clear: a test that makes the reconciliation do something
+  // (close the gate, unmount the page) may not leave that behind for the next.
+  state.refreshSession.mockReset(); state.refreshSession.mockImplementation(async () => null);
+  status = 200; statusFor = {}; setUser("admin");
   payloads = {
     "/home": { role: "admin", areas: state.user!.areas, summary: { active_people: 12, pending_attendance_followups: 2, recent_reports_7d: 8, users_total: 15 }, needs_attention: [attention] },
     "/performance": { items: [{ person_id: 71, slug: person.slug, display_name: person.display_name, active: true, evaluation_count: 4, latest_rating: 4.5, feedback_count: 6 }], totals: { people_count: 1, evaluation_count: 4, feedback_count: 6 } },
@@ -364,5 +376,129 @@ describe("a denial buries its sibling cache keys", () => {
     expect(screen.queryByRole("table")).toBeNull();
     await waitFor(() => expect(document.body.textContent).toMatch(/Page not found|Data is unavailable/));
     expect(screen.queryByText(person.display_name)).toBeNull();
+  });
+});
+
+/**
+ * Codex R3 Important: 401 is not a denial of one area but the end of the session
+ * every cached read was made under. The records go the moment it arrives, the
+ * provider is asked to reconcile, and only a fresh authorized 200 brings them
+ * back — on every protected route.
+ */
+describe("session expiry after a successful load", () => {
+  it.each(Object.keys(marker))("buries cached %s records and reconciles when a refetch answers 401", async path => {
+    const { client } = mount(path);
+    expect(await screen.findByText(marker[path])).toBeInTheDocument();
+    status = 401;
+    await act(async () => { await client.invalidateQueries(); });
+    await waitFor(() => expect(screen.queryByText(marker[path])).toBeNull());
+    expect(screen.queryByRole("table")).toBeNull();
+    expect(document.body.textContent).not.toMatch(/Synthetic|401|403|forbidden/i);
+    // One ask for every page, however many reads the page makes at once.
+    expect(state.refreshSession).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(Object.keys(marker))("keeps pre-401 %s records buried when a 503 follows", async path => {
+    const { client } = mount(path);
+    expect(await screen.findByText(marker[path])).toBeInTheDocument();
+    status = 401;
+    await act(async () => { await client.invalidateQueries(); });
+    await waitFor(() => expect(screen.queryByText(marker[path])).toBeNull());
+    status = 503;
+    await act(async () => { await client.invalidateQueries(); });
+    expect((await screen.findAllByText("Data is unavailable. Try again later.")).length).toBeGreaterThan(0);
+    expect(screen.queryByText(marker[path])).toBeNull();
+    expect(screen.queryByRole("table")).toBeNull();
+  });
+
+  it.each(Object.keys(marker))("restores %s records only on a fresh authorized 200", async path => {
+    const { client } = mount(path);
+    expect(await screen.findByText(marker[path])).toBeInTheDocument();
+    status = 401;
+    await act(async () => { await client.invalidateQueries(); });
+    await waitFor(() => expect(screen.queryByText(marker[path])).toBeNull());
+    status = 200;
+    await act(async () => { await client.invalidateQueries(); });
+    expect(await screen.findByText(marker[path])).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/Page not found|unavailable/i);
+  });
+
+  it("buries every area a 401 reaches, not only the refused one", async () => {
+    const { client } = mount("/people", 60_000);
+    expect(await screen.findByRole("link", { name: person.display_name })).toBeInTheDocument();
+    const navLink = (name: string) =>
+      within(screen.getByRole("navigation", { name: "Primary" })).getByRole("link", { name });
+    await userEvent.click(navLink("Performance"));
+    expect(await screen.findByRole("link", { name: person.display_name })).toBeInTheDocument();
+    // Only the Performance read is refused; the People rows are cached under
+    // their own area and were never re-asked.
+    status = 401;
+    await act(async () => { await client.refetchQueries({ type: "active" }); });
+    await waitFor(() => expect(screen.queryByRole("table")).toBeNull());
+    status = 503;
+    await userEvent.click(navLink("People"));
+    expect(screen.queryByText(person.display_name)).toBeNull();
+    await waitFor(() => expect(document.body.textContent).toMatch(/Page not found|Data is unavailable/));
+    expect(screen.queryByText(person.display_name)).toBeNull();
+  });
+
+  it("asks for one session check per authorized load, however many 401s follow", async () => {
+    const { client } = mount("/people");
+    expect(await screen.findByRole("link", { name: person.display_name })).toBeInTheDocument();
+    status = 401;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      await act(async () => { await client.invalidateQueries(); });
+    }
+    // Reconciling closes the auth gate, which remounts the page and re-asks the
+    // read: asking again on every 401 is the cycle this bound exists to stop.
+    expect(state.refreshSession).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(person.display_name)).toBeNull();
+    // An authorized 200 proves the session is good again and restores the budget.
+    status = 200;
+    await act(async () => { await client.invalidateQueries(); });
+    expect(await screen.findByText(person.display_name)).toBeInTheDocument();
+    status = 401;
+    await act(async () => { await client.invalidateQueries(); });
+    await waitFor(() => expect(screen.queryByText(person.display_name)).toBeNull());
+    expect(state.refreshSession).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the records buried when the reconciliation unmounts the page mid-401", async () => {
+    const { client } = mount("/people", 60_000);
+    expect(await screen.findByText(person.display_name)).toBeInTheDocument();
+    // What the real provider does: the ask closes the auth gate, and the closed
+    // gate unmounts the page while this read is still in flight. React Query
+    // cancels a query whose last observer leaves by *reverting* it to the state
+    // it held before the fetch — pre-401 records and all.
+    state.refreshSession.mockImplementation(async () => { cleanup(); return null; });
+    status = 401;
+    await act(async () => { await client.invalidateQueries(); });
+    expect(state.refreshSession).toHaveBeenCalledTimes(1);
+    const cached = client.getQueryCache().getAll().map(q => JSON.stringify(q.state.data ?? null)).join(" ");
+    expect(cached).not.toContain(person.display_name);
+    expect(cached).toContain("w3Concealed");
+  });
+
+  it("holds the bound when a sibling read answers 200 beside the refused one", async () => {
+    const { client } = mount("/administration");
+    expect(await screen.findByText(platformUser.display_name)).toBeInTheDocument();
+    // Administration reads the overview and the user table at once. Only the
+    // table is refused: under the real provider every reconciliation closes the
+    // gate, remounts this page and re-asks both reads, so an authorized 200
+    // from the overview may not hand the budget back to the refused table.
+    statusFor = { "/administration/users": 401 };
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      await act(async () => { await client.invalidateQueries(); });
+    }
+    expect(state.refreshSession).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(platformUser.display_name)).toBeNull();
+    // A 200 from the read that was refused is what proves the expiry is over.
+    statusFor = {};
+    await act(async () => { await client.invalidateQueries(); });
+    expect(await screen.findByText(platformUser.display_name)).toBeInTheDocument();
+    statusFor = { "/administration/users": 401 };
+    await act(async () => { await client.invalidateQueries(); });
+    await waitFor(() => expect(screen.queryByText(platformUser.display_name)).toBeNull());
+    expect(state.refreshSession).toHaveBeenCalledTimes(2);
   });
 });

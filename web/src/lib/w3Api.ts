@@ -1,4 +1,4 @@
-import { hashKey, useQuery, useQueryClient, type Query, type QueryClient } from "@tanstack/react-query";
+import { hashKey, notifyManager, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { apiFetch, ApiError } from "./api";
 import { useAuth } from "./auth";
 import { canReadArea, parseAreas } from "./areas";
@@ -173,6 +173,16 @@ export function isDenial(error: unknown): boolean {
 }
 
 /**
+ * The server answered "there is no session" (401). Unlike a denial this says
+ * nothing about one area: the session every cached read was made under is gone,
+ * so everything read under it is unauthorized from this moment on, and the
+ * answer is not "hide this page" but "find out who, if anyone, is signed in".
+ */
+export function isSessionExpired(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 401;
+}
+
+/**
  * What a denied read leaves in the query cache in place of the records it
  * buried. React Query keeps the last successful `data` through every later
  * failure, so treating a denial as an ordinary error would put the very records
@@ -182,7 +192,14 @@ export function isDenial(error: unknown): boolean {
  * permanent: only a fresh authorized 200 overwrites this.
  */
 const CONCEALED = { w3Concealed: true } as const;
-type Concealed = typeof CONCEALED;
+/**
+ * The same burial, written because the *session* was refused rather than the
+ * area. It is tagged separately only so the reason a record is missing stays
+ * readable in the cache; both sentinels conceal identically, and neither is
+ * ever handed to a page.
+ */
+const SESSION_CONCEALED = { w3Concealed: true, w3Session: true } as const;
+type Concealed = typeof CONCEALED | typeof SESSION_CONCEALED;
 /** Tagged, not compared by identity: React Query's structural sharing may hand
  * back a copy of whatever was written. */
 function isConcealed(value: unknown): boolean {
@@ -190,7 +207,9 @@ function isConcealed(value: unknown): boolean {
 }
 
 /**
- * Bury every other cached read the same visitor holds for the same area.
+ * Bury every cached read in the refusal's scope — the denying query's own entry
+ * among them.
+ *
  * One page may read an area through several cache keys at once — Administration
  * reads the overview, the user table and one user's detail; Performance and
  * People key their list by the chosen filter — and a denial on one of them is a
@@ -198,19 +217,91 @@ function isConcealed(value: unknown): boolean {
  * only the denied key left the others to put those records back on screen the
  * moment the denial stopped being the latest answer, or the moment the visitor
  * switched a filter back.
+ *
+ * The burial is written here rather than left to the queryFn's return value,
+ * and it is written without awaiting anything, because the denying query's own
+ * entry is the one most easily resurrected: React Query cancels a query whose
+ * last observer unmounts with `revert: true`, which restores the state it held
+ * *before* the refused fetch — pre-401 records and all (query.js
+ * `removeObserver`). Reconciling a 401 closes the auth gate, and the closed
+ * gate unmounts the page, so that is the ordinary path and not a corner case.
+ * Cancelling first is what puts the sentinel beyond its reach: cancelling
+ * reverts every in-flight read in scope synchronously, the writes below then
+ * replace what the revert restored, and a retryer that has already settled
+ * ignores every later cancel (retryer.js `cancel`), so the unmount can no
+ * longer revert anything. It also stops a fetch that started before the
+ * refusal from writing its pre-refusal payload back over the sentinel.
  */
-async function concealSiblings(client: QueryClient, scope: readonly unknown[], self: string) {
-  const siblings = { queryKey: scope, predicate: (query: Query) => query.queryHash !== self };
-  // A sibling fetch that started before the denial would write its pre-denial
-  // payload straight back over the sentinel. Cancelling reverts it to the state
-  // it held before the fetch, which the sentinel then replaces. The denying
-  // query is excluded: cancelling it would abort the answer being recorded here.
-  await client.cancelQueries(siblings);
-  client.setQueriesData(siblings, CONCEALED);
+function conceal(client: QueryClient, scope: readonly unknown[], sentinel: Concealed = CONCEALED) {
+  const inScope = { queryKey: scope };
+  // One notification batch, so no observer renders the pre-refusal records the
+  // revert briefly restores between the cancel and the write.
+  notifyManager.batch(() => {
+    // Not awaited, and it may not be: for the denying query this resolves with
+    // its own fetch promise, which cannot settle until this function returns.
+    void client.cancelQueries(inScope);
+    client.setQueriesData(inScope, sentinel);
+  });
+}
+
+/** Everything a 401 buries: the whole W3 namespace. A denial is scoped to one
+ * area because the server refused that area; a 401 refused the session, which
+ * is what every cached read of every area was made under. */
+const SESSION_SCOPE = ["w3"] as const;
+
+/**
+ * How many times one expiry may be reconciled before the UI stops asking.
+ * Reconciling closes the auth gate, the closed gate unmounts and remounts the
+ * protected page, and the remount re-asks the read — so a read that keeps
+ * answering 401 while `GET /session` keeps answering 200 would cycle forever.
+ * One `GET /session` per authorized load is all it takes to learn whether the
+ * session is gone; past that the records stay buried and the page says so,
+ * without another request.
+ */
+const MAX_SESSION_RECHECKS = 1;
+/**
+ * Per query client, so one test's or tab's budget is nobody else's: who it was
+ * spent for, how much of it is gone, and which reads were refused while it was
+ * being spent — `refused` is what makes an authorized 200 hand the budget back
+ * only when it comes from a read that was actually refused.
+ */
+const sessionRechecks = new WeakMap<QueryClient, { visitor: unknown; used: number; refused: Set<string> }>();
+/** This visitor's record of the budget, created empty when the last one belongs
+ * to someone else: a different visitor is a different session. */
+function sessionRechecksFor(client: QueryClient, visitor: unknown) {
+  const spent = sessionRechecks.get(client);
+  if (spent && spent.visitor === visitor) return spent;
+  const fresh = { visitor, used: 0, refused: new Set<string>() };
+  sessionRechecks.set(client, fresh);
+  return fresh;
+}
+/** Spend one reconciliation, or report that the bound is reached. Either way the
+ * refused read is recorded, so the one read whose 200 may lift the bound is
+ * known even once there is nothing left to spend. */
+function takeSessionRecheck(client: QueryClient, visitor: unknown, self: string): boolean {
+  const spent = sessionRechecksFor(client, visitor);
+  spent.refused.add(self);
+  if (spent.used >= MAX_SESSION_RECHECKS) return false;
+  spent.used += 1;
+  return true;
+}
+/**
+ * An authorized 200 proves the session is good — but only a 200 from the read
+ * that was refused proves the expiry is over. A page reads several keys at
+ * once, and on Administration the overview may answer 200 while the user table
+ * answers 401: handing the budget back on *any* 200 let that pair cycle, since
+ * every gate closure remounts the page, the overview's 200 restored the budget
+ * and the user table's next 401 spent it again. Nothing resets while the
+ * refused read stays refused.
+ */
+function releaseSessionRecheck(client: QueryClient, visitor: unknown, self: string) {
+  const spent = sessionRechecks.get(client);
+  if (!spent) return;
+  if (spent.visitor !== visitor || spent.refused.has(self)) sessionRechecks.delete(client);
 }
 
 export function useW3Query<T>(area: AreaKey, key: readonly unknown[], fetcher: (signal: AbortSignal) => Promise<T>, enabled = true) {
-  const { user, status, isMocked } = useAuth();
+  const { user, status, isMocked, refreshSession } = useAuth();
   const client = useQueryClient();
   const preview = isMocked || user?.isMocked === true;
   const live = status === "authenticated" && !!user && !preview && canReadArea(user, area) && enabled;
@@ -220,15 +311,38 @@ export function useW3Query<T>(area: AreaKey, key: readonly unknown[], fetcher: (
   const query = useQuery<T | Concealed>({
     queryKey,
     queryFn: async ({ signal }) => {
+      const self = hashKey(queryKey);
       try {
-        return await fetcher(signal);
+        const data = await fetcher(signal);
+        // An authorized 200 proves the session is good, so a later expiry gets
+        // a fresh reconciliation budget — if this is the read that was refused.
+        releaseSessionRecheck(client, user?.id, self);
+        return data;
       } catch (error) {
-        // Resolving rather than rejecting is deliberate: it is the only way to
-        // overwrite the cached records in the same step that records the
-        // denial, and it leaves no error for a later failure to replace.
+        // Resolving rather than rejecting is deliberate: an error would let the
+        // records React Query keeps underneath it come back, and the sentinel
+        // `conceal` writes is what replaces them. The returned value only
+        // matters when nothing cancelled this fetch; the cache write is the
+        // record either way.
         if (isDenial(error)) {
-          await concealSiblings(client, scope, hashKey(queryKey));
+          conceal(client, scope);
           return CONCEALED;
+        }
+        if (isSessionExpired(error)) {
+          // Bury first, reconcile second, and never await the reconciliation:
+          // concealment may not wait on a request that can hang, fail or come
+          // back uncertain, and awaiting it here would leave this fetch in
+          // flight while the ask closes the gate — whose unmount reverts an
+          // in-flight query to its pre-401 data. Only a fresh authorized 200
+          // ever lifts this, so an inconclusive recheck leaves the records
+          // buried rather than on screen.
+          conceal(client, SESSION_SCOPE, SESSION_CONCEALED);
+          // AuthContext owns the answer: its serialized queue coalesces this ask
+          // with any check already running, a confirmed absence clears the cache
+          // and RequireSession redirects to /login, and anything less certain
+          // keeps the gate closed over hidden records.
+          if (takeSessionRecheck(client, user?.id, self)) void refreshSession();
+          return SESSION_CONCEALED;
         }
         throw error;
       }
