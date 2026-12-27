@@ -35,7 +35,9 @@ const feedbackRow = { id: 21, person_id: 71, feedback_date: "2026-12-18", note: 
 const performanceSummary = { person_id: 71, slug: person.slug, display_name: person.display_name, active: true, evaluation_count: 1, latest_rating: 87, feedback_count: 1 };
 /** Per page, a record only the successful payload could have put on screen. */
 const marker: Record<string, string> = {
-  "/": attention.chase_state,
+  // The chase state as the page renders it (W4 QA 1): still a value only the
+  // successful payload could have put on screen.
+  "/": "Needs chase",
   "/performance": person.display_name,
   "/people": person.display_name,
   "/administration": platformUser.display_name,
@@ -153,10 +155,12 @@ describe("W3 read pages", () => {
     setUser("viewer"); payloads["/home"] = { ...(payloads["/home"] as object), role: "viewer", areas: state.user!.areas };
     mount("/");
     // Codex R2 Important 2: the attention row's own backend fields, not a
-    // placeholder standing where the page could not read them.
-    expect(await screen.findByText(attention.chase_state)).toBeInTheDocument();
+    // placeholder standing where the page could not read them. W4 QA 1 reads
+    // the wire enums as prose and the bare person_id as a reference, so those
+    // three fields are asserted by their rendered form.
+    expect(await screen.findByText("Needs chase")).toBeInTheDocument();
     const needsMe = screen.getByRole("region", { name: "What needs me" });
-    for (const [label, value] of [["Type", attention.type], ["Shift date", attention.shift_date], ["Chase state", attention.chase_state], ["Person", String(attention.person_id)], ["Attendance record", String(attention.attendance_id)]]) {
+    for (const [label, value] of [["Type", "Attendance follow-up"], ["Shift date", attention.shift_date], ["Chase state", "Needs chase"], ["Person", `Person #${attention.person_id}`], ["Attendance record", String(attention.attendance_id)]]) {
       expect(within(needsMe).getByText(label)).toBeInTheDocument();
       expect(within(needsMe).getByText(value)).toBeInTheDocument();
     }
@@ -257,15 +261,16 @@ describe("W3 read pages", () => {
     expect((await screen.findAllByText("Data is unavailable. Try again later.")).length).toBeGreaterThan(0);
     expect(screen.queryByRole("table")).toBeNull();
   });
-  it.each(["manager", "viewer"] as const)("renders an em-dash for the user count a %s may not see", async role => {
+  it.each(["manager", "viewer"] as const)("omits the user count tile a %s may not see", async role => {
     // GET /home gates summary.users_total on the administration capability, so
-    // a manager or viewer receives null. Never invent a number for it.
+    // a manager or viewer receives null. Never invent a number for it — and
+    // from W4 (QA 2) never show them the tile at all: an em dash read as "your
+    // user count is missing" rather than "this is not yours to see".
     setUser(role);
     payloads["/home"] = { role, areas: state.user!.areas, summary: { active_people: 12, pending_attendance_followups: 2, recent_reports_7d: 8, users_total: null }, needs_attention: [] };
     mount("/");
-    const metric = (await screen.findByText("Users")).closest(".record") as HTMLElement;
-    expect(within(metric).getByText("—")).toBeInTheDocument();
     expect(await screen.findByText("12")).toBeInTheDocument();
+    expect(screen.queryByText("Users")).toBeNull();
     expect(document.body.textContent).not.toMatch(/Data is unavailable|could not be read/i);
   });
 });

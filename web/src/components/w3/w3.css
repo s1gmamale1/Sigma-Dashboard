@@ -3,9 +3,15 @@
 .w3-metrics > div { min-width: 0; gap: var(--sp-2); }
 .w3-number { margin: 0; font-size: 28px; line-height: 1.2; font-weight: 600; font-variant-numeric: tabular-nums; }
 .w3-section { min-width: 0; display: grid; gap: var(--sp-4); align-content: start; }
+.w3-table-wrap { min-width: 0; max-width: 100%; display: grid; gap: var(--sp-2); }
 .w3-table { min-width: 0; max-width: 100%; overflow-x: auto; border: 1px solid var(--divider); border-radius: var(--r-record); background: var(--surface); }
+.w3-table:focus-visible { outline: var(--focus-ring); outline-offset: calc(var(--focus-offset) * -1); }
 .w3-table table { min-width: 650px; width: 100%; }
-.w3-table td { overflow-wrap: anywhere; max-width: 24rem; }
+/* Names, usernames and roles are single words with underscores: breaking them
+   mid-word ("qa_manage r") is what the W3 gate caught at 390px. The scroller
+   above is what gives way instead. */
+.w3-table td, .w3-table th { overflow-wrap: normal; word-break: normal; hyphens: none; }
+.w3-scroll-hint { display: flex; align-items: center; gap: var(--sp-2); margin: 0; font-size: 13px; line-height: 1.4; color: var(--secondary); }
 .w3-controls { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-4); }
 .w3-controls label { display: flex; align-items: center; gap: var(--sp-2); }
 .w3-controls input[type="search"] { max-width: 100%; min-width: 0; }
