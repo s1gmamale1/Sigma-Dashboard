@@ -62,7 +62,7 @@ const VIEWER = {
 /** The session the *server* holds, independent of what the SPA believes. */
 let signedIn: typeof VIEWER | null = null;
 /** What `GET /auth/session` answers, when the test wants something unusual. */
-let sessionResponse: (() => Response) | null = null;
+let sessionResponse: (() => Response | Promise<Response>) | null = null;
 /** What `POST /auth/change-password` answers. */
 let changePasswordResponse: () => Response | Promise<Response> = () =>
   json(200, { data: { password_changed: true }, meta: {}, error: null });
@@ -129,6 +129,21 @@ function fillValidForm(current = "temp-pass", next = "newpassword") {
 
 /** A POST that never answers, as a stalled proxy or a dead socket leaves it. */
 const hangs = () => new Promise<Response>(() => {});
+
+/** The tab goes to the background, then comes back: the return revalidates. */
+async function leaveTab() {
+  await act(async () => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    window.dispatchEvent(new Event("blur"));
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+}
+async function returnToTab() {
+  await act(async () => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+}
 
 async function reachChangeScreen() {
   signedIn = { ...VIEWER, must_change_password: true };
@@ -291,6 +306,40 @@ describe("sign out while the change-password POST is in flight", () => {
     expect(screen.queryByText(/could not confirm whether your password/i)).toBeNull();
     expect(screen.queryByText(/your server session could not be verified/i)).toBeNull();
     expect(changePosts()).toBe(1);
+  });
+
+  /**
+   * The same rule one step earlier (W5 review R1, *Important*). The queue is
+   * serialized, so a submit made while something else holds it — a quiet
+   * return-to-front revalidation, here — is still *queued* when Sign out is
+   * pressed: there is no controller to abort yet, and a sign-out counter read
+   * when the body finally starts has already moved. The POST then goes out
+   * behind the sign-out and holds revocation for its whole 15s deadline.
+   */
+  it("never sends a POST that was queued when the visitor asked to sign out", async () => {
+    changePasswordResponse = hangs;
+    await reachChangeScreen();
+
+    // A return-to-front revalidation takes the queue and gets no answer: the
+    // form stays usable (it is not a counted mutation), so a submit queues.
+    sessionResponse = hangs;
+    await leaveTab();
+    await returnToTab();
+    await waitFor(() => expect(sessionCalls()).toBe(2));
+
+    fillValidForm();
+    fireEvent.click(submitButton());
+    // Queued behind the unanswered session read: nothing is on the wire yet.
+    expect(changePosts()).toBe(0);
+
+    fireEvent.click(screen.getByRole("button", { name: /sign out/i }));
+
+    // The sign-out gives up the session read, and the queued password change is
+    // discarded rather than sent — so revocation is not held behind it.
+    await waitFor(() => expect(logoutPosts()).toBe(1));
+    expect(changePosts()).toBe(0);
+    await waitFor(() => expect(signInScreen()).toBeTruthy());
+    expect(changeScreen()).toBeNull();
   });
 });
 

@@ -1385,21 +1385,37 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // Cleared here rather than inside the queued body, so the form's own
       // message is not outranked by a stale explanation while it waits a turn.
       setPasswordChangeMessage(null);
+      /**
+       * Sign-outs already requested when the visitor pressed Change password.
+       * Captured *here*, not inside the body: the queue may be held by someone
+       * else (a return-to-front revalidation, a session check), and a sign-out
+       * pressed while this waits its turn has no controller to abort yet — read
+       * at execution time it would already be counted, and the POST would go
+       * out behind the sign-out and hold revocation for its whole deadline.
+       * Any later sign-out is the visitor leaving, and it decides where they
+       * land, so nothing below may publish knowledge, copy or a reconciliation
+       * over it; that is read at settle time, because that is when this POST
+       * would write.
+       */
+      const signOutsAtRequest = signOutRequestsRef.current;
+      const signOutIntervened = () => signOutRequestsRef.current !== signOutsAtRequest;
       // Queued like every other auth call, so it cannot interleave with a
       // session check — but deliberately *not* counted as a pending mutation:
       // the derived gate would unmount the form mid-submit, and the form owns
       // its own pending state (and its own fields, which are the password).
       return enqueue(async () => {
         const forced = mockAuthForced();
-        /**
-         * Sign-outs requested as this POST goes out. A sign-out raised after
-         * this point is the visitor leaving, and it decides where they land —
-         * so nothing below may publish knowledge, copy or a reconciliation over
-         * it. Read at settle time, not here, because that is when this POST
-         * would write.
-         */
-        const signOutsAtStart = signOutRequestsRef.current;
-        const signOutIntervened = () => signOutRequestsRef.current !== signOutsAtStart;
+        if (signOutIntervened()) {
+          // They asked to leave while this sat in the queue. Nothing has been
+          // sent, so there is nothing to confirm, reconcile or give up: the
+          // request is discarded unsent and the sign-out behind it runs next.
+          // 408 is the neutral status — this proves nothing about the password
+          // and claims nothing about the API (see the deadline below).
+          throw new ApiError("The password change was not sent: you asked to sign out.", {
+            status: 408,
+            code: "change_password_cancelled",
+          });
+        }
         const controller = new AbortController();
         changePasswordControllerRef.current = controller;
         /** Our deadline fired, as opposed to a sign-out giving this POST up. */
