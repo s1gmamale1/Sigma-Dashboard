@@ -225,6 +225,15 @@ string-keyed map, so a removed or renamed key is a compile error against `contra
 write re-authorizes under its own locks regardless of what any read said — a read is a snapshot,
 and both authority and state can change between the two.
 
+**Write responses keep the plain W4 shapes.** `POST`, `PATCH` and `DELETE` still return
+`ProjectOut`, `MemberOut`, `MilestoneOut`, `TaskOut` and `RepoLinkOut` — **no** `allowed_actions`,
+no hydrated references, no rollup. A write's body is the stored idempotency receipt, so it must be
+built before the commit and stay byte-identical on replay. **Refetch the read after a write** if you
+need the capability map: you should anyway, because the write may have changed capabilities on
+*other* objects too (accepting a task changes `task.reopen` on it; removing a member changes
+`member.delete` on the rest). The extended read shapes are all supersets of the write shapes, so
+this costs a type, not a parser.
+
 **`allowed_status_targets` and `editable_fields`** sit beside `allowed_actions` on every task,
 because a field set cannot predict a transition: at `todo`, `{status: "todo"}` is refused
 `INVALID_TRANSITION` and `{status: "in_progress"}` succeeds, with the identical field set. So the

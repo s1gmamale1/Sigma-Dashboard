@@ -354,9 +354,10 @@ W4 delivery read is scoped under `/projects/{project_id}`.
 GET /api/v1/platform/reviews
 ```
 
-**Spec-only.** Placed at the platform root rather than under `/projects` because it is not a
-project-scoped resource; it lives in a new `backend/app/platform/delivery/reviews.py` router with
-the same `/api/v1/platform` prefix, tags and error responses.
+**Built**, except the `EXPLAIN` plan gate below. Placed at the platform root rather than under
+`/projects` because it is not a project-scoped resource; it lives in
+`backend/app/platform/delivery/reviews.py` with the same `/api/v1/platform` prefix, tags and error
+responses.
 
 - **Authorization**: `require_area("projects")` (read) and then, per row, *acceptance* authority.
   Only `admin` or `manager` authority on the owning project can accept
@@ -491,7 +492,7 @@ the same `/api/v1/platform` prefix, tags and error responses.
 `{type, attendance_id, person_id, shift_date, chase_state}`. QA recorded the consequence: Home shows
 `Person #3` and a raw record id.
 
-**Change (Spec-only, additive):** each `attendance_followup` item also carries
+**Change (Built, additive):** each `attendance_followup` item also carries
 `person_display_name` from `people.display_name` (`models.py:92`) and `person_slug` from
 `people.slug`.
 
@@ -668,28 +669,34 @@ about state it has already moved past.
 So W5 extracts **two families** into a new `backend/app/platform/delivery/authority.py` (Built),
 and the separation is structural, not a convention:
 
-1. **`authorize_*(actor, action, facts) -> None | Refusal`** — pure authorization. Role, area,
-   project authority, task assignment, the manager-only field set. **No status, no version, ever.**
-   This family is what the Built route authorizers (`authorize_task_patch` at `delivery/tasks.py:121`,
-   `authorize_task_submit` at `:154`, `project_authority_only` at `concurrency.py:653`, and the
-   member/milestone equivalents) are rewritten to call, keeping their current signatures and their
-   current call sites — including the required `route_authorize` callback that `authorize_attempt`
-   threads into both the locked attempt and the replay gate (`concurrency.py:643-650`). Replay keeps
-   calling **only** this family, which is what preserves W4's replay semantics unchanged.
-2. **`eligible_*(actor, action, facts) -> None | Refusal`** — state eligibility. Status
-   transitions, self-acceptance, last manager, non-empty milestone, already-committed scope. Called
-   by the **handler**, inside the locks, *after* `require_current_version` — never by a replay gate
-   and never before the version check. The existing handler ordering is unchanged: version first
-   (412), then eligibility (409).
+1. **`authorize_*(actor, authority, facts) -> bool`** — pure authorization. Role, area, project
+   authority, task assignment, the manager-only field set. **No status, no version, ever.**
+2. **`eligible_*(facts) -> str | None`** — state eligibility, returning the exact stable
+   `error.code` the write would answer with. Status transitions, self-acceptance, last manager,
+   non-empty milestone, already-committed scope.
 
-Read models call *both* families, independently, and publish the two booleans of §6.1. That is the
-only place the two are combined, and it is combined into a response, not into a decision.
+**The read models are the only callers of either family.** An earlier draft of this section said
+family 1 was what "the Built route authorizers are rewritten to call" and that family 2 is "called
+by the handler"; that is **not** what was built, and the claim is withdrawn. The W4 write path keeps
+its guards exactly where W4 put them — `authorize_task_patch` / `authorize_task_submit` /
+`project_authority_only` for authorization, and the state guards **inside the conditional `UPDATE`
+predicates**, which is what makes them race-proof and is not a property a pure Python function can
+have. Rewriting them to call these predicates would have traded that for tidiness.
 
-**What was actually built, stated precisely.** `authority.py` holds both families as pure
-functions over preloaded facts, and the **read models** are their only callers. The W4 write path
-keeps its own guards where they are — inside the conditional `UPDATE` predicates, which is what
-makes them race-proof and is not a property a pure function can have — so this is a *mirror* of the
-write's rules for display, not a shared implementation of them. That makes §6.4.3's identity test
+So `authority.py` is a **mirror of the write's rules for display**, not a shared implementation of
+them, and the two are held together by the **identity tests** rather than by sharing code: §6.4.3
+drives the real write at every status and asserts the published `reason` equals the write's actual
+`error.code`, and §6.4.7–8 do the same for the two value lists. Those tests are therefore
+load-bearing, not decorative — they are the only thing that can catch a drift. The round-2 review
+found exactly such a drift (`task.accept` reported `TASK_NOT_IN_REVIEW` where the write answers
+`SELF_ACCEPTANCE_FORBIDDEN`), which is the evidence that this arrangement needs its precedence
+cases enumerated rather than assumed; §6.4.9 now does that.
+
+Replay keeps calling **only** the W4 authorization callback, which is what preserves W4's replay
+semantics unchanged, and §6.4.4 asserts no `eligible_*` is reached on any replay path. The existing
+handler ordering is unchanged: version first (412), then eligibility (409).
+
+That makes §6.4.3's identity test
 load-bearing rather than decorative: it is the only thing holding the two in step, and it asserts
 the published verdict against the write's real outcome at every status rather than against a
 restatement of the predicate. The replay path reaches no `eligible_*` at all, which §6.4.4 asserts
@@ -806,7 +813,24 @@ a rollup the Milestones tab already runs, and nothing at all on task lists or th
    uncommit, `weight` is back in the list and the same patch succeeds. Likewise an `in_review` task
    gets a list without `status` and patching `status` returns `409 INVALID_TRANSITION`; after a
    reopen to `in_progress`, `status` is back and the patch to `todo` succeeds.
-9. The Reviews-queue SQL predicate (§4) is the one place an authorization rule *must* exist twice,
+9. **Every multi-refusal capability has a precedence test.** A `full` capability whose write can
+   answer more than one code must publish the code the write actually picks *when two of them apply
+   at once* — and only the write's own ordering decides which. Exactly two capabilities are in that
+   position:
+
+   | Capability | Overlapping refusals | The state where both apply | Published code |
+   |---|---|---|---|
+   | `task.accept` | `SELF_ACCEPTANCE_FORBIDDEN`, `TASK_NOT_IN_REVIEW` | the original submitter reads a task **another reviewer already accepted** — `accept` does not clear `submitted_by_user_id` | `SELF_ACCEPTANCE_FORBIDDEN`: the handler classifies self-submission first, and unconditionally |
+   | `member.delete` | `LAST_MANAGER`, `MEMBER_HAS_TASKS` | a project's **sole manager** who also holds assigned tasks | `LAST_MANAGER`: the handler checks the manager floor first |
+
+   `task.uncommit` looks like a third and is not: `CANNOT_UNCOMMIT_ACCEPTED` needs `committed =
+   true` and `SCOPE_UNCHANGED` needs `committed = false`, so they are mutually exclusive. The case
+   that *looks* like an overlap — an accepted but **uncommitted** task — falls through to
+   `SCOPE_UNCHANGED` in the handler, and has its own test. Every other full capability has a single
+   refusal. A meta-test reads the refusal codes out of each `eligible_*`'s source and fails if a
+   predicate grows a second code without an overlap test being added, so this table cannot silently
+   go stale.
+10. The Reviews-queue SQL predicate (§4) is the one place an authorization rule *must* exist twice,
    because a cross-project filter cannot be a Python function. It gets a dedicated test: for a
    fixture matrix of roles × membership kinds × projects, the set of project ids the SQL returns
    must equal the set for which `project_authority` resolves to `admin` or `manager`.
@@ -814,6 +838,18 @@ a rollup the Milestones tab already runs, and nothing at all on task lists or th
 `allowed_actions` is advisory in exactly one direction: it may never be the only check. Every write
 re-authorizes under its own locks regardless of what any read said — a read is a snapshot, and both
 authority and state can change between the two.
+
+**Write responses keep the plain W4 shapes.** `POST`/`PATCH`/`DELETE` still return `ProjectOut`,
+`MemberOut`, `MilestoneOut`, `TaskOut` and `RepoLinkOut` with **no** capability map, no hydrated
+reference and no rollup — deliberately, for two reasons. A write's body is the stored idempotency
+receipt, so it has to be built before the commit and must stay byte-identical on replay; and
+`run_write` hands back a pre-built `JSONResponse` that FastAPI never re-validates, so a capability
+computed there would be a second, unvalidated code path for the same contract. **So a client that
+needs the capability map after a write refetches the read** — which it should anyway, since the
+write it just made may have changed other people's capabilities too (accepting a task changes
+`task.reopen` on it; removing a member changes `member.delete` on the rest). The extended shapes are
+all subclasses of the W4 models (`ProjectSummary`, `MilestoneListItem`, `MemberListItem`,
+`TaskRefs`, `RepoLinkDetail`), so this asymmetry costs the client a type, not a parser.
 
 ## 7. Project icons — **agreed** contract with Donatello
 
@@ -1026,7 +1062,7 @@ are not API shapes and are not generated; nothing in this section touches them.
    `./contracts/generate.sh` run per API change, with the snapshot diff in the same commit as the
    route change, so the review sees the contract move.
 
-## 9. Test plan (Spec-only)
+## 9. Test plan
 
 Backend tests for this lane, all on **PG17 and SQLite**. Rows 1–4 and 6–13 are **Built** in
 `backend/tests/test_w5_read_models.py` and `backend/tests/test_w5_allowed_actions.py`; **row 5 (the
@@ -1037,11 +1073,18 @@ Backend tests for this lane, all on **PG17 and SQLite**. Rows 1–4 and 6–13 a
    makes "never invent a source" checkable rather than a promise.
 2. **`allowed_actions` ≡ the write** — the §6.4 identity test over every matrix cell, in both
    halves: `authorized` against the write's authorization outcome, and, for every capability where
-   `eligible` is non-null, `eligible`/`reason` against the write's business outcome. A capability
+   `eligible` is non-null, `eligible`/`reason` against the write's business outcome. Including the
+   §6.4.9 **precedence** cases: for each capability whose write can answer more than one code, the
+   state where two of them apply at once is driven and the published `reason` must equal the code the
+   write actually returns there. A capability
    this plan declines to publish (§6.1) is asserted *absent* from the payload, so nobody later adds
    an undecidable one back.
 3. **Replay purity and ordering** — the §6.4 tests: no `eligible_*` predicate is reached on any
-   replay path (spy, zero calls, across submit/accept/reopen/delete); the W4 replay regressions in
+   replay path (spy on **every** `eligible_*` in the module, zero calls, across submit, accept,
+   reopen **and delete** — the delete case matters most, because a replayed `DELETE` must still
+   succeed when the object is already gone, and a replay gate that reached
+   `eligible_member_delete` would be re-deciding `LAST_MANAGER` against a row that no longer
+   exists); the W4 replay regressions in
    `backend/tests/test_w4_review2_fixes.py` still pass unchanged; and a request that is both stale
    and ineligible returns **412**, not 409, on every `If-Match` route.
 4. **Reviews queue authority** — the §4 set-equality test, plus: a `viewer` and an unassigned

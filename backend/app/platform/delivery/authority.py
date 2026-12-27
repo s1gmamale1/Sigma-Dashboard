@@ -154,16 +154,23 @@ def eligible_task_submit(facts: TaskFacts) -> str | None:
 
 
 def eligible_task_accept(actor: Actor, facts: TaskFacts) -> str | None:
-    """Accept requires `in_review`; the submitter may never accept their own work.
+    """Accept requires `in_review`, and the submitter may never accept their own work.
 
-    The order matters and mirrors the handler: the self-acceptance refusal is only
-    reachable *once the task is in review*, so a task with no submitter yet reports
-    `TASK_NOT_IN_REVIEW`, never `SELF_ACCEPTANCE_FORBIDDEN`.
+    **Self-acceptance is classified first, and unconditionally** — mirroring the handler,
+    which checks `task.submitted_by_user_id == ctx.actor.id` before it looks at the status
+    (`delivery/tasks.py` accept's refusal branch). The case that makes the order observable
+    is a task somebody else has already **accepted**: `accept` does not clear
+    `submitted_by_user_id`, so the original submitter reading that row is told
+    `SELF_ACCEPTANCE_FORBIDDEN`, not `TASK_NOT_IN_REVIEW`. Checking status first reported
+    the wrong code there, which is the exact-reason contract broken.
+
+    A task with no submitter at all (`submitted_by_user_id is None`) never matches the
+    actor's id, so it still reports `TASK_NOT_IN_REVIEW`.
     """
-    if facts.status != "in_review":
-        return "TASK_NOT_IN_REVIEW"
     if facts.submitted_by_user_id == actor.user_id:
         return "SELF_ACCEPTANCE_FORBIDDEN"
+    if facts.status != "in_review":
+        return "TASK_NOT_IN_REVIEW"
     return None
 
 
@@ -179,7 +186,14 @@ def eligible_task_commit(facts: TaskFacts) -> str | None:
 
 def eligible_task_uncommit(facts: TaskFacts) -> str | None:
     """`CANNOT_UNCOMMIT_ACCEPTED` is checked *before* the conditional update, so an
-    accepted committed task reports it rather than `SCOPE_UNCHANGED`."""
+    accepted committed task reports it rather than `SCOPE_UNCHANGED`.
+
+    These two refusals can never both apply: the first needs `committed = true` and the
+    second needs `committed = false`, so unlike `task.accept` and `member.delete` there is
+    no precedence to get wrong. An **accepted but uncommitted** task is the case that
+    looks like an overlap and is not — the handler's guard requires the row to be
+    committed, so it falls through to `SCOPE_UNCHANGED`, and so does this.
+    """
     if facts.committed and facts.status == "accepted":
         return "CANNOT_UNCOMMIT_ACCEPTED"
     return None if facts.committed else "SCOPE_UNCHANGED"

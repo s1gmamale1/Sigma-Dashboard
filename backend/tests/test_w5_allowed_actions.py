@@ -734,6 +734,287 @@ def test_a_non_assignee_member_gets_empty_lists_and_the_generic_404(env):
 # --------------------------------------------------------------------------- #
 
 
+# --------------------------------------------------------------------------- #
+# Precedence: every **full** capability whose write has more than one refusal, driven
+# at the state where two of them apply at once. Only two capabilities can ever be in
+# that position — the rest have a single refusal each, and `task.uncommit`'s two are
+# mutually exclusive by construction (see below).
+# --------------------------------------------------------------------------- #
+
+
+def test_accept_reports_self_acceptance_before_status_on_an_already_accepted_task(env):
+    """**Round-2 Important.** `accept` classifies self-submission *before* status, and
+    accepting does **not** clear `submitted_by_user_id` — so the original submitter
+    reading a task another reviewer already accepted has **both** refusals in play, and
+    the write answers `SELF_ACCEPTANCE_FORBIDDEN`. Reporting `TASK_NOT_IN_REVIEW` there
+    broke the exact-reason contract."""
+    client, db, settings = env
+    project = make_project(client, settings, slug="accept-precedence")
+    manager_id = user_id(db, "manager")
+    add_member(client, settings, project["id"], manager_id, kind="manager")
+    task = make_task(client, settings, project["id"], assignee=manager_id)
+    task = patch_task(
+        client, settings, project["id"], task, {"status": "in_progress"}, actor="manager"
+    )
+    # `manager` submits; a *different* reviewer accepts.
+    task = task_action(client, settings, project["id"], task, "submit", actor="manager")
+    accepted = task_action(client, settings, project["id"], task, "accept", actor="admin")
+    assert accepted["status"] == "accepted"
+    assert accepted["submitted_by_user_id"] == manager_id, "accept must keep the submitter"
+
+    read = _task_read(client, settings, project["id"], accepted["id"], actor="manager")
+    assert state(read, "task.accept") == {
+        "authorized": True,
+        "eligible": False,
+        "reason": "SELF_ACCEPTANCE_FORBIDDEN",
+    }
+    # And the write agrees, with the *current* version so nothing is masked by a 412.
+    refused = _attempt(
+        client,
+        settings,
+        "manager",
+        "POST",
+        f"{PREFIX}/{project['id']}/tasks/{accepted['id']}/accept",
+        if_match=read["version"],
+    )
+    envelope(refused, 409, code="SELF_ACCEPTANCE_FORBIDDEN")
+
+    # A reviewer who did *not* submit it sees only the status refusal on the same row.
+    other = _task_read(client, settings, project["id"], accepted["id"], actor="admin2")
+    assert state(other, "task.accept")["reason"] == "TASK_NOT_IN_REVIEW"
+    also_refused = _attempt(
+        client,
+        settings,
+        "admin2",
+        "POST",
+        f"{PREFIX}/{project['id']}/tasks/{accepted['id']}/accept",
+        if_match=other["version"],
+    )
+    envelope(also_refused, 409, code="TASK_NOT_IN_REVIEW")
+
+
+@pytest.mark.parametrize("stage", ("todo", "in_progress", "accepted"))
+def test_accept_reports_self_acceptance_at_every_status_the_submitter_survives(env, stage):
+    """The precedence holds wherever a submitter is still recorded, not just at
+    `accepted`. `reopen` clears the submitter, so `in_progress`-after-reopen is the
+    control: there the submitter is gone and the status refusal is correct."""
+    client, db, settings = env
+    project = make_project(client, settings, slug=f"accept-prec-{stage.replace(chr(95), chr(45))}")
+    manager_id = user_id(db, "manager")
+    add_member(client, settings, project["id"], manager_id, kind="manager")
+    task = make_task(client, settings, project["id"], assignee=manager_id)
+
+    if stage == "todo":
+        # Never submitted: no submitter, so the status refusal is the right one.
+        read = _task_read(client, settings, project["id"], task["id"], actor="manager")
+        assert read["submitted_by_user_id"] is None
+        expected = "TASK_NOT_IN_REVIEW"
+    else:
+        task = patch_task(
+            client, settings, project["id"], task, {"status": "in_progress"}, actor="manager"
+        )
+        task = task_action(client, settings, project["id"], task, "submit", actor="manager")
+        if stage == "in_progress":
+            task = task_action(
+                client, settings, project["id"], task, "reopen", actor="admin",
+                body={"reason": "more work"},
+            )
+            read = _task_read(client, settings, project["id"], task["id"], actor="manager")
+            assert read["submitted_by_user_id"] is None, "reopen clears the submitter"
+            expected = "TASK_NOT_IN_REVIEW"
+        else:
+            task = task_action(client, settings, project["id"], task, "accept", actor="admin")
+            read = _task_read(client, settings, project["id"], task["id"], actor="manager")
+            expected = "SELF_ACCEPTANCE_FORBIDDEN"
+
+    assert state(read, "task.accept")["reason"] == expected
+    response = _attempt(
+        client,
+        settings,
+        "manager",
+        "POST",
+        f"{PREFIX}/{project['id']}/tasks/{task['id']}/accept",
+        if_match=read["version"],
+    )
+    envelope(response, 409, code=expected)
+
+
+def test_member_delete_reports_last_manager_before_member_has_tasks(env):
+    """The other capability with two refusals that can apply together: a project's **sole
+    manager** who also **holds assigned tasks**. The handler checks the manager floor
+    first, so the read must publish `LAST_MANAGER`."""
+    client, db, settings = env
+    project = make_project(client, settings, slug="member-precedence")
+    admin_id = user_id(db, "admin")
+    # The creator is the only manager row; give them a task as well, so both refusals
+    # are live on the same membership.
+    make_task(client, settings, project["id"], title="Held by the only manager", assignee=admin_id)
+
+    row = next(
+        item
+        for item in data_of(
+            client.get(f"{PREFIX}/{project['id']}/members", headers=headers(settings, "admin")), 200
+        )["items"]
+        if item["user_id"] == admin_id
+    )
+    assert row["kind"] == "manager"
+    assert state(row, "member.delete") == {
+        "authorized": True,
+        "eligible": False,
+        "reason": "LAST_MANAGER",
+    }
+    response = client.delete(
+        f"{PREFIX}/{project['id']}/members/{row['id']}",
+        headers=headers(settings, "admin", if_match=row["version"]),
+    )
+    envelope(response, 409, code="LAST_MANAGER")
+
+    # Add a second manager: the floor is satisfied, so the *other* refusal surfaces — on
+    # both the read and the write, which is what proves the first one was precedence and
+    # not the only check.
+    add_member(client, settings, project["id"], user_id(db, "manager"), kind="manager")
+    row = next(
+        item
+        for item in data_of(
+            client.get(f"{PREFIX}/{project['id']}/members", headers=headers(settings, "admin")), 200
+        )["items"]
+        if item["user_id"] == admin_id
+    )
+    assert state(row, "member.delete")["reason"] == "MEMBER_HAS_TASKS"
+    envelope(
+        client.delete(
+            f"{PREFIX}/{project['id']}/members/{row['id']}",
+            headers=headers(settings, "admin", if_match=row["version"]),
+        ),
+        409,
+        code="MEMBER_HAS_TASKS",
+    )
+
+
+def test_uncommits_two_refusals_are_mutually_exclusive(env):
+    """`task.uncommit` looks like a third precedence case and is not:
+    `CANNOT_UNCOMMIT_ACCEPTED` needs `committed = true` and `SCOPE_UNCHANGED` needs
+    `committed = false`, so they can never both apply. The case that *looks* like an
+    overlap — an **accepted but uncommitted** task — falls through to `SCOPE_UNCHANGED`
+    in the handler, and the read must say the same."""
+    client, db, settings = env
+    project = make_project(client, settings, slug="uncommit-exclusive")
+    viewer_id = user_id(db, "viewer")
+    add_member(client, settings, project["id"], viewer_id)
+    task = make_task(client, settings, project["id"], weight=3, assignee=viewer_id)
+    task = patch_task(client, settings, project["id"], task, {"status": "in_progress"})
+    task = task_action(client, settings, project["id"], task, "submit", actor="viewer")
+    task = task_action(client, settings, project["id"], task, "accept", actor="admin")
+
+    read = _task_read(client, settings, project["id"], task["id"])
+    assert read["status"] == "accepted" and read["committed"] is False
+    assert state(read, "task.uncommit")["reason"] == "SCOPE_UNCHANGED"
+    response = _attempt(
+        client,
+        settings,
+        "admin",
+        "POST",
+        f"{PREFIX}/{project['id']}/tasks/{task['id']}/uncommit",
+        body={"reason": "because"},
+        if_match=read["version"],
+    )
+    envelope(response, 409, code="SCOPE_UNCHANGED")
+
+
+def test_every_multi_refusal_full_capability_has_a_precedence_test():
+    """A guard on the guard: if a future `eligible_*` grows a second refusal, this fails
+    until someone adds the overlap test for it. The map is read off the predicates'
+    source, so it cannot drift from them silently."""
+    import inspect
+
+    covered = {
+        # capability -> the test above that drives the overlap (or proves there is none)
+        "eligible_task_accept": "test_accept_reports_self_acceptance_before_status_on_an_already_accepted_task",
+        "eligible_member_delete": "test_member_delete_reports_last_manager_before_member_has_tasks",
+        "eligible_task_uncommit": "test_uncommits_two_refusals_are_mutually_exclusive",
+    }
+    multi = {}
+    for name in dir(authz):
+        if not name.startswith("eligible_"):
+            continue
+        source = inspect.getsource(getattr(authz, name))
+        codes = {
+            line.split('"')[1]
+            for line in source.splitlines()
+            if 'return "' in line or '"' in line and "return" in line
+        }
+        codes = {code for code in codes if code.isupper() and "_" in code}
+        if len(codes) > 1:
+            multi[name] = codes
+    assert set(multi) == set(covered), (
+        f"capabilities with more than one refusal: {sorted(multi)}; "
+        f"covered: {sorted(covered)}"
+    )
+
+
+def _spy_on_every_eligible_predicate(monkeypatch) -> list[str]:
+    """Instrument **every** `eligible_*` in the module, so a newly added one is covered
+    without anybody remembering to list it."""
+    calls: list[str] = []
+    names = [n for n in dir(authz) if n.startswith("eligible_")]
+    assert names, "the spy found no eligibility predicates to watch"
+    for name in names:
+        original = getattr(authz, name)
+
+        def spy(*args, _name=name, _original=original, **kwargs):
+            calls.append(_name)
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(authz, name, spy)
+    return calls
+
+
+@pytest.mark.parametrize("target", ("member", "milestone"))
+def test_no_eligibility_predicate_is_reached_on_a_replayed_delete(env, monkeypatch, target):
+    """**Round-2 minor.** Plan §9.3 requires `delete` in the replay-purity set, and it is
+    the most load-bearing of the four: a `DELETE`'s replay must still succeed **when the
+    object is already gone** — the original request removed it, and absence is not an
+    authorization failure. If the replay gate reached `eligible_member_delete` it would be
+    re-deciding `LAST_MANAGER` / `MEMBER_HAS_TASKS` against a row that no longer exists."""
+    client, db, settings = env
+    project = make_project(client, settings, slug=f"replay-delete-{target}")
+    if target == "member":
+        add_member(client, settings, project["id"], user_id(db, "manager"), kind="manager")
+        row = next(
+            item
+            for item in data_of(
+                client.get(
+                    f"{PREFIX}/{project['id']}/members", headers=headers(settings, "admin")
+                ),
+                200,
+            )["items"]
+            if item["user_id"] == user_id(db, "manager")
+        )
+        path = f"{PREFIX}/{project['id']}/members/{row['id']}"
+    else:
+        row = make_milestone(client, settings, project["id"], title="Doomed")
+        path = f"{PREFIX}/{project['id']}/milestones/{row['id']}"
+
+    calls = _spy_on_every_eligible_predicate(monkeypatch)
+    key = f"replay-delete-{target}"
+    first = client.delete(path, headers=headers(settings, "admin", key=key, if_match=row["version"]))
+    assert data_of(first, 200) == {"deleted": True}
+    calls.clear()
+
+    # The same key and the same now-stale `If-Match`, against a row that is **gone**.
+    replay = client.delete(path, headers=headers(settings, "admin", key=key, if_match=row["version"]))
+    assert data_of(replay, 200) == {"deleted": True}
+    assert replay.headers.get("Idempotency-Replayed") == "true"
+    assert calls == [], f"a replayed delete reached {calls}"
+
+    # A *different* key against the gone row is the generic 404: the replay succeeded
+    # because of the receipt, not because deletes became idempotent.
+    fresh = client.delete(
+        path, headers=headers(settings, "admin", key=f"{key}-fresh", if_match=row["version"])
+    )
+    assert fresh.status_code == 404, fresh.text
+
+
 @pytest.mark.parametrize("action", ("submit", "accept", "reopen"))
 def test_no_eligibility_predicate_is_reached_on_a_replay(env, monkeypatch, action):
     """The guard that stops a later refactor from folding state back into authorization:
@@ -750,15 +1031,7 @@ def test_no_eligibility_predicate_is_reached_on_a_replay(env, monkeypatch, actio
     if action == "reopen":
         task = task_action(client, settings, project["id"], task, "accept", actor="admin")
 
-    calls: list[str] = []
-    for name in [n for n in dir(authz) if n.startswith("eligible_")]:
-        original = getattr(authz, name)
-
-        def spy(*args, _name=name, _original=original, **kwargs):
-            calls.append(_name)
-            return _original(*args, **kwargs)
-
-        monkeypatch.setattr(authz, name, spy)
+    calls = _spy_on_every_eligible_predicate(monkeypatch)
 
     body = {"reason": "because"} if action == "reopen" else {}
     key = f"replay-{action}"
