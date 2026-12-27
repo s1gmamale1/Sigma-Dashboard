@@ -6,18 +6,21 @@ thread), because the in-memory `db_engine` fixture shares a single connection th
 `StaticPool` and therefore cannot reproduce a two-transaction race at all.
 """
 
+import logging
 import threading
-from datetime import timedelta
+import time
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import Session
 
-from backend.app import routes, services
+from backend.app import main, routes, services
 from backend.app.auth import AUTH_STATE_HEADER, AUTH_STATE_PASSWORD_CHANGE, check_password, hash_password
-from backend.app.db import Base, utc_now
+from backend.app.db import Base, get_db, utc_now
 from backend.app.models import Goal, GoalLog, SheetSyncRun, User
+from backend.app.platform import read_routes
 from backend.app.platform.read_routes import business_today
 from backend.app.platform.sessions import CSRF_HEADER, SESSION_COOKIE
 from backend.app.redaction import IMPORT_FAILED
@@ -65,6 +68,42 @@ def test_platform_validation_and_forbidden_errors_are_no_store(w3_env):
     assert denied.headers["cache-control"] == "no-store"
 
 
+def test_unhandled_platform_failure_is_a_controlled_no_store_envelope(w3_env, caplog):
+    """An exception escaping a platform dependency must not leak as Starlette's plaintext
+    "Internal Server Error" with no cache headers: the client gets the envelope with one
+    fixed message, the traceback goes to the server log only."""
+    client, _, settings = w3_env
+    secret = "postgresql://synthetic-user:synthetic-password@db.internal:5432/sigma"
+
+    def exploding_db():
+        raise RuntimeError(f"connection failed: {secret}")
+
+    client.app.dependency_overrides[get_db] = exploding_db
+    with caplog.at_level(logging.ERROR, logger="uvicorn.error"):
+        response = client.get(PREFIX + "/home", headers=user_headers(settings, "admin"))
+    body = assert_envelope(response, 500, message=main.PLATFORM_INTERNAL_ERROR, code="INTERNAL_ERROR")
+    assert body["data"] is None
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["pragma"] == "no-cache"
+    assert secret not in response.text
+    assert "RuntimeError" not in response.text
+    # Logged server-side, with the traceback, so the failure is still diagnosable.
+    assert any(record.exc_info and secret in record.exc_text for record in caplog.records)
+
+
+def test_unhandled_failure_outside_platform_is_unchanged(w3_env):
+    """Only /api/v1/platform is converted; the legacy surfaces keep Starlette's behaviour
+    (TestClient re-raises it) so this change cannot alter the existing app's contract."""
+    client, _, settings = w3_env
+
+    def exploding_db():
+        raise RuntimeError("synthetic legacy failure")
+
+    client.app.dependency_overrides[get_db] = exploding_db
+    with pytest.raises(RuntimeError, match="synthetic legacy failure"):
+        client.get("/api/v1/attendance/today", headers=user_headers(settings, "admin"))
+
+
 # --------------------------------------------------------------------------- #
 # 5. "today" is the business timezone's today, not UTC's.
 # --------------------------------------------------------------------------- #
@@ -79,24 +118,49 @@ def test_business_today_follows_configured_timezone(w3_env):
 
 
 def test_home_and_performance_windows_use_business_today(w3_env, monkeypatch):
-    """A report dated the business "today" counts even when UTC is still on the day before
-    (and vice versa): the window must move with Asia/Tashkent, not with UTC."""
+    """Freeze the clock on a UTC/local date boundary — 2026-06-01 20:30Z is already
+    2026-06-02 01:30 in Asia/Tashkent — and check both reads. The rows are chosen so the
+    UTC reading and the business-timezone reading give *different* answers: under UTC,
+    Home would count 1 report (05-26) and Performance would grade on the 05-26 evaluation.
+    """
     client, db, settings = w3_env
-    from backend.app.models import Person, Report
+    from backend.app.models import Evaluation, Person, Report
 
-    local_today = business_today(settings)
-    person = Person(slug="tz-person", display_name="TZ Person")
-    db.add(person)
+    frozen = datetime(2026, 6, 1, 20, 30, tzinfo=UTC)  # UTC date 06-01, Tashkent date 06-02
+    monkeypatch.setattr(read_routes, "utc_now", lambda: frozen)
+    assert business_today(settings) != frozen.date()
+    assert business_today(settings) == date(2026, 6, 2)
+
+    first = Person(slug="tz-person", display_name="TZ Person")
+    second = Person(slug="tz-other", display_name="TZ Other")
+    db.add_all([first, second])
     db.flush()
     db.add_all([
-        Report(person_id=person.id, report_date=local_today, summary="Local today"),
-        Report(person_id=person.id, report_date=local_today - timedelta(days=6), summary="Window edge"),
-        Report(person_id=person.id, report_date=local_today - timedelta(days=7), summary="Outside"),
-        Report(person_id=person.id, report_date=local_today + timedelta(days=1), summary="Local tomorrow"),
+        # Local today (UTC tomorrow): inside the local window, "future" under UTC.
+        Report(person_id=first.id, report_date=date(2026, 6, 2), summary="Local today"),
+        Report(person_id=second.id, report_date=date(2026, 6, 2), summary="Local today, other person"),
+        # UTC's window start, one day before the local window opens (05-27).
+        Report(person_id=first.id, report_date=date(2026, 5, 26), summary="UTC-only window edge"),
+        # Local tomorrow: future either way.
+        Report(person_id=first.id, report_date=date(2026, 6, 3), summary="Local tomorrow"),
+        Evaluation(person_id=first.id, period_start=date(2026, 6, 2), period_end=date(2026, 6, 2),
+                   grade="Good", composite_score=91),
+        Evaluation(person_id=first.id, period_start=date(2026, 5, 26), period_end=date(2026, 5, 26),
+                   grade="Under", composite_score=60),
     ])
     db.commit()
-    data = assert_envelope(client.get(PREFIX + "/home", headers=user_headers(settings, "admin")), 200)["data"]
-    assert data["summary"]["recent_reports_7d"] == 2
+
+    home_data = assert_envelope(
+        client.get(PREFIX + "/home", headers=user_headers(settings, "admin")), 200,
+    )["data"]
+    assert home_data["summary"]["recent_reports_7d"] == 2  # both 06-02 rows, not the 05-26 one
+
+    performance_data = assert_envelope(
+        client.get(PREFIX + f"/performance?person_id={first.id}&days=7",
+                   headers=user_headers(settings, "admin")), 200,
+    )["data"]
+    assert performance_data["totals"] == {"people_count": 1, "evaluation_count": 1, "feedback_count": 0}
+    assert performance_data["items"][0]["latest_rating"] == 91.0  # 60.0 under a UTC "today"
 
 
 # --------------------------------------------------------------------------- #
@@ -419,28 +483,68 @@ def test_concurrent_new_slugs_on_sqlite_create_one_goal(file_engine):
 
 
 @requires_pg
-def test_concurrent_new_slug_insert_does_not_500_on_postgres(db_engine):
+def test_concurrent_new_slug_insert_recovers_in_its_savepoint_on_postgres(db_engine):
     """PG17: the loser of the unique-index race recovers inside its SAVEPOINT and continues
-    as an update of the winner's row (the W3 review's 500)."""
+    as an update of the winner's row (the W3 review's 500).
+
+    The interleaving is forced rather than raced, so the savepoint path is guaranteed to
+    execute: writer A inserts and *holds* its transaction open, writer B then runs the whole
+    upsert — its existence check cannot see A's uncommitted row, so its INSERT blocks on the
+    unique index until A commits and is then rejected. Only the savepoint recovery can turn
+    that into B updating A's row, which is exactly what the final assertions pin down.
+    """
     assert db_engine.dialect.name == "postgresql"
-    barrier = threading.Barrier(2)
-    titles = {0: "Writer zero", 1: "Writer one"}
+    slug = "pg-race-goal"
+    blocked = threading.Event()
+    result: dict = {}
 
-    def create(index):
-        def inner():
+    with Session(db_engine, autoflush=False) as writer_a:
+        goal_a = services.upsert_goal(db=writer_a, payload=ViperGoalUpsert(
+            slug=slug, title="Writer A", progress_log="Log A",
+        ))
+        writer_a.flush()
+        a_id = goal_a.id  # inserted, NOT yet committed: invisible to writer B
+
+        def writer_b():
             with Session(db_engine, autoflush=False) as db:
-                barrier.wait(timeout=20)
-                services.upsert_goal(db, ViperGoalUpsert(
-                    slug="pg-race-goal", title=titles[index], progress_log=f"Log {index}",
+                blocked.set()
+                goal = services.upsert_goal(db, ViperGoalUpsert(
+                    slug=slug, title="Writer B", progress_log="Log B",
                 ))
+                result["id"] = goal.id
                 db.commit()
-        return inner
 
-    errors = _run(create(0), create(1))
-    assert not errors, errors
+        thread = threading.Thread(target=writer_b)
+        thread.start()
+        try:
+            # Wait until B's INSERT is actually parked on A's uncommitted index entry, so
+            # the commit below is what releases it (bounded: a missing wait would make the
+            # test racy again, never hang it).
+            assert blocked.wait(10)
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                waiting = writer_a.execute(
+                    text("SELECT count(*) FROM pg_locks WHERE NOT granted")
+                ).scalar_one()
+                if waiting:
+                    break
+                time.sleep(0.1)
+            else:  # pragma: no cover - diagnosed by the assertions below
+                pytest.fail("writer B never blocked on the unique index")
+            writer_a.commit()
+        finally:
+            thread.join(timeout=30)
+        assert not thread.is_alive(), "writer B never finished"
+
+    # B did not get its own row: it adopted A's, which is only reachable through the
+    # IntegrityError -> savepoint rollback -> re-read branch.
+    assert result["id"] == a_id
     with Session(db_engine) as db:
-        goals = db.scalars(select(Goal).where(Goal.slug == "pg-race-goal")).all()
+        goals = db.scalars(select(Goal).where(Goal.slug == slug)).all()
         assert len(goals) == 1
-        assert goals[0].title in titles.values()
-        bodies = db.scalars(select(GoalLog.body).where(GoalLog.goal_id == goals[0].id)).all()
-        assert sorted(bodies) == ["Log 0", "Log 1"]
+        assert goals[0].id == a_id
+        assert goals[0].title == "Writer B"  # the loser still applied its update
+        bodies = db.scalars(
+            select(GoalLog.body).where(GoalLog.goal_id == a_id).order_by(GoalLog.id)
+        ).all()
+        assert bodies == ["Log A", "Log B"]

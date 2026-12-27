@@ -110,6 +110,12 @@ def error_response(
     return JSONResponse(status_code=status_code, content=jsonable_encoder(envelope), headers=headers)
 
 
+# The only thing an unexpected platform failure ever says. Exception text can carry a DSN,
+# a credential or a row's contents, and Starlette's default 500 body is plaintext, which
+# would also break the envelope contract the SPA parses.
+PLATFORM_INTERNAL_ERROR = "Something went wrong. Try again."
+
+
 def create_app() -> FastAPI:
     settings = get_settings()
     app = FastAPI(
@@ -161,11 +167,23 @@ def create_app() -> FastAPI:
     @app.middleware("http")
     async def _no_store_platform(request, call_next):
         # Every /api/v1/platform response — auth *and* the per-area reads, successes and
-        # errors alike (401/403/404/422/429) — must never be cached: Back after logout must
-        # not replay an authenticated response, and a shared cache must not serve one
+        # errors alike (401/403/404/422/429/500) — must never be cached: Back after logout
+        # must not replay an authenticated response, and a shared cache must not serve one
         # user's area data to the next. The read router's prefix covers the auth router's.
-        response = await call_next(request)
-        if request.url.path.startswith(platform_read_router.prefix):
+        is_platform = request.url.path.startswith(platform_read_router.prefix)
+        try:
+            response = await call_next(request)
+        except Exception:
+            # An exception escaping call_next would otherwise reach Starlette's
+            # ServerErrorMiddleware, which answers with a plaintext "Internal Server Error"
+            # outside this middleware — so no envelope and no cache headers. Convert it
+            # here instead, for platform routes only: the traceback goes to the server log,
+            # the client gets one fixed message. Non-platform routes keep the old behaviour.
+            if not is_platform:
+                raise
+            logger.exception("unhandled error on %s %s", request.method, request.url.path)
+            response = error_response(500, "INTERNAL_ERROR", PLATFORM_INTERNAL_ERROR)
+        if is_platform:
             response.headers["Cache-Control"] = "no-store"
             response.headers["Pragma"] = "no-cache"
             # Browser JS can only read this header cross-origin if it is exposed.
