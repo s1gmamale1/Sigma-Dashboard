@@ -708,10 +708,11 @@ describe("R5-I3: login feedback across queued attempts", () => {
 });
 
 describe("Admin role gating", () => {
-  it("hides Admin and redirects /admin for a non-admin", async () => {
+  it("hides Admin and shows generic not-found on /admin for a non-admin", async () => {
     signedIn = VIEWER;
     renderAt("/admin");
-    await waitFor(() => expect(loc()).toBe("/"));
+    expect(await screen.findByRole("heading", { name: "Page not found" })).toBeInTheDocument();
+    expect(loc()).toBe("/admin");
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: /synthetic/i }));
     expect(screen.queryByRole("menuitem", { name: /admin/i })).not.toBeInTheDocument();

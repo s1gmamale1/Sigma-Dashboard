@@ -631,3 +631,6 @@ tbody tr.is-hover > * { background: var(--surface-wash); }
   background: var(--success-bg);
   color: var(--success);
 }
+
+/* Scope the shell badge when W3 records are live. */
+.mock-scope { display: inline-flex; padding: 2px 8px; background: var(--surface); color: var(--secondary); font-size: var(--fs-micro); border: 1px solid var(--divider); }

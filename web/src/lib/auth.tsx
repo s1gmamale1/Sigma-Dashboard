@@ -94,6 +94,8 @@ import {
   SESSION_UNVERIFIED_MESSAGE,
   messageForError,
 } from "./authMessages";
+import { parseAreas } from "./areas";
+export { canReadArea, canWriteArea, getUserAreas } from "./areas";
 import type { AuthState, AuthUser, ServerSessionKnowledge } from "./types";
 
 /** Bound the complete session read (headers plus JSON), not just fetch(). */
@@ -202,6 +204,7 @@ interface SessionPayload {
   displayName?: string;
   role?: string;
   permissions?: Record<string, unknown>;
+  areas?: unknown;
   must_change_password?: boolean;
   csrf_token?: string;
   /** Defensive: some deployments nest the user under `data.user`. */
@@ -212,7 +215,12 @@ interface SessionPayload {
 function unwrapPayload(payload: SessionPayload | null): SessionPayload | null {
   if (!payload) return null;
   if (payload.user && typeof payload.user === "object") {
-    return { ...payload.user, csrf_token: payload.user.csrf_token ?? payload.csrf_token };
+    const nested = { ...payload.user, csrf_token: payload.user.csrf_token ?? payload.csrf_token };
+    if (!Object.prototype.hasOwnProperty.call(payload.user, "areas") &&
+      Object.prototype.hasOwnProperty.call(payload, "areas")) {
+      nested.areas = payload.areas;
+    }
+    return nested;
   }
   return payload;
 }
@@ -240,7 +248,12 @@ function mapUser(payload: SessionPayload | null): AuthUser | null {
   // already hoisted it, so there is one place this rule has to hold.
   const username = validUsername(source.username);
   if (username === null) return null;
+  let areas: AuthUser["areas"];
+  if (Object.prototype.hasOwnProperty.call(source, "areas")) {
+    try { areas = parseAreas(source.areas); } catch { return null; }
+  }
   return {
+    ...(areas ? { areas } : {}),
     // The contract carries no separate id; the username is the stable handle.
     id: source.id ?? username,
     username,
