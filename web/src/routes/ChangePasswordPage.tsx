@@ -17,7 +17,10 @@ import { useId, useRef, useState, type CSSProperties, type FormEvent } from "rea
 import { flushSync } from "react-dom";
 
 import { useAuth } from "../lib/auth";
-import { messageForPasswordChangeError } from "../lib/authMessages";
+import {
+  fieldForPasswordChangeError,
+  messageForPasswordChangeError,
+} from "../lib/authMessages";
 
 /**
  * The backend's own bounds for `POST /auth/change-password`.
@@ -146,6 +149,14 @@ export default function ChangePasswordPage() {
   const currentRef = useRef<HTMLInputElement>(null);
   const nextRef = useRef<HTMLInputElement>(null);
   const confirmRef = useRef<HTMLInputElement>(null);
+  /* The server's message, so focus can land on it when no single field is to
+     blame. It is the only thing the submit produced, and a disabled button
+     cannot hold focus. */
+  const alertRef = useRef<HTMLDivElement>(null);
+  /* Read inside the submit's `catch`, which runs long after the render that
+     started it: a sign-out requested meanwhile owns the screen from then on,
+     and this form may not claim the change failed over it. */
+  const signingOutRef = useRef(false);
 
   /** Re-check after the first submit, so a corrected field clears as it is typed. */
   function revalidate(nextCurrent: string, nextNew: string, nextConfirm: string) {
@@ -199,19 +210,43 @@ export default function ChangePasswordPage() {
       // the visitor to /login with the "sign in again" notice. Nothing is
       // navigated from here, and the fields go away with the component.
     } catch (error) {
-      setServerMessage(messageForPasswordChangeError(error));
-      setPending(false);
+      if (signingOutRef.current) {
+        // They asked to leave while this was in flight. The sign-out decides
+        // where they land and what they are told; this screen says nothing.
+        setPending(false);
+        return;
+      }
+      // Commit the message and re-enable the fields *before* moving focus, for
+      // the same reason the validation path does: the target has to exist, and
+      // an input is not focusable while it is disabled.
+      flushSync(() => {
+        setServerMessage(messageForPasswordChangeError(error));
+        setPending(false);
+      });
+      const field = fieldForPasswordChangeError(error);
+      const target =
+        field === "current"
+          ? currentRef.current
+          : field === "next"
+            ? nextRef.current
+            : alertRef.current;
+      // All three may be gone: an *unverified* outcome closes the auth gate,
+      // which unmounts this form while the provider's own explanation travels
+      // to whichever screen the session check settles on.
+      target?.focus();
     }
   }
 
   async function handleSignOut() {
-    if (pending || signingOut) return;
+    if (signingOut) return;
+    signingOutRef.current = true;
     setSigningOut(true);
     try {
       await logout();
     } catch {
       // The provider retains "could not sign out" and the shared banner above
       // both gates renders it; reconciliation decides where the visitor lands.
+      signingOutRef.current = false;
       setSigningOut(false);
     }
   }
@@ -238,7 +273,17 @@ export default function ChangePasswordPage() {
         </header>
 
         {shownMessage ? (
-          <div className="status status--error" role="alert" id={serverMessageId} style={styles.alert}>
+          <div
+            className="status status--error"
+            role="alert"
+            id={serverMessageId}
+            style={styles.alert}
+            /* Focusable by script only: a rejected submit moves focus here when
+               no one field is to blame, so the message is read out and the form
+               is one Tab away. It is never in the tab order itself. */
+            ref={alertRef}
+            tabIndex={-1}
+          >
             {shownMessage}
           </div>
         ) : null}
@@ -346,11 +391,14 @@ export default function ChangePasswordPage() {
           </button>
         </form>
 
+        {/* Reachable while the change-password POST is in flight: it is the one
+            way out of a screen whose request may never answer, and the provider
+            gives that POST up so the sign-out does not queue behind it. */}
         <button
           type="button"
           className="action action--quiet"
           onClick={() => void handleSignOut()}
-          disabled={pending || signingOut}
+          disabled={signingOut}
         >
           {signingOut ? "Signing out…" : "Sign out"}
         </button>
