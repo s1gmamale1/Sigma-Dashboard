@@ -5117,7 +5117,8 @@
         "required": [
           "task_id",
           "count",
-          "last_at"
+          "last_at",
+          "task_title"
         ],
         "title": "ReopenedTask",
         "type": "object"
@@ -5429,7 +5430,6 @@
             "type": "array"
           },
           "submitters_total": {
-            "default": 0,
             "title": "Submitters Total",
             "type": "integer"
           },
@@ -5445,7 +5445,8 @@
           "items",
           "total",
           "summary",
-          "submitters"
+          "submitters",
+          "submitters_total"
         ],
         "title": "ReviewList",
         "type": "object"

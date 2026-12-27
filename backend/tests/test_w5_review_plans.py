@@ -37,6 +37,7 @@ spread across their memberships, and gathering them before ordering is a legitim
 
 from __future__ import annotations
 
+import random
 import re
 from datetime import timedelta
 
@@ -65,6 +66,11 @@ PROJECT_COUNT = 200
 IN_REVIEW_EVERY = 10
 #: How many of the 200 projects the manager actor holds `kind='manager'` on.
 MANAGER_PROJECTS = 100
+#: Distinct submitters in the fixture.
+SUBMITTER_COUNT = 50
+#: The fixture's PRNG seed. Fixed, so the backlog — and therefore the plan — is the same
+#: on every run; drawn, so no attribute is a function of the row counter.
+SEED = 20261228
 #: Insert chunk: one `executemany` per chunk keeps the seed a few seconds on both engines.
 CHUNK = 10_000
 
@@ -114,12 +120,20 @@ def sorts(plan: str, dialect: str) -> bool:
 def _seed_backlog(db) -> None:
     """Bulk-insert the backlog, then `ANALYZE`.
 
-    Every attribute is derived from the row index with **mutually prime** strides, so no
-    two of them correlate: `i % 10 == 0` choosing `in_review` must not also decide the
-    project or the submitter, or whole shapes match zero rows and measure nothing (the
-    defect that voided round 1 of the index work). `submitted_at` keeps a strictly
-    increasing component, because the queue's total order is what the index exists for.
+    **The project, the assignee and the submitter are PRNG draws, not functions of the
+    row counter** (r1 minor). Index arithmetic looked independent and was not: with
+    `in_review` on every tenth row, `project_ids[(index * 7) % 200]` has `gcd(70, 200) = 10`
+    and so reached only 20 of the 200 projects, and `(index * 13) % 50` only 5 of the 50
+    submitters — the whole `in_review` set sat in a tenth of the table's projects, which is
+    the same class of correlated fixture that voided round 1 of the index work. A seeded
+    `random.Random` cannot correlate with a stride by construction, and the spread is
+    asserted in the fixture rather than argued for here.
+
+    The status itself stays the deterministic `index % 10`, so the `in_review` share is
+    exactly 10 % rather than approximately it, and `submitted_at` keeps a strictly
+    decreasing offset, because the queue's total order is what the index exists for.
     """
+    rng = random.Random(SEED)
     now = utc_now()
     dialect = db.get_bind().dialect.name
     if dialect == "sqlite":
@@ -193,17 +207,15 @@ def _seed_backlog(db) -> None:
             in_review = index % IN_REVIEW_EVERY == 0
             rows.append(
                 {
-                    "project_id": project_ids[(index * 7) % PROJECT_COUNT],
+                    "project_id": rng.choice(project_ids),
                     "milestone_id": None,
                     "title": f"Task {index}",
                     "description": "",
                     "weight": (index % 5) + 1,
                     "committed": True,
-                    "assignee_user_id": seed_ids[(index * 11) % len(seed_ids)],
+                    "assignee_user_id": rng.choice(seed_ids),
                     "status": "in_review" if in_review else "in_progress",
-                    "submitted_by_user_id": seed_ids[(index * 13) % len(seed_ids)]
-                    if in_review
-                    else None,
+                    "submitted_by_user_id": rng.choice(seed_ids) if in_review else None,
                     # Spread over the two weeks before `now`, so every age bucket is
                     # populated and the median is not a single repeated value.
                     "submitted_at": now - timedelta(seconds=index * 12) if in_review else None,
@@ -295,10 +307,38 @@ def backlog(env):
     client, db, settings = env
     _seed_backlog(db)
     assert db.scalar(select(func.count()).select_from(DeliveryTask)) == TASK_COUNT
-    in_review = db.scalar(
-        select(func.count()).select_from(DeliveryTask).where(DeliveryTask.status == "in_review")
-    )
+
+    reviewing = DeliveryTask.status == "in_review"
+    in_review, projects, submitters = db.execute(
+        select(
+            func.count(),
+            func.count(func.distinct(DeliveryTask.project_id)),
+            func.count(func.distinct(DeliveryTask.submitted_by_user_id)),
+        ).where(reviewing)
+    ).one()
     assert in_review == TASK_COUNT // IN_REVIEW_EVERY
+    # **The spread is asserted, not assumed.** A backlog whose `in_review` rows sit in a
+    # fraction of the projects is not the shape the index is for, and a plan measured on
+    # one says nothing about production — the r1 fixture reached 20 projects and 5
+    # submitters and still passed the gate.
+    assert projects == PROJECT_COUNT, f"in_review rows cover only {projects} projects"
+    assert submitters == SUBMITTER_COUNT, f"in_review rows have only {submitters} submitters"
+
+    # And the manager's authorized slice is spread too: their 100 manager-kind projects all
+    # carry waiting work, so their page is a real cross-project queue rather than one
+    # project's worth of rows.
+    manager_projects = db.scalar(
+        select(func.count(func.distinct(DeliveryTask.project_id)))
+        .select_from(DeliveryTask)
+        .join(DeliveryProjectMember, DeliveryProjectMember.project_id == DeliveryTask.project_id)
+        .where(
+            reviewing,
+            DeliveryProjectMember.user_id
+            == select(User.id).where(User.username == "manager").scalar_subquery(),
+            DeliveryProjectMember.kind == "manager",
+        )
+    )
+    assert manager_projects == MANAGER_PROJECTS, manager_projects
     return client, db, settings
 
 

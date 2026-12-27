@@ -1594,40 +1594,115 @@ def test_the_snapshot_publishes_capabilities_as_required_properties():
         assert name in schemas, name
 
 
-#: Every always-present W5 read field, by the model that publishes it. A field the server
-#: builds on every code path must be **required** in the contract: with a pydantic default
-#: it generates as `field?: T`, so `web/` would have to narrow a value that is never
-#: actually absent — and a server that stopped sending it would not be a type error.
-#: Nullable entries stay `T | null`; "required" is about the key, not the value.
-ALWAYS_PRESENT_READ_FIELDS = {
-    "ProjectDetail": {"created_by", "managers", "icon"},
-    "ProjectSummary": {"created_by", "managers"},
-    "TaskRefs": {
-        "assignee",
-        "submitted_by",
-        "accepted_by",
-        "milestone",
-        "allowed_status_targets",
-        "editable_fields",
-    },
-    "TaskDetail": {"history", "history_total"},
-    "ScopeEventItem": {"actor"},
-    "ProgressBaseline": {"created_by"},
-    "ProgressOut": {"by_status", "accepted_trend"},
-    "ReviewList": {"submitters"},
-    "ActionState": {"authorized", "eligible", "reason"},
-}
+#: The one field a W5 read model may publish without requiring it: `repo_link` is a **W4**
+#: field, and tightening a W4 response shape is not this wave's to make. Every other
+#: property of every model reachable from a W5 read's `data` must be required.
+READ_MODEL_OPTIONAL_EXCEPTIONS = {("ProjectDetail", "repo_link")}
+
+#: Where the walk starts: the reads this lane owns. A write's `responses` are declared for
+#: documentation and share their models with these, so starting from the GETs is both the
+#: narrower and the honest definition of "read model".
+READ_PREFIXES = ("/api/v1/platform/projects", "/api/v1/platform/reviews")
 
 
-def test_every_always_present_read_field_is_required_in_the_snapshot():
-    """The counterpart to the capability-key test: there, a key could be *renamed* without
-    a compile error; here, a field could be *dropped* without one."""
+def _snapshot() -> dict:
     import json
     from pathlib import Path
 
-    schemas = json.loads(
+    return json.loads(
         (Path(__file__).resolve().parents[2] / "contracts" / "openapi.json").read_text()
-    )["components"]["schemas"]
-    for model, fields in ALWAYS_PRESENT_READ_FIELDS.items():
-        required = set(schemas[model].get("required", []))
-        assert fields <= required, (model, sorted(fields - required))
+    )
+
+
+def _refs(node) -> set[str]:
+    """Every `#/components/schemas/X` name reachable from one schema node."""
+    found: set[str] = set()
+    if isinstance(node, dict):
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/components/schemas/"):
+            found.add(ref.rsplit("/", 1)[1])
+        for value in node.values():
+            found |= _refs(value)
+    elif isinstance(node, list):
+        for value in node:
+            found |= _refs(value)
+    return found
+
+
+def read_model_names(snapshot: dict) -> set[str]:
+    """Every model reachable from the `data` of a W5 read's 200 response.
+
+    Starting at `data` rather than at the envelope is deliberate: `Envelope.meta` and
+    `error` keep their defaults by design, and the envelope is not a read model.
+    """
+    schemas = snapshot["components"]["schemas"]
+    roots: set[str] = set()
+    for path, operations in snapshot["paths"].items():
+        if not path.startswith(READ_PREFIXES):
+            continue
+        response = operations.get("get", {}).get("responses", {}).get("200", {})
+        schema = response.get("content", {}).get("application/json", {}).get("schema")
+        if schema is None:  # `GET /icon` serves `image/png`, not an envelope.
+            continue
+        for envelope in _refs(schema):
+            data = schemas[envelope].get("properties", {}).get("data")
+            roots |= _refs(data) if data is not None else set()
+    assert roots, "the walk found no read payload models"
+
+    seen: set[str] = set()
+    queue = list(roots)
+    while queue:
+        name = queue.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        queue.extend(_refs(schemas[name]) - seen)
+    return seen
+
+
+def test_every_property_of_every_read_model_is_required():
+    """**Derived, not enumerated.** The hand-written list this replaces missed
+    `ReopenedTask.task_title` and `ReviewList.submitters_total` — a list of fields to check
+    is one more thing to keep in step, and it fails open. This walks the snapshot from each
+    read's `data` and demands that every property of every model it reaches appears in that
+    model's `required`, so a newly added field with a default fails on its own.
+
+    A field the server builds on every code path must be required: a default generates as
+    `field?: T`, which asks `web/` to narrow a value that is never absent and turns a
+    server that stopped sending it into a silent `undefined` rather than a compile error.
+    "Required" is about the key — a nullable field stays `T | null`.
+    """
+    snapshot = _snapshot()
+    schemas = snapshot["components"]["schemas"]
+    offenders: list[tuple[str, str]] = []
+    checked = 0
+    for name in sorted(read_model_names(snapshot)):
+        schema = schemas[name]
+        properties = set(schema.get("properties", {}))
+        if not properties:  # enums, plain dicts
+            continue
+        checked += 1
+        optional = properties - set(schema.get("required", []))
+        offenders.extend(
+            (name, field)
+            for field in sorted(optional)
+            if (name, field) not in READ_MODEL_OPTIONAL_EXCEPTIONS
+        )
+    assert checked > 10, f"only {checked} read models walked; the traversal is too narrow"
+    assert not offenders, f"optional properties on read models: {offenders}"
+
+
+def test_the_only_tolerated_optional_read_field_is_still_the_w4_one():
+    """The exception list is itself asserted, so it cannot quietly grow: every entry must
+    name a property that really is optional today, and `repo_link` must really be in a
+    model the walk reaches."""
+    snapshot = _snapshot()
+    schemas = snapshot["components"]["schemas"]
+    reachable = read_model_names(snapshot)
+    for model, field in READ_MODEL_OPTIONAL_EXCEPTIONS:
+        assert model in reachable, model
+        schema = schemas[model]
+        assert field in schema["properties"], (model, field)
+        assert field not in set(schema.get("required", [])), (
+            f"{model}.{field} is required now — drop it from the exception list"
+        )

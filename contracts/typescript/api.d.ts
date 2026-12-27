@@ -3362,7 +3362,7 @@ export interface components {
             /** Task Id */
             task_id: number;
             /** Task Title */
-            task_title?: string | null;
+            task_title: string | null;
         };
         /** Reopens */
         Reopens: {
@@ -3479,10 +3479,7 @@ export interface components {
             items: components["schemas"]["ReviewItem"][];
             /** Submitters */
             submitters: components["schemas"]["SubmitterRef"][];
-            /**
-             * Submitters Total
-             * @default 0
-             */
+            /** Submitters Total */
             submitters_total: number;
             summary: components["schemas"]["ReviewSummary"];
             /** Total */

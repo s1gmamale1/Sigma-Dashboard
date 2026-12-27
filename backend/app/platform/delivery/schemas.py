@@ -689,7 +689,7 @@ class ReopenedTask(StrictModel):
     last_at: datetime
     #: `delivery_scope_events.task_title` — the snapshot column that exists precisely so
     #: a `SET NULL` row stays readable. Without it the reopen panel shows bare task ids.
-    task_title: str | None = None
+    task_title: str | None
 
 
 class Reopens(StrictModel):
@@ -823,4 +823,4 @@ class ReviewList(StrictModel):
     #: Ordered by `count` descending then `user_id`, capped at 50.
     submitters: list[SubmitterRef]
     #: The uncapped distinct submitter count, so a capped list is visibly capped.
-    submitters_total: int = 0
+    submitters_total: int
