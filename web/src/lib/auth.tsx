@@ -16,10 +16,10 @@
  * and a valid `{ data: null }` envelope — and only a confirmed `logged_out: true`
  * revokes one.
  *
- * So the only sign-out that may skip `POST /logout` is a preview sign-out whose
- * knowledge is *confirmed-absent* at execution time. Preview is a display state;
- * forced mock mode (`VITE_MOCK_AUTH=true`) is a presentation setting. Neither
- * may suppress revocation, and neither simulates a session answer.
+ * Every sign-out sends `POST /logout`: even confirmed absence can become stale
+ * when another tab signs in with the shared cookie. Preview and forced mock
+ * mode (`VITE_MOCK_AUTH=true`) are presentation settings, never permission to
+ * suppress server revocation.
  *
  * ## One serialized queue, not a pile of flags
  *
@@ -28,9 +28,10 @@
  * through. So they are gone. `login()`, `logout()` and every session check —
  * the mount probe, a bfcache revalidation, a reconciliation a mutation is owed
  * — are appended to **one promise chain**, so at most one auth operation is in
- * flight at a time and a later call simply waits its turn. With the operations
- * serialized there is no such thing as a stale answer landing after a newer
- * mutation: the newer mutation had not been sent yet.
+ * flight at a time. Logout aborts an active session read before taking its turn;
+ * session reads also have a deadline covering headers and body consumption.
+ * Cancelled reads cannot publish late answers, and queued reads yield to logout
+ * while keeping their revalidation asks outstanding until after revocation.
  *
  * Two refs carry the rest of the protocol:
  *
@@ -83,6 +84,9 @@ import {
   type ReactNode,
 } from "react";
 
+import { QueryClientContext } from "@tanstack/react-query";
+import { flushSync } from "react-dom";
+
 import { ApiError, apiFetch, getCsrfToken, readCsrfCookie, setCsrfToken } from "./api";
 import {
   LOGIN_RECOVERED_MESSAGE,
@@ -91,6 +95,9 @@ import {
   messageForError,
 } from "./authMessages";
 import type { AuthState, AuthUser, ServerSessionKnowledge } from "./types";
+
+/** Bound the complete session read (headers plus JSON), not just fetch(). */
+const SESSION_TIMEOUT_MS = 10_000;
 
 const AUTH_BASE = "/api/v1/platform/auth";
 const ROLES: ReadonlyArray<AuthUser["role"]> = ["admin", "manager", "viewer", "lead"];
@@ -439,14 +446,20 @@ function AuthFeedbackBanner({
 /* -------------------------------------------------------------------------- */
 
 export function AuthProvider({ children }: { children: ReactNode }) {
+  // Optional for standalone auth consumers; the app supplies this above both gates.
+  const queryClient = useContext(QueryClientContext);
   /**
    * Tail of the serialized auth queue. Every login, logout and session check is
    * appended to it, so exactly one of them runs at a time and a later call
    * starts only once the current one has settled.
    */
   const queueRef = useRef<Promise<unknown>>(Promise.resolve());
+  /** A read must never prevent a requested server revocation. */
+  const sessionControllerRef = useRef<AbortController | null>(null);
   /** Logins and logouts requested but not yet settled (queued *or* running). */
   const pendingMutationsRef = useRef(0);
+  /** Reads queued before a sign-out must yield to server revocation too. */
+  const pendingLogoutsRef = useRef(0);
   /** Asks for a fresh `GET /session`. The mount reserves request 1. */
   const recheckRequestedRef = useRef(1);
   /** How far those asks have been answered by a check that actually settled. */
@@ -501,10 +514,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const writeKnowledge = useCallback(
     (next: Knowledge | ((previous: Knowledge) => Knowledge)) => {
       const resolved = typeof next === "function" ? next(knowledgeRef.current) : next;
+      if (resolved.serverSession === "confirmed-absent" && resolved.user === null) {
+        // Clear before publishing signed-out state, even when logout rejected or
+        // a session revalidation discovered expiry while the shell was unmounted.
+        queryClient?.clear();
+      }
       knowledgeRef.current = resolved;
       setKnowledge(resolved);
     },
-    [],
+    [queryClient],
   );
 
   /**
@@ -644,9 +662,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const forced = mockAuthForced();
       /** The uncertain login, if any, whose fate this check decides. */
       const recovery = loginRecoveryRef.current;
+      const controller = new AbortController();
+      sessionControllerRef.current = controller;
+      const deadline = setTimeout(() => controller.abort(), SESSION_TIMEOUT_MS);
 
       try {
-        const { data } = await apiFetch<SessionPayload | null>(`${AUTH_BASE}/session`);
+        const { data } = await apiFetch<SessionPayload | null>(`${AUTH_BASE}/session`, {
+          signal: controller.signal,
+        });
+        // A response already queued as a microtask may race the abort request.
+        controller.signal.throwIfAborted();
         const user = mapUser(data);
         if (user) {
           writeKnowledge({
@@ -692,12 +717,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
         return null;
       } finally {
-        // Whatever it answered, the question it was sent to ask is now closed —
-        // "satisfied" means the check completed, not that it verified anything.
+        clearTimeout(deadline);
+        sessionControllerRef.current = null;
+        // A completed check may retire its ask even if the answer was unknown.
+        // Cancellation for logout is the exception handled below.
         if (recovery && loginRecoveryRef.current?.id === recovery.id) {
           loginRecoveryRef.current = null;
         }
-        recheckSatisfiedRef.current = Math.max(recheckSatisfiedRef.current, targetSeq);
+        // A logout-cancelled read did not answer its revalidation ask. Leave it
+        // owed so the queue gets a fresh answer after the mutation completes.
+        if (!controller.signal.aborted || pendingLogoutsRef.current === 0) {
+          recheckSatisfiedRef.current = Math.max(recheckSatisfiedRef.current, targetSeq);
+        }
         syncGate();
       }
     },
@@ -717,6 +748,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return enqueue(async () => {
       // It is starting now, so a later ask has to queue a check of its own.
       recheckQueuedRef.current = false;
+      // Leave the ask outstanding; logout will queue its replacement. Sending
+      // this read now could put another hung GET in front of the revocation.
+      if (pendingLogoutsRef.current > 0) return null;
       return runSessionCheck(recheckRequestedRef.current);
     });
   }, [enqueue, runSessionCheck]);
@@ -770,7 +804,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // the cached render. If an operation owns the queue the ask coalesces
       // into a re-check that runs once the queue drains, and — because the ask
       // is counted, not flagged — a check already in flight cannot answer it.
-      void refreshSession();
+      // A native pageshow listener is outside React: commit concealment before
+      // dispatch returns or the queued fetch callback can inspect the DOM.
+      flushSync(() => {
+        void refreshSession();
+      });
     };
     window.addEventListener("pageshow", onPageShow);
     return () => window.removeEventListener("pageshow", onPageShow);
@@ -899,38 +937,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const logout = useCallback((): Promise<void> => {
+    pendingLogoutsRef.current += 1;
+    sessionControllerRef.current?.abort();
     const id = (mutationSeqRef.current += 1);
     pendingMutationsRef.current += 1;
     syncGate();
     return enqueue(async () => {
       loginRecoveryRef.current = null;
       const forced = mockAuthForced();
-      const current = knowledgeRef.current;
-      const mocked =
-        current.user?.isMocked === true || (current.user === null && current.previewOffered);
-
-      // The *only* local shortcut: a preview viewer whose knowledge is
-      // confirmed absence at execution time. Anything else — unknown knowledge,
-      // a confirmed session, forced mock mode — has a cookie that only the
-      // server can revoke, and must send the POST.
-      if (mocked && current.serverSession === "confirmed-absent") {
-        pendingMutationsRef.current -= 1;
-        setCsrfToken(null);
-        writeKnowledge({
-          user: null,
-          serverSession: "confirmed-absent",
-          previewOffered: forced,
-          // No request was sent, so nothing new is known about reachability.
-          apiUnreachable: current.apiUnreachable,
-        });
-        clearLogoutFeedbackThrough(id);
-        // No server answer is owed by this path, but any ask already raised
-        // still is: a persisted pageshow is not consumed by a local sign-out.
-        if (otherWorkPending()) void askForSessionCheck();
-        else syncGate();
-        return;
-      }
-
       // Held rather than rethrown from the catch: the bookkeeping below has to
       // run on the failing path too, or a bfcache restore that dropped to the
       // loading gate mid-logout would stay there forever.
@@ -953,6 +967,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         failure = error;
       }
       pendingMutationsRef.current -= 1;
+      pendingLogoutsRef.current -= 1;
 
       if (!failure) {
         // A confirmed revocation is the one answer that establishes absence.

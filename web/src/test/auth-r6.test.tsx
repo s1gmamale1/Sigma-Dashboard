@@ -318,7 +318,7 @@ describe("R6-C1: forced mock mode cannot suppress server revocation", () => {
     expect(screen.queryByRole("heading", { level: 1, name: "Home" })).not.toBeInTheDocument();
   });
 
-  it("takes the local shortcut only once the server confirmed there is no session", async () => {
+  it("revokes even when the server previously confirmed there is no session", async () => {
     renderAt("/login");
     await screen.findByText("MOCKED");
     await waitFor(() => expect(authProbe.serverSession).toBe("confirmed-absent"));
@@ -329,8 +329,8 @@ describe("R6-C1: forced mock mode cannot suppress server revocation", () => {
 
     await signOut(user, /preview/i);
     await waitFor(() => expect(loc()).toBe("/login"));
-    // Confirmed absence is the one state with nothing to revoke.
-    expect(logoutPosts()).toBe(0);
+    // Another tab may have signed in since that answer; always revoke.
+    expect(logoutPosts()).toBe(1);
 
     // It may not answer a session ask for the server, though: a persisted
     // restore still runs its own GET /session.

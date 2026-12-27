@@ -1,6 +1,5 @@
 import { Fragment, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { useQueryClient } from "@tanstack/react-query";
 import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import {
   ChevronUp,
@@ -268,22 +267,20 @@ export function AppShell({ mobileMenuTrigger }: AppShellProps) {
   const navigate = useNavigate();
   const { resolvedTheme, toggleTheme } = useTheme();
   const { user, isMocked, logout } = useAuth();
-  const queryClient = useQueryClient();
   const isAdmin = user?.role === "admin";
   const searchHintId = useId();
 
   const handleSignOut = useCallback(async () => {
     try {
       await logout();
-      // Drop every cached query so Back cannot resurface signed-in data.
-      queryClient.clear();
+      // AuthProvider clears cached data whenever sign-out is confirmed.
       navigate("/login", { replace: true });
     } catch {
       // The message lives in the auth provider, not here: a failed logout drops
       // to the loading gate while GET /session reconciles, which unmounts this
       // shell — a component-local error would never be seen again.
     }
-  }, [logout, navigate, queryClient]);
+  }, [logout, navigate]);
 
   return (
     <>

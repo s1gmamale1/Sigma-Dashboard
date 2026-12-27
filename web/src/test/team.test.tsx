@@ -4,6 +4,8 @@ import userEvent from "@testing-library/user-event";
 import { RouterProvider, createMemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import teamSource from "../routes/TeamPage.tsx?raw";
+
 import { appRoutes } from "../app/router";
 import { ThemeProvider } from "../app/theme";
 import { AuthProvider } from "../lib/auth";
@@ -508,4 +510,10 @@ describe("tab navigation", () => {
       "-1",
     );
   });
+});
+
+// M1 is a documentation correction: guard the stated history contract too.
+it("documents that tab switching replaces history and Back returns to the previous page", () => {
+  expect(teamSource).not.toContain("Back steps\n * between sections");
+  expect(teamSource).toContain("Back returns to the previous page");
 });

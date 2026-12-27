@@ -220,6 +220,22 @@ export interface ApiFetchOptions extends RequestInit {
   skipCsrf?: boolean;
 }
 
+/** Abort both headers and body waits, including transports that ignore the signal. */
+async function withAbort<T>(operation: () => Promise<T>, signal?: AbortSignal | null): Promise<T> {
+  if (!signal) return operation();
+  signal.throwIfAborted();
+  let onAbort!: () => void;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([operation(), aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 export async function apiFetch<T>(
   path: string,
   options: ApiFetchOptions = {},
@@ -247,13 +263,16 @@ export async function apiFetch<T>(
 
   let response: Response;
   try {
-    response = await fetch(path, {
-      ...rest,
-      method: verb,
-      headers,
-      // ADR 0003: the session cookie is the credential, so always send it.
-      credentials: "include",
-    });
+    response = await withAbort(
+      () => fetch(path, {
+        ...rest,
+        method: verb,
+        headers,
+        // ADR 0003: the session cookie is the credential, so always send it.
+        credentials: "include",
+      }),
+      rest.signal,
+    );
   } catch (cause) {
     throw new ApiError(
       "Could not reach the Sigma API.",
@@ -264,9 +283,11 @@ export async function apiFetch<T>(
   let payload: unknown = null;
   let parsed = false;
   try {
-    payload = await response.json();
+    payload = await withAbort(() => response.json(), rest.signal);
     parsed = true;
-  } catch {
+  } catch (cause) {
+    // Cancellation is not a malformed response, even after headers arrived.
+    if (rest.signal?.aborted) throw cause;
     payload = null;
   }
 
