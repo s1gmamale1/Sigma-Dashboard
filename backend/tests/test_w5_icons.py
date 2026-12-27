@@ -550,7 +550,7 @@ def test_store_then_load_round_trips_the_exact_bytes(db: Session, world: dict[st
     loaded = icons.load_icon(db, world["project"])
 
     assert loaded is not None
-    assert loaded.id == stored.id
+    assert loaded.project_id == stored.project_id == world["project"]
     assert bytes(loaded.data) == icon.data  # memoryview on some drivers
     assert loaded.sha256 == icon.sha256
     assert loaded.content_type == "image/png"
@@ -578,14 +578,16 @@ def test_replacing_an_icon_bumps_the_version_and_keeps_one_row(
     first = normalize_icon(_png((300, 150)))
     row = icons.store_icon(db, world["project"], first, world["uploader"])
     db.commit()
-    created_at, row_id = row.created_at, row.id
+    created_at = row.created_at
 
     second = normalize_icon(_jpeg((64, 64)))
     assert second.sha256 != first.sha256
     replaced = icons.store_icon(db, world["project"], second, world["other"])
     db.commit()
 
-    assert replaced.id == row_id, "replacement is an UPDATE, not a new row"
+    # Same row, not a second one: `project_id` is the PK, and `created_at`
+    # below plus the row count are what prove the write was an UPDATE.
+    assert replaced.project_id == world["project"]
     assert replaced.version == 2
     assert bytes(replaced.data) == second.data
     assert replaced.sha256 == second.sha256
@@ -858,14 +860,14 @@ def test_pg_icon_table_carries_the_constraints_and_indexes_the_model_declares(
         actual = {c["name"] for c in inspector.get_check_constraints("delivery_project_icons")}
         assert declared <= actual, sorted(declared - actual)
 
-        # One icon per project, under the contract's name.
-        uniques = {
-            u["name"]: u["column_names"]
-            for u in inspector.get_unique_constraints("delivery_project_icons")
-        }
-        assert uniques["uq_delivery_project_icon_project"] == ["project_id"]
+        # One icon per project, structurally: `project_id` is the whole PK, and
+        # no separate UNIQUE duplicates it.
+        assert inspector.get_pk_constraint("delivery_project_icons")[
+            "constrained_columns"
+        ] == ["project_id"]
+        assert inspector.get_unique_constraints("delivery_project_icons") == []
 
-        # The uploader FK is indexed; the project FK is covered by the unique.
+        # The uploader FK is indexed; the project FK is covered by the PK.
         indexes = {
             ix["name"]: ix["column_names"]
             for ix in inspector.get_indexes("delivery_project_icons")

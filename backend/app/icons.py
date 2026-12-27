@@ -247,8 +247,8 @@ def store_icon(
     """Insert the project's icon, or replace it in place and bump `version`.
 
     Replacing rather than delete-and-insert keeps `created_at` meaning "first
-    icon" and keeps the row id stable, which is what makes `version` a usable
-    cache key for the route's `ETag`.
+    icon" and keeps `version` monotonic for one project, which is what makes it
+    a usable cache key for the route's `ETag`.
     """
     row = load_icon(db, project_id)
     if row is None:

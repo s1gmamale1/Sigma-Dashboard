@@ -712,20 +712,15 @@ DELIVERY_ICON_MAX_SIDE = 256
 class DeliveryProjectIcon(TimestampMixin, Base):
     """W5: one project icon, stored inline as a re-encoded PNG.
 
-    One row per project (`uq_delivery_project_icon_project`), so an upload is an
-    insert-or-replace rather than an append; `version` counts the replacements so
-    a client can tell a new icon from a cached one. `data` is the output of
-    `backend.app.icons.normalize_icon` only — never a caller's bytes.
-
-    `sqlite_autoincrement` keeps ids monotonic on SQLite: a deleted icon's id is
-    never handed to the next project's icon, which matters because the bytes are
-    cacheable and an id is the obvious cache key.
+    `project_id` is the primary key, so one row per project is structural: an
+    upload is an insert-or-replace rather than an append, and `version` counts
+    the replacements so a client can tell a new icon from a cached one. `data`
+    is the output of `backend.app.icons.normalize_icon` only — never a caller's
+    bytes.
     """
 
     __tablename__ = "delivery_project_icons"
     __table_args__ = (
-        # One icon per project. Also indexes the FK.
-        UniqueConstraint("project_id", name="uq_delivery_project_icon_project"),
         CheckConstraint(sql_in("content_type", DELIVERY_ICON_CONTENT_TYPES), name="ck_delivery_project_icon_content_type"),
         CheckConstraint(
             f"width >= 1 AND width <= {DELIVERY_ICON_MAX_SIDE}",
@@ -741,12 +736,15 @@ class DeliveryProjectIcon(TimestampMixin, Base):
         # "Which icons did this user upload", and the only FK here without a
         # leading-column index of its own.
         Index("ix_delivery_project_icons_uploaded_by", "uploaded_by_user_id"),
-        {"sqlite_autoincrement": True},
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    #: The PK itself — no surrogate id, so "one icon per project" needs no
+    #: separate UNIQUE, and the PK index covers the FK.
     project_id: Mapped[int] = mapped_column(
-        ForeignKey("delivery_projects.id", ondelete="CASCADE"), nullable=False
+        ForeignKey("delivery_projects.id", ondelete="CASCADE"),
+        primary_key=True,
+        autoincrement=False,
+        nullable=False,
     )
     #: Always `image/png`: the pipeline re-encodes every accepted input.
     content_type: Mapped[str] = mapped_column(

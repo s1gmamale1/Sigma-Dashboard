@@ -27,7 +27,6 @@ _MAX_SIDE = 256
 def upgrade() -> None:
     op.create_table(
         "delivery_project_icons",
-        sa.Column("id", sa.Integer(), nullable=False),
         sa.Column("project_id", sa.Integer(), nullable=False),
         sa.Column("content_type", sa.String(64), nullable=False, server_default="image/png"),
         sa.Column("data", sa.LargeBinary(), nullable=False),
@@ -53,9 +52,8 @@ def upgrade() -> None:
         ),
         sa.ForeignKeyConstraint(["project_id"], ["delivery_projects.id"], ondelete="CASCADE"),
         sa.ForeignKeyConstraint(["uploaded_by_user_id"], ["users.id"], ondelete="RESTRICT"),
-        sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint("project_id", name="uq_delivery_project_icon_project"),
-        sqlite_autoincrement=True,
+        # `project_id` is the PK, so one icon per project needs no extra UNIQUE.
+        sa.PrimaryKeyConstraint("project_id"),
     )
     op.create_index(
         "ix_delivery_project_icons_uploaded_by", "delivery_project_icons", ["uploaded_by_user_id"]
