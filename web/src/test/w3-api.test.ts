@@ -51,6 +51,28 @@ describe("all eight W3 endpoint transports", () => {
     body = { data: { ...data, summary: { ...summary, active_people: null } }, meta: {}, error: null };
     await expect(w3Api.home()).rejects.toMatchObject({ code: "malformed_response" });
   });
+  it("reads the person name and slug a follow-up now carries, or null", async () => {
+    // GET /api/v1/platform/home joins the directory onto each
+    // `attendance_followup`: both fields are strings, or null when the person
+    // behind `person_id` cannot be found. A payload from before the join
+    // carries neither, and must still read.
+    const row = { type: "attendance_followup", attendance_id: 91, person_id: 71, shift_date: "2026-01-05", chase_state: "needs_chase" };
+    const data = { role: "admin", areas: serverAreas("admin"), summary: { active_people: 3, pending_attendance_followups: 1, recent_reports_7d: 2, users_total: 15 }, needs_attention: [{ ...row, person_display_name: "Synthetic Person", person_slug: "synthetic-person" }] };
+    body = { data, meta: {}, error: null };
+    await expect(w3Api.home()).resolves.toMatchObject({ needs_attention: [{ person_id: 71, person_display_name: "Synthetic Person", person_slug: "synthetic-person" }] });
+
+    body = { data: { ...data, needs_attention: [{ ...row, person_display_name: null, person_slug: null }] }, meta: {}, error: null };
+    await expect(w3Api.home()).resolves.toMatchObject({ needs_attention: [{ person_display_name: null, person_slug: null }] });
+
+    body = { data: { ...data, needs_attention: [row] }, meta: {}, error: null };
+    await expect(w3Api.home()).resolves.toMatchObject({ needs_attention: [{ person_display_name: null, person_slug: null }] });
+
+    // A non-string name is not a name: never coerced into one on screen.
+    body = { data: { ...data, needs_attention: [{ ...row, person_display_name: 71 }] }, meta: {}, error: null };
+    await expect(w3Api.home()).rejects.toMatchObject({ code: "malformed_response" });
+    body = { data: { ...data, needs_attention: [{ ...row, person_slug: 71 }] }, meta: {}, error: null };
+    await expect(w3Api.home()).rejects.toMatchObject({ code: "malformed_response" });
+  });
   it("encodes the performance person filter", async () => {
     body = { data: { items: [], totals: { people_count: 0, evaluation_count: 0, feedback_count: 0 } }, meta: {}, error: null };
     await w3Api.performance(7, "person/a");
