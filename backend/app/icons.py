@@ -333,6 +333,47 @@ def _check_single_frame(image: Image.Image) -> None:
         raise IconRejected("ICON_ANIMATED")
 
 
+#: Grayscale modes that carry more than 8 bits per pixel. A 16-bit grayscale
+#: PNG arrives as `I;16` (Pillow's rawmode is `I;16B`, PNG being big-endian);
+#: `I` is the 32-bit integer mode the same data widens into.
+WIDE_GRAY_MODES = frozenset({"I", "I;16", "I;16B", "I;16L", "I;16N"})
+
+#: Full scale for :data:`WIDE_GRAY_MODES` as PNG delivers them. 16-bit is the
+#: deepest grayscale PNG defines, so `I`'s own 32-bit range is not the source's.
+WIDE_GRAY_MAX = 65535
+
+
+def _to_eight_bit(value: float) -> float:
+    """One sample scaled from 0..65535 onto 0..255, rounded to nearest.
+
+    Written as multiply-then-add because that is the *only* shape Pillow's
+    `point` accepts on a wide mode: the "function" is called once with an
+    `ImagePointTransform`, not per pixel, so anything else (`//`, a lookup
+    table) raises instead of running.
+    """
+    return value * (255 / WIDE_GRAY_MAX) + 0.5
+
+
+def _narrow_to_eight_bit(image: Image.Image) -> Image.Image:
+    """Scale a >8-bit grayscale image down to 8 bits, keeping its tones.
+
+    `convert()` out of a wide mode *clips* at 255 rather than scaling, so every
+    tone above 1/257 of full scale would come out pure white — a 16-bit photo
+    would store as a white square. Scaling first is what keeps the tones.
+
+    Any `tRNS` transparency is a sample value in the source's own scale, so it
+    is rescaled with the pixels; left alone it would mask a different tone (or
+    none) once the pixels are 8-bit.
+    """
+    if image.mode not in WIDE_GRAY_MODES:
+        return image
+    scaled = image.point(_to_eight_bit).convert("L")
+    transparency = scaled.info.get("transparency")
+    if isinstance(transparency, int):
+        scaled.info["transparency"] = int(_to_eight_bit(transparency))
+    return scaled
+
+
 def _output_mode(image: Image.Image) -> str:
     """RGBA when the source can be transparent, RGB otherwise.
 
@@ -384,7 +425,7 @@ def normalize_icon(raw: bytes) -> NormalizedIcon:
             _check_single_frame(image)
             try:
                 image.load()  # Full decode: truncation and corruption surface here.
-                oriented = ImageOps.exif_transpose(image) or image
+                oriented = _narrow_to_eight_bit(ImageOps.exif_transpose(image) or image)
                 converted = oriented.convert(_output_mode(oriented))
             except IconRejected:
                 raise

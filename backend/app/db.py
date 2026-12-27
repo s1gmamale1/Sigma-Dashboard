@@ -204,6 +204,62 @@ def autoincrement_tables() -> tuple[str, ...]:
     )
 
 
+#: Everything in a ``CREATE TABLE`` that is text rather than SQL: SQLite's two
+#: comment forms, string literals, and all three of its quoted-identifier forms
+#: (``"x"``, ``[x]``, ```x```). An unterminated block comment runs to the end,
+#: which is what SQLite itself does.
+_SQLITE_NON_CODE = re.compile(
+    r"""--[^\n]*
+      | /\*.*?(?:\*/|\Z)
+      | '(?:[^']|'')*'
+      | "(?:[^"]|"")*"
+      | `(?:[^`]|``)*`
+      | \[[^\]]*\]""",
+    re.VERBOSE | re.DOTALL,
+)
+
+#: A bare SQLite identifier or keyword. ``$`` is a legal continuation character,
+#: so ``autoincrement_note`` and ``autoincrement$1`` are each *one* word and
+#: neither of them is the keyword.
+_SQLITE_WORD = re.compile(r"[A-Za-z_][A-Za-z_0-9$]*")
+
+#: Every word SQLite's grammar allows between ``PRIMARY KEY`` and
+#: ``AUTOINCREMENT`` in a column definition: a sort order, then a conflict
+#: clause. Anything else means this ``PRIMARY KEY`` is not the one.
+_BEFORE_AUTOINCREMENT = frozenset(
+    {"ASC", "DESC", "ON", "CONFLICT", "ROLLBACK", "ABORT", "FAIL", "IGNORE", "REPLACE"}
+)
+
+
+def declares_autoincrement(sql: str) -> bool:
+    """Whether this ``CREATE TABLE`` gives its primary key ``AUTOINCREMENT``.
+
+    A substring test is not this question. ``AUTOINCREMENT`` is an ordinary word
+    anywhere else in the DDL — a column or index named ``autoincrement_note``, a
+    ``DEFAULT 'autoincrement'``, a comment explaining why the table has none —
+    and a file carrying any of those would be read as already upgraded, skipping
+    the rebuild *and* (because the two are driven off the same tuple) the DDL
+    preflight, with the boot guard then passing it too.
+
+    So the DDL is tokenized instead: comments, string literals and quoted
+    identifiers are dropped, and the keyword only counts where SQLite's grammar
+    actually accepts it — immediately after a column's ``PRIMARY KEY``, past an
+    optional sort order and conflict clause. It is never valid on a *table*
+    constraint, and a table constraint's ``PRIMARY KEY`` is followed by its
+    column list, so that form stops at the first identifier.
+    """
+    words = [word.upper() for word in _SQLITE_WORD.findall(_SQLITE_NON_CODE.sub(" ", sql))]
+    for position in range(len(words) - 1):
+        if words[position : position + 2] != ["PRIMARY", "KEY"]:
+            continue
+        for word in words[position + 2 :]:
+            if word == "AUTOINCREMENT":
+                return True
+            if word not in _BEFORE_AUTOINCREMENT:
+                break
+    return False
+
+
 def sqlite_tables_missing_autoincrement(target: Engine | Connection) -> tuple[str, ...]:
     """Which :func:`autoincrement_tables` exist in this SQLite database without
     ``AUTOINCREMENT``, in DDL order.
@@ -231,7 +287,7 @@ def sqlite_tables_missing_autoincrement(target: Engine | Connection) -> tuple[st
         if isinstance(target, Engine):
             connection.close()
     return tuple(
-        name for name in wanted if name in existing and "AUTOINCREMENT" not in existing[name].upper()
+        name for name in wanted if name in existing and not declares_autoincrement(existing[name])
     )
 
 
@@ -338,8 +394,16 @@ def _seed_sqlite_sequence(conn: Connection, name: str) -> None:
 
     Copying the rows above already raises ``sqlite_sequence`` to the maximum
     rowid inserted, so this is a check rather than a fix — but it is the one
-    thing that makes "no id is ever reused" true of the rebuilt file, so it is
-    asserted here rather than assumed.
+    thing that makes "no id generated from here on is reused" true of the
+    rebuilt file, so it is asserted here rather than assumed.
+
+    What it cannot do is recover ids freed *before* the upgrade. The high-water
+    mark it seeds is ``MAX(id)`` of the rows that survived, because a table with
+    no ``AUTOINCREMENT`` kept no sequence to read the real one from — so an id
+    deleted above that maximum is reissued once, to the first insert after the
+    upgrade, and a client's retained ``If-Match`` can still land on the row that
+    takes it. The guarantee starts at the upgrade; it is not retroactive, which
+    is why boot refuses an un-upgraded file rather than rebuilding it.
     """
     highest = conn.execute(text(f'SELECT MAX(id) FROM "{name}"')).scalar()
     if highest is None:
@@ -519,7 +583,10 @@ def main(argv: list[str] | None = None) -> int:
             "\n"
             "Adds the W4 audit_logs delivery columns and their index to an"
             " existing SQLite database, and rebuilds the W5 delivery tables with"
-            " AUTOINCREMENT so no id is reused.\n"
+            " AUTOINCREMENT so no id is reused from the upgrade forward. Ids"
+            " freed before it are not recovered: a table with no AUTOINCREMENT"
+            " kept no sequence, so an id deleted above the surviving maximum is"
+            " still reissued once, to the first insert after the upgrade.\n"
             "Refuses the application's default database, a missing path, a"
             " non-SQLite file, and a table to be rebuilt that carries anything"
             " this app's models do not describe. Idempotent.",

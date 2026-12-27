@@ -7,7 +7,9 @@ its fix.
    *replacement* row. Every delivery table with an integer primary key now
    declares ``sqlite_autoincrement``; an existing file is rebuilt by the opt-in
    ``python -m backend.app.db upgrade-sqlite <path>`` and by nothing else, and a
-   file that still reuses ids is refused at boot.
+   file that still reuses ids is refused at boot. The guarantee runs from the
+   rebuild forward, not backwards: an id freed before the upgrade, above the
+   maximum the rebuild could see, is still reissued once.
 2. **A heartbeat that reconnected lost its bounds.** SQLAlchemy recovers from a
    disconnect by quietly checking a replacement connection out of the pool, and
    that replacement never passed through ``_bound_renewal_waits`` — so one
@@ -24,6 +26,7 @@ all run against real databases.
 from __future__ import annotations
 
 import hashlib
+import re
 import threading
 from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
@@ -244,6 +247,13 @@ def _sqlite_schema(path: Path) -> dict[str, dict[str, object]]:
         engine.dispose()
 
 
+#: The keyword on a primary key, as the DDL actually reads once it is there.
+#: Spelled out here rather than taken from ``app_db`` so these assertions stay
+#: independent of the tokenizer they are checking, and so the word appearing
+#: anywhere else in a table's DDL does not satisfy them.
+_AUTOINCREMENT_PK = re.compile(r"\bPRIMARY\s+KEY\s+AUTOINCREMENT\b")
+
+
 def _autoincrement_ddl(path: Path) -> set[str]:
     engine = create_engine(f"sqlite:///{path}")
     try:
@@ -253,7 +263,7 @@ def _autoincrement_ddl(path: Path) -> set[str]:
                 for name, sql in conn.execute(
                     text("SELECT name, sql FROM sqlite_master WHERE type = 'table'")
                 )
-                if "AUTOINCREMENT" in (sql or "")
+                if _AUTOINCREMENT_PK.search(sql or "")
             }
     finally:
         engine.dispose()
@@ -318,9 +328,15 @@ def test_the_upgrade_command_rebuilds_a_w4_file_and_stops_the_reuse(tmp_path: Pa
                 assert seq == max(expected), table
 
             # And the point of the whole exercise: the reuse stops from here on.
-            # Ids deleted *before* the rebuild are gone for good — a table with no
-            # AUTOINCREMENT kept no sequence to recover — so the guarantee starts
-            # at the upgrade, which is why boot refuses rather than rebuilding.
+            # It is not retroactive. The sequence is seeded from MAX(id) of the
+            # rows that survived, because a table with no AUTOINCREMENT kept no
+            # sequence to read the real high-water mark from — so an id freed
+            # *before* the upgrade, above that surviving maximum, is reissued
+            # once, to the first insert after it, and a retained If-Match can
+            # still land on the row that takes it. The guarantee starts at the
+            # upgrade, which is why boot refuses rather than rebuilding. The id
+            # deleted below is a post-upgrade delete, which is the case this
+            # asserts.
             deleted = max(ids["delivery_milestones"])
             db.delete(db.get(DeliveryMilestone, deleted))
             db.commit()
@@ -474,6 +490,121 @@ def test_the_upgrade_refuses_a_file_carrying_more_than_the_models(
                 # constraint — the trigger is still guarding the table.
                 with pytest.raises(IntegrityError, match="ops keeps these"):
                     conn.execute(text(f"DELETE FROM {MILESTONES}"))
+    finally:
+        engine.dispose()
+
+
+# --- the word, where it is not the keyword ---------------------------------- #
+
+#: DDL that does and does not give its primary key ``AUTOINCREMENT``, as text.
+#: These are the shapes a substring test gets wrong: the word as part of an
+#: identifier, as a quoted identifier, inside a string default, in either comment
+#: form, and on a table constraint (where SQLite does not accept it at all).
+DECLARES = [
+    'CREATE TABLE t (id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, note TEXT)',
+    'CREATE TABLE t ("id" INTEGER PRIMARY KEY ASC AUTOINCREMENT)',
+    'CREATE TABLE t (id INTEGER PRIMARY KEY ON CONFLICT ROLLBACK AUTOINCREMENT)',
+    'CREATE TABLE t (\n\t-- autoincrement\n\tid INTEGER PRIMARY KEY AUTOINCREMENT)',
+]
+DOES_NOT_DECLARE = [
+    'CREATE TABLE t (id INTEGER NOT NULL, PRIMARY KEY (id))',
+    'CREATE TABLE t (id INTEGER PRIMARY KEY, autoincrement_note TEXT)',
+    'CREATE TABLE t (id INTEGER PRIMARY KEY, "AUTOINCREMENT" TEXT)',
+    'CREATE TABLE t (id INTEGER PRIMARY KEY, [AUTOINCREMENT] TEXT)',
+    "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT DEFAULT 'AUTOINCREMENT')",
+    'CREATE TABLE t (id INTEGER PRIMARY KEY) -- no AUTOINCREMENT here, deliberately',
+    'CREATE TABLE t (/* AUTOINCREMENT was dropped */ id INTEGER PRIMARY KEY)',
+    'CREATE TABLE t (id INTEGER, note TEXT, PRIMARY KEY (id, note))',
+]
+
+
+@pytest.mark.parametrize("sql", DECLARES)
+def test_declares_autoincrement_reads_the_keyword(sql: str) -> None:
+    assert app_db.declares_autoincrement(sql) is True, sql
+
+
+@pytest.mark.parametrize("sql", DOES_NOT_DECLARE)
+def test_declares_autoincrement_ignores_the_word_everywhere_else(sql: str) -> None:
+    assert app_db.declares_autoincrement(sql) is False, sql
+
+
+@pytest.mark.parametrize(
+    "column",
+    ["autoincrement_note TEXT", "ops_note TEXT DEFAULT 'autoincrement'"],
+)
+def test_a_w4_table_carrying_the_word_is_still_missing_autoincrement(
+    column: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The W5 detection used a substring test, so an operator's column — or a
+    default — carrying the word read as "already upgraded".
+
+    That dropped the table out of the rebuild *and*, because both are driven off
+    the same tuple, out of the DDL preflight that would otherwise have refused
+    the extra column: the command exited 0 having rebuilt the other tables,
+    never naming the one it skipped, and the boot guard then passed the file
+    through to serve ids it still reuses.
+    """
+    target = tmp_path / "worded.db"
+    _write_w4_sqlite(target)
+    ids = _populate(target)
+    _sql(target, f"ALTER TABLE {MILESTONES} ADD COLUMN {column}")
+    before, objects, schema = _digest(target), _objects(target), _sqlite_schema(target)
+
+    engine = create_engine(f"sqlite:///{target}")
+    try:
+        assert set(app_db.sqlite_tables_missing_autoincrement(engine)) == (
+            EXPECTED_AUTOINCREMENT_TABLES
+        )
+    finally:
+        engine.dispose()
+
+    # And so it reaches the preflight, which refuses the operator's column.
+    with pytest.raises(app_db.SqliteUpgradeError) as err:
+        app_db.upgrade_sqlite_audit_columns(target)
+
+    message = str(err.value)
+    assert MILESTONES in message and "Nothing has been written" in message, message
+    assert _digest(target) == before, "a refused upgrade must not write to the file"
+    assert _objects(target) == objects
+    assert _sqlite_schema(target) == schema
+    assert _autoincrement_ddl(target) == set(), "nothing was rebuilt"
+
+    # Boot refuses it too, rather than serving a file that still reuses ids.
+    monkeypatch.setattr(bootstrap, "engine", create_engine(f"sqlite:///{target}"))
+    with pytest.raises(RuntimeError) as boot:
+        bootstrap.init_db()
+    assert "upgrade-sqlite" in str(boot.value)
+    assert MILESTONES in str(boot.value) and "AUTOINCREMENT" in str(boot.value)
+    assert _digest(target) == before, "a refused boot must not write to the file"
+
+    engine = create_engine(f"sqlite:///{target}")
+    try:
+        with engine.connect() as conn:
+            kept = conn.execute(text(f"SELECT id FROM {MILESTONES} ORDER BY id")).scalars().all()
+            assert kept == sorted(ids[MILESTONES])
+    finally:
+        engine.dispose()
+
+
+def test_an_upgraded_table_stays_up_to_date_when_the_word_is_added_to_it(
+    tmp_path: Path,
+) -> None:
+    """The other direction of the same test: tightening the detection must not
+    turn a table that really does carry the keyword into a false positive
+    because something else in its DDL now mentions the word."""
+    target = tmp_path / "upgraded-worded.db"
+    _write_w4_sqlite(target)
+    _populate(target)
+    app_db.upgrade_sqlite_audit_columns(target)
+    _sql(
+        target,
+        f"ALTER TABLE {MILESTONES} ADD COLUMN autoincrement_note TEXT",
+        f"ALTER TABLE {MILESTONES} ADD COLUMN ops_note TEXT DEFAULT 'autoincrement'",
+    )
+
+    engine = create_engine(f"sqlite:///{target}")
+    try:
+        assert app_db.sqlite_tables_missing_autoincrement(engine) == ()
     finally:
         engine.dispose()
 
