@@ -8,6 +8,7 @@ import { PRIMARY_NAV_ITEMS } from "../app/AppShell";
 import { appRoutes } from "../app/router";
 import { THEME_STORAGE_KEY, ThemeProvider } from "../app/theme";
 import { AuthProvider } from "../lib/auth";
+import { serverAreas } from "./serverFixtures";
 
 /**
  * The shell makes no network calls. The only Request built in these tests is
@@ -75,7 +76,7 @@ beforeEach(() => {
       Promise.resolve(
         new Response(
           JSON.stringify({
-            data: { username: "synth_admin", display_name: "Synthetic Admin", role: "admin", must_change_password: false },
+            data: { username: "synth_admin", display_name: "Synthetic Admin", role: "admin", must_change_password: false, areas: serverAreas("admin") },
             meta: {},
             error: null,
           }),
@@ -147,7 +148,9 @@ describe("user menu", () => {
     expect(within(primary).queryByRole("link", { name: "Admin" })).toBeNull();
   });
 
-  it("holds Admin, the theme switch and Sign out", async () => {
+  // The session payload carries a server areas map, so the menu points at the
+  // W3 Administration page; "/admin" stays reachable as a route of its own.
+  it("holds Administration, the theme switch and Sign out", async () => {
     renderRoute("/");
     await screen.findByRole("heading", { level: 1 });
     const trigger = screen.getByRole("button", { name: /synthetic admin/i });
@@ -158,9 +161,9 @@ describe("user menu", () => {
 
     expect(trigger).toHaveAttribute("aria-expanded", "true");
     const menu = screen.getByRole("menu");
-    expect(within(menu).getByRole("menuitem", { name: "Admin" })).toHaveAttribute(
+    expect(within(menu).getByRole("menuitem", { name: "Administration" })).toHaveAttribute(
       "href",
-      "/admin",
+      "/administration",
     );
     expect(
       within(menu).getByRole("menuitem", { name: /switch to .* theme/i }),
@@ -183,13 +186,13 @@ describe("user menu", () => {
     expect(trigger).toHaveFocus();
   });
 
-  it("navigates to Admin from the menu", async () => {
+  it("navigates to Administration from the menu", async () => {
     renderRoute("/");
     await screen.findByRole("heading", { level: 1 });
     await userEvent.click(screen.getByRole("button", { name: /synthetic admin/i }));
-    await userEvent.click(screen.getByRole("menuitem", { name: "Admin" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Administration" }));
     expect(
-      await screen.findByRole("heading", { level: 1, name: "Admin" }),
+      await screen.findByRole("heading", { level: 1, name: "Administration" }),
     ).toBeInTheDocument();
   });
 });

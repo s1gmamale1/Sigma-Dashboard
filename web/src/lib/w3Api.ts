@@ -45,10 +45,24 @@ function platformUser(value: unknown): PlatformUser {
   const r = object(value);
   return { id: id(r.id), username: string(r.username), display_name: string(r.display_name), role: string(r.role), active: boolean(r.active), must_change_password: boolean(r.must_change_password), created_at: string(r.created_at), last_login_at: nullable(r.last_login_at, string) };
 }
-export interface HomeData { role: string; areas: AreaMap; summary: Record<string, number>; needs_attention: ObjectData[] }
+/** A type alias, not an interface: `Metrics` reads it as `Record<string, unknown>`. */
+export type HomeSummary = {
+  active_people: number; pending_attendance_followups: number; recent_reports_7d: number;
+  /** GET /home gates this on the administration capability: a count for an
+   * admin, null for a manager or viewer. Never substitute a number for null. */
+  users_total: number | null;
+};
+export interface HomeData { role: string; areas: AreaMap; summary: HomeSummary; needs_attention: ObjectData[] }
+function homeSummary(value: unknown): HomeSummary {
+  const r = object(value);
+  return {
+    ...(counts(r, ["active_people", "pending_attendance_followups", "recent_reports_7d"]) as Omit<HomeSummary, "users_total">),
+    users_total: nullable(r.users_total, count),
+  };
+}
 function home(value: unknown): HomeData {
   const r = object(value);
-  return { role: string(r.role), areas: areas(r.areas), summary: counts(r.summary, ["active_people", "pending_attendance_followups", "recent_reports_7d", "users_total"]), needs_attention: array(r.needs_attention, object) };
+  return { role: string(r.role), areas: areas(r.areas), summary: homeSummary(r.summary), needs_attention: array(r.needs_attention, object) };
 }
 function performance(value: unknown) {
   const r = object(value);
@@ -98,6 +112,15 @@ export const w3Api = {
   user: (userId: string, signal?: AbortSignal) => read(`/administration/users/${encodeURIComponent(userId)}`, platformUser, signal),
 };
 
+/**
+ * The server answered "you may not see this" (403) or "there is nothing here"
+ * (404). Both are concealment answers: the backend returns a generic 404 for a
+ * denied platform area, so the UI may not distinguish them either.
+ */
+export function isDenial(error: unknown): boolean {
+  return error instanceof ApiError && (error.status === 403 || error.status === 404);
+}
+
 export function useW3Query<T>(area: AreaKey, key: readonly unknown[], fetcher: (signal: AbortSignal) => Promise<T>, enabled = true) {
   const { user, status, isMocked } = useAuth();
   const preview = isMocked || user?.isMocked === true;
@@ -106,6 +129,18 @@ export function useW3Query<T>(area: AreaKey, key: readonly unknown[], fetcher: (
     queryKey: ["w3", user?.id, user?.role, user?.areas, preview, area, ...key],
     queryFn: ({ signal }) => fetcher(signal), enabled: live, retry: false,
   });
+  // React Query keeps the last successful data when a refetch fails, so a
+  // denial arriving after a good load would otherwise leave protected records
+  // on screen beside an error. Withhold the data here and let the page render
+  // the generic not-found boundary from `denied`.
+  const denied = live && isDenial(query.error);
   // Disabled queries may still have cached data. Preview never displays it.
-  return { ...query, data: live ? query.data : undefined, error: live ? query.error : null, isLoading: live && query.isPending, preview };
+  return {
+    ...query,
+    data: live && !denied ? query.data : undefined,
+    error: live ? query.error : null,
+    isLoading: live && query.isPending,
+    preview,
+    denied,
+  };
 }

@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { ApiError } from "../../lib/api";
+import { isDenial } from "../../lib/w3Api";
 import "./w3.css";
 
 export function PageHead({ title, description, preview, children }: { title: string; description: string; preview: boolean; children?: ReactNode }) {
@@ -8,10 +8,16 @@ export function PageHead({ title, description, preview, children }: { title: str
 export function Empty({ children = "No records to show." }: { children?: ReactNode }) {
   return <div className="empty"><p>{children}</p></div>;
 }
-export function QueryState({ query }: { query: { preview: boolean; isLoading: boolean; error: unknown } }) {
+/**
+ * Inline state for one read. It never speaks for a 403/404: a denial conceals
+ * the whole page, so the route renders <NotFoundPage /> at its boundary before
+ * this is reached. An inline not-found line here would have sat beside the
+ * cached records it was supposed to replace.
+ */
+export function QueryState({ query }: { query: { preview: boolean; isLoading: boolean; error: unknown; denied?: boolean } }) {
   if (query.preview) return <Empty>Preview only. No live data is loaded.</Empty>;
   if (query.isLoading) return <p className="empty" role="status">Loading records…</p>;
-  if (query.error instanceof ApiError && (query.error.status === 404 || query.error.status === 403)) return <div className="empty" role="status">Page not found</div>;
+  if (query.denied || isDenial(query.error)) return null;
   if (query.error) return <div className="empty" role="status">Data is unavailable. Try again later.</div>;
   return null;
 }

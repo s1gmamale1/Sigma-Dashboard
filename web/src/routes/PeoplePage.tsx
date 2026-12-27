@@ -1,6 +1,5 @@
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { ApiError } from "../lib/api";
 import { useW3Query, w3Api } from "../lib/w3Api";
 import { Empty, Facts, Metrics, PageHead, QueryState, Section, Table } from "../components/w3/primitives";
 import NotFoundPage from "./NotFoundPage";
@@ -8,6 +7,8 @@ export default function PeoplePage() {
   const [activeOnly, setActiveOnly] = useState(false);
   const [search, setSearch] = useState("");
   const query = useW3Query("people", ["list", activeOnly], signal => w3Api.people(activeOnly, signal));
+  // A 403/404 conceals the whole page, cached rows included.
+  if (query.denied) return <NotFoundPage />;
   const items = query.data?.items.filter(p => `${p.display_name} ${p.slug}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()));
   return <>
     <PageHead title="People" description="The people directory. Open a profile to inspect recorded activity." preview={query.preview} />
@@ -20,7 +21,7 @@ export default function PeoplePage() {
 export function PersonPage() {
   const { personId = "" } = useParams();
   const query = useW3Query("people", ["detail", personId], signal => w3Api.person(personId, signal));
-  if (query.error instanceof ApiError && [403, 404].includes(query.error.status)) return <NotFoundPage />;
+  if (query.denied) return <NotFoundPage />;
   const profile = query.data && (query.data.profile ?? query.data.person ?? query.data) as Record<string, unknown> | undefined;
   const counts = query.data && (query.data.activity_counts ?? query.data.counts ?? query.data.activity) as Record<string, unknown> | undefined;
   return <>

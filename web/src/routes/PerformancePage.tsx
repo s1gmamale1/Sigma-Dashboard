@@ -1,6 +1,5 @@
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { ApiError } from "../lib/api";
 import { useW3Query, w3Api } from "../lib/w3Api";
 import { Empty, Facts, Metrics, PageHead, QueryState, Records, Section, Table, valueText } from "../components/w3/primitives";
 import NotFoundPage from "./NotFoundPage";
@@ -8,6 +7,8 @@ import NotFoundPage from "./NotFoundPage";
 export default function PerformancePage() {
   const [days, setDays] = useState(30);
   const query = useW3Query("performance", ["list", days], signal => w3Api.performance(days, undefined, signal));
+  // A 403/404 conceals the whole page, cached rows included.
+  if (query.denied) return <NotFoundPage />;
   return <>
     <PageHead title="Performance" description="Evaluations and feedback, grounded in recorded activity." preview={query.preview} />
     <div className="w3-controls"><label>Period<select className="field" value={days} onChange={event => setDays(Number(event.target.value))}>{[7, 30, 90].map(n => <option key={n} value={n}>{n} days</option>)}</select></label></div>
@@ -19,7 +20,7 @@ export default function PerformancePage() {
 export function PerformanceDetailPage() {
   const { personId = "" } = useParams();
   const query = useW3Query("performance", ["detail", personId], signal => w3Api.performanceDetail(personId, signal));
-  if (query.error instanceof ApiError && [403, 404].includes(query.error.status)) return <NotFoundPage />;
+  if (query.denied) return <NotFoundPage />;
   return <>
     <PageHead title="Performance detail" description="Recorded evaluations and feedback for this person." preview={query.preview}><Link className="action action--quiet" to="/performance">Back to Performance</Link></PageHead>
     <QueryState query={query} />

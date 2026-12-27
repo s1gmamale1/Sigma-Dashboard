@@ -17,12 +17,23 @@ export function parseAreas(value: unknown): AreaMap {
   return result;
 }
 
-/** Only older payloads (or preview users) without areas use this locked matrix. */
+const DENY_ALL = (): AreaMap =>
+  Object.fromEntries(AREA_KEYS.map(area => [area, { read: false, write: false }])) as AreaMap;
+
+/**
+ * The server's map when it sent one. Otherwise only an explicitly MOCKED
+ * preview user gets the locked role matrix below: a preview has no server to
+ * ask and its grants decide nothing real. Everyone else fails closed — a live
+ * session or login payload must carry a complete `areas` map (auth.tsx rejects
+ * one that does not), so a real user arriving here means the map was lost, and
+ * inferring grants from the role would reopen an area the server denied.
+ */
 export function getUserAreas(user: AuthUser | null): AreaMap {
   if (user?.areas !== undefined) return user.areas;
+  if (user?.isMocked !== true) return DENY_ALL();
   return Object.fromEntries(AREA_KEYS.map(area => [area, {
-    read: !!user && (area !== "administration" || user.role === "admin"),
-    write: !!user && area !== "home" && (user.role === "admin" || (user.role === "manager" && area !== "administration")),
+    read: area !== "administration" || user.role === "admin",
+    write: area !== "home" && (user.role === "admin" || (user.role === "manager" && area !== "administration")),
   }])) as AreaMap;
 }
 

@@ -3,12 +3,16 @@ import { useAuth } from "../lib/auth";
 import { AREA_KEYS, canReadArea, getUserAreas } from "../lib/areas";
 import { useW3Query, w3Api } from "../lib/w3Api";
 import { Empty, Metrics, PageHead, QueryState, Records, Section } from "../components/w3/primitives";
+import NotFoundPage from "./NotFoundPage";
 
 const links = { home: "/", team: "/team", performance: "/performance", people: "/people", administration: "/administration" };
 const labels = { home: "Home", team: "Team", performance: "Performance", people: "People", administration: "Administration" };
 export default function HomePage() {
   const { user } = useAuth();
   const query = useW3Query("home", ["summary"], signal => w3Api.home(signal));
+  // A 403/404 on the read conceals the whole page, cached records included:
+  // the generic not-found is the only thing the visitor may be told.
+  if (query.denied) return <NotFoundPage />;
   const areas = query.data?.areas ?? getUserAreas(user);
   return <>
     <PageHead title="Home" description="What needs me. A clear view of the work and access available to you." preview={query.preview} />

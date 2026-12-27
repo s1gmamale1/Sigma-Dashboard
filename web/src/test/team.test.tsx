@@ -3,6 +3,7 @@ import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { RouterProvider, createMemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { serverAreas } from "./serverFixtures";
 
 import teamSource from "../routes/TeamPage.tsx?raw";
 
@@ -87,6 +88,8 @@ beforeEach(() => {
               display_name: "Synthetic Admin",
               role: "admin",
               must_change_password: false,
+              // A live session payload must carry the server's complete areas map.
+              areas: serverAreas("admin"),
             },
             meta: {},
             error: null,

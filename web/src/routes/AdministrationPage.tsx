@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { AREA_KEYS } from "../lib/areas";
 import { useW3Query, w3Api } from "../lib/w3Api";
 import { Empty, Facts, Metrics, PageHead, QueryState, Section, Table } from "../components/w3/primitives";
+import NotFoundPage from "./NotFoundPage";
 
 export default function AdministrationPage({ title = "Administration" }: { title?: string }) {
   const inspectTrigger = useRef<HTMLButtonElement | null>(null);
@@ -9,6 +10,10 @@ export default function AdministrationPage({ title = "Administration" }: { title
   const overview = useW3Query("administration", ["overview"], signal => w3Api.overview(signal));
   const users = useW3Query("administration", ["users"], signal => w3Api.users(signal));
   const detail = useW3Query("administration", ["user", selected], signal => w3Api.user(selected!, signal), selected !== null);
+  // A 403/404 on *any* of the three reads conceals the whole page, the overview
+  // and user table included — a denied record may not be disclosed by the rows
+  // left standing around it.
+  if (overview.denied || users.denied || detail.denied) return <NotFoundPage />;
   return <>
     <PageHead title={title} description="Account visibility and the server’s role permissions." preview={overview.preview} />
     <Metrics values={overview.data} labels={{ users_total: "Users", active_users: "Active users", admins_count: "Administrators", active_sessions_count: "Active sessions" }} />

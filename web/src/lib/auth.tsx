@@ -96,7 +96,7 @@ import {
 } from "./authMessages";
 import { parseAreas } from "./areas";
 export { canReadArea, canWriteArea, getUserAreas } from "./areas";
-import type { AuthState, AuthUser, ServerSessionKnowledge } from "./types";
+import type { AreaMap, AuthState, AuthUser, ServerSessionKnowledge } from "./types";
 
 /** Bound the complete session read (headers plus JSON), not just fetch(). */
 const SESSION_TIMEOUT_MS = 10_000;
@@ -248,12 +248,15 @@ function mapUser(payload: SessionPayload | null): AuthUser | null {
   // already hoisted it, so there is one place this rule has to hold.
   const username = validUsername(source.username);
   if (username === null) return null;
-  let areas: AuthUser["areas"];
-  if (Object.prototype.hasOwnProperty.call(source, "areas")) {
-    try { areas = parseAreas(source.areas); } catch { return null; }
-  }
+  // The server is the only authority on what this session may read, so a live
+  // payload has to carry its complete five-area map (backend `areas_for_role`).
+  // A missing or malformed one is a *malformed* payload — the same class as a
+  // bad username, reconciled against `GET /session` — and never a licence for
+  // the frontend to infer grants from the role.
+  let areas: AreaMap;
+  try { areas = parseAreas(source.areas); } catch { return null; }
   return {
-    ...(areas ? { areas } : {}),
+    areas,
     // The contract carries no separate id; the username is the stable handle.
     id: source.id ?? username,
     username,

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { w3Api } from "../lib/w3Api";
+import { serverAreas } from "./serverFixtures";
 const calls = [
   ["/home", () => w3Api.home()],
   ["/performance?days=30", () => w3Api.performance()],
@@ -34,6 +35,21 @@ describe("all eight W3 endpoint transports", () => {
     await expect(w3Api.people()).rejects.toMatchObject({ code: "malformed_response" });
     body = { data: { items: [], totals: { people_count: -1, evaluation_count: 0, feedback_count: 0 } }, meta: {}, error: null };
     await expect(w3Api.performance()).rejects.toMatchObject({ code: "malformed_response" });
+  });
+  it("accepts the administration-gated null user count on home", async () => {
+    // GET /api/v1/platform/home returns summary.users_total as a count for an
+    // admin and null for a manager or viewer; the other three counts are never
+    // gated and so are never null.
+    const summary = { active_people: 3, pending_attendance_followups: 1, recent_reports_7d: 2, users_total: null };
+    const data = { role: "viewer", areas: serverAreas("viewer"), summary, needs_attention: [] };
+    body = { data, meta: {}, error: null };
+    await expect(w3Api.home()).resolves.toMatchObject({ summary: { users_total: null, active_people: 3 } });
+    body = { data: { ...data, summary: { ...summary, users_total: 15 } }, meta: {}, error: null };
+    await expect(w3Api.home()).resolves.toMatchObject({ summary: { users_total: 15 } });
+    body = { data: { ...data, summary: { ...summary, users_total: "15" } }, meta: {}, error: null };
+    await expect(w3Api.home()).rejects.toMatchObject({ code: "malformed_response" });
+    body = { data: { ...data, summary: { ...summary, active_people: null } }, meta: {}, error: null };
+    await expect(w3Api.home()).rejects.toMatchObject({ code: "malformed_response" });
   });
   it("encodes the performance person filter", async () => {
     body = { data: { items: [], totals: { people_count: 0, evaluation_count: 0, feedback_count: 0 } }, meta: {}, error: null };

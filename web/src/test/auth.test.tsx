@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ApiError, setCsrfToken } from "../lib/api";
 import { AuthProvider, useAuth, type AuthContextValue } from "../lib/auth";
+import { serverAreas } from "./serverFixtures";
 
 /**
  * Mocks mirror the shape used by api.test.ts and login.test.tsx: a bare object
@@ -55,6 +56,8 @@ const ADMIN = {
   display_name: "Synthetic Admin",
   role: "admin",
   must_change_password: false,
+  // A live session/login payload must carry the server's complete areas map.
+  areas: serverAreas("admin"),
 };
 
 const SESSION_OK = () => jsonResponse(200, { data: ADMIN, meta: {}, error: null });

@@ -9,6 +9,7 @@ import { ThemeProvider } from "../app/theme";
 import { ApiError } from "../lib/api";
 import { AuthProvider, useAuth, type AuthContextValue } from "../lib/auth";
 import { safeNextPath } from "../lib/redirect";
+import { serverAreas, w3ReadData } from "./serverFixtures";
 
 class RouterRequest {
   readonly url: string;
@@ -29,8 +30,9 @@ function json(status: number, body: unknown) {
   });
 }
 
-const ADMIN = { username: "synth_admin", display_name: "Synthetic Admin", role: "admin", must_change_password: false };
-const VIEWER = { username: "synth_viewer", display_name: "Synthetic Viewer", role: "viewer", must_change_password: false };
+// A live session/login payload must carry the server's complete areas map.
+const ADMIN = { username: "synth_admin", display_name: "Synthetic Admin", role: "admin", must_change_password: false, areas: serverAreas("admin") };
+const VIEWER = { username: "synth_viewer", display_name: "Synthetic Viewer", role: "viewer", must_change_password: false, areas: serverAreas("viewer") };
 
 let signedIn: typeof ADMIN | null = null;
 let sessionDelay: Promise<void> | null = null;
@@ -71,6 +73,10 @@ const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => 
     signedIn = null;
     return json(200, { data: { logged_out: true }, meta: {}, error: null });
   }
+  // W3 reads are not what this suite exercises; answer them with valid empty
+  // payloads so the 404 fallthrough below cannot conceal the asserted page.
+  const w3 = w3ReadData(url);
+  if (w3 !== undefined) return json(200, { data: w3, meta: {}, error: null });
   return json(404, { detail: "Not found" });
 });
 
