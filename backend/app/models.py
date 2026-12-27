@@ -1,9 +1,9 @@
 from datetime import date, datetime
 
-from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from .db import Base, TimestampMixin
+from .db import Base, TimestampMixin, utc_now
 
 
 ATTENDANCE_STATUSES = ("on_time", "late", "late_15", "no_show", "absent", "off_day")
@@ -237,3 +237,33 @@ class AuditLog(Base):
     detail_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
+
+class BackgroundJob(TimestampMixin, Base):
+    __tablename__ = "background_jobs"
+    __table_args__ = (
+        CheckConstraint("status in ('pending', 'running', 'succeeded', 'failed')", name="ck_background_job_status"),
+        CheckConstraint("attempts >= 0", name="ck_background_job_attempts"),
+        CheckConstraint("max_attempts >= 1", name="ck_background_job_max_attempts"),
+        Index("ix_background_jobs_status_run_after", "status", "run_after"),
+        Index("ix_background_jobs_lease_expires_at", "lease_expires_at"),
+        Index(
+            "uq_background_jobs_active_dedup", "job_type", "dedup_key", unique=True,
+            sqlite_where=text("dedup_key IS NOT NULL AND status IN ('pending', 'running')"),
+            postgresql_where=text("dedup_key IS NOT NULL AND status IN ('pending', 'running')"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    job_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    dedup_key: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
+    run_after: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    lease_owner: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    result_run_id: Mapped[int | None] = mapped_column(ForeignKey("sheet_sync_runs.id", ondelete="SET NULL"), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

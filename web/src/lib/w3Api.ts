@@ -1,0 +1,388 @@
+import { hashKey, notifyManager, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { apiFetch, ApiError } from "./api";
+import { useAuth } from "./auth";
+import { canReadArea, parseAreas } from "./areas";
+import type { AreaKey, AreaMap } from "./types";
+
+type ObjectData = Record<string, unknown>;
+type Parser<T> = (value: unknown) => T;
+function invalid(): never { throw new ApiError("The response could not be read.", { status: 200, code: "malformed_response" }); }
+export function object(value: unknown): ObjectData {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return invalid();
+  return value as ObjectData;
+}
+function string(value: unknown): string { return typeof value === "string" ? value : invalid(); }
+function boolean(value: unknown): boolean { return typeof value === "boolean" ? value : invalid(); }
+function number(value: unknown): number { return typeof value === "number" && Number.isFinite(value) ? value : invalid(); }
+function count(value: unknown): number { const n = number(value); return Number.isInteger(n) && n >= 0 ? n : invalid(); }
+function id(value: unknown): string | number { return typeof value === "string" && value.length ? value : count(value); }
+function nullable<T>(value: unknown, parser: Parser<T>): T | null { return value === null ? null : parser(value); }
+function array<T>(value: unknown, parser: Parser<T>): T[] { return Array.isArray(value) ? value.map(parser) : invalid(); }
+function areas(value: unknown): AreaMap { try { return parseAreas(value); } catch { return invalid(); } }
+function counts(value: unknown, keys: string[]): Record<string, number> {
+  const row = object(value); return Object.fromEntries(keys.map(key => [key, count(row[key])]));
+}
+export interface Person {
+  id: string | number; slug: string; display_name: string; active: boolean; sort_order: number; created_at: string;
+}
+function person(value: unknown): Person {
+  const row = object(value);
+  return { id: id(row.id), slug: string(row.slug), display_name: string(row.display_name), active: boolean(row.active), sort_order: number(row.sort_order), created_at: string(row.created_at) };
+}
+export interface PerformanceItem {
+  person_id: string | number; slug: string; display_name: string; active: boolean;
+  evaluation_count: number; latest_rating: number | string | null; feedback_count: number;
+}
+function performanceItem(value: unknown): PerformanceItem {
+  const r = object(value);
+  return { person_id: id(r.person_id), slug: string(r.slug), display_name: string(r.display_name), active: boolean(r.active), evaluation_count: count(r.evaluation_count), latest_rating: nullable(r.latest_rating, v => typeof v === "string" ? v : number(v)), feedback_count: count(r.feedback_count) };
+}
+export interface PlatformUser {
+  id: string | number; username: string; display_name: string; role: string; active: boolean;
+  must_change_password: boolean; created_at: string; last_login_at: string | null;
+}
+function platformUser(value: unknown): PlatformUser {
+  const r = object(value);
+  return { id: id(r.id), username: string(r.username), display_name: string(r.display_name), role: string(r.role), active: boolean(r.active), must_change_password: boolean(r.must_change_password), created_at: string(r.created_at), last_login_at: nullable(r.last_login_at, string) };
+}
+/** A type alias, not an interface: `Metrics` reads it as `Record<string, unknown>`. */
+export type HomeSummary = {
+  active_people: number; pending_attendance_followups: number; recent_reports_7d: number;
+  /** GET /home gates this on the administration capability: a count for an
+   * admin, null for a manager or viewer. Never substitute a number for null. */
+  users_total: number | null;
+};
+/**
+ * One `needs_attention` row from GET /home. A type alias, not an interface, so
+ * `Records` can read it as `Record<string, unknown>`.
+ *
+ * read_routes.py emits exactly one attention shape today — the
+ * `attendance_followup` built from an AttendanceRecord in `needs_chase`. Its
+ * fields are parsed by name so the view's labels are compiler-checked; a row
+ * carrying some future `type` stays a plain object rather than failing the whole
+ * page over a shape this build cannot label.
+ */
+export type AttendanceFollowup = {
+  type: string; attendance_id: string | number; person_id: string | number;
+  shift_date: string; chase_state: string;
+};
+export type AttentionItem = AttendanceFollowup | ObjectData;
+function attentionItem(value: unknown): AttentionItem {
+  const r = object(value);
+  if (r.type !== "attendance_followup") return r;
+  return { type: string(r.type), attendance_id: id(r.attendance_id), person_id: id(r.person_id), shift_date: string(r.shift_date), chase_state: string(r.chase_state) };
+}
+export interface HomeData { role: string; areas: AreaMap; summary: HomeSummary; needs_attention: AttentionItem[] }
+function homeSummary(value: unknown): HomeSummary {
+  const r = object(value);
+  return {
+    ...(counts(r, ["active_people", "pending_attendance_followups", "recent_reports_7d"]) as Omit<HomeSummary, "users_total">),
+    users_total: nullable(r.users_total, count),
+  };
+}
+function home(value: unknown): HomeData {
+  const r = object(value);
+  return { role: string(r.role), areas: areas(r.areas), summary: homeSummary(r.summary), needs_attention: array(r.needs_attention, attentionItem) };
+}
+function performance(value: unknown) {
+  const r = object(value);
+  return { items: array(r.items, performanceItem), totals: counts(r.totals, ["people_count", "evaluation_count", "feedback_count"]) };
+}
+function people(value: unknown) {
+  const r = object(value); return { items: array(r.items, person), total: count(r.total) };
+}
+function overview(value: unknown) {
+  const r = object(value);
+  return { ...counts(r, ["users_total", "active_users", "admins_count", "active_sessions_count"]), role_area_map: Object.fromEntries(Object.entries(object(r.role_area_map)).map(([role, map]) => [role, areas(map)])) };
+}
+function users(value: unknown) {
+  const r = object(value); return { items: array(r.items, platformUser), total: count(r.total) };
+}
+/**
+ * `_EVALUATION_FIELDS` and `_FEEDBACK_FIELDS` from read_routes.py, by name.
+ * Type aliases, not interfaces, so `Records` can read a row as
+ * `Record<string, unknown>`.
+ */
+export type Evaluation = {
+  id: string | number; person_id: string | number; period_start: string; period_end: string;
+  grade: string; what: string; how: string; why: string; composite_score: number | null;
+  created_at: string; updated_at: string;
+};
+function evaluation(value: unknown): Evaluation {
+  const r = object(value);
+  return {
+    id: id(r.id), person_id: id(r.person_id), period_start: string(r.period_start), period_end: string(r.period_end),
+    grade: string(r.grade), what: string(r.what), how: string(r.how), why: string(r.why),
+    composite_score: nullable(r.composite_score, number),
+    created_at: string(r.created_at), updated_at: string(r.updated_at),
+  };
+}
+export type Feedback = {
+  id: string | number; person_id: string | number; feedback_date: string; note: string;
+  source: string | null; grade_adjustment: number; created_at: string;
+};
+function feedback(value: unknown): Feedback {
+  const r = object(value);
+  return {
+    id: id(r.id), person_id: id(r.person_id), feedback_date: string(r.feedback_date), note: string(r.note),
+    source: nullable(r.source, string),
+    // A signed band (-1, 0 or +1) overriding the composite grade: never a count.
+    grade_adjustment: number(r.grade_adjustment), created_at: string(r.created_at),
+  };
+}
+/** GET /performance/{person_id} spreads the same flat summary the list returns
+ * and appends the two collections. There is no nested `person` member. */
+export type PerformanceDetail = PerformanceItem & { evaluations: Evaluation[]; feedback: Feedback[] };
+function performanceDetail(value: unknown): PerformanceDetail {
+  const r = object(value);
+  return { ...performanceItem(r), evaluations: array(r.evaluations, evaluation), feedback: array(r.feedback, feedback) };
+}
+/** GET /people/{person_id} spreads `_PERSON_FIELDS` flat and adds the four
+ * all-time activity counts. */
+export type PersonActivity = { evaluations: number; feedback: number; reports: number; attendance: number };
+export type PersonProfile = Person & { activity_counts: PersonActivity };
+function peopleDetail(value: unknown): PersonProfile {
+  const r = object(value);
+  return {
+    ...person(r),
+    activity_counts: counts(r.activity_counts, ["evaluations", "feedback", "reports", "attendance"]) as PersonActivity,
+  };
+}
+/**
+ * The statuses a W3 read acts on from the status line alone, without waiting for
+ * — or reading — the body behind it. A 403 or 404 refuses the area and a 401
+ * ends the session; `useW3Query` buries the cached records on each of them and
+ * reads nothing from the error but its status, so a body that stalls (a hung
+ * proxy, a half-closed connection) would only hold the refused records on screen
+ * for as long as it took to arrive. Nothing else in the app opts in: the auth and
+ * Team callers read their error bodies.
+ */
+const EAGER_REFUSAL_STATUSES = [401, 403, 404] as const;
+async function read<T>(path: string, parser: Parser<T>, signal?: AbortSignal): Promise<T> {
+  const { data } = await apiFetch<unknown>(`/api/v1/platform${path}`, {
+    signal,
+    eagerErrorStatuses: EAGER_REFUSAL_STATUSES,
+  });
+  return parser(data);
+}
+export const w3Api = {
+  home: (signal?: AbortSignal) => read("/home", home, signal),
+  performance: (days = 30, personId?: string, signal?: AbortSignal) => read(`/performance?days=${days}${personId ? `&person_id=${encodeURIComponent(personId)}` : ""}`, performance, signal),
+  performanceDetail: (personId: string, signal?: AbortSignal) => read(`/performance/${encodeURIComponent(personId)}`, performanceDetail, signal),
+  people: (activeOnly = false, signal?: AbortSignal) => read(`/people?active_only=${activeOnly}`, people, signal),
+  person: (personId: string, signal?: AbortSignal) => read(`/people/${encodeURIComponent(personId)}`, peopleDetail, signal),
+  overview: (signal?: AbortSignal) => read("/administration/overview", overview, signal),
+  users: (signal?: AbortSignal) => read("/administration/users", users, signal),
+  user: (userId: string, signal?: AbortSignal) => read(`/administration/users/${encodeURIComponent(userId)}`, platformUser, signal),
+};
+
+/**
+ * The server answered "you may not see this" (403) or "there is nothing here"
+ * (404). Both are concealment answers: the backend returns a generic 404 for a
+ * denied platform area, so the UI may not distinguish them either.
+ */
+export function isDenial(error: unknown): boolean {
+  return error instanceof ApiError && (error.status === 403 || error.status === 404);
+}
+
+/**
+ * The server answered "there is no session" (401). Unlike a denial this says
+ * nothing about one area: the session every cached read was made under is gone,
+ * so everything read under it is unauthorized from this moment on, and the
+ * answer is not "hide this page" but "find out who, if anyone, is signed in".
+ */
+export function isSessionExpired(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 401;
+}
+
+/**
+ * What a denied read leaves in the query cache in place of the records it
+ * buried. React Query keeps the last successful `data` through every later
+ * failure, so treating a denial as an ordinary error would put the very records
+ * the server just refused back on screen the moment a 503 or a dropped
+ * connection followed it — and would hand them straight to the next mount off
+ * the warm cache. Replacing the cached entry is what makes the concealment
+ * permanent: only a fresh authorized 200 overwrites this.
+ */
+const CONCEALED = { w3Concealed: true } as const;
+/**
+ * The same burial, written because the *session* was refused rather than the
+ * area. It is tagged separately only so the reason a record is missing stays
+ * readable in the cache; both sentinels conceal identically, and neither is
+ * ever handed to a page.
+ */
+const SESSION_CONCEALED = { w3Concealed: true, w3Session: true } as const;
+type Concealed = typeof CONCEALED | typeof SESSION_CONCEALED;
+/** Tagged, not compared by identity: React Query's structural sharing may hand
+ * back a copy of whatever was written. */
+function isConcealed(value: unknown): boolean {
+  return typeof value === "object" && value !== null && (value as { w3Concealed?: unknown }).w3Concealed === true;
+}
+
+/**
+ * Bury every cached read in the refusal's scope — the denying query's own entry
+ * among them.
+ *
+ * One page may read an area through several cache keys at once — Administration
+ * reads the overview, the user table and one user's detail; Performance and
+ * People key their list by the chosen filter — and a denial on one of them is a
+ * refusal the siblings' pre-denial records may not disclose around it. Burying
+ * only the denied key left the others to put those records back on screen the
+ * moment the denial stopped being the latest answer, or the moment the visitor
+ * switched a filter back.
+ *
+ * The burial is written here rather than left to the queryFn's return value,
+ * and it is written without awaiting anything, because the denying query's own
+ * entry is the one most easily resurrected: React Query cancels a query whose
+ * last observer unmounts with `revert: true`, which restores the state it held
+ * *before* the refused fetch — pre-401 records and all (query.js
+ * `removeObserver`). Reconciling a 401 closes the auth gate, and the closed
+ * gate unmounts the page, so that is the ordinary path and not a corner case.
+ * Cancelling first is what puts the sentinel beyond its reach: cancelling
+ * reverts every in-flight read in scope synchronously, the writes below then
+ * replace what the revert restored, and a retryer that has already settled
+ * ignores every later cancel (retryer.js `cancel`), so the unmount can no
+ * longer revert anything. It also stops a fetch that started before the
+ * refusal from writing its pre-refusal payload back over the sentinel.
+ */
+function conceal(client: QueryClient, scope: readonly unknown[], sentinel: Concealed = CONCEALED) {
+  const inScope = { queryKey: scope };
+  // One notification batch, so no observer renders the pre-refusal records the
+  // revert briefly restores between the cancel and the write.
+  notifyManager.batch(() => {
+    // Not awaited, and it may not be: for the denying query this resolves with
+    // its own fetch promise, which cannot settle until this function returns.
+    void client.cancelQueries(inScope);
+    client.setQueriesData(inScope, sentinel);
+  });
+}
+
+/** Everything a 401 buries: the whole W3 namespace. A denial is scoped to one
+ * area because the server refused that area; a 401 refused the session, which
+ * is what every cached read of every area was made under. */
+const SESSION_SCOPE = ["w3"] as const;
+
+/**
+ * How many times one expiry may be reconciled before the UI stops asking.
+ * Reconciling closes the auth gate, the closed gate unmounts and remounts the
+ * protected page, and the remount re-asks the read — so a read that keeps
+ * answering 401 while `GET /session` keeps answering 200 would cycle forever.
+ * One `GET /session` per authorized load is all it takes to learn whether the
+ * session is gone; past that the records stay buried and the page says so,
+ * without another request.
+ */
+const MAX_SESSION_RECHECKS = 1;
+/**
+ * Per query client, so one test's or tab's budget is nobody else's: who it was
+ * spent for, how much of it is gone, and which reads were refused while it was
+ * being spent — `refused` is what makes an authorized 200 hand the budget back
+ * only when it comes from a read that was actually refused.
+ */
+const sessionRechecks = new WeakMap<QueryClient, { visitor: unknown; used: number; refused: Set<string> }>();
+/** This visitor's record of the budget, created empty when the last one belongs
+ * to someone else: a different visitor is a different session. */
+function sessionRechecksFor(client: QueryClient, visitor: unknown) {
+  const spent = sessionRechecks.get(client);
+  if (spent && spent.visitor === visitor) return spent;
+  const fresh = { visitor, used: 0, refused: new Set<string>() };
+  sessionRechecks.set(client, fresh);
+  return fresh;
+}
+/** Spend one reconciliation, or report that the bound is reached. Either way the
+ * refused read is recorded, so the one read whose 200 may lift the bound is
+ * known even once there is nothing left to spend. */
+function takeSessionRecheck(client: QueryClient, visitor: unknown, self: string): boolean {
+  const spent = sessionRechecksFor(client, visitor);
+  spent.refused.add(self);
+  if (spent.used >= MAX_SESSION_RECHECKS) return false;
+  spent.used += 1;
+  return true;
+}
+/**
+ * An authorized 200 proves the session is good — but only a 200 from the read
+ * that was refused proves the expiry is over. A page reads several keys at
+ * once, and on Administration the overview may answer 200 while the user table
+ * answers 401: handing the budget back on *any* 200 let that pair cycle, since
+ * every gate closure remounts the page, the overview's 200 restored the budget
+ * and the user table's next 401 spent it again. Nothing resets while the
+ * refused read stays refused.
+ */
+function releaseSessionRecheck(client: QueryClient, visitor: unknown, self: string) {
+  const spent = sessionRechecks.get(client);
+  if (!spent) return;
+  if (spent.visitor !== visitor || spent.refused.has(self)) sessionRechecks.delete(client);
+}
+
+export function useW3Query<T>(area: AreaKey, key: readonly unknown[], fetcher: (signal: AbortSignal) => Promise<T>, enabled = true) {
+  const { user, status, isMocked, refreshSession } = useAuth();
+  const client = useQueryClient();
+  const preview = isMocked || user?.isMocked === true;
+  const live = status === "authenticated" && !!user && !preview && canReadArea(user, area) && enabled;
+  /** Everything one denial buries: this visitor's reads of this one area. */
+  const scope = ["w3", user?.id, user?.role, user?.areas, preview, area];
+  const queryKey = [...scope, ...key];
+  const query = useQuery<T | Concealed>({
+    queryKey,
+    queryFn: async ({ signal }) => {
+      const self = hashKey(queryKey);
+      try {
+        const data = await fetcher(signal);
+        // An authorized 200 proves the session is good, so a later expiry gets
+        // a fresh reconciliation budget — if this is the read that was refused.
+        releaseSessionRecheck(client, user?.id, self);
+        return data;
+      } catch (error) {
+        // Resolving rather than rejecting is deliberate: an error would let the
+        // records React Query keeps underneath it come back, and the sentinel
+        // `conceal` writes is what replaces them. The returned value only
+        // matters when nothing cancelled this fetch; the cache write is the
+        // record either way.
+        if (isDenial(error)) {
+          conceal(client, scope);
+          return CONCEALED;
+        }
+        if (isSessionExpired(error)) {
+          // Bury first, reconcile second, and never await the reconciliation:
+          // concealment may not wait on a request that can hang, fail or come
+          // back uncertain, and awaiting it here would leave this fetch in
+          // flight while the ask closes the gate — whose unmount reverts an
+          // in-flight query to its pre-401 data. Only a fresh authorized 200
+          // ever lifts this, so an inconclusive recheck leaves the records
+          // buried rather than on screen.
+          conceal(client, SESSION_SCOPE, SESSION_CONCEALED);
+          // AuthContext owns the answer: its serialized queue coalesces this ask
+          // with any check already running, a confirmed absence clears the cache
+          // and RequireSession redirects to /login, and anything less certain
+          // keeps the gate closed over hidden records.
+          if (takeSessionRecheck(client, user?.id, self)) void refreshSession();
+          return SESSION_CONCEALED;
+        }
+        throw error;
+      }
+    },
+    enabled: live, retry: false,
+    // A concealed entry is stale the moment it is written, so the next mount
+    // re-asks the server instead of serving the sentinel out of the client's
+    // staleTime window. Every other entry keeps the client default.
+    ...(isConcealed(client.getQueryData(queryKey)) ? { staleTime: 0 } : {}),
+  });
+  const concealed = live && isConcealed(query.data);
+  // The denial is the server's last word only while nothing newer has answered.
+  // Once a 503 or a dropped connection follows it the page owes the visitor the
+  // unavailable state instead — with the buried records still buried.
+  const denied = concealed && query.error === null;
+  // The sentinel never leaves this hook: `concealed` is all a page sees of it.
+  // Disabled queries may still have cached data. Preview never displays it.
+  return {
+    ...query,
+    data: live && !concealed ? (query.data as T | undefined) : undefined,
+    error: live ? query.error : null,
+    isLoading: live && query.isPending,
+    preview,
+    // `concealed` outlives `denied`: a page reading the area several ways at
+    // once needs to know the records are still buried once a later non-denial
+    // error has taken the denial's place as the server's last word.
+    concealed,
+    denied,
+  };
+}

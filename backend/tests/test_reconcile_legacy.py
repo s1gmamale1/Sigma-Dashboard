@@ -49,13 +49,13 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import Column, String, create_engine, text
 from sqlalchemy.engine import Engine
 
 from backend.app.db import Base
@@ -357,6 +357,7 @@ def pair(tmp_path: Path) -> Iterator[Pair]:
     # `auth_sessions` table at all. Drop it to exercise the PG-only skip path.
     with snapshot.begin() as conn:
         conn.exec_driver_sql("DROP TABLE auth_sessions")
+        conn.exec_driver_sql("DROP TABLE background_jobs")
 
     _populate(snapshot, utc=False)
     _populate(target, utc=True)
@@ -378,6 +379,26 @@ def _messages(report, check: str) -> str:
 # --------------------------------------------------------------------------- #
 # Canonicalization: the naive-local vs aware-UTC rule itself
 # --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        (("a\x1fb", "c"), ("a", "b\x1fc")),
+        (("a\x1f", ""), ("a", "\x1f")),
+        (("a\\\x1fb", "c"), ("a\\", "b\x1fc")),
+        (("a\x1fb", "c"), (r"a\x1fb", "c")),
+        (("a\\b", "c"), ("ab", "c")),
+        (("a\\\\b", "c"), ("a\\b", "c")),
+        (('["a","b"]', "c"), ("a", '["b","c"]')),
+    ],
+)
+def test_row_hash_preserves_cell_boundaries_and_escapes(left, right) -> None:
+    columns = [Column("first", String), Column("second", String)]
+    # Hashing needs no connection: exercise the real Side serialization boundary.
+    side = rl.Side("sqlite", None, RIYADH)
+    assert side.row_hash("example", columns, left) != side.row_hash("example", columns, right)
+    assert side.row_hash("example", columns, left) == side.row_hash("example", columns, left)
 
 
 def test_canonical_matches_naive_local_against_aware_utc() -> None:
@@ -406,6 +427,97 @@ def test_canonical_matches_naive_local_against_aware_utc() -> None:
     assert rl.canonical(SHIFT, RIYADH) == "2026-06-15"
 
 
+@pytest.mark.parametrize("fold", [0, 1])
+@pytest.mark.parametrize(
+    ("wall", "reason"),
+    [(datetime(2026, 11, 1, 1, 30), "ambiguous"),
+     (datetime(2026, 3, 8, 2, 30), "nonexistent")],
+)
+def test_naive_dst_transition_requires_offset_provenance(wall, reason, fold) -> None:
+    side = rl.Side("sqlite", None, ZoneInfo("America/New_York"))
+    # A SQLite naive datetime does not carry a reliable fold bit. Neither
+    # default fold=0 nor an in-memory fold=1 may silently choose an instant.
+    with pytest.raises(ValueError, match=reason):
+        side.canon("attendance_records", "check_in_at", wall.replace(fold=fold))
+    # Metadata with the identical wall clock is UTC, not an ambiguous local time.
+    assert side.canon("attendance_records", "created_at", wall) == (
+        wall.isoformat(timespec="microseconds") + "+00:00"
+    )
+
+
+@pytest.mark.parametrize(
+    ("local", "utc"),
+    [("2026-01-15T18:30:00", "2026-01-15T23:30:00+00:00"),
+     ("2026-07-15T18:30:00", "2026-07-15T22:30:00+00:00"),
+     ("2026-11-01T01:30:00-04:00", "2026-11-01T05:30:00+00:00"),
+     ("2026-11-01T01:30:00-05:00", "2026-11-01T06:30:00+00:00")],
+)
+def test_mixed_offsets_preserve_shift_and_metadata_provenance(local, utc) -> None:
+    left = rl.Side("sqlite", None, ZoneInfo("America/New_York"))
+    right = rl.Side("pg", None, timezone.utc)
+    table = Base.metadata.tables["attendance_records"]
+    columns = [table.c.check_in_at, table.c.created_at]
+    local_value = datetime.fromisoformat(local)
+    utc_value = datetime.fromisoformat(utc)
+    metadata = local_value.replace(tzinfo=None)
+    source = [local_value, metadata]
+    target = [utc_value, metadata.replace(tzinfo=timezone.utc)]
+    expected = [utc_value.isoformat(timespec="microseconds"),
+                metadata.isoformat(timespec="microseconds") + "+00:00"]
+    assert left.canon_row(table.name, columns, source) == expected
+    assert right.canon_row(table.name, columns, target) == expected
+    assert left.row_hash(table.name, columns, source) == right.row_hash(table.name, columns, target)
+    # Applying the shift offset to UTC metadata must cause a discrepancy.
+    assert left.row_hash(table.name, columns, source) != right.row_hash(
+        table.name, columns, [utc_value, utc_value]
+    )
+
+
+def test_explicit_dst_fold_offsets_are_distinct_instants() -> None:
+    early = datetime.fromisoformat("2026-11-01T01:30:00-04:00")
+    late = datetime.fromisoformat("2026-11-01T01:30:00-05:00")
+    assert rl.canonical(early, RIYADH) == "2026-11-01T05:30:00.000000+00:00"
+    assert rl.canonical(late, RIYADH) == "2026-11-01T06:30:00.000000+00:00"
+
+
+def test_tzinfo_without_an_offset_uses_the_naive_provenance() -> None:
+    class NoOffset(tzinfo):
+        def utcoffset(self, dt):
+            return None
+
+    value = datetime(2026, 6, 15, 18, 30, tzinfo=NoOffset())
+    assert rl.canonical(value, RIYADH) == "2026-06-15T15:30:00.000000+00:00"
+
+
+@pytest.mark.parametrize("wall", [datetime(2026, 11, 1, 1, 30), datetime(2026, 3, 8, 2, 30)])
+def test_reconciliation_refuses_naive_dst_even_without_sampling(pair: Pair, wall) -> None:
+    pair.update("snapshot", "attendance_records", 1, check_in_at=wall)
+    report = pair.reconcile(shift_tz="America/New_York", sample_size=0)
+    assert not report.ok
+    assert "sqlite attendance_records.check_in_at" in _messages(report, "table_checksums")
+    assert "UTC offset provenance" in _messages(report, "table_checksums")
+
+
+def test_cli_explains_missing_timestamp_provenance(
+    pair: Pair, monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
+    pair.update("snapshot", "attendance_records", 1, check_in_at=datetime(2026, 11, 1, 1, 30))
+    # Exercise the CLI using the two real SQLite fixture databases, with the
+    # target standing in for PG as elsewhere in this test file.
+    monkeypatch.setattr(
+        rl, "create_engine", lambda url: pair.snapshot if url.startswith("sqlite") else pair.target,
+    )
+    code = rl.main([
+        "--sqlite", str(pair.snapshot_path), "--pg-url", "postgresql://localhost/sigma",
+        "--shift-tz", "America/New_York",
+    ])
+    assert code == 1
+    output = capsys.readouterr()
+    assert "sqlite attendance_records.check_in_at" in output.out
+    assert "ambiguous" in output.out and "UTC offset provenance" in output.out
+    assert "RESULT: PASS" not in output.out
+
+
 # --------------------------------------------------------------------------- #
 # 1. Clean match
 # --------------------------------------------------------------------------- #
@@ -420,8 +532,12 @@ def test_clean_match_passes_every_check_category(pair: Pair) -> None:
         assert [c for c in report.checks if c.check == name], f"no {name} results"
     # 15 domain tables; auth_sessions is skipped as PG-only, not failed.
     assert len(report.tables) == 15
-    assert set(report.skipped) == {"auth_sessions"}
+    assert set(report.skipped) == {"auth_sessions", "background_jobs"}
     assert "pg only" in report.skipped["auth_sessions"]
+    assert "--include-auth-sessions" in report.skipped["auth_sessions"]
+    assert "--include-auth-sessions" not in report.skipped["background_jobs"]
+    assert "runtime" in report.skipped["background_jobs"]
+    assert "unconditionally skipped" in report.skipped["background_jobs"]
     assert "attendance_records" in report.tables
     assert report.warnings() == []
 
@@ -935,6 +1051,127 @@ def test_json_out_next_to_the_snapshot_is_allowed(pair: Pair, tmp_path: Path) ->
     target = pair.snapshot_path.with_name(pair.snapshot_path.name + ".report.json")
     rl.check_json_out_target(str(target), pair.snapshot_path)  # does not raise
     rl.check_json_out_target(str(tmp_path / "elsewhere.json"), pair.snapshot_path)
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+@pytest.mark.parametrize("exists", [False, True])
+@pytest.mark.parametrize("output_alias", ["direct", "symlink", "parent"])
+def test_json_guard_resolves_snapshot_before_deriving_sidecars(
+    tmp_path: Path, suffix: str, exists: bool, output_alias: str,
+) -> None:
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    snapshot = real_dir / "snapshot.db"
+    snapshot.write_bytes(b"synthetic snapshot")
+    snapshot_alias = tmp_path / "input-link.db"
+    snapshot_alias.symlink_to(snapshot)
+    sidecar = snapshot.with_name(snapshot.name + suffix)
+    if exists:
+        sidecar.write_bytes(b"synthetic sidecar")
+    target = sidecar
+    if output_alias == "symlink":
+        target = tmp_path / "output-link.json"
+        target.symlink_to(sidecar)  # Also exercises a dangling final link.
+    elif output_alias == "parent":
+        parent = tmp_path / "parent-link"
+        parent.symlink_to(real_dir, target_is_directory=True)
+        target = parent / sidecar.name
+    with pytest.raises(rl.CliError, match="sidecar"):
+        rl.check_json_out_target(str(target), snapshot_alias)
+    assert snapshot.read_bytes() == b"synthetic snapshot"
+    assert sidecar.exists() is exists
+    if exists:
+        assert sidecar.read_bytes() == b"synthetic sidecar"
+
+
+@pytest.mark.parametrize("alias", ["direct", "symlink", "parent", "hardlink"])
+def test_json_guard_refuses_existing_output(tmp_path: Path, alias: str) -> None:
+    snapshot = tmp_path / "snapshot.db"
+    snapshot.write_bytes(b"synthetic snapshot")
+    real = tmp_path / "previous-report.json"
+    real.write_bytes(b"previous report must survive")
+    target = real
+    if alias == "symlink":
+        target = tmp_path / "report-link.json"
+        target.symlink_to(real)
+    elif alias == "parent":
+        parent = tmp_path / "parent-link"
+        parent.symlink_to(tmp_path, target_is_directory=True)
+        target = parent / real.name
+    elif alias == "hardlink":
+        target = tmp_path / "report-hardlink.json"
+        target.hardlink_to(real)
+    with pytest.raises(rl.CliError, match="exists"):
+        rl.check_json_out_target(str(target), snapshot)
+    assert real.read_bytes() == b"previous report must survive"
+
+
+def test_json_guard_refuses_dangling_output_link(tmp_path: Path) -> None:
+    snapshot = tmp_path / "snapshot.db"
+    snapshot.write_bytes(b"synthetic snapshot")
+    absent = tmp_path / "absent.json"
+    target = tmp_path / "report-link.json"
+    target.symlink_to(absent)
+    with pytest.raises(rl.CliError, match="symlink"):
+        rl.check_json_out_target(str(target), snapshot)
+    assert not absent.exists()
+    assert target.is_symlink()
+
+
+def test_json_guard_allows_new_output_under_symlinked_parent(tmp_path: Path) -> None:
+    snapshot = tmp_path / "snapshot.db"
+    snapshot.write_bytes(b"synthetic snapshot")
+    parent = tmp_path / "parent-link"
+    parent.symlink_to(tmp_path, target_is_directory=True)
+    rl.check_json_out_target(str(parent / "new-report.json"), parent / snapshot.name)
+    with pytest.raises(rl.CliError, match="snapshot itself"):
+        rl.check_json_out_target(str(parent / snapshot.name), snapshot)
+
+
+def test_json_guard_refuses_symlink_loop(tmp_path: Path) -> None:
+    target = tmp_path / "loop"
+    target.symlink_to(target)
+    with pytest.raises(rl.CliError, match="resolve"):
+        rl.check_json_out_target(str(target), tmp_path / "snapshot.db")
+
+
+@pytest.mark.parametrize("link_stage", ["reconciliation", "open", "none"])
+def test_cli_creates_report_without_overwriting_late_symlink(
+    pair: Pair, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, link_stage: str,
+) -> None:
+    target = tmp_path / "report.json"
+    protected = tmp_path / "existing.json"
+    protected.write_bytes(b"existing content")
+    report = pair.reconcile()
+
+    def reconcile(*args, **kwargs):
+        if link_stage == "reconciliation":
+            target.symlink_to(protected)
+        return report
+
+    original_open = Path.open
+
+    def open_with_late_link(path, *args, **kwargs):
+        if path == target and link_stage == "open":
+            target.symlink_to(protected)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_with_late_link)
+    monkeypatch.setattr(
+        rl, "create_engine", lambda url: pair.snapshot if url.startswith("sqlite") else pair.target,
+    )
+    monkeypatch.setattr(rl, "reconcile_databases", reconcile)
+    code = rl.main([
+        "--sqlite", str(pair.snapshot_path), "--pg-url", "postgresql://localhost/sigma",
+        "--json-out", str(target),
+    ])
+    assert protected.read_bytes() == b"existing content"
+    if link_stage == "none":
+        assert code == 0
+        assert json.loads(target.read_text()) == report.to_dict()
+    else:
+        assert code == 2
+        assert "refusing" in capsys.readouterr().err.lower()
 
 
 def test_sample_size_zero_samples_no_rows(pair: Pair) -> None:

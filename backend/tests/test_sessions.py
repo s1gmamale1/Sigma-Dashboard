@@ -1704,3 +1704,112 @@ def test_in_flight_login_does_not_refund_its_rate_limit_slot(race_env, monkeypat
     )
     assert login(client, username="syn-manager").status_code == 401
     assert list(ratelimit.snapshot().values()) == [(1, 0)]  # charged as a failure, not refunded
+
+
+@pytest.mark.parametrize("operation", ["self-change", "admin-reset"])
+def test_password_rotation_invalidates_legacy_bearer(env, operation):
+    client, db, _ = env
+    issued = client.post("/api/v1/auth/login", json={"username": "syn-manager", "password": PASSWORD})
+    assert issued.status_code == 200
+    headers = {"Authorization": f"Bearer {issued.json()['data']['access_token']}"}
+    assert client.get("/api/v1/auth/me", headers=headers).status_code == 200
+    if operation == "self-change":
+        changed = client.post(
+            "/api/v1/auth/change-password", headers=headers,
+            json={"current_password": PASSWORD, "new_password": NEW_PASSWORD},
+        )
+    else:
+        victim_id = db.scalar(select(User).where(User.username == "syn-manager")).id
+        changed = client.post(
+            f"/api/v1/users/{victim_id}/reset-password", headers=admin_bearer(client),
+            json={"temp_password": NEW_PASSWORD},
+        )
+    assert changed.status_code == 200, changed.text
+    assert client.get("/api/v1/auth/me", headers=headers).status_code == 401
+    assert client.get("/api/v1/attendance/today", headers=headers).status_code == 401
+    fresh = client.post("/api/v1/auth/login", json={"username": "syn-manager", "password": NEW_PASSWORD})
+    assert fresh.status_code == 200
+    fresh_headers = {"Authorization": f"Bearer {fresh.json()['data']['access_token']}"}
+    assert client.get("/api/v1/auth/me", headers=fresh_headers).status_code == 200
+
+
+@pytest.mark.parametrize("operation", ["self-change", "admin-reset"])
+def test_password_rotation_locks_user_before_verification_and_writes(env, monkeypatch, operation):
+    """Inspect real ORM statements before SQLite drops FOR UPDATE during compilation."""
+    from sqlalchemy.dialects import postgresql
+
+    from backend.app import routes
+    from backend.app.schemas import ChangePasswordRequest, ResetPasswordRequest
+
+    _, db, _ = env
+    db.autoflush = False
+    user = db.scalar(select(User).where(User.username == "syn-manager"))
+    admin = db.scalar(select(User).where(User.username == "syn-admin"))
+    events = []
+
+    def observe(state):
+        statement = state.statement
+        if getattr(statement, "_for_update_arg", None) is not None:
+            compiled = statement.compile(dialect=postgresql.dialect())
+            assert "FROM users" in str(compiled)
+            assert "FOR UPDATE" in str(compiled)
+            assert "users.id =" in str(compiled)
+            assert user.id in compiled.params.values()
+            events.append("lock")
+
+    def flushed(session, context, instances):
+        if user in session.dirty:
+            events.append("flush")
+
+    real_check, real_hash, real_revoke = routes.check_password, routes._hash_or_422, routes.revoke_user_sessions
+
+    def check(password, password_hash):
+        events.append("verify")
+        return real_check(password, password_hash)
+
+    def hashed(password):
+        events.append("hash")
+        return real_hash(password)
+
+    def revoke(session, user_id):
+        events.append("revoke")
+        return real_revoke(session, user_id)
+
+    monkeypatch.setattr(routes, "check_password", check)
+    monkeypatch.setattr(routes, "_hash_or_422", hashed)
+    monkeypatch.setattr(routes, "revoke_user_sessions", revoke)
+    event.listen(db, "do_orm_execute", observe)
+    event.listen(db, "before_flush", flushed)
+    try:
+        if operation == "self-change":
+            routes.change_password(ChangePasswordRequest(current_password=PASSWORD, new_password=NEW_PASSWORD), db, user)
+        else:
+            routes.reset_user_password(user.id, ResetPasswordRequest(temp_password=NEW_PASSWORD), db, admin)
+    finally:
+        event.remove(db, "do_orm_execute", observe)
+        event.remove(db, "before_flush", flushed)
+    expected = ["lock", "verify", "hash", "flush", "revoke"] if operation == "self-change" else ["lock", "hash", "flush", "revoke"]
+    assert events == expected
+
+
+def test_self_change_rechecks_hash_after_concurrent_reset(race_env):
+    """A User loaded by auth must be refreshed by the lock query before checking its hash."""
+    from fastapi import HTTPException
+
+    from backend.app import routes
+    from backend.app.auth import check_password
+    from backend.app.schemas import ChangePasswordRequest
+
+    _, db, engine = race_env
+    cached_user = db.scalar(select(User).where(User.username == "syn-manager"))
+    _commit_password_reset(engine, "syn-manager")
+    with pytest.raises(HTTPException) as exc:
+        routes.change_password(
+            ChangePasswordRequest(current_password=PASSWORD, new_password="synthetic-third-password"),
+            db, cached_user,
+        )
+    assert exc.value.status_code == 400
+    db.rollback()
+    with production_sessionmaker(engine)() as check:
+        current = check.get(User, cached_user.id)
+        assert check_password(NEW_PASSWORD, current.password_hash)

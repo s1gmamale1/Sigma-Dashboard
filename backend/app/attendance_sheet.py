@@ -35,6 +35,7 @@ from .google_sheets import (
     resolve_spreadsheet_id,
 )
 from .models import AttendanceRecord, SheetSyncRun
+from .redaction import IMPORT_FAILED, controlled_failure, failure_message
 from .services import (
     calculate_attendance_status,
     get_active_policy,
@@ -270,6 +271,7 @@ def _record_failed_run(db: Session, started: datetime, message: str) -> SheetSyn
     if even this commit fails (e.g. SQLite write contention with an unrelated writer), roll
     back and return an unpersisted failed run rather than raise — the import contract is
     'never raises', so neither the auto-sync loop nor the endpoint can blow up on a failure."""
+    message = controlled_failure(message)
     try:
         db.rollback()  # drop any partial/aborted transaction from a failed apply or commit
         with _import_lock:
@@ -289,13 +291,15 @@ def _record_failed_run(db: Session, started: datetime, message: str) -> SheetSyn
 def import_attendance_sheet(settings: Settings, db: Session) -> SheetSyncRun:
     """Fetch + parse + apply the attendance tab; records (and commits) a `SheetSyncRun` either way.
 
-    Never raises: a fetch, apply, *or commit* failure is rolled back and recorded as a failed
-    run. The Google fetch runs unsynchronized (per-call client); the DB apply + commit run under
-    ``_import_lock`` so concurrent attendance imports can't race the (person, shift_date) upserts.
+    Never raises: a settings, fetch, apply, *or commit* failure is rolled back and recorded as a
+    failed run. The Google fetch runs unsynchronized (per-call client); the DB apply + commit run
+    under ``_import_lock`` so concurrent attendance imports can't race the (person, shift_date)
+    upserts.
     """
     started = utc_now()
-    tz = ZoneInfo(settings.timezone)
     try:
+        # Inside the try: an unknown SIGMA_TIMEZONE is a recorded failed run, not a raise.
+        tz = ZoneInfo(settings.timezone)
         rows = _fetch_attendance_rows(settings)
         with _import_lock:
             imported = apply_attendance_rows(db, rows, tz)
@@ -308,4 +312,8 @@ def import_attendance_sheet(settings: Settings, db: Session) -> SheetSyncRun:
             db.commit()
             return run
     except Exception as exc:  # noqa: BLE001 — any fetch/apply/commit failure is recorded, never raised
-        return _record_failed_run(db, started, str(exc))
+        try:
+            message = failure_message(exc)
+        except Exception:  # noqa: BLE001 — classification must not break the never-raises contract
+            message = IMPORT_FAILED
+        return _record_failed_run(db, started, message)

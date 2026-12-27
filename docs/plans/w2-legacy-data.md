@@ -122,6 +122,14 @@ need no predecessor.
      `settings.timezone` (`Asia/Tashkent`, `config.py:11`). Aware values pass through unchanged.
      Ambiguous/nonexistent local times (DST) must have a stated policy even though Tashkent has no
      DST today — state it, do not leave it implicit.
+   - **Shift-local vs UTC metadata (Decision 2):** the overnight **18:00–03:00 local**
+     attendance values follow the localization and shift-day rules here; do not apply that
+     timezone to metadata. Naive `created_at` / `updated_at` values written under the
+     `utc_now()` convention represent **UTC** and must be marked UTC, not reinterpreted as
+     Tashkent time (`backend/app/db.py:14-20`). Preserve aware instants. Verify each source
+     column's convention before transforming it; unknown provenance stops the load rather
+     than guessing. Test local attendance rollover and UTC metadata separately under either
+     Decision 2 option.
    - **Shift-day attribution:** the row's `shift_date` is authoritative and is **never recomputed
      from the clock**. Both wall-clock times are combined with that explicit `shift_date`
      (`attendance_sheet.py:193-194`), and then **only the check-out** is advanced by one calendar

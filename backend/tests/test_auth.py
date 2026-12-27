@@ -183,14 +183,14 @@ def test_require_edit_or_viper_accepts_edit_user_and_rejects_viewer() -> None:
     settings = make_settings()
 
     admin_session = _session_with_user("admin")
-    admin_token, _ = create_access_token(settings, "someone", "admin")
+    admin_token, _ = create_access_token(settings, "someone", "admin", password_hash="x")
     admin_request = _request(headers={"Authorization": f"Bearer {admin_token}"})
     assert require_edit_or_viper(
         None, _bearer(admin_token), settings, admin_session, admin_request
     ) == "someone"
 
     viewer_session = _session_with_user("viewer")
-    viewer_token, _ = create_access_token(settings, "someone", "viewer")
+    viewer_token, _ = create_access_token(settings, "someone", "viewer", password_hash="x")
     with pytest.raises(HTTPException) as exc:
         require_edit_or_viper(
             None, _bearer(viewer_token), settings, viewer_session,
@@ -207,7 +207,7 @@ def test_require_edit_or_viper_fails_closed_without_a_request() -> None:
     settings = make_settings()
     viper_token = "unit-test-viper-token-0123456789"
     admin_session = _session_with_user("admin")
-    admin_token, _ = create_access_token(settings, "someone", "admin")
+    admin_token, _ = create_access_token(settings, "someone", "admin", password_hash="x")
 
     for x_viper_token, credentials, db in (
         (viper_token, None, None),
@@ -229,7 +229,7 @@ def test_require_edit_or_viper_rejects_blank_viper_header(blank: str) -> None:
 
     settings = make_settings()
     admin_session = _session_with_user("admin")
-    admin_token, _ = create_access_token(settings, "someone", "admin")
+    admin_token, _ = create_access_token(settings, "someone", "admin", password_hash="x")
     request = _request(headers={"X-Viper-Token": blank, "Authorization": f"Bearer {admin_token}"})
     with pytest.raises(HTTPException) as exc:
         require_edit_or_viper(
@@ -267,7 +267,7 @@ def test_disabled_user_with_valid_token_is_rejected() -> None:
 
     settings = make_settings()
     session = _session_with_user("admin")
-    token, _ = create_access_token(settings, "someone", "admin")
+    token, _ = create_access_token(settings, "someone", "admin", password_hash="x")
 
     # Token is valid while the account is active…
     assert get_current_user(_bearer(token), settings, session).username == "someone"
@@ -320,3 +320,35 @@ def test_token_signed_with_wrong_secret_is_rejected() -> None:
     with pytest.raises(HTTPException) as exc:
         get_current_user(_bearer(forged), settings, session)
     assert exc.value.status_code == 401
+
+
+@pytest.mark.parametrize("fingerprint", [None, "wrong", 123, "é" * 16])
+def test_bearer_requires_current_password_fingerprint(fingerprint):
+    from jose import jwt
+
+    from backend.app.auth import get_current_user
+
+    settings = make_settings()
+    payload = {"sub": "someone", "role": "admin"}
+    if fingerprint is not None:
+        payload["pwd_fp"] = fingerprint
+    token = jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
+    with _session_with_user("admin") as session:
+        with pytest.raises(HTTPException) as exc:
+            get_current_user(_bearer(token), settings, session)
+    assert exc.value.status_code == 401
+
+
+def test_access_token_contains_keyed_password_fingerprint():
+    import hashlib
+    import hmac
+
+    from jose import jwt
+
+    from backend.app.auth import create_access_token
+
+    settings = make_settings()
+    token, _ = create_access_token(settings, "someone", "admin", password_hash="x")
+    payload = jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm])
+    expected = hmac.new(settings.jwt_secret.encode(), b"x", hashlib.sha256).hexdigest()[:16]
+    assert payload["pwd_fp"] == expected

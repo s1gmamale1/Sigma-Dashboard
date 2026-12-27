@@ -13,7 +13,7 @@ from ..auth import check_password, get_current_user, hash_password
 from ..config import Settings, get_settings
 from ..db import get_db
 from ..models import User
-from ..permissions import permissions_for
+from ..permissions import areas_for_role, permissions_for
 from ..routes import ok
 from ..schemas import Envelope, LoginRequest
 from .sessions import (
@@ -37,6 +37,7 @@ def _user_payload(user: User) -> dict:
         "display_name": user.display_name,
         "role": user.role,
         "permissions": permissions_for(user.role),
+        "areas": areas_for_role(user.role),
         "must_change_password": user.must_change_password,
     }
 

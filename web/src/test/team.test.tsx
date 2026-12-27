@@ -3,6 +3,9 @@ import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { RouterProvider, createMemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { serverAreas } from "./serverFixtures";
+
+import teamSource from "../routes/TeamPage.tsx?raw";
 
 import { appRoutes } from "../app/router";
 import { ThemeProvider } from "../app/theme";
@@ -85,6 +88,8 @@ beforeEach(() => {
               display_name: "Synthetic Admin",
               role: "admin",
               must_change_password: false,
+              // A live session payload must carry the server's complete areas map.
+              areas: serverAreas("admin"),
             },
             meta: {},
             error: null,
@@ -508,4 +513,10 @@ describe("tab navigation", () => {
       "-1",
     );
   });
+});
+
+// M1 is a documentation correction: guard the stated history contract too.
+it("documents that tab switching replaces history and Back returns to the previous page", () => {
+  expect(teamSource).not.toContain("Back steps\n * between sections");
+  expect(teamSource).toContain("Back returns to the previous page");
 });

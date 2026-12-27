@@ -1,8 +1,8 @@
-import { createBrowserRouter, Link } from "react-router-dom";
+import { createBrowserRouter } from "react-router-dom";
 import type { RouteObject } from "react-router-dom";
 
 import { AppShell } from "./AppShell";
-import { RedirectIfSignedIn, RequireAdmin, RequireSession } from "./RequireSession";
+import { RedirectIfSignedIn, RequireAdmin, RequireArea, RequireSession } from "./RequireSession";
 import HomePage from "../routes/HomePage";
 import ProjectsPage from "../routes/ProjectsPage";
 import ProjectOverviewPage from "../routes/ProjectOverviewPage";
@@ -10,27 +10,11 @@ import ReviewsPage from "../routes/ReviewsPage";
 import TeamPage from "../routes/TeamPage";
 import AdminPage from "../routes/AdminPage";
 import LoginPage from "../routes/LoginPage";
+import NotFoundPage from "../routes/NotFoundPage";
+import PerformancePage, { PerformanceDetailPage } from "../routes/PerformancePage";
+import PeoplePage, { PersonPage } from "../routes/PeoplePage";
+import AdministrationPage from "../routes/AdministrationPage";
 import { useState } from "react";
-
-function NotFoundPage() {
-  return (
-    <>
-      <div className="page-head">
-        <div className="page-head__text">
-          <h1 className="page-title">Page not found</h1>
-          <p className="support">
-            That address is not one of this build&rsquo;s routes.
-          </p>
-        </div>
-      </div>
-      <div className="record">
-        <Link className="action action--quiet" to="/">
-          Back to Home
-        </Link>
-      </div>
-    </>
-  );
-}
 
 /**
  * Exported as plain route objects so tests can mount them under
@@ -46,11 +30,20 @@ export const appRoutes: RouteObject[] = [
         path: "/",
         element: <AppShell />,
         children: [
-          { index: true, element: <HomePage /> },
+          { element: <RequireArea area="home" />, children: [{ index: true, element: <HomePage /> }] },
           { path: "projects", element: <ProjectsPage /> },
           { path: "projects/:projectId", element: <ProjectOverviewPage /> },
           { path: "reviews", element: <ReviewsPage /> },
-          { path: "team", element: <TeamPage /> },
+          { element: <RequireArea area="team" />, children: [{ path: "team", element: <TeamPage /> }] },
+          { element: <RequireArea area="performance" />, children: [
+            { path: "performance", element: <PerformancePage /> },
+            { path: "performance/:personId", element: <PerformanceDetailPage /> },
+          ] },
+          { element: <RequireArea area="people" />, children: [
+            { path: "people", element: <PeoplePage /> },
+            { path: "people/:personId", element: <PersonPage /> },
+          ] },
+          { element: <RequireArea area="administration" />, children: [{ path: "administration", element: <AdministrationPage /> }] },
           {
             element: <RequireAdmin />,
             children: [{ path: "admin", element: <AdminPage /> }],

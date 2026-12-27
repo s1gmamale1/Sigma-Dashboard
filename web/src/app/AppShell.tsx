@@ -1,9 +1,10 @@
 import { Fragment, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { useQueryClient } from "@tanstack/react-query";
 import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import {
   ChevronUp,
+  ChartNoAxesCombined,
+  Contact,
   CircleUser,
   ClipboardCheck,
   FolderKanban,
@@ -18,10 +19,13 @@ import type { LucideIcon } from "lucide-react";
 
 import { useTheme } from "./theme";
 import { MobileMenu } from "./MobileMenu";
+import { canReadArea } from "../lib/areas";
+import type { AreaKey } from "../lib/types";
 import { useAuth } from "../lib/auth";
 
 export interface PrimaryNavItem {
   to: string;
+  area?: AreaKey;
   label: string;
   icon: LucideIcon;
   /** Only "/" needs exact matching, or it would stay current everywhere. */
@@ -30,13 +34,15 @@ export interface PrimaryNavItem {
 
 /**
  * The primary destinations, and only those. Admin is deliberately absent: it
- * lives in the user menu in the sidebar footer, so the rail stays at four.
+ * lives in the user menu in the sidebar footer, and is gated by the session area map.
  */
 export const PRIMARY_NAV_ITEMS: PrimaryNavItem[] = [
-  { to: "/", label: "Home", icon: House, end: true },
+  { to: "/", label: "Home", area: "home", icon: House, end: true },
+  { to: "/team", label: "Team", area: "team", icon: Users },
+  { to: "/performance", label: "Performance", area: "performance", icon: ChartNoAxesCombined },
+  { to: "/people", label: "People", area: "people", icon: Contact },
   { to: "/projects", label: "Projects", icon: FolderKanban },
   { to: "/reviews", label: "Reviews", icon: ClipboardCheck },
-  { to: "/team", label: "Team", icon: Users },
 ];
 
 const CRUMB_LABELS: Record<string, string> = {
@@ -44,6 +50,9 @@ const CRUMB_LABELS: Record<string, string> = {
   reviews: "Reviews",
   team: "Team",
   admin: "Admin",
+  administration: "Administration",
+  performance: "Performance",
+  people: "People",
 };
 
 interface Crumb {
@@ -100,7 +109,7 @@ function ThemeToggle({ className, role }: { className?: string; role?: string })
 
 /**
  * Account menu. Admin, the theme switch and Sign out live here rather than in
- * the primary rail, which keeps the rail to the four destinations.
+ * the primary rail, where its area permission is checked.
  */
 function UserMenu({ onNavigate, onSignOut }: { onNavigate?: () => void; onSignOut: () => void }) {
   const { user, isMocked } = useAuth();
@@ -209,15 +218,15 @@ function UserMenu({ onNavigate, onSignOut }: { onNavigate?: () => void; onSignOu
           role="menu"
           aria-labelledby={triggerId}
         >
-          {user?.role === "admin" ? (
+          {canReadArea(user, "administration") ? (
             <Link
               className="usermenu__item"
               role="menuitem"
-              to="/admin"
+              to={user?.areas ? "/administration" : "/admin"}
               onClick={leave}
             >
               <Settings size={16} strokeWidth={1.8} aria-hidden="true" />
-              Admin
+              {user?.areas ? "Administration" : "Admin"}
             </Link>
           ) : null}
           <ThemeToggle className="usermenu__item" role="menuitem" />
@@ -241,10 +250,11 @@ function UserMenu({ onNavigate, onSignOut }: { onNavigate?: () => void; onSignOu
 }
 
 function PrimaryNav({ onNavigate }: { onNavigate?: () => void }) {
+  const { user } = useAuth();
   return (
     <>
       <span className="overline">Destinations</span>
-      {PRIMARY_NAV_ITEMS.map(({ to, label, icon: Icon, end }) => (
+      {PRIMARY_NAV_ITEMS.filter(item => !item.area || canReadArea(user, item.area)).map(({ to, label, icon: Icon, end }) => (
         <NavLink key={to} className="navitem" to={to} end={end} onClick={onNavigate}>
           <Icon size={18} strokeWidth={1.8} aria-hidden="true" />
           {label}
@@ -265,25 +275,25 @@ export interface AppShellProps {
 
 export function AppShell({ mobileMenuTrigger }: AppShellProps) {
   const crumbs = useBreadcrumbs();
+  const { pathname } = useLocation();
+  const isW3Page = pathname === "/" || /^\/(performance|people|administration|admin)(\/|$)/.test(pathname);
   const navigate = useNavigate();
   const { resolvedTheme, toggleTheme } = useTheme();
   const { user, isMocked, logout } = useAuth();
-  const queryClient = useQueryClient();
-  const isAdmin = user?.role === "admin";
+  const isAdmin = canReadArea(user, "administration");
   const searchHintId = useId();
 
   const handleSignOut = useCallback(async () => {
     try {
       await logout();
-      // Drop every cached query so Back cannot resurface signed-in data.
-      queryClient.clear();
+      // AuthProvider clears cached data whenever sign-out is confirmed.
       navigate("/login", { replace: true });
     } catch {
       // The message lives in the auth provider, not here: a failed logout drops
       // to the loading gate while GET /session reconciles, which unmounts this
       // shell — a component-local error would never be seen again.
     }
-  }, [logout, navigate, queryClient]);
+  }, [logout, navigate]);
 
   return (
     <>
@@ -312,7 +322,7 @@ export function AppShell({ mobileMenuTrigger }: AppShellProps) {
           <header className="topbar">
             {mobileMenuTrigger ?? (
               <MobileMenu
-                items={PRIMARY_NAV_ITEMS.map(({ to, label }) => ({ to, label }))}
+                items={PRIMARY_NAV_ITEMS.filter(item => !item.area || canReadArea(user, item.area)).map(({ to, label }) => ({ to, label }))}
                 user={user}
                 resolvedTheme={resolvedTheme}
                 onToggleTheme={toggleTheme}
@@ -372,13 +382,13 @@ export function AppShell({ mobileMenuTrigger }: AppShellProps) {
         </div>
       </div>
 
-      {/* Docked to the bottom edge on every page: while the W2+ APIs are
-          pending, no screen should be mistaken for live data. */}
+      {/* Label the remaining placeholder surface without calling live W3 records mocked. */}
       <div className="mock-badges" data-testid="mock-strip">
         <span className="mock-badge">MOCKED</span>
+        {isW3Page && !isMocked && <span className="mock-scope">Search only</span>}
         <span className="sr-only">
-          Every screen in this build is a shell. No attendance, progress or
-          acceptance data is shown until the later-wave APIs land.
+          Search and legacy project and review sections are MOCKED.
+          W3 records are live only when a server session is confirmed.
         </span>
       </div>
     </>

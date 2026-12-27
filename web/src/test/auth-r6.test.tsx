@@ -23,6 +23,7 @@ import { appRoutes } from "../app/router";
 import { ThemeProvider } from "../app/theme";
 import { setCsrfToken } from "../lib/api";
 import { AuthProvider, useAuth, type AuthContextValue } from "../lib/auth";
+import { serverAreas, w3ReadData } from "./serverFixtures";
 
 /** Node's undici Request rejects jsdom's AbortSignal; the router only needs this. */
 class RouterRequest {
@@ -49,6 +50,8 @@ const ADMIN = {
   display_name: "Synthetic Admin",
   role: "admin",
   must_change_password: false,
+  // A live session/login payload must carry the server's complete areas map.
+  areas: serverAreas("admin"),
 };
 const BAD_GATEWAY = () => json(502, { detail: "Bad gateway" });
 
@@ -81,6 +84,10 @@ const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => 
     signedIn = null;
     return json(200, { data: { logged_out: true }, meta: {}, error: null });
   }
+  // W3 reads are not what this suite exercises; answer them with valid empty
+  // payloads so the 404 fallthrough below cannot conceal the asserted page.
+  const w3 = w3ReadData(url);
+  if (w3 !== undefined) return json(200, { data: w3, meta: {}, error: null });
   return json(404, { detail: "Not found" });
 });
 
@@ -318,7 +325,7 @@ describe("R6-C1: forced mock mode cannot suppress server revocation", () => {
     expect(screen.queryByRole("heading", { level: 1, name: "Home" })).not.toBeInTheDocument();
   });
 
-  it("takes the local shortcut only once the server confirmed there is no session", async () => {
+  it("revokes even when the server previously confirmed there is no session", async () => {
     renderAt("/login");
     await screen.findByText("MOCKED");
     await waitFor(() => expect(authProbe.serverSession).toBe("confirmed-absent"));
@@ -329,8 +336,8 @@ describe("R6-C1: forced mock mode cannot suppress server revocation", () => {
 
     await signOut(user, /preview/i);
     await waitFor(() => expect(loc()).toBe("/login"));
-    // Confirmed absence is the one state with nothing to revoke.
-    expect(logoutPosts()).toBe(0);
+    // Another tab may have signed in since that answer; always revoke.
+    expect(logoutPosts()).toBe(1);
 
     // It may not answer a session ask for the server, though: a persisted
     // restore still runs its own GET /session.

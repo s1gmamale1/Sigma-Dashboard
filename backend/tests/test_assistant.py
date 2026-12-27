@@ -183,7 +183,7 @@ def test_chat_rejects_viewer_role():
     )
     session.add(viewer)
     session.commit()
-    token = create_access_token(settings, "viewer1", "viewer")[0]
+    token = create_access_token(settings, "viewer1", "viewer", password_hash=viewer.password_hash)[0]
 
     app.dependency_overrides[get_db] = lambda: session
     app.dependency_overrides[get_settings] = lambda: Settings(assistant_enabled=True, **_TEST_SETTINGS)
