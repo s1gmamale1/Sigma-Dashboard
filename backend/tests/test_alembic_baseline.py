@@ -40,13 +40,26 @@ from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from alembic.util import CommandError
 from sqlalchemy import CheckConstraint, create_engine, inspect, text
-from sqlalchemy.engine import URL, make_url
+from sqlalchemy.engine import URL
 
 # Importing `models` is what registers the tables on Base.metadata.
 from backend.app import models  # noqa: F401
 from backend.app.db import Base
 
-PG_URL_ENV = "SIGMA_TEST_PG_URL"
+# Only the URL guards and the credential-safe engine boundary are borrowed from
+# the shared helper — they parse and compare strings and open at most a
+# `SELECT current_database()`. The create/drop dance below stays local on
+# purpose: this file is the test of the migration machinery, so it must not call
+# a helper that runs `upgrade head`.
+from backend.tests._pg_helper import (
+    PG_URL_ENV,
+    _reraise,
+    engine_for,
+    parse_url,
+    throwaway_target,
+    verify_throwaway,
+)
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 ALEMBIC_INI = os.path.join(REPO_ROOT, "backend", "alembic.ini")
 
@@ -54,16 +67,6 @@ requires_pg = pytest.mark.skipif(
     not os.environ.get(PG_URL_ENV),
     reason=f"{PG_URL_ENV} is not set; PostgreSQL migration round-trip skipped",
 )
-
-
-def _normalize(url: str) -> str:
-    """Mirror of ``migrations/env.py``: this repo ships psycopg 3, not psycopg2,
-    so a bare ``postgresql://`` must be steered to the driver that exists.
-    (env.py cannot be imported — importing it *runs* a migration.)"""
-    for prefix in ("postgresql://", "postgres://"):
-        if url.startswith(prefix):
-            return "postgresql+psycopg://" + url[len(prefix) :]
-    return url
 
 
 @pytest.fixture
@@ -77,29 +80,50 @@ def pg_url(monkeypatch: pytest.MonkeyPatch) -> Iterator[URL]:
     ``sigma_alembic_test_<uuid8>`` database, which is virgin by construction and
     disposable by definition.
 
+    ``parse_url`` refuses a maintenance URL whose query string can redirect the
+    connection (``?dbname=`` / ``?service=``), ``throwaway_target`` strips those
+    keys from the URL it builds, and ``verify_throwaway`` asks the server
+    ``SELECT current_database()`` before ``upgrade head`` is allowed to run —
+    because ``URL.set(database=...)`` rewrites only the path, and libpq honours
+    ``?dbname=`` over the path.
+
     ``env.py`` resolves ``SIGMA_DATABASE_URL`` ahead of ``.env``, so the URL is
     handed over that way rather than through alembic.ini: it exercises the same
     resolution path the app and CI use, and it stops an ambient
     ``SIGMA_DATABASE_URL`` from redirecting the run somewhere else.
     """
-    admin_url = make_url(_normalize(os.environ[PG_URL_ENV]))
+    __tracebackhide__ = True
+    admin_url = parse_url(os.environ[PG_URL_ENV])
     db_name = f"sigma_alembic_test_{uuid.uuid4().hex[:8]}"
-    target = admin_url.set(database=db_name)
+    target = throwaway_target(admin_url, db_name)
 
-    # CREATE/DROP DATABASE cannot run inside a transaction block.
-    admin_engine = create_engine(admin_url, isolation_level="AUTOCOMMIT")
+    # CREATE/DROP DATABASE cannot run inside a transaction block. Construction,
+    # the CREATE and the teardown DROP are all credential-bearing boundaries —
+    # `create_engine` quotes a rejected query parameter through `repr`, and
+    # pytest prints a fixture or teardown error in full — so each one reports
+    # through `_reraise`, which quotes none of the driver's own text.
+    admin_engine = engine_for(
+        admin_url, "could not build a maintenance engine", isolation_level="AUTOCOMMIT"
+    )
     try:
-        with admin_engine.connect() as conn:
-            conn.execute(text(f'CREATE DATABASE "{db_name}"'))
         try:
+            with admin_engine.connect() as conn:
+                conn.execute(text(f'CREATE DATABASE "{db_name}"'))
+        except Exception as exc:  # noqa: BLE001 — withhold before it reaches pytest
+            _reraise(f"could not create test database {db_name}", exc, admin_url)
+        try:
+            verify_throwaway(target, db_name)
             monkeypatch.setenv("SIGMA_DATABASE_URL", target.render_as_string(hide_password=False))
             yield target
         finally:
             # FORCE terminates any connection the test left behind (a pooled
             # engine, or a session aborted by a failing assert) so the drop
             # cannot hang and leak the database.
-            with admin_engine.connect() as conn:
-                conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)'))
+            try:
+                with admin_engine.connect() as conn:
+                    conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)'))
+            except Exception as exc:  # noqa: BLE001 — withhold before it reaches pytest
+                _reraise(f"could not drop test database {db_name}", exc, admin_url)
     finally:
         admin_engine.dispose()
 
@@ -124,6 +148,7 @@ def _expected_check_constraints() -> dict[str, set[str]]:
 
 @requires_pg
 def test_baseline_upgrades_matches_models_and_downgrades(pg_url: URL) -> None:
+    __tracebackhide__ = True
     cfg = _config()
     expected_tables = set(Base.metadata.tables)
     assert expected_tables, "no model tables registered — check the models import"

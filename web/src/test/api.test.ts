@@ -44,7 +44,7 @@ const fetchMock = vi.fn();
 
 beforeEach(() => {
   fetchMock.mockReset();
-  fetchMock.mockResolvedValue(jsonResponse(200, { data: { ok: true }, meta: null, error: null }));
+  fetchMock.mockResolvedValue(jsonResponse(200, { data: { ok: true }, meta: {}, error: null }));
   vi.stubGlobal("fetch", fetchMock);
   clearCookies();
   setCsrfToken(null);
@@ -172,11 +172,21 @@ describe("apiFetch envelope unwrapping", () => {
     expect(result.meta).toEqual({ request_id: "req-7" });
   });
 
-  it("returns null meta when the envelope omits it", async () => {
-    fetchMock.mockResolvedValue(jsonResponse(200, { data: { ok: true }, error: null }));
+  it("returns an empty meta object unchanged", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, { data: { ok: true }, meta: {}, error: null }));
     const result = await apiFetch<{ ok: boolean }>("/api/v1/platform/auth/session");
     expect(result.data).toEqual({ ok: true });
-    expect(result.meta).toBeNull();
+    expect(result.meta).toEqual({});
+  });
+
+  it("rejects a success envelope that omits meta", async () => {
+    // The contract is `{ data, meta, error }` and the backend always sends a
+    // `meta` object (`meta: dict = {}` on the Envelope model), so a body
+    // without one is not a Sigma success response.
+    fetchMock.mockResolvedValue(jsonResponse(200, { data: { ok: true }, error: null }));
+    const error = await apiFetch("/api/v1/platform/auth/session").catch((caught) => caught);
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.code).toBe("malformed_response");
   });
 
   it("throws when a 200 envelope carries an error", async () => {
@@ -290,7 +300,7 @@ describe("browser storage", () => {
     fetchMock.mockResolvedValue(
       jsonResponse(200, {
         data: { username: "leo", csrf_token: "tok-1" },
-        meta: null,
+        meta: {},
         error: null,
       }),
     );
@@ -308,11 +318,247 @@ describe("browser storage", () => {
   });
 });
 
+describe("apiFetch malformed 2xx responses", () => {
+  function unparseable(status: number, headers: Record<string, string> = {}) {
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      headers: new Headers(headers),
+      json: async () => {
+        throw new SyntaxError("Unexpected token <");
+      },
+    } as unknown as Response;
+  }
+
+  it("throws instead of returning { data: null } for a 200 HTML page", async () => {
+    fetchMock.mockResolvedValue(unparseable(200, { "content-type": "text/html; charset=utf-8" }));
+
+    const error = await apiFetch("/api/v1/platform/auth/logout", { method: "POST" }).catch(
+      (caught) => caught,
+    );
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.code).toBe("malformed_response");
+  });
+
+  it("throws for a 200 with a JSON content type but an unparseable body", async () => {
+    fetchMock.mockResolvedValue(unparseable(200, { "content-type": "application/json" }));
+    const error = await apiFetch("/api/v1/platform/auth/session").catch((caught) => caught);
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.code).toBe("malformed_response");
+  });
+
+  it.each(["text/html", "text/plain", "text/html; charset=utf-8", "application/octet-stream"])(
+    "throws for a 200 whose content-type is %s even when the body parses",
+    async (contentType) => {
+      fetchMock.mockResolvedValue(
+        jsonResponse(200, { data: { ok: true }, meta: {}, error: null }, {
+          "content-type": contentType,
+        }),
+      );
+      const error = await apiFetch("/api/v1/platform/auth/session").catch((caught) => caught);
+      expect(error).toBeInstanceOf(ApiError);
+      expect(error.code).toBe("malformed_response");
+    },
+  );
+
+  it.each([
+    ["an array", [1, 2, 3]],
+    ["a bare string", "logged out"],
+    ["null", null],
+    ["an object with no data key", { logged_out: true }],
+    ["an object with only meta", { meta: { request_id: "req-1" } }],
+  ])("throws for a 200 whose body is %s", async (_label, body) => {
+    fetchMock.mockResolvedValue(jsonResponse(200, body));
+    const error = await apiFetch("/api/v1/platform/auth/logout", { method: "POST" }).catch(
+      (caught) => caught,
+    );
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.code).toBe("malformed_response");
+  });
+
+  it('rejects {"data":{"logged_out":true}} — a 2xx that omits "error" entirely', async () => {
+    fetchMock.mockResolvedValue(
+      jsonResponse(200, { data: { logged_out: true } }, { "content-type": "application/json" }),
+    );
+
+    const error = await apiFetch("/api/v1/platform/auth/logout", { method: "POST" }).catch(
+      (caught) => caught,
+    );
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.code).toBe("malformed_response");
+    expect(error.status).toBe(200);
+  });
+
+  it.each([
+    // `meta` is a valid object in each case, so the only defect under test is
+    // the missing or falsy `error` key.
+    ["omits error", { data: { ok: true }, meta: {} }],
+    ["sends error: undefined", { data: { ok: true }, meta: {}, error: undefined }],
+    ["sends error: false", { data: { ok: true }, meta: {}, error: false }],
+    ["sends error: 0", { data: { ok: true }, meta: {}, error: 0 }],
+    ["sends error: ''", { data: { ok: true }, meta: {}, error: "" }],
+  ])("throws for a 200 whose envelope %s", async (_label, body) => {
+    fetchMock.mockResolvedValue(jsonResponse(200, body));
+    const error = await apiFetch("/api/v1/platform/auth/session").catch((caught) => caught);
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.code).toBe("malformed_response");
+  });
+
+  it("accepts a 200 with no content-type header but a valid envelope", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, { data: { ok: true }, meta: {}, error: null }));
+    const result = await apiFetch<{ ok: boolean }>("/api/v1/platform/auth/session");
+    expect(result.data).toEqual({ ok: true });
+  });
+
+  it.each(["application/json", "application/json; charset=utf-8", "application/vnd.sigma+json"])(
+    "accepts a 200 sent as %s",
+    async (contentType) => {
+      fetchMock.mockResolvedValue(
+        jsonResponse(200, { data: { ok: true }, meta: {}, error: null }, {
+          "content-type": contentType,
+        }),
+      );
+      const result = await apiFetch<{ ok: boolean }>("/api/v1/platform/auth/session");
+      expect(result.data).toEqual({ ok: true });
+    },
+  );
+
+  it("accepts the real logout envelope", async () => {
+    fetchMock.mockResolvedValue(
+      jsonResponse(
+        200,
+        { data: { logged_out: true }, meta: { request_id: "req-9" }, error: null },
+        { "content-type": "application/json" },
+      ),
+    );
+    const result = await apiFetch<{ logged_out: boolean }>("/api/v1/platform/auth/logout", {
+      method: "POST",
+    });
+    expect(result.data).toEqual({ logged_out: true });
+    expect(result.meta).toEqual({ request_id: "req-9" });
+  });
+});
+
+describe("apiFetch strict meta validation", () => {
+  /**
+   * The envelope contract is `{ data, meta, error }` with `meta` an object:
+   * the backend's `Envelope` model declares `meta: dict[str, Any]` defaulting
+   * to `{}`, and `ok()` always passes `meta or {}`. A 2xx body whose `meta` is
+   * missing, null, an array or a scalar therefore did not come from a Sigma
+   * endpoint (a proxy, a partial write, a different service), so it must not
+   * be read as a successful call.
+   */
+  const BAD_META: ReadonlyArray<[string, (data: unknown) => Record<string, unknown>]> = [
+    ["omits meta", (data) => ({ data, error: null })],
+    ["sends meta: null", (data) => ({ data, meta: null, error: null })],
+    ["sends meta: 42", (data) => ({ data, meta: 42, error: null })],
+    ["sends meta: []", (data) => ({ data, meta: [], error: null })],
+    ["sends meta: a string", (data) => ({ data, meta: "req-1", error: null })],
+    ["sends meta: true", (data) => ({ data, meta: true, error: null })],
+  ];
+
+  const AUTH_CALLS = [
+    {
+      label: "login",
+      path: "/api/v1/platform/auth/login",
+      init: { method: "POST", body: "{}", skipCsrf: true },
+      data: { username: "leo", role: "admin", csrf_token: "tok-1" },
+    },
+    {
+      label: "session",
+      path: "/api/v1/platform/auth/session",
+      init: {},
+      data: { username: "leo", role: "admin" },
+    },
+    {
+      label: "logout",
+      path: "/api/v1/platform/auth/logout",
+      init: { method: "POST" },
+      data: { logged_out: true },
+    },
+  ] as const;
+
+  for (const { label, path, init, data } of AUTH_CALLS) {
+    it.each(BAD_META)(`rejects a 200 ${label} envelope that %s`, async (_caseLabel, build) => {
+      fetchMock.mockResolvedValue(
+        jsonResponse(200, build(data), { "content-type": "application/json" }),
+      );
+
+      const error = await apiFetch(path, init).catch((caught) => caught);
+
+      expect(error).toBeInstanceOf(ApiError);
+      expect(error.code).toBe("malformed_response");
+      expect(error.status).toBe(200);
+    });
+
+    it(`accepts the real ${label} envelope, meta object and all`, async () => {
+      fetchMock.mockResolvedValue(
+        jsonResponse(
+          200,
+          { data, meta: { request_id: `req-${label}` }, error: null },
+          { "content-type": "application/json" },
+        ),
+      );
+
+      const result = await apiFetch(path, init);
+
+      expect(result.data).toEqual(data);
+      expect(result.meta).toEqual({ request_id: `req-${label}` });
+    });
+  }
+
+  it("still reports a 4xx/5xx error whose envelope carries a malformed meta", async () => {
+    // Error bodies stay forgiving: a broken `meta` must not mask the real code.
+    fetchMock.mockResolvedValue(
+      jsonResponse(500, {
+        data: null,
+        meta: 42,
+        error: { code: "server_error", message: "Boom." },
+      }),
+    );
+
+    const error = await apiFetch("/api/v1/platform/auth/logout", { method: "POST" }).catch(
+      (caught) => caught,
+    );
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.status).toBe(500);
+    expect(error.code).toBe("server_error");
+    expect(error.message).toBe("Boom.");
+  });
+
+  it("still reports a 200 envelope that carries an error, even with a malformed meta", async () => {
+    fetchMock.mockResolvedValue(
+      jsonResponse(200, {
+        data: null,
+        meta: [],
+        error: { code: "bad_state", message: "Session is stale." },
+      }),
+    );
+
+    const error = await apiFetch("/api/v1/platform/auth/session").catch((caught) => caught);
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.code).toBe("bad_state");
+    expect(error.message).toBe("Session is stale.");
+  });
+
+  it("still reports an error response with no body at all", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(401, null));
+    const error = await apiFetch("/api/v1/platform/auth/session").catch((caught) => caught);
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.status).toBe(401);
+    expect(error.code).toBe("unauthenticated");
+  });
+});
+
 describe("apiFetch review regressions", () => {
   it("overwrites caller-supplied lowercase x-csrf-token without creating duplicate headers", async () => {
     setCsrfToken("fresh-csrf-token");
     const fetchMock = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ data: { ok: true }, meta: null, error: null }), {
+      new Response(JSON.stringify({ data: { ok: true }, meta: {}, error: null }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
       }),

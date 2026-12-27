@@ -1,0 +1,51 @@
+/**
+ * User-facing copy for the auth feedback the provider retains.
+ *
+ * It lives here rather than on a screen because one shared banner — mounted
+ * inside the auth provider, above both route gates — renders it: a failure
+ * raised on the login form may well be shown on the shell after a
+ * reconciliation, and the other way round, so the wording cannot belong to
+ * either screen.
+ *
+ * Server text is only ever *matched* against, never shown, so internal details
+ * cannot leak into the banner.
+ */
+import { ApiError } from "./api";
+
+export const MESSAGES = {
+  rateLimited: "Too many attempts — please wait a minute before trying again.",
+  disabled: "This account is disabled. Contact an administrator.",
+  invalid: "Invalid username or password.",
+  generic: "Something went wrong. Please try again.",
+} as const;
+
+/** Copy for a sign-out that did not go through. */
+export const LOGOUT_FAILED_MESSAGE = "Could not sign out right now. Please try again.";
+
+/**
+ * A sign-in whose response could not be read, followed by a session check that
+ * found a real session. It does not claim the submitted credentials created
+ * that session — only that one is standing.
+ */
+export const LOGIN_RECOVERED_MESSAGE =
+  "The sign-in response could not be verified. An active session was confirmed.";
+
+/** Settled, but with no answer about the session cookie either way. */
+export const SESSION_UNVERIFIED_MESSAGE =
+  "Your server session could not be verified. A session may still be active.";
+
+/** Map a sign-in failure onto user-facing copy. */
+export function messageForError(error: unknown): string {
+  if (!(error instanceof ApiError)) return MESSAGES.generic;
+
+  if (error.status === 429) return MESSAGES.rateLimited;
+
+  if (error.status === 403) {
+    const haystack = `${error.message} ${error.rawDetail ?? ""}`.toLowerCase();
+    if (haystack.includes("account is disabled")) return MESSAGES.disabled;
+  }
+
+  if (error.status === 401) return MESSAGES.invalid;
+
+  return MESSAGES.generic;
+}

@@ -58,7 +58,8 @@ where the XSS exposure lives. The fix for one is not the fix for the other.
    last-used time. Revoking a session takes effect on the next request.
 2. **Session cookie: `HttpOnly; Secure; SameSite=Lax`.** No token is written to `localStorage`,
    `sessionStorage`, or any other browser storage. The legacy `sigma-token` key is retired for
-   browsers.
+   browsers. `POST /api/v1/platform/auth/login` and `GET /api/v1/platform/auth/session` return user
+   fields flat in `data` (not under `data.user`), with `csrf_token` beside them on login.
 3. **CSRF token** required on every state-changing request, checked against the session.
 4. **Login rate limiting**, extending the per-client limiter already applied at
    `backend/app/routes.py:203-208`.
@@ -82,7 +83,8 @@ where the XSS exposure lives. The fix for one is not the fix for the other.
 8. **`X-Viper-Token` is kept ONLY for an allowlist of legacy `/api/v1/viper/*` endpoints**, plus the
    dual-auth import endpoint it already guards
    (`backend/app/routes.py:741-817`, `:893-906`). It **never** grants platform access: no
-   `/api/v1/platform` route accepts it, under any header or bearer form.
+   `/api/v1/platform` route accepts it, under any header or bearer form. (Any `/api/v1/viper/probe`
+   endpoint referenced in tests is registered only inside the test suite, not in production.)
 9. **The bearer-equivalence is narrowed.** Accepting the Viper secret as a bearer token
    (`backend/app/auth.py:129`, `:149`) stays only where the recorded contract already
    requires it (`docs/API.md:37-38`), and is not extended to anything new.
@@ -92,7 +94,7 @@ where the XSS exposure lives. The fix for one is not the fix for the other.
 
 ### Platform write conventions
 
-11. **Every `/api/v1/platform` write requires `If-Match`**; a stale version returns **412**.
+11. **Every `/api/v1/platform` write requires `If-Match`**; a missing header returns **428** (Precondition Required) and a stale version returns **412**.
 12. **Every platform write accepts an `Idempotency-Key`** so a retry produces one effect
     (`docs/platform/API-AND-AUTOMATION.md:8`).
 13. Legacy `/api/v1` keeps its existing semantics and envelope unchanged

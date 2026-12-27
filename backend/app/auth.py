@@ -16,8 +16,9 @@ from .permissions import can_write
 from .platform.sessions import CSRF_HEADER, SESSION_COOKIE, UNSAFE_METHODS, csrf_matches, lookup_session, touch_session
 
 bearer_scheme = HTTPBearer(auto_error=False, description="User JWT from POST /api/v1/auth/login")
+VIPER_HEADER = "X-Viper-Token"
 viper_scheme = APIKeyHeader(
-    name="X-Viper-Token",
+    name=VIPER_HEADER,
     auto_error=False,
     description="Shared secret for the Viper ingest agent (SIGMA_VIPER_TOKEN).",
 )
@@ -171,12 +172,24 @@ def _viper_allowlisted(request: Request) -> bool:
     return path.startswith("/api/v1/viper/") or path == "/api/v1/attendance/import-sheet"
 
 
+def _blank_viper_header(request: Request) -> bool:
+    """True when X-Viper-Token is present but empty or whitespace-only.
+
+    ``APIKeyHeader(auto_error=False)`` collapses an empty header value to None, which is
+    indistinguishable from "no header at all" — so a blank header would fall through to
+    the bearer token or the cookie session. Read the raw headers instead: a *presented*
+    Viper credential, blank or not, must decide the request on its own.
+    """
+    value = request.headers.get(VIPER_HEADER)  # Headers lookups are case-insensitive
+    return value is not None and not value.strip()
+
+
 def _allowlisted_viper_token(
     request: Request,
     x_viper_token: str | None = Depends(viper_scheme),
 ) -> str | None:
     """Keep require_viper confined to the ingest surfaces (it has no user fallback)."""
-    if not _viper_allowlisted(request):
+    if not _viper_allowlisted(request) or _blank_viper_header(request):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid Viper token")
     return x_viper_token
 
@@ -188,8 +201,8 @@ def require_viper(
 ) -> str:
     """Accept the shared Viper secret from X-Viper-Token or, failing that, a bearer.
 
-    Precedence: when X-Viper-Token is present (even empty or wrong) it alone
-    decides; the bearer is consulted only when the header is absent or empty.
+    Precedence: when X-Viper-Token is present (even blank or wrong) it alone
+    decides; the bearer is consulted only when the header is absent.
     """
     token = x_viper_token or (credentials.credentials if credentials else None)
     if not _is_viper_token(token, settings):
@@ -210,12 +223,20 @@ def require_edit_or_viper(
     writes the HR sheet (via ``X-Viper-Token`` or a bearer of the same secret), while
     still permitting admins/managers to trigger it from the dashboard with their JWT.
     """
+    # Fail closed without a Request: there is no route to judge against the allowlist, so
+    # no credential — Viper header, Viper bearer or user JWT — can be trusted here. Through
+    # FastAPI the Request is always injected; None means a direct call, which must not be a
+    # way around the allowlist.
+    if request is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid Viper token")
+    # A present-but-blank X-Viper-Token is a failed Viper auth, never a fall-through to the
+    # bearer token or the cookie session — on or off the allowlist.
+    if _blank_viper_header(request):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid Viper token")
     # The Viper credential (header, or a bearer of the same secret) is honored only on
     # the allowlist. Off it, a *presented* Viper credential is refused, but the user
     # branches (JWT, cookie session) keep working so this dependency stays reusable.
-    # request is None only on direct (non-DI) calls, which have no route to judge;
-    # keep their legacy behavior. Through FastAPI the Request is always injected.
-    allowlisted = request is None or _viper_allowlisted(request)
+    allowlisted = _viper_allowlisted(request)
     # Same header-or-bearer resolution as require_viper, so the ingest agent is
     # recognized identically across /viper/* and this endpoint.
     token = x_viper_token or (credentials.credentials if credentials else None)

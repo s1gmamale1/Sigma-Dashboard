@@ -1,4 +1,6 @@
-from sqlalchemy import select, text
+from pathlib import Path
+
+from sqlalchemy import inspect, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
@@ -94,10 +96,123 @@ def migrate_report_rating(target: Engine) -> None:
         conn.execute(text("DROP TABLE reports_old"))
 
 
+_NOT_MIGRATED = (
+    "database schema is not under Alembic control: {reason}. On PostgreSQL the"
+    " schema is owned by Alembic, not by the app — run `cd backend && alembic"
+    " upgrade head` before starting the API."
+)
+
+#: ``backend/alembic.ini``. Anchored to this file, not to the working directory,
+#: because the API is started from the repo root, from ``backend/`` and from a
+#: container's own WORKDIR alike.
+_ALEMBIC_INI = Path(__file__).resolve().parents[1] / "alembic.ini"
+
+
+def expected_heads() -> set[str] | None:
+    """The head revision(s) ``backend/migrations`` declares, or None.
+
+    ``None`` means one specific thing: **the migrations are not shipped**, as in
+    a deployment that installs only ``backend/app``. Nothing else. The caller
+    then falls back to the weaker "some revision is stamped" check rather than
+    refusing to boot over a question it genuinely cannot answer.
+
+    When the migrations *are* shipped and loading them fails — ``alembic`` not
+    importable, a script that does not parse, a directory that declares no head
+    at all — that is a broken deployment, not an unanswerable question, and it
+    raises. Returning ``None`` there was the W2 round-2 finding: it silently
+    downgraded this guard to "something is stamped", so a database stamped
+    ``not_the_head`` booted clean. A check that disables itself on error is worse
+    than no check, because it reads like one that passed.
+
+    Reading the scripts rather than hard-coding a revision is the point: the
+    expected value has to move when a migration is added, and nothing but the
+    migrations themselves knows what it moved to.
+    """
+    if not _ALEMBIC_INI.is_file() or not (_ALEMBIC_INI.parent / "migrations").is_dir():
+        return None
+    try:
+        from alembic.config import Config
+        from alembic.script import ScriptDirectory
+
+        heads = set(ScriptDirectory.from_config(Config(str(_ALEMBIC_INI))).get_heads())
+    except Exception as exc:  # noqa: BLE001 - re-raised loudly, never swallowed
+        raise RuntimeError(
+            "backend/migrations is shipped but its revisions could not be read"
+            f" ({type(exc).__name__}), so the head revision this database has to"
+            " be stamped at is unknown. Refusing to boot: accepting an unknown"
+            " head would silently downgrade the Alembic guard to 'some revision"
+            " is stamped', which a half-migrated database passes."
+        ) from exc
+    if not heads:
+        raise RuntimeError(
+            "backend/migrations is shipped but declares no head revision."
+            " Refusing to boot: there is nothing to compare alembic_version"
+            " against, and accepting that would silently downgrade the Alembic"
+            " guard to 'some revision is stamped'."
+        )
+    return heads
+
+
+def require_alembic_applied(target: Engine) -> None:
+    """Refuse to boot against a PostgreSQL database Alembic has not stamped.
+
+    ``create_all`` issues ``CREATE TABLE IF NOT EXISTS``, so booting the API
+    against a virgin PostgreSQL database used to *succeed*: the app built the
+    schema from the models, Alembic never ran, and ``alembic_version`` stayed
+    empty. The schema it produces is shaped like the models — but it is outside
+    Alembic's version tracking and migration history entirely, so the next
+    ``alembic upgrade head`` starts from the baseline and tries to create tables
+    that already exist, and no later migration can ever be applied in order.
+
+    Three things are checked, each one a database state the previous check
+    accepts:
+
+    1. ``alembic_version`` exists at all;
+    2. it holds at least one revision — a downgraded or half-initialised
+       database has the table and no row, which is just as unmigrated;
+    3. the revision(s) it holds are the *head* of ``backend/migrations``. A
+       stamp of ``not_the_head`` — a database migrated to an older revision, or
+       stamped by hand — passes (1) and (2) while the schema is missing
+       everything the later migrations add. Skipped only when the migration
+       scripts are **not shipped at all**; if they are shipped and unreadable,
+       :func:`expected_heads` raises rather than letting this check quietly
+       evaporate.
+    """
+    if not inspect(target).has_table("alembic_version"):
+        raise RuntimeError(_NOT_MIGRATED.format(reason="there is no alembic_version table"))
+    with target.connect() as conn:
+        stamped = {
+            row[0]
+            for row in conn.execute(text("SELECT version_num FROM alembic_version"))
+            if row[0]
+        }
+    if not stamped:
+        raise RuntimeError(_NOT_MIGRATED.format(reason="alembic_version holds no revision"))
+    heads = expected_heads()
+    if heads and stamped != heads:
+        # Revision identifiers are not secrets, and naming both sides is the
+        # whole diagnostic value of this message.
+        raise RuntimeError(
+            _NOT_MIGRATED.format(
+                reason=(
+                    f"alembic_version is stamped {sorted(stamped)} but the migrations"
+                    f" in backend/migrations head at {sorted(heads)}"
+                )
+            )
+        )
+
+
 def init_db() -> None:
-    migrate_off_day(engine)
-    migrate_report_rating(engine)
-    Base.metadata.create_all(bind=engine)
+    if engine.dialect.name == "sqlite":
+        # The legacy :8001 deployment's SQLite file has no migration history —
+        # its schema is still owned by create_all plus the two rebuilds above.
+        migrate_off_day(engine)
+        migrate_report_rating(engine)
+        Base.metadata.create_all(bind=engine)
+    else:
+        # Everything else (i.e. PostgreSQL) is Alembic's. Deliberately *no*
+        # create_all: see require_alembic_applied.
+        require_alembic_applied(engine)
     with Session(engine) as db:
         seed_db(db)
         seed_users(db, get_settings())

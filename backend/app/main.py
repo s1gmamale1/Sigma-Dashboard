@@ -114,6 +114,21 @@ async def lifespan(_: FastAPI):
             task.cancel()
 
 
+# Pydantic's error dicts also carry "input" (the submitted value — for a `missing`
+# error, the whole body), "ctx" (which can embed that value too) and "url". A 422 for a
+# malformed login would otherwise echo the password straight back, so the handler keeps
+# only the keys that describe *what* is wrong, never *what was sent*.
+_VALIDATION_ERROR_KEYS = ("type", "loc", "msg")
+
+
+def safe_validation_errors(exc: RequestValidationError) -> list[dict]:
+    """Validation errors with every echo of the submitted payload stripped."""
+    return [
+        {key: error[key] for key in _VALIDATION_ERROR_KEYS if key in error}
+        for error in exc.errors()
+    ]
+
+
 def error_response(status_code: int, code: str, message: str, details: dict | None = None) -> JSONResponse:
     envelope = Envelope(
         data=None,
@@ -143,7 +158,9 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
-        return error_response(422, "VALIDATION_ERROR", "Request validation failed", {"errors": exc.errors()})
+        return error_response(
+            422, "VALIDATION_ERROR", "Request validation failed", {"errors": safe_validation_errors(exc)}
+        )
 
     @app.exception_handler(UnknownPersonError)
     async def unknown_person_handler(_: Request, exc: UnknownPersonError) -> JSONResponse:

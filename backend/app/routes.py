@@ -23,6 +23,7 @@ from .config import Settings, get_settings
 from .db import get_db, utc_now
 from .google_sheets import GoogleSheetError, get_sheet_preview, import_google_sheet_dashboard_data
 from .permissions import permissions_for
+from .platform.sessions import claim_login, revoke_user_sessions
 from .models import (
     Assignment,
     AuthSession,
@@ -202,25 +203,47 @@ def login(
     one that must be rotated before the rest of the API will respond).
     """
     client_key = request.client.host if request.client else "unknown"
-    if not ratelimit.allow(client_key):
+    # Reserve the slot *before* bcrypt, so concurrent attempts share one budget. A
+    # reservation only holds other attempts back until this one settles; only a settled
+    # failure spends budget, so concurrent valid logins never lock an account out.
+    rate_token = ratelimit.reserve(client_key)
+    if rate_token is None:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Too many login attempts — try again in a minute",
         )
-    user = db.scalar(select(User).where(User.username == payload.username))
-    if user is None or not user.active or not check_password(payload.password, user.password_hash):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid username or password")
-    user.last_login_at = utc_now()
-    db.commit()
-    token, expires_at = create_access_token(settings, user.username, user.role)
+    try:
+        user = db.scalar(select(User).where(User.username == payload.username))
+        # Snapshot the hash bcrypt is about to verify; claim_login re-asserts it is still live.
+        expected_hash = user.password_hash if user else ""
+        if user is None or not user.active or not check_password(payload.password, expected_hash):
+            ratelimit.fail(client_key, rate_token)  # this attempt *is* a failed login
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid username or password")
+        # Refuse a login whose password was changed, reset or disabled while bcrypt ran.
+        try:
+            claim_login(db, user, expected_hash)
+        except HTTPException:
+            ratelimit.fail(client_key, rate_token)  # lost that race: also a failed login
+            raise
+        # Read the response fields while the instance is still loaded: the commit below
+        # expires every attribute on it.
+        username, display_name, role = user.username, user.display_name, user.role
+        must_change_password = user.must_change_password
+        db.commit()
+    finally:
+        # Settling is idempotent per token, so this is the refund on the happy path and a
+        # no-op after either `fail()` above. Its real job is the unexpected exception: a
+        # reservation that never settles would park every later login in reserve()'s wait.
+        ratelimit.release(client_key, rate_token)
+    token, expires_at = create_access_token(settings, username, role)
     return ok(
         LoginResponse(
             access_token=token,
             expires_at=expires_at,
-            username=user.username,
-            display_name=user.display_name,
-            role=user.role,  # type: ignore[arg-type]
-            must_change_password=user.must_change_password,
+            username=username,
+            display_name=display_name,
+            role=role,  # type: ignore[arg-type]
+            must_change_password=must_change_password,
         )
     )
 
@@ -999,7 +1022,16 @@ def change_password(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Current password is incorrect")
     user.password_hash = _hash_or_422(payload.new_password)
     user.must_change_password = False
-    _audit(db, user.username, "change_password", f"user:{user.username}")
+    # Flush before revoking: production's SessionLocal has autoflush off (db.py), so the
+    # Core UPDATE inside revoke_user_sessions would otherwise reach the server *first* and
+    # the password write only at commit. An in-flight login locks `users.id` (claim_login)
+    # before writing auth_sessions, so this transaction must take that lock in the same
+    # order or the two stop serializing on one row on PostgreSQL.
+    db.flush()
+    # Same transaction as the password write: a changed password must not leave any
+    # session issued against the old one usable (this one included — sign in again).
+    revoked = revoke_user_sessions(db, user.id)
+    _audit(db, user.username, "change_password", f"user:{user.username}", {"sessions_revoked": revoked})
     db.commit()
     db.refresh(user)
     return ok(me_out(user))
@@ -1103,7 +1135,13 @@ def reset_user_password(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="user not found")
     user.password_hash = _hash_or_422(payload.temp_password)
     user.must_change_password = payload.must_change_password
-    _audit(db, admin.username, "reset_password", f"user:{user.username}")
+    # Same lock ordering as change_password: UPDATE users must hit the server before
+    # UPDATE auth_sessions, and autoflush is off in production (see db.py).
+    db.flush()
+    # An admin reset is also used to lock out a compromised account, so it must take
+    # that user's live sessions down with the old password, in the same transaction.
+    revoked = revoke_user_sessions(db, user.id)
+    _audit(db, admin.username, "reset_password", f"user:{user.username}", {"sessions_revoked": revoked})
     db.commit()
     db.refresh(user)
     return ok(user_out(user))
@@ -1123,7 +1161,13 @@ def delete_user(
 ) -> Envelope:
     """Permanently delete a user. You cannot delete yourself or the last active admin —
     disable those instead (PATCH active=false)."""
-    user = db.get(User, user_id)
+    # Take the `users` row lock *first*, before anything touches `auth_sessions`.
+    # `change_password` and `reset_user_password` lock in that order (users →
+    # auth_sessions, see the flush in each), so a delete that revoked sessions first
+    # would be the mirror image and the two could deadlock on PostgreSQL when they
+    # race on the same user. `with_for_update` emits `SELECT ... FOR UPDATE` there and
+    # is a plain (lock-free) SELECT on SQLite, which has no row locks to take.
+    user = db.get(User, user_id, with_for_update=True)
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="user not found")
     if user.id == admin.id:
