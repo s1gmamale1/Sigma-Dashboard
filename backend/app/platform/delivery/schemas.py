@@ -131,8 +131,8 @@ class ActionState(StrictModel):
     """
 
     authorized: bool
-    eligible: bool | None = None
-    reason: DeliveryErrorCode | None = None
+    eligible: bool | None
+    reason: DeliveryErrorCode | None
 
 
 def _capability(alias: str) -> Any:
@@ -166,6 +166,8 @@ class ProjectActions(CapabilityModel):
     task_create: ActionState = _capability("task.create")
     scope_baseline_set: ActionState = _capability("scope.baseline_set")
     repo_link_create: ActionState = _capability("repo_link.create")
+    #: The image bytes are the body, so no read can say whether they would be accepted.
+    icon_upload: ActionState = _capability("icon.upload")
 
 
 class MilestoneActions(CapabilityModel):
@@ -189,6 +191,15 @@ class TaskActions(CapabilityModel):
 
 class RepoLinkActions(CapabilityModel):
     repo_link_delete: ActionState = _capability("repo_link.delete")
+
+
+class IconActions(CapabilityModel):
+    """`icon.delete` lives on the **icon**, not on the project, because the icon object
+    only exists when there is a row to delete — exactly like `repo_link.delete`.
+    `icon.upload` is on the project instead: it is the one that must be published when
+    there is no icon at all."""
+
+    icon_delete: ActionState = _capability("icon.delete")
 
 
 class UserRef(StrictModel):
@@ -259,6 +270,39 @@ class RepoLinkDetail(RepoLinkOut):
     allowed_actions: RepoLinkActions
 
 
+class IconOut(StrictModel):
+    """The icon's **metadata**, never its bytes (plan §7.3).
+
+    `version` is the icon row's own replacement counter — 1 on the first upload, +1 per
+    replacement — which is what lets a client tell a new icon from a cached one. It is
+    **not** a concurrency token: `PUT` and `DELETE` take `If-Match` against the *project*
+    version, and `GET /icon`'s `ETag` is the project version too (§7.1).
+    """
+
+    version: int
+    width: int
+    height: int
+    byte_size: int
+    content_type: str
+    sha256: str
+    updated_at: datetime
+
+
+class IconDetail(IconOut):
+    """The icon as the project header read returns it. The bytes are never loaded for
+    this read — the metadata columns are selected on their own."""
+
+    allowed_actions: IconActions
+
+
+class IconUploaded(StrictModel):
+    """`PUT /icon`'s payload: the stored icon plus the project whose `version` the same
+    write bumped, which is the `If-Match` a client's next write must carry."""
+
+    icon: IconOut
+    project: ProjectOut
+
+
 class ProjectProgress(StrictModel):
     """The portfolio's per-project progress, derived exactly as `/progress` derives it.
 
@@ -278,9 +322,12 @@ class ProjectDetail(ProjectOut):
     repo_link: RepoLinkDetail | None = None
     counts: ProjectCounts
     #: `delivery_projects.created_by_user_id` → `users` (plan §3.2).
-    created_by: UserRef | None = None
+    created_by: UserRef | None
     #: `kind='manager'` rows whose account tier still carries manager authority.
-    managers: list[ManagerRef] = Field(default_factory=list)
+    managers: list[ManagerRef]
+    #: `null` when the project has no icon (plan §3.2). The image itself is served by
+    #: `GET /{project_id}/icon`; this read never touches `delivery_project_icons.data`.
+    icon: IconDetail | None
     allowed_actions: ProjectActions
 
 
@@ -290,8 +337,8 @@ class ProjectSummary(ProjectOut):
     my_authority: ProjectAuthority
     counts: ProjectCounts
     progress: ProjectProgress
-    created_by: UserRef | None = None
-    managers: list[ManagerRef] = Field(default_factory=list)
+    created_by: UserRef | None
+    managers: list[ManagerRef]
     allowed_actions: ProjectActions
 
 
@@ -469,17 +516,17 @@ class TaskOut(StrictModel):
 class TaskRefs(TaskOut):
     """A task with its four id columns resolved, via the §3.0 batch lookups."""
 
-    assignee: UserRef | None = None
-    submitted_by: UserRef | None = None
-    accepted_by: UserRef | None = None
-    milestone: MilestoneRef | None = None
+    assignee: UserRef | None
+    submitted_by: UserRef | None
+    accepted_by: UserRef | None
+    milestone: MilestoneRef | None
     allowed_actions: TaskActions
     #: The statuses this actor may move this task to **from its current status**. `[]`
     #: for an `in_review` or `accepted` task: neither has an outgoing `PATCH` edge.
-    allowed_status_targets: list[TaskStatus] = Field(default_factory=list)
+    allowed_status_targets: list[TaskStatus]
     #: The fields this actor may edit on **this** task now — authority's list, minus
     #: `weight` once committed and `status` when no target is reachable.
-    editable_fields: list[str] = Field(default_factory=list)
+    editable_fields: list[str]
 
 
 class TaskList(StrictModel):
@@ -564,7 +611,7 @@ class ScopeEventItem(ScopeEventOut):
     `users`, hydrated by the single batched lookup. `task_title` is already on the row
     (the snapshot column that keeps a `SET NULL` row readable)."""
 
-    actor: UserRef | None = None
+    actor: UserRef | None
 
 
 class ActivityList(StrictModel):
@@ -584,8 +631,8 @@ class TaskDetail(TaskRefs):
     `ix_delivery_scope_events_task`.
     """
 
-    history: list[ScopeEventItem] = Field(default_factory=list)
-    history_total: int = 0
+    history: list[ScopeEventItem]
+    history_total: int
 
 
 class BaselineOut(StrictModel):
@@ -620,7 +667,7 @@ class ProgressBaseline(StrictModel):
     committed_task_count: int
     created_at: datetime
     #: `delivery_scope_baselines.created_by_user_id`, hydrated (plan §3.3).
-    created_by: UserRef | None = None
+    created_by: UserRef | None
 
 
 class ScopeDelta(StrictModel):
@@ -699,7 +746,7 @@ class ProgressOut(StrictModel):
     milestones: list[MilestoneProgress]
     #: One entry per status in `DELIVERY_TASK_STATUSES` order, always all four, derived
     #: from the same single task scan — no extra query.
-    by_status: list[StatusBreakdown] = Field(default_factory=list)
+    by_status: list[StatusBreakdown]
     #: Weekly **cumulative** committed weight of tasks *currently* accepted, bucketed by
     #: `accepted_at` (ISO week, Monday, UTC). At most the last 12 weeks ending with the
     #: current week, and never starting before the week of `delivery_projects.created_at`.
@@ -709,7 +756,7 @@ class ProgressOut(StrictModel):
     #: reopened in: `reopen` clears `accepted_at`, so the task has no bucket at all and
     #: every cumulative point drops by its weight. The series answers "what is accepted
     #: now, and when was it accepted", never "what was accepted as of that week".
-    accepted_trend: list[AcceptedTrendPoint] = Field(default_factory=list)
+    accepted_trend: list[AcceptedTrendPoint]
 
 
 # --------------------------------------------------------------------------- #
@@ -774,6 +821,6 @@ class ReviewList(StrictModel):
     #: `assignee_user_id` filters but **ignoring `submitted_by_user_id`** — otherwise the
     #: control that sets that filter could only ever offer the value already chosen.
     #: Ordered by `count` descending then `user_id`, capped at 50.
-    submitters: list[SubmitterRef] = Field(default_factory=list)
+    submitters: list[SubmitterRef]
     #: The uncapped distinct submitter count, so a capped list is visibly capped.
     submitters_total: int = 0

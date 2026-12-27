@@ -15,6 +15,7 @@ from ...db import get_db
 from ...models import (
     DeliveryMilestone,
     DeliveryProject,
+    DeliveryProjectIcon,
     DeliveryProjectMember,
     DeliveryRepoLink,
     DeliveryTask,
@@ -48,6 +49,8 @@ from .schemas import (
     ActionState,
     DeletedOut,
     DeliveryErrorEnvelope,
+    IconActions,
+    IconDetail,
     ManagerRef,
     MemberActions,
     MemberCreate,
@@ -377,6 +380,7 @@ def project_actions(user: User, authority: str) -> ProjectActions:
         task_create=authz.auth_only(allowed),
         scope_baseline_set=authz.auth_only(allowed),
         repo_link_create=authz.auth_only(allowed),
+        icon_upload=authz.auth_only(allowed),
     )
 
 
@@ -397,6 +401,45 @@ def member_actions(
         member_delete=authz.full(
             allowed, authz.eligible_member_delete(kind, manager_count, assigned_task_count)
         ),
+    )
+
+
+def icon_actions(user: User, authority: str) -> IconActions:
+    """`eligible` is existence, and the icon object is only published when the row is
+    there — so an authorized caller is always eligible, exactly as for a repo link."""
+    allowed = authz.authorize_project_write(authz.actor_of(user), authority)
+    return IconActions(icon_delete=authz.full(allowed, None))
+
+
+def _icon_detail(db: Session, user: User, authority: str, project_id: int) -> IconDetail | None:
+    """The project header's `icon` field: metadata only, or `None` when there is none.
+
+    The **columns are selected explicitly** and `data` is not among them (plan §3.2): a
+    `db.get(DeliveryProjectIcon, ...)` would pull a megabyte of PNG into memory on every
+    workspace load, for a read that only ever renders the metadata.
+    """
+    row = db.execute(
+        select(
+            DeliveryProjectIcon.version,
+            DeliveryProjectIcon.width,
+            DeliveryProjectIcon.height,
+            DeliveryProjectIcon.byte_size,
+            DeliveryProjectIcon.content_type,
+            DeliveryProjectIcon.sha256,
+            DeliveryProjectIcon.updated_at,
+        ).where(DeliveryProjectIcon.project_id == project_id)
+    ).first()
+    if row is None:
+        return None
+    return IconDetail(
+        version=row.version,
+        width=row.width,
+        height=row.height,
+        byte_size=row.byte_size,
+        content_type=row.content_type,
+        sha256=row.sha256,
+        updated_at=row.updated_at,
+        allowed_actions=icon_actions(user, authority),
     )
 
 
@@ -506,6 +549,7 @@ def read_project(
         ),
         created_by=user_refs(db, [project.created_by_user_id]).get(project.created_by_user_id),
         managers=_manager_refs(db, [project.id]).get(project.id, []),
+        icon=_icon_detail(db, user, authority, project.id),
         allowed_actions=project_actions(user, authority),
     )
     response.headers[ETAG_HEADER] = etag(project.version)

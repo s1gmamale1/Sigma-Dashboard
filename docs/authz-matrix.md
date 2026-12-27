@@ -5,8 +5,8 @@
 and `test_the_doc_mirrors_this_table_verbatim` fails if this table drifts from it. Edit
 the matrix in the test, re-render, and paste the result here — never the other way round.
 
-Scope: every route under `/api/v1/platform/projects` (28 actions x 7 columns
-= 196 asserted cells). Derived from `docs/plans/w4-delivery-core.md` section 4.3.
+Scope: every route under `/api/v1/platform/projects` (31 actions x 7 columns
+= 217 asserted cells). Derived from `docs/plans/w4-delivery-core.md` section 4.3.
 
 ## Columns
 
@@ -57,6 +57,9 @@ missing, outside the actor's authority, or in a denied area.
 | `scope.baseline_set` | allow | allow | **404** | **404** | **404** | **404** | **404** |
 | `repo_link.create` | allow | allow | **404** | **404** | **404** | **404** | **404** |
 | `repo_link.delete` | allow | allow | **404** | **404** | **404** | **404** | **404** |
+| `icon.upload` | allow | allow | **404** | **404** | **404** | **404** | **404** |
+| `icon.delete` | allow | allow | **404** | **404** | **404** | **404** | **404** |
+| `icon.read` | allow | allow | allow | **404** | allow | allow | **404** |
 | `project.list` | allow | allow | allow | allow | allow | allow | allow |
 | `progress.read` | allow | allow | allow | **404** | allow | allow | **404** |
 | `activity.read` | allow | allow | allow | **404** | allow | allow | **404** |
@@ -156,3 +159,29 @@ rule, instead:
   which asserts the set of project ids the SQL admits equals the set for which
   `project_authority` resolves to `admin` or `manager` — including the stale-row case,
   where a `viewer` holding `kind='manager'` resolves to `member` and sees nothing.
+
+## Project icons (W5)
+
+`/{project_id}/icon` is one path carrying all three verbs, and the only route in this
+family that reads a request body which is not JSON. Three rules it adds, all asserted by
+`backend/tests/test_w5_icon_routes.py`:
+
+- **Authorization strictly precedes ingestion.** Authentication, CSRF and object authority
+  are all settled before a single byte of the upload is read, so an unauthenticated,
+  CSRF-less or unauthorized `PUT` carrying a body *larger than the 2 MiB cap* still
+  answers 401 / 403 / 404 — never **413**. A project `member` is in that set: `PUT` and
+  `DELETE` need `admin` or `manager` authority, so a member gets the generic 404 with
+  their body unread.
+- **"No icon" and "no access" are one response.** `GET` is authorized on every request —
+  no signed URL, no token in a query string, no public path — and a project with no icon
+  returns the *identical* generic 404 a non-member gets, with no `ETag`. `DELETE` on a
+  project with no icon is the same 404, raised **after** the version check and before any
+  update, so it leaves the project's `version` untouched and cannot be used to probe
+  whether an icon exists.
+- **The icon's validator is the project's.** `PUT` and `DELETE` take `If-Match` on the
+  project and bump its `version`; `GET`'s `ETag` is that same version. The icon row's own
+  `version` is a replacement counter for cache-busting, never a concurrency token. Because
+  a successful `PUT` bumps the project, an identical retry necessarily holds a stale
+  validator — so the idempotency receipt is resolved **before** the version check, and the
+  refusals that remain (`ICON_*`, all 422 except `413 ICON_TOO_LARGE`) fire only on a
+  project the actor can already write, so none discloses existence.

@@ -162,7 +162,7 @@ that already succeeded replays its stored 200 rather than failing the now-stale 
 | Method | Path | Who | Returns |
 |---|---|---|---|
 | `GET` | `/` | `projects:read` | `{items, total}`. Admin sees every project; everyone else sees their memberships, and a non-member gets an empty list. Query: `status`, `limit` (1–100, default 50), `offset`. Each item also carries `my_authority`, `counts`, `progress`, `created_by` and `managers` (W5). |
-| `GET` | `/{project_id}` | authority ≠ none | The project plus `my_authority`, `repo_link`, `counts {milestones, tasks, committed_tasks, members}` and (W5) `created_by`, `managers`. Carries `ETag`. |
+| `GET` | `/{project_id}` | authority ≠ none | The project plus `my_authority`, `repo_link`, `counts {milestones, tasks, committed_tasks, members}` and (W5) `created_by`, `managers`, `icon`. Carries `ETag`. |
 | `GET` | `/{project_id}/members` | authority ≠ none | `{items, total}` — each with `user_id`, `username`, `display_name`, `account_role`, `kind`, `version`. |
 | `GET` | `/{project_id}/milestones` | authority ≠ none | `{items, total}`, ordered by `sort_order` then `id`. Unpaginated. Each item also carries `rollup` (W5). |
 | `GET` | `/{project_id}/tasks` | authority ≠ none | `{items, total}`. Query: `milestone_id`, `status`, `assignee_user_id`, `committed`, `order`, `limit`, `offset`. Each item also carries `assignee`, `submitted_by`, `accepted_by` and `milestone` (W5). |
@@ -192,6 +192,7 @@ other people's names.
 | `reopens.tasks[].task_title` | progress | `delivery_scope_events.task_title`, the snapshot column that keeps a `SET NULL` row readable |
 | `baseline.created_by`, `original_baseline.created_by` | progress | `delivery_scope_baselines.created_by_user_id` → `users` |
 | `by_status: [{status, task_count, weight, committed_weight}]` | progress | one entry per task status, **in schema order, always all four** — a status with no tasks reports zeros. Derived from the same single scan. |
+| `icon {version, width, height, byte_size, content_type, sha256, updated_at, allowed_actions}` or `null` | project detail | `delivery_project_icons`, **metadata columns only** — the header read never selects `data`, so loading a workspace never pulls a PNG into memory. `version` is the icon's replacement counter (1 on first upload, +1 per replace), useful as a cache key; it is **not** a concurrency token. The bytes come from `GET /{project_id}/icon`. |
 | `accepted_trend: [{week_start, accepted_weight}]` | progress | weekly **cumulative** committed weight of tasks *currently* accepted, bucketed by `accepted_at` into ISO weeks (Monday, UTC). At most the last 12 weeks ending with the current week, never starting before the week of `delivery_projects.created_at`; the last point equals `ratio.numerator`. **A reopen clears `accepted_at`, so that task leaves the whole series** and every point drops by its weight — the series says what is accepted *now* and when it was accepted, never what was accepted as of that week. |
 
 **Capabilities — `allowed_actions`.** Every read model below carries a server-computed capability
@@ -215,11 +216,12 @@ string-keyed map, so a removed or renamed key is a compile error against `contra
 | Object carrying it | Keys | `eligible` |
 |---|---|---|
 | `data.allowed_actions` on the project **list** | `project.create` | always `null` |
-| Project (list item and detail) | `project.update`, `member.add`, `milestone.create`, `task.create`, `scope.baseline_set`, `repo_link.create` | always `null` |
+| Project (list item and detail) | `project.update`, `member.add`, `milestone.create`, `task.create`, `scope.baseline_set`, `repo_link.create`, `icon.upload` | always `null` |
 | Milestone (list item) | `milestone.update` (`null`), `milestone.delete` | `MILESTONE_NOT_EMPTY` |
 | Member (list item) | `member.update` (`null`), `member.delete` | `LAST_MANAGER`, `MEMBER_HAS_TASKS` |
 | Task (list item, detail, reviews row) | `task.update` (`null`), `task.submit`, `task.accept`, `task.reopen`, `task.commit`, `task.uncommit` | status, `committed`, and whether the actor is the submitter |
 | Repo link (on `repo_link` in the project detail) | `repo_link.delete` | existence |
+| Icon (on `icon` in the project detail) | `icon.delete` | existence — the key is published only when the project has an icon, so an authorized caller is always eligible. `icon.upload` sits on the **project** instead, because it must be readable when there is no icon at all. |
 
 `allowed_actions` is **advisory in exactly one direction: it may never be the only check.** Every
 write re-authorizes under its own locks regardless of what any read said — a read is a snapshot,
@@ -295,9 +297,43 @@ default null ordering, and the board must not depend on the engine.
 | `POST` | `/{project_id}/scope/baseline` | admin, PM | Idem **and** IM (project) | `{reason?}` | **201** `{baseline, project}` | 409 `BASELINE_UNCHANGED` |
 | `POST` | `/{project_id}/repo-link` | admin, PM | Idem | `{provider, provider_repo_id, provider_repo_name?}` | **201** | 409 `PROJECT_ALREADY_LINKED`; 409 `REPO_ALREADY_LINKED` |
 | `DELETE` | `/{project_id}/repo-link/{repo_link_id}` | admin, PM | IM (repo link) | — | 200 `{deleted: true}` | 404 when `repo_link_id` is not this project's current link |
+| `PUT` | `/{project_id}/icon` | admin, PM | Idem **and** IM (project) | **raw image bytes** (`image/png`, `image/jpeg`, `image/webp`), max 2 MiB | 200 `{icon, project}` | 413 `ICON_TOO_LARGE`; 422 `ICON_EMPTY`, `ICON_UNSUPPORTED_FORMAT`, `ICON_INVALID_IMAGE`, `ICON_DIMENSIONS_EXCEEDED`, `ICON_ANIMATED` |
+| `DELETE` | `/{project_id}/icon` | admin, PM | IM (project); Idem optional | — | 200 `{deleted: true}` | 404 when the project has no icon |
+| `GET` | `/{project_id}/icon` | authority ≠ none | — | — | 200 `image/png` bytes | 404 — the same response for no access **and** no icon |
 
 There is **no** task `DELETE`: a task leaves the picture by being uncommitted, which is recorded
 as a scope event, not by vanishing.
+
+#### Project icons (W5)
+
+One icon per project, so upload and replace are the same idempotent route and **no icon id
+appears in any path**. The body is **raw image bytes** — not `multipart/form-data`, and never a
+URL: no remote resource is ever fetched on a user's behalf. PNG, JPEG and WebP are accepted,
+detected from the bytes rather than from `Content-Type`; everything is stored re-encoded as a PNG
+fitted inside 256 × 256 with all metadata stripped, so `sha256` and `byte_size` describe the
+*stored* image, not the upload.
+
+- **Limits:** 2 MiB of input, 4096 px per side, 16 megapixels, single frame. The breached limit is
+  named in `error.details` (`max_bytes`, `max_side`/`max_pixels`, `max_frames`,
+  `allowed_formats`), so a client can say what to fix without holding a copy of the rules — and
+  without ever deciding acceptability itself.
+- **Request order on `PUT`:** authenticate → CSRF → authorize → **bounded body read** →
+  `Idempotency-Key` receipt → `If-Match` → decode and store. Two consequences worth relying on: an
+  unauthorized caller's body is never read (an oversized upload from one is 401/403/404, not 413),
+  and a retry that carries **the same key and the original, now-stale `If-Match` replays its stored
+  200** — a successful `PUT` bumps the project version, so checking the version first would refuse
+  a request that already succeeded. A *fresh* key with a stale validator is **412**, as everywhere
+  else.
+- **`If-Match` and `ETag` are the project's `version`** on all three routes; both writes bump it.
+  The icon's own `version` is a replacement counter for cache-busting, never a concurrency token.
+- **`DELETE`** takes an optional key: keyless, a retry carrying the original validator is **412**
+  (which is what stops it deleting a *replacement* icon); with a key it replays the stored 200, even
+  once the icon is gone. A `DELETE` on a project with no icon is the generic **404**, decided after
+  the version check, and does not bump the version.
+- **`GET` is authorized on every request** — no signed URL, no token in a query string, no public
+  path. It serves `Content-Type: image/png` with `X-Content-Type-Options: nosniff`,
+  `Cache-Control: no-store` and `ETag`. **No access and no icon are the identical generic 404**, so
+  the response discloses neither.
 
 #### Task lifecycle
 

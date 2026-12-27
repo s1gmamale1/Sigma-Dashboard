@@ -106,6 +106,12 @@
                   "TASK_NOT_IN_REVIEW",
                   "PROJECT_ALREADY_LINKED",
                   "REPO_ALREADY_LINKED",
+                  "ICON_EMPTY",
+                  "ICON_TOO_LARGE",
+                  "ICON_UNSUPPORTED_FORMAT",
+                  "ICON_INVALID_IMAGE",
+                  "ICON_DIMENSIONS_EXCEEDED",
+                  "ICON_ANIMATED",
                   "USER_HAS_DELIVERY_HISTORY",
                   "WRITE_CONFLICT_RETRY"
                 ],
@@ -119,7 +125,9 @@
           }
         },
         "required": [
-          "authorized"
+          "authorized",
+          "eligible",
+          "reason"
         ],
         "title": "ActionState",
         "type": "object"
@@ -678,6 +686,12 @@
               "TASK_NOT_IN_REVIEW",
               "PROJECT_ALREADY_LINKED",
               "REPO_ALREADY_LINKED",
+              "ICON_EMPTY",
+              "ICON_TOO_LARGE",
+              "ICON_UNSUPPORTED_FORMAT",
+              "ICON_INVALID_IMAGE",
+              "ICON_DIMENSIONS_EXCEEDED",
+              "ICON_ANIMATED",
               "USER_HAS_DELIVERY_HISTORY",
               "WRITE_CONFLICT_RETRY"
             ],
@@ -1074,6 +1088,38 @@
           }
         },
         "title": "Envelope[GoogleSheetPreview]",
+        "type": "object"
+      },
+      "Envelope_IconUploaded_": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IconUploaded"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorBody"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "meta": {
+            "additionalProperties": true,
+            "title": "Meta",
+            "type": "object"
+          }
+        },
+        "title": "Envelope[IconUploaded]",
         "type": "object"
       },
       "Envelope_IdResult_": {
@@ -2836,6 +2882,134 @@
         "title": "Heartbeat",
         "type": "object"
       },
+      "IconActions": {
+        "additionalProperties": false,
+        "description": "`icon.delete` lives on the **icon**, not on the project, because the icon object\nonly exists when there is a row to delete — exactly like `repo_link.delete`.\n`icon.upload` is on the project instead: it is the one that must be published when\nthere is no icon at all.",
+        "properties": {
+          "icon.delete": {
+            "$ref": "#/components/schemas/ActionState"
+          }
+        },
+        "required": [
+          "icon.delete"
+        ],
+        "title": "IconActions",
+        "type": "object"
+      },
+      "IconDetail": {
+        "additionalProperties": false,
+        "description": "The icon as the project header read returns it. The bytes are never loaded for\nthis read — the metadata columns are selected on their own.",
+        "properties": {
+          "allowed_actions": {
+            "$ref": "#/components/schemas/IconActions"
+          },
+          "byte_size": {
+            "title": "Byte Size",
+            "type": "integer"
+          },
+          "content_type": {
+            "title": "Content Type",
+            "type": "string"
+          },
+          "height": {
+            "title": "Height",
+            "type": "integer"
+          },
+          "sha256": {
+            "title": "Sha256",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          },
+          "width": {
+            "title": "Width",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "width",
+          "height",
+          "byte_size",
+          "content_type",
+          "sha256",
+          "updated_at",
+          "allowed_actions"
+        ],
+        "title": "IconDetail",
+        "type": "object"
+      },
+      "IconOut": {
+        "additionalProperties": false,
+        "description": "The icon's **metadata**, never its bytes (plan §7.3).\n\n`version` is the icon row's own replacement counter — 1 on the first upload, +1 per\nreplacement — which is what lets a client tell a new icon from a cached one. It is\n**not** a concurrency token: `PUT` and `DELETE` take `If-Match` against the *project*\nversion, and `GET /icon`'s `ETag` is the project version too (§7.1).",
+        "properties": {
+          "byte_size": {
+            "title": "Byte Size",
+            "type": "integer"
+          },
+          "content_type": {
+            "title": "Content Type",
+            "type": "string"
+          },
+          "height": {
+            "title": "Height",
+            "type": "integer"
+          },
+          "sha256": {
+            "title": "Sha256",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          },
+          "width": {
+            "title": "Width",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "width",
+          "height",
+          "byte_size",
+          "content_type",
+          "sha256",
+          "updated_at"
+        ],
+        "title": "IconOut",
+        "type": "object"
+      },
+      "IconUploaded": {
+        "additionalProperties": false,
+        "description": "`PUT /icon`'s payload: the stored icon plus the project whose `version` the same\nwrite bumped, which is the `If-Match` a client's next write must carry.",
+        "properties": {
+          "icon": {
+            "$ref": "#/components/schemas/IconOut"
+          },
+          "project": {
+            "$ref": "#/components/schemas/ProjectOut"
+          }
+        },
+        "required": [
+          "icon",
+          "project"
+        ],
+        "title": "IconUploaded",
+        "type": "object"
+      },
       "IdResult": {
         "additionalProperties": false,
         "description": "Minimal acknowledgement returned by write endpoints that only confirm an id.",
@@ -3933,7 +4107,8 @@
           "sequence",
           "committed_weight",
           "committed_task_count",
-          "created_at"
+          "created_at",
+          "created_by"
         ],
         "title": "ProgressBaseline",
         "type": "object"
@@ -4044,7 +4219,9 @@
           "scope_changes",
           "reopens",
           "uncommitted",
-          "milestones"
+          "milestones",
+          "by_status",
+          "accepted_trend"
         ],
         "title": "ProgressOut",
         "type": "object"
@@ -4131,6 +4308,9 @@
         "additionalProperties": false,
         "description": "Everything on this object is authorization-only: each outcome turns on a value in\nthe request body (a slug or title collision, the requested `status`, `user_id`,\n`kind`, weight, assignee, or the committed task-id set a baseline compares).",
         "properties": {
+          "icon.upload": {
+            "$ref": "#/components/schemas/ActionState"
+          },
           "member.add": {
             "$ref": "#/components/schemas/ActionState"
           },
@@ -4156,7 +4336,8 @@
           "milestone.create",
           "task.create",
           "scope.baseline_set",
-          "repo_link.create"
+          "repo_link.create",
+          "icon.upload"
         ],
         "title": "ProjectActions",
         "type": "object"
@@ -4333,6 +4514,16 @@
             "title": "Description",
             "type": "string"
           },
+          "icon": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IconDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "id": {
             "title": "Id",
             "type": "integer"
@@ -4403,6 +4594,9 @@
           "updated_at",
           "my_authority",
           "counts",
+          "created_by",
+          "managers",
+          "icon",
           "allowed_actions"
         ],
         "title": "ProjectDetail",
@@ -4749,6 +4943,8 @@
           "my_authority",
           "counts",
           "progress",
+          "created_by",
+          "managers",
           "allowed_actions"
         ],
         "title": "ProjectSummary",
@@ -5248,7 +5444,8 @@
         "required": [
           "items",
           "total",
-          "summary"
+          "summary",
+          "submitters"
         ],
         "title": "ReviewList",
         "type": "object"
@@ -5508,7 +5705,8 @@
           "to_status",
           "committed_weight_after",
           "reason",
-          "created_at"
+          "created_at",
+          "actor"
         ],
         "title": "ScopeEventItem",
         "type": "object"
@@ -6101,7 +6299,6 @@
             "type": "array"
           },
           "history_total": {
-            "default": 0,
             "title": "History Total",
             "type": "integer"
           },
@@ -6217,7 +6414,15 @@
           "version",
           "created_at",
           "updated_at",
-          "allowed_actions"
+          "assignee",
+          "submitted_by",
+          "accepted_by",
+          "milestone",
+          "allowed_actions",
+          "allowed_status_targets",
+          "editable_fields",
+          "history",
+          "history_total"
         ],
         "title": "TaskDetail",
         "type": "object"
@@ -6677,7 +6882,13 @@
           "version",
           "created_at",
           "updated_at",
-          "allowed_actions"
+          "assignee",
+          "submitted_by",
+          "accepted_by",
+          "milestone",
+          "allowed_actions",
+          "allowed_status_targets",
+          "editable_fields"
         ],
         "title": "TaskRefs",
         "type": "object"
@@ -9972,6 +10183,276 @@
           }
         ],
         "summary": "Scope and reopen history",
+        "tags": [
+          "Delivery"
+        ]
+      }
+    },
+    "/api/v1/platform/projects/{project_id}/icon": {
+      "delete": {
+        "description": "`If-Match` on the project; `Idempotency-Key` optional.\n\nA keyless retry carrying the original validator is **412** — the first delete bumped\nthe project version, and that guard is what stops the retry removing a *replacement*\nicon. A client that wants its retry to return 200 sends a key and gets the stored\nreceipt replayed under the unchanged W4 rule.",
+        "operationId": "delete_project_icon_api_v1_platform_projects__project_id__icon_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_DeletedOut_"
+                }
+              }
+            },
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 Delete Project Icon Api V1 Platform Projects  Project Id  Icon Delete"
+                }
+              }
+            },
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Remove the project icon",
+        "tags": [
+          "Delivery"
+        ]
+      },
+      "get": {
+        "description": "Authorized on every request: no signed URL, no token in a query string, no public\npath. Authority `none` and \"this project has no icon\" are the **same** generic 404,\nbyte for byte, so the response discloses neither.\n\n`nosniff` because the bytes are user-supplied in origin even though the pipeline\nre-encoded them; `no-store` because every platform response is uncacheable; `ETag`\nis the **project** version, which both icon writes bump.",
+        "operationId": "read_project_icon_api_v1_platform_projects__project_id__icon_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "image/png": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The stored PNG. Carries `ETag` = the project version."
+          },
+          "404": {
+            "description": "No access **or** no icon — one indistinguishable response."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Serve the project icon",
+        "tags": [
+          "Delivery"
+        ]
+      },
+      "put": {
+        "description": "Raw image bytes, not `multipart/form-data`.\n\nOne icon per project, so upload and replace are the same route and no icon id\nappears in any path. `Idempotency-Key` is **required** and `If-Match` carries the\n*project* version; the receipt is resolved before that version is checked (§7.4).",
+        "operationId": "put_project_icon_api_v1_platform_projects__project_id__icon_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_IconUploaded_"
+                }
+              }
+            },
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`ICON_TOO_LARGE` — the body exceeded the 2 MiB cap."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 Put Project Icon Api V1 Platform Projects  Project Id  Icon Put"
+                }
+              }
+            },
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Upload or replace the project icon",
         "tags": [
           "Delivery"
         ]

@@ -1,10 +1,10 @@
 # W5 — Delivery UI: backend read models, allowed actions and the icon contract
 
-**Status: §3, §4, §5 and §6 are Built. §7 (icons) and §8 (`web/` adoption) are still
-Spec-only.** This document was written against `main` `5af8858` (W4, PR #14) as a plan for the
-Leonardo (backend) lane of W5; sections 3–6 have since been implemented on `wave5-leo-reads` and
-the section headings below say which parts are Built, with the pre-build state quoted where the
-agreed contract still has to be readable. Every route, field and source named below was read in
+**Status: §3, §4, §5, §6 and §7 are Built. §8 (`web/` adoption) is still Spec-only.** This
+document was written against `main` `5af8858` (W4, PR #14) as a plan for the Leonardo (backend)
+lane of W5; sections 3–7 have since been implemented (§3–§6 on `wave5-leo-reads`, §7 on
+`wave5-leo-icons`) and the section headings below say which parts are Built, with the pre-build
+state quoted where the agreed contract still has to be readable. Every route, field and source named below was read in
 the base tree before being written down; where a field has no existing source it is marked
 **requires new schema** and is not claimed as plannable detail.
 
@@ -13,10 +13,10 @@ What is Built, as of this revision:
 | Section | State | Note |
 |---|---|---|
 | §3 Read models for the existing screens | **Built** | All added fields, the `order` parameter, per-task `history`, and the two derived progress fields of §3.3 |
-| §4 The Reviews queue | **Built**, one gate open | The route, its SQL authority predicate, filters, `summary` and `submitters` are Built. The **`EXPLAIN` plan gate is not cleared**: it waits on Donatello's partial index, so the route's cost is proven only as a fixed query count |
+| §4 The Reviews queue | **Built**, gate cleared | The route, its SQL authority predicate, filters, `summary` and `submitters` are Built, and the **`EXPLAIN` plan gate now passes on both engines** against a 100,000-task backlog (`backend/tests/test_w5_review_plans.py`) on Donatello's migration `0005` indexes |
 | §5 `/platform/home` names | **Built** | `person_display_name` and `person_slug` |
-| §6 `allowed_actions`, `allowed_status_targets`, `editable_fields` | **Built** | Minus the two icon keys, which land with §7 |
-| §7 Project icons | **Spec-only** (contract agreed) | Waits on Donatello's storage table, migration `0004` and `icons.py` |
+| §6 `allowed_actions`, `allowed_status_targets`, `editable_fields` | **Built** | Including `icon.upload` and `icon.delete` |
+| §7 Project icons | **Built** | The three routes, the §3.2 `icon` field, the `IconRejected` → envelope mapping and the `delete_user` guard, on Donatello's `delivery_project_icons`, migration `0004` and `icons.py` |
 | §8 `web/` consumes `contracts/` | **Spec-only** | Held for phase 2 |
 
 Labels used throughout: **Built** = exists in the tree. **Spec-only** = planned here.
@@ -64,15 +64,16 @@ detail and the Reviews queue. Mapping the screens onto what is Built:
 | Members / people pickers | `GET /projects/{id}/members` (`routes.py:200`) | **Reuse as-is** — already carries `username`, `display_name`, `account_role` (`routes.py:120-131`) |
 | **Reviews queue (cross-project)** | — none | **New route** (§4) |
 | Home items that send only ids | `GET /platform/home` (`read_routes.py:81`) | **Extend** (§5) |
-| Project icon | — none | **Proposed contract only** (§7) |
+| Project icon | — none | **New routes**, three of them on one path (§7) |
 
 So the Leonardo lane adds exactly **one new route** (§4), one **optional `order` parameter** on the
 task list, display-name hydration, and a server-computed `allowed_actions` block (§6). Everything
 else is additive fields on Built routes.
 
-Two of those carry a dependency on another lane, and neither is self-contained in this plan: the
-Reviews queue needs an index from Donatello before its cost is acceptable (§4). The icon routes are
-settled: §7 is the **agreed** contract.
+Both cross-lane dependencies are now closed: the Reviews queue's indexes landed in Donatello's
+migration `0005` and its `EXPLAIN` gate passes (§4), and the icon storage, `icons.py` and migration
+`0004` landed, so §7's routes are Built on them rather than proposed against them. Counting §7, the
+Leonardo lane adds **four** new routes, three of which share one path.
 
 **Additive-only rule.** No existing field is removed or retyped, so the W4 contract snapshot stays
 a superset-compatible change and `contracts/check_drift.sh` records exactly the additions.
@@ -126,6 +127,13 @@ a superset-compatible change and `contracts/check_drift.sh` records exactly the 
   hit a primary key or `uq_delivery_milestone_id_project` (`models.py:426`). No lazy relationship
   is added to any delivery model: the W4 models deliberately declare none, and adding one would
   make an N+1 reachable from any later serializer.
+- **Always-present fields are required in the contract (Built).** Every field below is built on
+  *every* code path of its read, so none of them carries a pydantic default: a default generates as
+  `field?: T` in `contracts/typescript/api.d.ts`, which asks `web/` to narrow a value that is never
+  absent and makes a server that stopped sending it a silent `undefined` rather than a compile
+  error. A field that can legitimately be empty publishes `[]`, and one that can legitimately have
+  no value publishes `null` — "required" is about the key, not the value. Request bodies keep their
+  defaults (an omitted field is a real state there) and so does the envelope's `meta`.
 - **`ETag`** on single-object reads stays the object's `version`, unchanged. The *added* fields
   (names, counts, `allowed_actions`) are **not** part of the concurrency token — they can change
   without the object's version changing, which is correct, because `If-Match` guards the row the
@@ -148,8 +156,10 @@ Added to each item (`ProjectSummary` → the existing `ProjectOut` plus):
 | `allowed_actions` | §6 |
 
 **The collection's own capability is a typed `data` field, not `meta`.** `ProjectList` gains
-`allowed_actions: dict[str, ActionState]` beside its existing `items` and `total`, carrying the one
-collection-level key `project.create` (§6.1). It does **not** go in `meta`: `Envelope.meta` is an
+`allowed_actions: PortfolioActions` beside its existing `items` and `total`, carrying the one
+collection-level key `project.create` (§6.1) — a model with that one **required** property, not a
+`dict[str, ActionState]`, for the reason §6.1 gives: a string-keyed dict types the values and
+leaves arbitrary keys valid, so a renamed key would not be a compile error. It does **not** go in `meta`: `Envelope.meta` is an
 unrestricted `dict[str, Any]` (`backend/app/schemas.py:35`) that generates as
 `[key: string]: unknown` (`contracts/typescript/api.d.ts:1882`), so a capability placed there would
 get none of §8's field-level typing or drift protection — and §1's envelope rule already says `meta`
@@ -217,7 +227,7 @@ Added:
 | `created_by: {user_id, username, display_name}` | `created_by_user_id` → `users` |
 | `managers: [{user_id, username, display_name, member_id, member_version}]` | as §3.1, plus `delivery_project_members.id` **and** `delivery_project_members.version` (`models.py:417`). Both are required to target the membership row without a second call: `PATCH`/`DELETE` on a member take `If-Match` against the **membership's** version, not the project's (`delivery/routes.py:482-484`), so `member_id` alone would still force a `GET /members` before any change. |
 | `allowed_actions` | §6 |
-| `icon` | **requires new schema** — §7. Absent until Donatello agrees the storage contract; the field is not shipped as `null` in the meantime, because a present-but-null field tells the UI an icon feature exists. |
+| `icon` | §7, **Built**. `null` when the project has no icon, otherwise the §7.3 metadata object plus `allowed_actions` carrying `icon.delete`. Metadata columns only — `delivery_project_icons.data` is never selected for this read. (Before §7 landed the field was absent entirely, because a present-but-null field tells the UI an icon feature exists; now that the routes are Built, `null` is the honest answer.) |
 
 The five-item sub-nav (Overview, Work, Milestones, Documents, Activity) needs **no** backend
 field: Documents is W6 and is hidden, not faked (`docs/platform/ARCHITECTURE.md:31` on the Nov docs
@@ -354,7 +364,7 @@ W4 delivery read is scoped under `/projects/{project_id}`.
 GET /api/v1/platform/reviews
 ```
 
-**Built**, except the `EXPLAIN` plan gate below. Placed at the platform root rather than under
+**Built**, `EXPLAIN` plan gate included. Placed at the platform root rather than under
 `/projects` because it is not a project-scoped resource; it lives in
 `backend/app/platform/delivery/reviews.py` with the same `/api/v1/platform` prefix, tags and error
 responses.
@@ -390,20 +400,25 @@ responses.
   and pagination caps the rows *returned*, never the rows examined to order and count them. The
   earlier claim that this set is "small by construction" was wrong and is withdrawn.
 
-  **Proposed to Donatello (schema lane, requires a new Alembic migration):** a partial index
-  supporting the queue's exact access path —
+  **Built by Donatello (schema lane), migration `0005`:** two partial indexes supporting the
+  queue's access paths —
 
   ```sql
   CREATE INDEX ix_delivery_tasks_review_queue
       ON delivery_tasks (submitted_at, id)
       WHERE status = 'in_review';
+  CREATE INDEX ix_delivery_tasks_review_queue_submitter
+      ON delivery_tasks (submitted_by_user_id, submitted_at, id)
+      WHERE status = 'in_review';
   ```
 
   Partial indexes exist on PostgreSQL and on SQLite (3.8+), so one definition covers both engines,
-  and the predicate matches the queue's only `WHERE` on status. A per-project variant
-  `(project_id, submitted_at, id) WHERE status = 'in_review'` serves the `project_id`-filtered call;
-  Donatello decides whether one composite or both is the right trade against write cost, since every
-  submit and accept maintains it.
+  and the predicate matches the queue's only `WHERE` on status. The second serves the
+  `submitted_by_user_id` filter, which Donatello measured at a 6x-9x improvement on four of the
+  route's eight statements. The per-project variant this plan also floated,
+  `(project_id, submitted_at, id) WHERE status = 'in_review'`, was **measured and rejected**: the
+  project filter is already served by the existing `ix_delivery_tasks_project_status`, and the
+  candidate made the unfiltered admin call slower on PostgreSQL and misfired on SQLite.
 
 - **`status` is compared against the SQL literal `'in_review'`, not a bind parameter (Built).**
   The partial index above can only be matched when the planner can *see* the constant: under a
@@ -416,13 +431,27 @@ responses.
   `test_the_queue_compares_status_against_a_sql_literal` compiles both statements and asserts the
   literal appears in the SQL and in no bind parameter. Without this, Donatello's index would be
   built and never used.
-- **Cost is validated, not asserted.** Fixed query *counts* say nothing about how much each query
-  reads, so this route's definition of done includes an **`EXPLAIN` (PostgreSQL) / `EXPLAIN QUERY
-  PLAN` (SQLite) check against a representative large backlog** — a synthetic fixture on the order
-  of 10⁵ tasks with a five-figure `in_review` subset spread over many projects — asserting that the
-  page query and the count query both use the proposed index and that neither plan contains a sort
-  over the full matching set. The check runs on **both engines** and its output goes in the
-  receipts. Without that evidence this route is not cleared, whatever its query count.
+- **Cost is validated, not asserted (Built).** Fixed query *counts* say nothing about how much
+  each query reads, so this route's definition of done is an **`EXPLAIN` (PostgreSQL) /
+  `EXPLAIN QUERY PLAN` (SQLite) gate on both engines** —
+  `backend/tests/test_w5_review_plans.py`. It bulk-seeds 100,000 tasks, ~10 % `in_review`, over 200
+  projects, runs `ANALYZE`, calls the **real route** as an `admin` and as a `manager`, records the
+  statements it actually emits with their parameters through a `before_cursor_execute` listener,
+  and `EXPLAIN`s those exact strings. No planner option is disabled: the assertion is that the
+  planner *chooses* the index when it is free not to. The criteria:
+
+  | statement | index | sort |
+  |---|---|---|
+  | admin page | `ix_delivery_tasks_review_queue`, matched by **exact name** | must **not** sort the matching set |
+  | admin count, manager count, manager page | `ix_delivery_tasks_review_queue` **or** `ix_delivery_tasks_project_status` | unconstrained |
+
+  No plan may full-scan `delivery_tasks` (`Seq Scan on delivery_tasks`, or a bare
+  `SCAN delivery_tasks`). The exact-name rule is not pedantry:
+  `ix_delivery_tasks_review_queue_submitter` **starts with** the queue index's whole name, and when
+  the queue index is dropped the planner really does fall back to it and sort — on both engines — so
+  a substring check would pass on the broken plan. The manager page is deliberately not held to the
+  no-sort rule: a manager's rows are spread across their memberships and gathering them before
+  ordering is a legitimate plan. Captured plans for both engines are in the receipts.
 - **Response `data`**: `{items, total}` where each item is
 
 | Field | Source |
@@ -564,7 +593,7 @@ thing — the key is not in this table.
 | | `task.create` | authorization-only | weight, milestone and assignee are in the body |
 | | `scope.baseline_set` | authorization-only | `BASELINE_UNCHANGED` compares the committed task-id set against the latest baseline's `task_ids_json` (`delivery/tasks.py:1065-1072`) — a per-project aggregate plus a JSON parse, not batchable across a page |
 | | `repo_link.create` | authorization-only | the provider repo id is in the body |
-| | `icon.upload` | authorization-only | the image bytes are the body. **Not published yet** — lands with §7 |
+| | `icon.upload` | authorization-only | the image bytes are the body. **Built** with §7 |
 | **Milestone** | `milestone.update` | authorization-only | title collision is in the body |
 | | `milestone.delete` | **full** | `MILESTONE_NOT_EMPTY` — total task count per milestone (§6.3) |
 | **Member** | `member.update` | authorization-only | eligibility depends on the requested `kind` |
@@ -576,7 +605,7 @@ thing — the key is not in this table.
 | | `task.commit` | **full** | `committed` |
 | | `task.uncommit` | **full** | `committed` and status |
 | **Repo link** | `repo_link.delete` | **full** | existence — the row is loaded by the detail read. Targets `DELETE /projects/{project_id}/repo-link/{repo_link_id}` (§2.1) |
-| **Icon** (§7) | `icon.delete` | **full** | existence — whether the project has an icon row. **Not published yet** — lands with §7, and until then there is no Icon object on any read |
+| **Icon** (§7) | `icon.delete` | **full** | existence — whether the project has an icon row. **Built** with §7: the Icon object appears on the project header read only when there is a row, so an authorized caller is always eligible, exactly as for `repo_link.delete` |
 
 Nothing else is published. `project.delete` is absent because there is no such route.
 
@@ -851,9 +880,9 @@ write it just made may have changed other people's capabilities too (accepting a
 all subclasses of the W4 models (`ProjectSummary`, `MilestoneListItem`, `MemberListItem`,
 `TaskRefs`, `RepoLinkDetail`), so this asymmetry costs the client a type, not a parser.
 
-## 7. Project icons — **agreed** contract with Donatello
+## 7. Project icons — **agreed** contract with Donatello, now Built
 
-**Status: Agreed.** This section records the contract settled with Donatello's lane
+**Status: Built on both halves.** This section records the contract settled with Donatello's lane
 (Donatello's W5 icon contract, as amended by Leonardo's agreement note): Donatello owns the storage
 table, the migration and the image pipeline; Leonardo owns the HTTP routes, authorization and the
 API contract. The limits, module, function names, formats and error codes below are **Donatello's**,
@@ -1064,9 +1093,10 @@ are not API shapes and are not generated; nothing in this section touches them.
 
 ## 9. Test plan
 
-Backend tests for this lane, all on **PG17 and SQLite**. Rows 1–4 and 6–13 are **Built** in
-`backend/tests/test_w5_read_models.py` and `backend/tests/test_w5_allowed_actions.py`; **row 5 (the
-`EXPLAIN` plan gate) is not**, because it cannot pass before Donatello's partial index exists.
+Backend tests for this lane, all on **PG17 and SQLite**, and all **Built**: rows 1–4 and 6–16 in
+`backend/tests/test_w5_read_models.py` and `backend/tests/test_w5_allowed_actions.py`, row 5 in
+`backend/tests/test_w5_review_plans.py` (it could not pass before Donatello's migration `0005`),
+and the §7 icon rows in `backend/tests/test_w5_icon_routes.py`.
 
 1. **Field provenance** — for each added field, a test asserting the response value equals the
    named column for a fixture where that column differs from every other candidate. This is what
@@ -1091,10 +1121,13 @@ Backend tests for this lane, all on **PG17 and SQLite**. Rows 1–4 and 6–13 a
    manager get an empty list; a `project_id` filter naming a project without manager authority
    returns an empty list and no 404 that confirms existence; self-submitted rows appear with
    `task.accept` = `{authorized: true, eligible: false, reason: "SELF_ACCEPTANCE_FORBIDDEN"}`.
-5. **Reviews queue plan check** — the §4 `EXPLAIN` / `EXPLAIN QUERY PLAN` assertion against a
-   representative large backlog on **both** engines: page and count queries use the proposed partial
-   index, neither plan sorts the full matching set. Output goes in the receipts. This gate is
-   independent of query counts and does not pass without Donatello's index.
+5. **Reviews queue plan check (Built)** — the §4 `EXPLAIN` / `EXPLAIN QUERY PLAN` gate against a
+   100,000-task backlog on **both** engines, driving the real route and explaining the statements it
+   actually emitted, to §4's criteria: the admin page on `ix_delivery_tasks_review_queue` by exact
+   name and with no sort of the matching set; the admin count, manager count and manager page on
+   that index or on `ix_delivery_tasks_project_status`; no full scan of `delivery_tasks` anywhere.
+   The test writes no files — the captured plans go to the receipts from a one-off `-s` run. It is
+   independent of query counts and does not pass without Donatello's migration `0005`.
 6. **Generic 404 preserved** — every new and extended read driven as an outsider, as a non-member
    and with a cross-project child id, asserting 404 / `HTTP_ERROR` / `Not found` with no version in
    the body and no `ETag`, and that no added name field leaks on the refusal path.
@@ -1118,9 +1151,13 @@ Backend tests for this lane, all on **PG17 and SQLite**. Rows 1–4 and 6–13 a
     `GET /{project_id}/activity?kind=baseline_set`, so §3.6's split is pinned rather than assumed.
 12. **Home names disclose nothing new** — a `viewer` gets the same `person_display_name` from
     `/home` and from `/people`, and no user/session column appears in either.
-13. **Contract snapshot** — `contracts/check_drift.sh` clean, the new route present in the
-    snapshot with its codes, and every capability model published with its keys as **required**
-    properties under their dotted names (§6.1).
+13. **Contract snapshot** — `contracts/check_drift.sh` clean, the new routes present in the
+    snapshot with their codes, every capability model published with its keys as **required**
+    properties under their dotted names (§6.1), and **every always-present read field required**:
+    a field the server builds on every code path carries no pydantic default, so it generates as
+    `field: T` rather than `field?: T` and a server that stopped sending it is a compile error.
+    Nullable entries stay `T | null` — "required" is about the key, not the value. Asserted per
+    model by `test_every_always_present_read_field_is_required_in_the_snapshot`.
 14. **The status literal** — the Reviews queue's page and count statements are compiled and
     asserted to contain `'in_review'` as SQL text and in **no** bind parameter (§4). Without it
     Donatello's partial index would be built and never used, and nothing else in the suite would
@@ -1135,7 +1172,9 @@ Backend tests for this lane, all on **PG17 and SQLite**. Rows 1–4 and 6–13 a
     422; and neither `summary` nor `submitters` counts a row from a project the caller cannot
     review.
 
-**Icon tests (§7), Leonardo's half** — the contract is agreed, so these are in scope for this wave:
+**Icon tests (§7), Leonardo's half** — **Built** in `backend/tests/test_w5_icon_routes.py`, plus the
+three `icon.*` rows added to `MATRIX` in `backend/tests/test_w4_authz_matrix.py` and the icon keys
+folded into the §6 identity and replay-purity tests:
 
 - **Authorization precedes ingestion.** An unauthenticated, CSRF-less or unauthorized `PUT` whose
   body is *larger than the cap* must still return 401 / 403 / 404 — **not** 413 — proving the body
@@ -1172,13 +1211,15 @@ Donatello's half is the malformed, oversized, polyglot, decode-bomb and animated
   undecided answer into the contract.
 - **Leo's restyle sign-off.** Open. W5 screens in `web/` stay held until Jorvis unlocks phase 2;
   this plan covers the API only, which is why it can land first.
-- **Icon contract — closed, not open.** §7 is **agreed** with Donatello (storage table, `icons.py`,
-  limits, codes and the split). The two obligations it creates for this lane are `delete_user`
-  refusing accounts referenced by `uploaded_by_user_id` (§7.1) and the receipt-before-version order
-  on `PUT` (§7.4).
-- **The Reviews-queue index** (§4) is a **request to Donatello's lane**: a partial index on
-  `(submitted_at, id) WHERE status = 'in_review'` plus the migration for it. The route's `EXPLAIN`
-  gate does not pass without it, so this is a sequencing dependency, not a nice-to-have.
+- **Icon contract — closed and Built.** §7 was agreed with Donatello (storage table, `icons.py`,
+  limits, codes and the split) and is now implemented on both halves. The two obligations it created
+  for this lane are met: `delete_user` refuses accounts referenced by `uploaded_by_user_id` (§7.1,
+  `delivery/cleanup.py`) and `PUT` resolves the receipt before the version check (§7.4,
+  `delivery/icon_routes.py`).
+- **The Reviews-queue index** (§4) was a request to Donatello's lane and is **closed**: migration
+  `0005` adds `ix_delivery_tasks_review_queue` and `ix_delivery_tasks_review_queue_submitter`, both
+  partial on `status = 'in_review'`, and the route's `EXPLAIN` gate passes on both engines against a
+  100,000-task backlog. The per-project candidate was measured and rejected (§4).
 - **Explicit backend response models for the W3 read surfaces** (Home, Performance, People,
   Administration) — **deliberately deferred out of W5** (§8.0). Until they exist those payloads
   cannot be covered by generated types, whatever `web/` imports.

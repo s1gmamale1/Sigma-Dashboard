@@ -833,6 +833,49 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/platform/projects/{project_id}/icon": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Serve the project icon
+         * @description Authorized on every request: no signed URL, no token in a query string, no public
+         *     path. Authority `none` and "this project has no icon" are the **same** generic 404,
+         *     byte for byte, so the response discloses neither.
+         *
+         *     `nosniff` because the bytes are user-supplied in origin even though the pipeline
+         *     re-encoded them; `no-store` because every platform response is uncacheable; `ETag`
+         *     is the **project** version, which both icon writes bump.
+         */
+        get: operations["read_project_icon_api_v1_platform_projects__project_id__icon_get"];
+        /**
+         * Upload or replace the project icon
+         * @description Raw image bytes, not `multipart/form-data`.
+         *
+         *     One icon per project, so upload and replace are the same route and no icon id
+         *     appears in any path. `Idempotency-Key` is **required** and `If-Match` carries the
+         *     *project* version; the receipt is resolved before that version is checked (§7.4).
+         */
+        put: operations["put_project_icon_api_v1_platform_projects__project_id__icon_put"];
+        post?: never;
+        /**
+         * Remove the project icon
+         * @description `If-Match` on the project; `Idempotency-Key` optional.
+         *
+         *     A keyless retry carrying the original validator is **412** — the first delete bumped
+         *     the project version, and that guard is what stops the retry removing a *replacement*
+         *     icon. A client that wants its retry to return 200 sends a key and gets the stored
+         *     receipt replayed under the unchanged W4 rule.
+         */
+        delete: operations["delete_project_icon_api_v1_platform_projects__project_id__icon_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/platform/projects/{project_id}/members": {
         parameters: {
             query?: never;
@@ -1560,9 +1603,9 @@ export interface components {
             /** Authorized */
             authorized: boolean;
             /** Eligible */
-            eligible?: boolean | null;
+            eligible: boolean | null;
             /** Reason */
-            reason?: ("IF_MATCH_REQUIRED" | "IF_MATCH_INVALID" | "IDEMPOTENCY_KEY_REQUIRED" | "IDEMPOTENCY_KEY_INVALID" | "IDEMPOTENCY_KEY_REUSED" | "IDEMPOTENCY_IN_PROGRESS" | "VERSION_CONFLICT" | "SLUG_TAKEN" | "INVALID_TRANSITION" | "ALREADY_MEMBER" | "MEMBER_ROLE_NOT_ELIGIBLE" | "LAST_MANAGER" | "MEMBER_HAS_TASKS" | "MILESTONE_TITLE_TAKEN" | "MILESTONE_NOT_EMPTY" | "ASSIGNEE_NOT_MEMBER" | "FIELD_NOT_PERMITTED" | "WEIGHT_INVALID" | "WEIGHT_IMMUTABLE" | "SCOPE_UNCHANGED" | "CANNOT_UNCOMMIT_ACCEPTED" | "BASELINE_UNCHANGED" | "SELF_ACCEPTANCE_FORBIDDEN" | "TASK_NOT_IN_REVIEW" | "PROJECT_ALREADY_LINKED" | "REPO_ALREADY_LINKED" | "USER_HAS_DELIVERY_HISTORY" | "WRITE_CONFLICT_RETRY") | null;
+            reason: ("IF_MATCH_REQUIRED" | "IF_MATCH_INVALID" | "IDEMPOTENCY_KEY_REQUIRED" | "IDEMPOTENCY_KEY_INVALID" | "IDEMPOTENCY_KEY_REUSED" | "IDEMPOTENCY_IN_PROGRESS" | "VERSION_CONFLICT" | "SLUG_TAKEN" | "INVALID_TRANSITION" | "ALREADY_MEMBER" | "MEMBER_ROLE_NOT_ELIGIBLE" | "LAST_MANAGER" | "MEMBER_HAS_TASKS" | "MILESTONE_TITLE_TAKEN" | "MILESTONE_NOT_EMPTY" | "ASSIGNEE_NOT_MEMBER" | "FIELD_NOT_PERMITTED" | "WEIGHT_INVALID" | "WEIGHT_IMMUTABLE" | "SCOPE_UNCHANGED" | "CANNOT_UNCOMMIT_ACCEPTED" | "BASELINE_UNCHANGED" | "SELF_ACCEPTANCE_FORBIDDEN" | "TASK_NOT_IN_REVIEW" | "PROJECT_ALREADY_LINKED" | "REPO_ALREADY_LINKED" | "ICON_EMPTY" | "ICON_TOO_LARGE" | "ICON_UNSUPPORTED_FORMAT" | "ICON_INVALID_IMAGE" | "ICON_DIMENSIONS_EXCEEDED" | "ICON_ANIMATED" | "USER_HAS_DELIVERY_HISTORY" | "WRITE_CONFLICT_RETRY") | null;
         };
         /** ActivityList */
         ActivityList: {
@@ -1746,7 +1789,7 @@ export interface components {
              * Code
              * @enum {string}
              */
-            code: "IF_MATCH_REQUIRED" | "IF_MATCH_INVALID" | "IDEMPOTENCY_KEY_REQUIRED" | "IDEMPOTENCY_KEY_INVALID" | "IDEMPOTENCY_KEY_REUSED" | "IDEMPOTENCY_IN_PROGRESS" | "VERSION_CONFLICT" | "SLUG_TAKEN" | "INVALID_TRANSITION" | "ALREADY_MEMBER" | "MEMBER_ROLE_NOT_ELIGIBLE" | "LAST_MANAGER" | "MEMBER_HAS_TASKS" | "MILESTONE_TITLE_TAKEN" | "MILESTONE_NOT_EMPTY" | "ASSIGNEE_NOT_MEMBER" | "FIELD_NOT_PERMITTED" | "WEIGHT_INVALID" | "WEIGHT_IMMUTABLE" | "SCOPE_UNCHANGED" | "CANNOT_UNCOMMIT_ACCEPTED" | "BASELINE_UNCHANGED" | "SELF_ACCEPTANCE_FORBIDDEN" | "TASK_NOT_IN_REVIEW" | "PROJECT_ALREADY_LINKED" | "REPO_ALREADY_LINKED" | "USER_HAS_DELIVERY_HISTORY" | "WRITE_CONFLICT_RETRY";
+            code: "IF_MATCH_REQUIRED" | "IF_MATCH_INVALID" | "IDEMPOTENCY_KEY_REQUIRED" | "IDEMPOTENCY_KEY_INVALID" | "IDEMPOTENCY_KEY_REUSED" | "IDEMPOTENCY_IN_PROGRESS" | "VERSION_CONFLICT" | "SLUG_TAKEN" | "INVALID_TRANSITION" | "ALREADY_MEMBER" | "MEMBER_ROLE_NOT_ELIGIBLE" | "LAST_MANAGER" | "MEMBER_HAS_TASKS" | "MILESTONE_TITLE_TAKEN" | "MILESTONE_NOT_EMPTY" | "ASSIGNEE_NOT_MEMBER" | "FIELD_NOT_PERMITTED" | "WEIGHT_INVALID" | "WEIGHT_IMMUTABLE" | "SCOPE_UNCHANGED" | "CANNOT_UNCOMMIT_ACCEPTED" | "BASELINE_UNCHANGED" | "SELF_ACCEPTANCE_FORBIDDEN" | "TASK_NOT_IN_REVIEW" | "PROJECT_ALREADY_LINKED" | "REPO_ALREADY_LINKED" | "ICON_EMPTY" | "ICON_TOO_LARGE" | "ICON_UNSUPPORTED_FORMAT" | "ICON_INVALID_IMAGE" | "ICON_DIMENSIONS_EXCEEDED" | "ICON_ANIMATED" | "USER_HAS_DELIVERY_HISTORY" | "WRITE_CONFLICT_RETRY";
             /** Details */
             details?: {
                 [key: string]: unknown;
@@ -1871,6 +1914,15 @@ export interface components {
         /** Envelope[GoogleSheetPreview] */
         Envelope_GoogleSheetPreview_: {
             data?: components["schemas"]["GoogleSheetPreview"] | null;
+            error?: components["schemas"]["ErrorBody"] | null;
+            /** Meta */
+            meta?: {
+                [key: string]: unknown;
+            };
+        };
+        /** Envelope[IconUploaded] */
+        Envelope_IconUploaded_: {
+            data?: components["schemas"]["IconUploaded"] | null;
             error?: components["schemas"]["ErrorBody"] | null;
             /** Meta */
             meta?: {
@@ -2396,6 +2448,78 @@ export interface components {
             ts?: string | null;
         };
         /**
+         * IconActions
+         * @description `icon.delete` lives on the **icon**, not on the project, because the icon object
+         *     only exists when there is a row to delete — exactly like `repo_link.delete`.
+         *     `icon.upload` is on the project instead: it is the one that must be published when
+         *     there is no icon at all.
+         */
+        IconActions: {
+            "icon.delete": components["schemas"]["ActionState"];
+        };
+        /**
+         * IconDetail
+         * @description The icon as the project header read returns it. The bytes are never loaded for
+         *     this read — the metadata columns are selected on their own.
+         */
+        IconDetail: {
+            allowed_actions: components["schemas"]["IconActions"];
+            /** Byte Size */
+            byte_size: number;
+            /** Content Type */
+            content_type: string;
+            /** Height */
+            height: number;
+            /** Sha256 */
+            sha256: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /** Version */
+            version: number;
+            /** Width */
+            width: number;
+        };
+        /**
+         * IconOut
+         * @description The icon's **metadata**, never its bytes (plan §7.3).
+         *
+         *     `version` is the icon row's own replacement counter — 1 on the first upload, +1 per
+         *     replacement — which is what lets a client tell a new icon from a cached one. It is
+         *     **not** a concurrency token: `PUT` and `DELETE` take `If-Match` against the *project*
+         *     version, and `GET /icon`'s `ETag` is the project version too (§7.1).
+         */
+        IconOut: {
+            /** Byte Size */
+            byte_size: number;
+            /** Content Type */
+            content_type: string;
+            /** Height */
+            height: number;
+            /** Sha256 */
+            sha256: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /** Version */
+            version: number;
+            /** Width */
+            width: number;
+        };
+        /**
+         * IconUploaded
+         * @description `PUT /icon`'s payload: the stored icon plus the project whose `version` the same
+         *     write bumped, which is the `If-Match` a client's next write must carry.
+         */
+        IconUploaded: {
+            icon: components["schemas"]["IconOut"];
+            project: components["schemas"]["ProjectOut"];
+        };
+        /**
          * IdResult
          * @description Minimal acknowledgement returned by write endpoints that only confirm an id.
          */
@@ -2875,7 +2999,7 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
-            created_by?: components["schemas"]["UserRef"] | null;
+            created_by: components["schemas"]["UserRef"] | null;
             /** Sequence */
             sequence: number;
         };
@@ -2887,12 +3011,12 @@ export interface components {
             /** Accepted Task Count */
             accepted_task_count: number;
             /** Accepted Trend */
-            accepted_trend?: components["schemas"]["AcceptedTrendPoint"][];
+            accepted_trend: components["schemas"]["AcceptedTrendPoint"][];
             /** Accepted Weight */
             accepted_weight: number;
             baseline: components["schemas"]["ProgressBaseline"] | null;
             /** By Status */
-            by_status?: components["schemas"]["StatusBreakdown"][];
+            by_status: components["schemas"]["StatusBreakdown"][];
             /** Committed Task Count */
             committed_task_count: number;
             /** Committed Weight */
@@ -2938,6 +3062,7 @@ export interface components {
          *     `kind`, weight, assignee, or the committed task-id set a baseline compares).
          */
         ProjectActions: {
+            "icon.upload": components["schemas"]["ActionState"];
             "member.add": components["schemas"]["ActionState"];
             "milestone.create": components["schemas"]["ActionState"];
             "project.update": components["schemas"]["ActionState"];
@@ -2997,15 +3122,16 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
-            created_by?: components["schemas"]["UserRef"] | null;
+            created_by: components["schemas"]["UserRef"] | null;
             /** Created By User Id */
             created_by_user_id: number;
             /** Description */
             description: string;
+            icon: components["schemas"]["IconDetail"] | null;
             /** Id */
             id: number;
             /** Managers */
-            managers?: components["schemas"]["ManagerRef"][];
+            managers: components["schemas"]["ManagerRef"][];
             /**
              * My Authority
              * @enum {string}
@@ -3137,7 +3263,7 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
-            created_by?: components["schemas"]["UserRef"] | null;
+            created_by: components["schemas"]["UserRef"] | null;
             /** Created By User Id */
             created_by_user_id: number;
             /** Description */
@@ -3145,7 +3271,7 @@ export interface components {
             /** Id */
             id: number;
             /** Managers */
-            managers?: components["schemas"]["ManagerRef"][];
+            managers: components["schemas"]["ManagerRef"][];
             /**
              * My Authority
              * @enum {string}
@@ -3352,7 +3478,7 @@ export interface components {
             /** Items */
             items: components["schemas"]["ReviewItem"][];
             /** Submitters */
-            submitters?: components["schemas"]["SubmitterRef"][];
+            submitters: components["schemas"]["SubmitterRef"][];
             /**
              * Submitters Total
              * @default 0
@@ -3413,7 +3539,7 @@ export interface components {
          *     (the snapshot column that keeps a `SET NULL` row readable).
          */
         ScopeEventItem: {
-            actor?: components["schemas"]["UserRef"] | null;
+            actor: components["schemas"]["UserRef"] | null;
             /** Actor User Id */
             actor_user_id: number;
             /** Committed Weight After */
@@ -3609,13 +3735,13 @@ export interface components {
         TaskDetail: {
             /** Accepted At */
             accepted_at: string | null;
-            accepted_by?: components["schemas"]["UserRef"] | null;
+            accepted_by: components["schemas"]["UserRef"] | null;
             /** Accepted By User Id */
             accepted_by_user_id: number | null;
             allowed_actions: components["schemas"]["TaskActions"];
             /** Allowed Status Targets */
-            allowed_status_targets?: ("todo" | "in_progress" | "in_review" | "accepted")[];
-            assignee?: components["schemas"]["UserRef"] | null;
+            allowed_status_targets: ("todo" | "in_progress" | "in_review" | "accepted")[];
+            assignee: components["schemas"]["UserRef"] | null;
             /** Assignee User Id */
             assignee_user_id: number | null;
             /** Committed */
@@ -3628,17 +3754,14 @@ export interface components {
             /** Description */
             description: string;
             /** Editable Fields */
-            editable_fields?: string[];
+            editable_fields: string[];
             /** History */
-            history?: components["schemas"]["ScopeEventItem"][];
-            /**
-             * History Total
-             * @default 0
-             */
+            history: components["schemas"]["ScopeEventItem"][];
+            /** History Total */
             history_total: number;
             /** Id */
             id: number;
-            milestone?: components["schemas"]["MilestoneRef"] | null;
+            milestone: components["schemas"]["MilestoneRef"] | null;
             /** Milestone Id */
             milestone_id: number | null;
             /** Project Id */
@@ -3652,7 +3775,7 @@ export interface components {
             status: "todo" | "in_progress" | "in_review" | "accepted";
             /** Submitted At */
             submitted_at: string | null;
-            submitted_by?: components["schemas"]["UserRef"] | null;
+            submitted_by: components["schemas"]["UserRef"] | null;
             /** Submitted By User Id */
             submitted_by_user_id: number | null;
             /** Title */
@@ -3748,13 +3871,13 @@ export interface components {
         TaskRefs: {
             /** Accepted At */
             accepted_at: string | null;
-            accepted_by?: components["schemas"]["UserRef"] | null;
+            accepted_by: components["schemas"]["UserRef"] | null;
             /** Accepted By User Id */
             accepted_by_user_id: number | null;
             allowed_actions: components["schemas"]["TaskActions"];
             /** Allowed Status Targets */
-            allowed_status_targets?: ("todo" | "in_progress" | "in_review" | "accepted")[];
-            assignee?: components["schemas"]["UserRef"] | null;
+            allowed_status_targets: ("todo" | "in_progress" | "in_review" | "accepted")[];
+            assignee: components["schemas"]["UserRef"] | null;
             /** Assignee User Id */
             assignee_user_id: number | null;
             /** Committed */
@@ -3767,10 +3890,10 @@ export interface components {
             /** Description */
             description: string;
             /** Editable Fields */
-            editable_fields?: string[];
+            editable_fields: string[];
             /** Id */
             id: number;
-            milestone?: components["schemas"]["MilestoneRef"] | null;
+            milestone: components["schemas"]["MilestoneRef"] | null;
             /** Milestone Id */
             milestone_id: number | null;
             /** Project Id */
@@ -3784,7 +3907,7 @@ export interface components {
             status: "todo" | "in_progress" | "in_review" | "accepted";
             /** Submitted At */
             submitted_at: string | null;
-            submitted_by?: components["schemas"]["UserRef"] | null;
+            submitted_by: components["schemas"]["UserRef"] | null;
             /** Submitted By User Id */
             submitted_by_user_id: number | null;
             /** Title */
@@ -4182,6 +4305,7 @@ export type SchemaEnvelopeFeedbackOut = components['schemas']['Envelope_Feedback
 export type SchemaEnvelopeGoalOut = components['schemas']['Envelope_GoalOut_'];
 export type SchemaEnvelopeGoogleSheetImportResult = components['schemas']['Envelope_GoogleSheetImportResult_'];
 export type SchemaEnvelopeGoogleSheetPreview = components['schemas']['Envelope_GoogleSheetPreview_'];
+export type SchemaEnvelopeIconUploaded = components['schemas']['Envelope_IconUploaded_'];
 export type SchemaEnvelopeIdResult = components['schemas']['Envelope_IdResult_'];
 export type SchemaEnvelopeLoginResponse = components['schemas']['Envelope_LoginResponse_'];
 export type SchemaEnvelopeMeOut = components['schemas']['Envelope_MeOut_'];
@@ -4230,6 +4354,10 @@ export type SchemaGoogleSheetPreview = components['schemas']['GoogleSheetPreview
 export type SchemaGoogleSheetTabPreview = components['schemas']['GoogleSheetTabPreview'];
 export type SchemaHttpValidationError = components['schemas']['HTTPValidationError'];
 export type SchemaHeartbeat = components['schemas']['Heartbeat'];
+export type SchemaIconActions = components['schemas']['IconActions'];
+export type SchemaIconDetail = components['schemas']['IconDetail'];
+export type SchemaIconOut = components['schemas']['IconOut'];
+export type SchemaIconUploaded = components['schemas']['IconUploaded'];
 export type SchemaIdResult = components['schemas']['IdResult'];
 export type SchemaLoginRequest = components['schemas']['LoginRequest'];
 export type SchemaLoginResponse = components['schemas']['LoginResponse'];
@@ -5897,6 +6025,205 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    read_project_icon_api_v1_platform_projects__project_id__icon_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The stored PNG. Carries `ETag` = the project version. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/png": string;
+                };
+            };
+            /** @description No access **or** no icon — one indistinguishable response. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_project_icon_api_v1_platform_projects__project_id__icon_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Envelope_IconUploaded_"];
+                };
+            };
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `ICON_TOO_LARGE` — the body exceeded the 2 MiB cap. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_project_icon_api_v1_platform_projects__project_id__icon_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Envelope_DeletedOut_"];
+                };
+            };
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
         };

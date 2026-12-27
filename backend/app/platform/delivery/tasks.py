@@ -9,7 +9,7 @@ transaction as the effect they describe.
 """
 
 import json
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy import case, func, select
@@ -142,9 +142,21 @@ def _order_by(order: str) -> list:
 
 
 def _iso_week_start(moment) -> date:
-    """The Monday of `moment`'s ISO week, in UTC. Naive datetimes are already UTC here
-    (`db.utc_now`), so no conversion is applied and none is implied."""
-    day = moment.date() if isinstance(moment, datetime) else moment
+    """The Monday of `moment`'s ISO week, **in UTC**.
+
+    An aware value is converted first, and that conversion is the whole point: PostgreSQL
+    returns `timestamptz` in the *server's* timezone, so for the hours of every day when
+    the local date and the UTC date disagree, `accepted_at.date()` is a different day from
+    `utc_now().date()` — and a task accepted "today" local would be bucketed into a week
+    the series does not publish, dropping it from every point. Naive values are already
+    UTC here (SQLite stores no offset, `db.utc_now` is UTC), so they are taken as they are.
+    """
+    if isinstance(moment, datetime):
+        if moment.tzinfo is not None:
+            moment = moment.astimezone(timezone.utc)
+        day = moment.date()
+    else:
+        day = moment
     return day - timedelta(days=day.weekday())
 
 
