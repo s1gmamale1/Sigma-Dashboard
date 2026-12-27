@@ -398,6 +398,72 @@ describe("dates", () => {
 });
 
 /* -------------------------------------------------------------------------- */
+/* 4. The person a follow-up is about, named by the server                     */
+/* -------------------------------------------------------------------------- */
+
+/** The row with the join GET /home now carries. `person_slug` is parsed but not
+ * rendered: the profile route is keyed by id, and a second row for the slug
+ * would repeat the same person in machine words. */
+const NAMED_ATTENTION = { ...ATTENTION, person_display_name: "Synthetic Follow-up Person", person_slug: "synthetic-followup-person" };
+/** Home with one attention row, and the areas the *server* reports for it. */
+function homeWith(attention: Record<string, unknown>, peopleRead = true) {
+  const areas = { ...serverAreas("admin"), people: { read: peopleRead, write: false } };
+  return { role: "admin", areas, summary: { active_people: 12, pending_attendance_followups: 1, recent_reports_7d: 3, users_total: 15 }, needs_attention: [attention] };
+}
+/** The one "Person" row of the single follow-up on screen. */
+async function personRow() {
+  const needsMe = await screen.findByRole("region", { name: "What needs me" });
+  const label = await within(needsMe).findByText("Person");
+  return label.closest("div") as HTMLElement;
+}
+
+describe("Home names the person a follow-up is about", () => {
+  it("shows the server's person_display_name as the Person value, linked by person_id", async () => {
+    w3Payloads["/home"] = homeWith(NAMED_ATTENTION);
+    renderAt("/");
+    const row = await personRow();
+    const link = within(row).getByRole("link", { name: NAMED_ATTENTION.person_display_name });
+    expect(link).toHaveAttribute("href", "/people/71");
+    // The id is not shown next to the name, and the slug is nobody's label.
+    expect(row.textContent).not.toMatch(/Person #71|synthetic-followup-person/);
+    // One row for the person, not three: no Name or Slug rows were added.
+    const needsMe = screen.getByRole("region", { name: "What needs me" });
+    expect(within(needsMe).queryByText("Display name")).toBeNull();
+    expect(within(needsMe).queryByText("Slug")).toBeNull();
+    expect(needsMe.textContent).not.toMatch(/person_display_name|person_slug/);
+  });
+
+  it("falls back to the id reference when the server reports no name", async () => {
+    w3Payloads["/home"] = homeWith({ ...NAMED_ATTENTION, person_display_name: null });
+    renderAt("/");
+    const row = await personRow();
+    expect(within(row).getByRole("link", { name: "Person #71" })).toHaveAttribute("href", "/people/71");
+  });
+
+  it("falls back to the id reference when the name is blank", async () => {
+    // A blank name is no name: nothing readable is put on screen for it.
+    w3Payloads["/home"] = homeWith({ ...NAMED_ATTENTION, person_display_name: "   " });
+    renderAt("/");
+    expect(within(await personRow()).getByRole("link", { name: "Person #71" })).toBeTruthy();
+  });
+
+  it("falls back to the id reference when the row has no such field", async () => {
+    // An older payload, from before the join: both fields are simply absent.
+    w3Payloads["/home"] = homeWith(ATTENTION);
+    renderAt("/");
+    expect(within(await personRow()).getByRole("link", { name: "Person #71" })).toHaveAttribute("href", "/people/71");
+  });
+
+  it("keeps the named reference plain text for a visitor who cannot read people", async () => {
+    w3Payloads["/home"] = homeWith(NAMED_ATTENTION, false);
+    renderAt("/");
+    const row = await personRow();
+    expect(within(row).getByText(NAMED_ATTENTION.person_display_name)).toBeTruthy();
+    expect(within(row).queryByRole("link")).toBeNull();
+  });
+});
+
+/* -------------------------------------------------------------------------- */
 /* 3. A tab brought back to the front                                          */
 /* -------------------------------------------------------------------------- */
 

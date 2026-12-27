@@ -13,23 +13,28 @@ const labels: Record<AreaKey, string> = { home: "Home", team: "Team", performanc
  * reading order. Keyed off the parsed shape so a renamed backend field fails
  * the build instead of quietly reducing the row to "details are unavailable".
  */
-const attentionLabels: Record<keyof AttendanceFollowup, string> = {
+const attentionLabels: Record<Exclude<keyof AttendanceFollowup, "person_display_name" | "person_slug">, string> = {
   type: "Type", shift_date: "Shift date", chase_state: "Chase state",
   person_id: "Person", attendance_id: "Attendance record",
 };
 /**
- * The row carries a numeric `person_id` and no name — GET /home does not join
- * the directory — so the reference is shown as the id it is. No name is
- * invented, and the reference becomes a link only for a visitor the server lets
- * read the people area; for anyone else it stays the plain reference, since the
- * profile behind it would answer the generic not-found.
+ * GET /home now joins the directory onto the row: `person_display_name` is the
+ * person's name, or null when the id matches nobody, and `person_slug` is the
+ * directory handle, which no reader needs to see. So the one Person row shows
+ * the name the server sent and falls back to the id reference when it sent
+ * none — a blank name is no name either. Nothing is invented from the slug or
+ * the id, and neither join field gets a row of its own.
+ *
+ * The reference becomes a link only for a visitor the server lets read the
+ * people area; for anyone else it stays plain text, since the profile behind it
+ * would answer the generic not-found.
  */
-function personReference(value: unknown, canOpen: boolean) {
+function personReference(value: unknown, canOpen: boolean, name: unknown) {
   if (typeof value !== "string" && typeof value !== "number") return readableValue(value);
   const id = String(value);
   // Link text that still names the person reference when read on its own, out
   // of the row, the way a screen reader's link list presents it.
-  const text = `Person #${id}`;
+  const text = typeof name === "string" && name.trim().length ? name.trim() : `Person #${id}`;
   return canOpen && isRecordId(id) ? <Link to={`/people/${encodeURIComponent(id)}`}>{text}</Link> : text;
 }
 export default function HomePage() {
@@ -44,7 +49,7 @@ export default function HomePage() {
     type: readableValue, chase_state: readableValue,
     // Date-only: the day a shift was worked, which may not move with the clock.
     shift_date: formatDate,
-    person_id: value => personReference(value, canOpenPerson),
+    person_id: (value, row) => personReference(value, canOpenPerson, row.person_display_name),
   };
   /**
    * GET /home gates `users_total` on the administration capability: a count for

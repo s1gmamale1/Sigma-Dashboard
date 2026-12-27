@@ -242,11 +242,16 @@ export function isRecordId(value: string): boolean {
 export function isUnusableId(error: unknown): boolean {
   return error instanceof ApiError && error.status === 422;
 }
-/** A value rendered by the field's own renderer, or as plain text. */
-export type ValueRenderers = Record<string, (value: unknown) => ReactNode>;
+/**
+ * A value rendered by the field's own renderer, or as plain text. The row the
+ * value came from is handed over too, so one field can be shown using another
+ * the same record carries — Home's Person value reads the name beside the id —
+ * without that other field becoming a row of its own.
+ */
+export type ValueRenderers = Record<string, (value: unknown, row: Record<string, unknown>) => ReactNode>;
 /** Explicit display fields only: never dump arbitrary server objects into UI. */
 export function Facts({ data, labels, render }: { data?: Record<string, unknown>; labels: Record<string, string>; render?: ValueRenderers }) {
-  return <dl className="facts">{Object.entries(labels).map(([key, label]) => <div key={key}><dt>{label}</dt><dd>{render?.[key] ? render[key](data?.[key]) : valueText(data?.[key])}</dd></div>)}</dl>;
+  return <dl className="facts">{Object.entries(labels).map(([key, label]) => <div key={key}><dt>{label}</dt><dd>{render?.[key] ? render[key](data?.[key], data ?? {}) : valueText(data?.[key])}</dd></div>)}</dl>;
 }
 export function Records({ items, labels, render }: { items: Record<string, unknown>[]; labels: Record<string, string>; render?: ValueRenderers }) {
   if (!items.length) return <Empty />;
