@@ -52,9 +52,13 @@ detail and the Reviews queue. Mapping the screens onto what is Built:
 | Home items that send only ids | `GET /platform/home` (`read_routes.py:81`) | **Extend** (§5) |
 | Project icon | — none | **Proposed contract only** (§7) |
 
-So the Leonardo lane adds exactly **one new route** (§4), one **optional expansion parameter**
-pattern on four existing reads, display-name hydration, and a server-computed `allowed_actions`
-block (§6). Everything else is additive fields on Built routes.
+So the Leonardo lane adds exactly **one new route** (§4), one **optional `order` parameter** on the
+task list, display-name hydration, and a server-computed `allowed_actions` block (§6). Everything
+else is additive fields on Built routes.
+
+Two of those carry a dependency on another lane, and neither is self-contained in this plan: the
+Reviews queue needs an index from Donatello before its cost is acceptable (§4), and the icon routes
+need the whole §7 contract agreed.
 
 **Additive-only rule.** No existing field is removed or retyped, so the W4 contract snapshot stays
 a superset-compatible change and `contracts/check_drift.sh` records exactly the additions.
@@ -106,24 +110,41 @@ Added to each item (`ProjectSummary` → the existing `ProjectOut` plus):
 
 | Field | Source |
 |---|---|
-| `managers: [{user_id, username, display_name}]` | `delivery_project_members` where `kind='manager'` joined to `users`, filtered to `users.role IN ('admin','manager')` so the list matches what `project_authority` would resolve (`concurrency.py:262`). Existing columns only. |
+| `managers: [{user_id, username, display_name, member_id, member_version}]` | `delivery_project_members` where `kind='manager'` joined to `users`, filtered to `users.role IN ('admin','manager')` so the list matches what `project_authority` would resolve (`concurrency.py:262`). Existing columns only. |
 | `created_by: {user_id, username, display_name}` | `delivery_projects.created_by_user_id` → `users.username`, `users.display_name` |
 | `counts: {milestones, tasks, committed_tasks, members}` | the same four `count(*)` queries `read_project` already runs (`routes.py:186-196`) |
 | `progress: {ratio: {numerator, denominator}, complete}` | derived exactly as §6 of the W4 plan does — committed/accepted weight sums over `delivery_tasks` |
-| `my_authority` | `project_authority` (`concurrency.py:243`) |
+| `my_authority` | resolved from the page-scoped membership batch below, by the *same* rule as `project_authority` (`concurrency.py:243-265`) |
 | `allowed_actions` | §6 |
 
-**N+1 and the aggregate problem.** Per-item counts and progress are the real risk here: 50 projects
-× 6 aggregates is 300 queries if written naively. The portfolio therefore computes all of them in
-**three** grouped queries over the page's project ids:
+**N+1 and the aggregate problem.** Per-item counts, progress **and authority** are the real risk
+here: 50 projects × 6 aggregates is 300 queries if written naively, and `my_authority` is the
+easiest one to miss — `project_authority` runs *one membership query per project* for every
+non-admin caller (`concurrency.py:254-261`), so naming it per item would silently add a 51st query
+to a 50-project page. The manager-name lookup cannot cover it either: that lookup returns
+`kind='manager'` rows, and the caller's own membership on a project is very often `kind='member'`,
+which it would never see.
 
-1. `SELECT project_id, count(*) FROM delivery_project_members WHERE project_id IN (...) GROUP BY 1`
-2. `SELECT project_id, count(*) FILTER/CASE ... , sum(weight) ... FROM delivery_tasks WHERE project_id IN (...) GROUP BY 1` — one pass yields `tasks`, `committed_tasks`, committed weight and accepted weight. Served by `ix_delivery_tasks_project_committed_status` (`models.py:490`).
-3. `SELECT project_id, count(*) FROM delivery_milestones WHERE project_id IN (...) GROUP BY 1`
+The portfolio therefore computes everything from **four** batched queries over the page's project
+ids:
 
-plus the manager/creator name lookup (one query, §3.0). Total: **1 page + 1 count + 4 = 6 queries
-for any page size**, versus 301 for the naive shape. `CASE WHEN` is used rather than `FILTER`
-because SQLite has no `FILTER` clause on aggregates in the versions this app supports.
+1. **The caller's memberships for this page** —
+   `SELECT project_id, kind FROM delivery_project_members WHERE user_id = :actor AND project_id IN (...)`,
+   served by `ix_delivery_members_user_project` (`models.py:401`). Skipped entirely when
+   `users.role = 'admin'`, since a Global Admin's authority is `admin` on every project without a
+   membership row. The resulting `{project_id: kind}` map is the **single** input to both
+   `my_authority` and `allowed_actions` for every item on the page (§6.3) — resolved by the same
+   `kind='manager' AND users.role IN ('admin','manager')` rule, against the caller's one live
+   `users.role` the request already loaded.
+2. `SELECT project_id, count(*) FROM delivery_project_members WHERE project_id IN (...) GROUP BY 1`
+3. `SELECT project_id, count(*) CASE ... , sum(weight) ... FROM delivery_tasks WHERE project_id IN (...) GROUP BY 1` — one pass yields `tasks`, `committed_tasks`, committed weight and accepted weight. Served by `ix_delivery_tasks_project_committed_status` (`models.py:490`).
+4. `SELECT project_id, count(*) FROM delivery_milestones WHERE project_id IN (...) GROUP BY 1`
+
+plus the manager/creator name lookup (one query, §3.0). Total: **1 page + 1 count + 5 = 7 queries
+for a non-admin, 6 for an admin, at any page size**, versus 301+ for the naive shape. The
+membership batch is a *counted* query in the §9 instrumentation, not an untracked extra.
+`CASE WHEN` is used rather than `FILTER` because SQLite has no `FILTER` clause on aggregates in the
+versions this app supports.
 
 `complete` is computed with the same guard as `read_progress` (`delivery/tasks.py:355-358`): zero
 committed units is **not** complete. Screens key completion on `complete`, never on the ratio
@@ -138,7 +159,7 @@ Added:
 | Field | Source |
 |---|---|
 | `created_by: {user_id, username, display_name}` | `created_by_user_id` → `users` |
-| `managers: [{user_id, username, display_name, member_id}]` | as §3.1, plus `delivery_project_members.id` so the UI can target the membership row with `If-Match` without a second list call |
+| `managers: [{user_id, username, display_name, member_id, member_version}]` | as §3.1, plus `delivery_project_members.id` **and** `delivery_project_members.version` (`models.py:417`). Both are required to target the membership row without a second call: `PATCH`/`DELETE` on a member take `If-Match` against the **membership's** version, not the project's (`delivery/routes.py:482-484`), so `member_id` alone would still force a `GET /members` before any change. |
 | `allowed_actions` | §6 |
 | `icon` | **requires new schema** — §7. Absent until Donatello agrees the storage contract; the field is not shipped as `null` in the meantime, because a present-but-null field tells the UI an icon feature exists. |
 
@@ -219,9 +240,23 @@ Route, auth, generic 404 on a cross-project `task_id` and the `ETag` are unchang
 
 - `history: [ScopeEvent]` — the rows of `delivery_scope_events` with `task_id = :task_id`, newest
   first (`created_at DESC, id DESC`), served by `ix_delivery_scope_events_task` (`models.py:584`),
-  capped at the same `limit`/`offset` shape with its own `history_total`. This is what gives task
-  detail the baseline / scope-change / reopen story the roadmap asks for
-  (`ROADMAP.md:495-497`) without the screen re-filtering the project-wide activity feed.
+  capped at the same `limit`/`offset` shape with its own `history_total`. This gives task detail its
+  own scope-change and reopen story without re-filtering the project-wide activity feed.
+
+  **What `history` deliberately does not contain: baseline events.** `baseline_set` rows are written
+  with `task_id = NULL` (`delivery/tasks.py:1096` via `_scope_event` at `:183`), because a baseline
+  is a project-level event — so a `task_id = :task_id` filter excludes every one of them, by
+  construction. Task detail therefore gets its baseline context from the **project** reads, not from
+  this list: `GET /{project_id}/progress` carries `baseline`, `original_baseline` and `scope_delta`
+  (§3.3), and `GET /{project_id}/activity?kind=baseline_set` carries the full baseline history
+  (§3.7). The screen shows "committed against baseline #N" from the progress read it already makes
+  for the Overview panel. The alternative — widening the filter to
+  `task_id = :id OR kind = 'baseline_set'` — is rejected: it pulls unbounded project-wide rows into
+  one task's list and cannot use `ix_delivery_scope_events_task`.
+
+  Together, §3.3 and §3.7 are what satisfy the roadmap's "baseline, scope change and reopen history
+  rather than a bare percentage" (`ROADMAP.md:495-497`); this per-task list is the task-scoped slice
+  of it, not the whole answer.
 
 `reopen_count` stays the denormalized counter it is (`models.py:526`); `history` is the record.
 
@@ -262,10 +297,38 @@ the same `/api/v1/platform` prefix, tags and error responses.
 - **Filters**: `project_id` (optional, narrows to one project; a project the caller lacks manager
   authority on yields an empty list, never a 404 that confirms it exists), `assignee_user_id`,
   `limit`, `offset`.
-- **Ordering**: `submitted_at ASC, id ASC` — oldest waiting first, total-ordered. Served by
-  `ix_delivery_tasks_project_status` (`models.py:495`) per project; the cross-project sort is a
-  bounded sort over `status='in_review'` rows, which is a small set by construction (a task leaves
-  `in_review` on accept or reopen).
+- **Ordering**: `submitted_at ASC, id ASC` — oldest waiting first, total-ordered.
+
+  **This ordering has no index behind it today, and the backlog is not bounded.** The existing
+  `ix_delivery_tasks_project_status` (`models.py:495`) is `(project_id, status)`: it can find one
+  project's `in_review` rows, but it cannot produce a *global* `submitted_at` order, so the planner
+  would collect every matching row and sort. "A task leaves `in_review` on accept or reopen" does
+  **not** bound that set — nothing stops a backlog of unreviewed work from growing without limit,
+  and pagination caps the rows *returned*, never the rows examined to order and count them. The
+  earlier claim that this set is "small by construction" was wrong and is withdrawn.
+
+  **Proposed to Donatello (schema lane, requires a new Alembic migration):** a partial index
+  supporting the queue's exact access path —
+
+  ```sql
+  CREATE INDEX ix_delivery_tasks_review_queue
+      ON delivery_tasks (submitted_at, id)
+      WHERE status = 'in_review';
+  ```
+
+  Partial indexes exist on PostgreSQL and on SQLite (3.8+), so one definition covers both engines,
+  and the predicate matches the queue's only `WHERE` on status. A per-project variant
+  `(project_id, submitted_at, id) WHERE status = 'in_review'` serves the `project_id`-filtered call;
+  Donatello decides whether one composite or both is the right trade against write cost, since every
+  submit and accept maintains it.
+
+- **Cost is validated, not asserted.** Fixed query *counts* say nothing about how much each query
+  reads, so this route's definition of done includes an **`EXPLAIN` (PostgreSQL) / `EXPLAIN QUERY
+  PLAN` (SQLite) check against a representative large backlog** — a synthetic fixture on the order
+  of 10⁵ tasks with a five-figure `in_review` subset spread over many projects — asserting that the
+  page query and the count query both use the proposed index and that neither plan contains a sort
+  over the full matching set. The check runs on **both engines** and its output goes in the
+  receipts. Without that evidence this route is not cleared, whatever its query count.
 - **Response `data`**: `{items, total}` where each item is
 
 | Field | Source |
@@ -273,15 +336,17 @@ the same `/api/v1/platform` prefix, tags and error responses.
 | `task` | the §3.5 task shape, including `assignee`, `submitted_by`, `milestone` |
 | `project: {id, slug, name}` | `delivery_projects` via the join |
 | `waiting_since` | `delivery_tasks.submitted_at` (same column, named for the screen; no new source) |
-| `allowed_actions` | §6 — `accept` is `false` with reason `SELF_ACCEPTANCE_FORBIDDEN` when `submitted_by_user_id == actor.id` |
+| `allowed_actions` | §6 — `accept` is `{authorized: true, eligible: false, reason: "SELF_ACCEPTANCE_FORBIDDEN"}` when `submitted_by_user_id == actor.id` |
 
-- **Self-submitted work stays visible** with `accept: false` and a reason, rather than being
-  filtered out. The actor submitted it, so they demonstrably can see it; hiding it would be
+- **Self-submitted work stays visible** with `accept.eligible: false` and a reason, rather than
+  being filtered out. The actor submitted it, so they demonstrably can see it; hiding it would be
   theatre, and the screen needs to explain *why* — the same reasoning the matrix uses for returning
   409 `SELF_ACCEPTANCE_FORBIDDEN` instead of 404 (`docs/authz-matrix.md:72-74`).
 - **Codes**: 200, 401, 404 (denied area), 422 (bad query). No new error code.
-- **N+1**: one page query (with the project join), one count, one batched `users` lookup, one
-  batched `delivery_milestones` lookup. **4 queries, fixed.**
+- **N+1**: one page query (with the project join, which also yields the caller's membership `kind`
+  so no separate authority query is needed), one count, one batched `users` lookup, one batched
+  `delivery_milestones` lookup. **4 queries, fixed** — necessary, and per the plan check above not
+  sufficient.
 
 ## 5. `/platform/home` — names for the items that send only ids
 
@@ -319,17 +384,27 @@ to show an Accept button by reasoning about roles, membership, status and submit
 ### 6.1 Shape
 
 Every object that a screen can act on carries one `allowed_actions` map. Keys are the action names
-already used in the authorization matrix (`docs/authz-matrix.md:33-62`), values are
-`{allowed: bool, reason: string | null}`:
+already used in the authorization matrix (`docs/authz-matrix.md:33-62`). Each value has **two
+independent booleans**, because the question "may this actor do this at all" and the question "is
+this object in a state where that would succeed" are different questions with different lifetimes
+(§6.2):
 
 ```jsonc
 "allowed_actions": {
-  "accept":  {"allowed": false, "reason": "SELF_ACCEPTANCE_FORBIDDEN"},
-  "submit":  {"allowed": false, "reason": "INVALID_TRANSITION"},
-  "reopen":  {"allowed": true,  "reason": null},
-  "update":  {"allowed": true,  "reason": null}
+  "accept":  {"authorized": true,  "eligible": false, "reason": "SELF_ACCEPTANCE_FORBIDDEN"},
+  "submit":  {"authorized": true,  "eligible": false, "reason": "INVALID_TRANSITION"},
+  "reopen":  {"authorized": true,  "eligible": true,  "reason": null},
+  "update":  {"authorized": false, "eligible": true,  "reason": null}
 }
 ```
+
+- `authorized` — may this actor perform this action on this object, from role, area, project
+  authority, assignment and field set. Never depends on the object's status.
+- `eligible` — would the action succeed against this object's **current state** (status
+  transitions, self-acceptance, last manager, non-empty milestone, already-committed scope).
+- A screen renders a control when `authorized` is true, and enables it when `eligible` is also
+  true — which is exactly the distinction a disabled-with-explanation button needs, and the reason
+  one merged boolean was the wrong shape.
 
 - Per **project**: `update`, `member.add`, `member.update`, `member.remove`, `milestone.create`,
   `task.create`, `scope.baseline_set`, `repo_link.create`, `repo_link.delete`, and (once §7 is
@@ -338,46 +413,115 @@ already used in the authorization matrix (`docs/authz-matrix.md:33-62`), values 
   field set), `submit`, `accept`, `reopen`, `commit`, `uncommit`.
 - Per **member** row: `update`, `remove`. Per **milestone**: `update`, `delete`.
 
-`reason` is `null` when allowed, and otherwise the **stable `error.code` the write would actually
-return** — `SELF_ACCEPTANCE_FORBIDDEN`, `INVALID_TRANSITION`, `LAST_MANAGER`,
-`MILESTONE_NOT_EMPTY`, `FIELD_NOT_PERMITTED`, and so on. Two consequences, both deliberate:
-the UI renders an explanation without a string table of its own, and `reason` is never a
-*disclosure* — it only ever appears on an object the caller can already read, which is the same
-condition under which the matrix permits a non-404 refusal (`docs/authz-matrix.md:74-76`).
-Authority refusals never produce a `reason`; they produce `allowed: false, reason: null`, because
-"you are not a manager here" and "this is not actionable" must not be distinguishable beyond what
-`my_authority` already says.
+`reason` carries the **stable `error.code` the write would actually return** when `eligible` is
+false — `SELF_ACCEPTANCE_FORBIDDEN`, `INVALID_TRANSITION`, `LAST_MANAGER`, `MILESTONE_NOT_EMPTY`,
+`SCOPE_UNCHANGED`, `CANNOT_UNCOMMIT_ACCEPTED`, and so on. Two consequences, both deliberate: the UI
+renders an explanation without a string table of its own, and `reason` is never a *disclosure* — it
+only ever appears on an object the caller can already read, which is the same condition under which
+the matrix permits a non-404 refusal (`docs/authz-matrix.md:74-76`).
 
-### 6.2 How it stays the *same* logic, not a copy of it
+**An unauthorized action never carries a reason.** `authorized: false` always comes with
+`reason: null`, even when a specific code exists (`FIELD_NOT_PERMITTED` is reported by the write, not
+pre-announced by the read), because "you are not a manager here" and "this is not actionable" must
+not be distinguishable beyond what `my_authority` already says. When `authorized` is false,
+`eligible` is still reported honestly from the object's state: it is public information to anyone who
+can read the object, and suppressing it would make the two fields interdependent for no gain.
 
-The failure mode is obvious and is the whole risk of this section: a second implementation of
-"can this actor accept this task" drifts from the first, and the UI then offers a button that 404s —
-or hides one that would have worked. W5 therefore **refactors rather than reimplements**:
+### 6.2 Two predicate families, kept apart — and why that is not optional
 
-1. Extract the authority predicates from the write path into pure functions in a new
-   `backend/app/platform/delivery/authority.py` — no `Session` writes, no HTTP, taking
-   `(actor_role, project_authority, row)` and returning `(allowed, code | None)`.
-2. The Built route authorizers (`authorize_task_patch` at `delivery/tasks.py:121`,
+The obvious risk is a second implementation of "can this actor accept this task" drifting from the
+first. The *less* obvious risk, and the more damaging one, is unifying too much: W4's write path
+deliberately separates **authorization** from **state**, and collapsing them would break replay.
+
+`authorize_task_patch` says so in its own docstring — "Authorization only: no version check, no
+status check. A replay legitimately holds a stale version, and the state it describes has already
+been committed" (`delivery/tasks.py:121-134`) — and `authorize_attempt` repeats it for every route:
+it re-checks the account, its live role and its object authority, and "deliberately does **not**
+check: version or state preconditions — those belong to the effect, and a replay has no effect"
+(`concurrency.py:608-618`). The regression is already in the suite
+(`backend/tests/test_w4_review2_fixes.py:222`). If `allowed_actions` reused one merged predicate and
+the replay gate called it, then a retried `submit` whose first attempt succeeded would be refused
+for `INVALID_TRANSITION` — the task is already `in_review` — and a client that lost a response
+could never recover it. The same collapse would break the ordering rule the W4 reviews settled:
+a stale `If-Match` must be reported **before** any business-state refusal, so a caller is never told
+about state it has already moved past.
+
+So W5 extracts **two families** into a new `backend/app/platform/delivery/authority.py`, and the
+separation is structural, not a convention:
+
+1. **`authorize_*(actor, action, facts) -> None | Refusal`** — pure authorization. Role, area,
+   project authority, task assignment, the manager-only field set. **No status, no version, ever.**
+   This family is what the Built route authorizers (`authorize_task_patch` at `delivery/tasks.py:121`,
    `authorize_task_submit` at `:154`, `project_authority_only` at `concurrency.py:653`, and the
-   member/milestone equivalents) are rewritten to **call those predicates and raise on a refusal**.
-   They keep their current signatures and their current call sites, including the replay-gate
-   callback contract — the lesson from W4 is that an authorization callback must stay required and
-   stated per route, never defaulted.
-3. The read models call the *same* predicates to build `allowed_actions`.
-4. **Tests assert the identity, not the two implementations.** For every cell of the authorization
-   matrix, a test asserts that `allowed_actions[action].allowed` is `true` **iff** driving the
-   corresponding write returns 2xx, and that when it is `false` with a non-null `reason`, the write
-   returns that exact `error.code`. The matrix is already parametrized and already the source of
-   record (`backend/tests/test_w4_authz_matrix.py`, mirrored into `docs/authz-matrix.md`), so this
-   is a second assertion over an existing table rather than a new table.
-5. The Reviews-queue SQL predicate (§4) is the one place the rule *must* exist twice, because a
-   cross-project filter cannot be a Python function. It gets a dedicated test: for a fixture matrix
-   of roles × membership kinds × projects, the set of project ids the SQL returns must equal the set
-   for which `project_authority` resolves to `admin` or `manager`.
+   member/milestone equivalents) are rewritten to call, keeping their current signatures and their
+   current call sites — including the required `route_authorize` callback that `authorize_attempt`
+   threads into both the locked attempt and the replay gate (`concurrency.py:643-650`). Replay keeps
+   calling **only** this family, which is what preserves W4's replay semantics unchanged.
+2. **`eligible_*(actor, action, facts) -> None | Refusal`** — state eligibility. Status
+   transitions, self-acceptance, last manager, non-empty milestone, already-committed scope. Called
+   by the **handler**, inside the locks, *after* `require_current_version` — never by a replay gate
+   and never before the version check. The existing handler ordering is unchanged: version first
+   (412), then eligibility (409).
+
+Read models call *both* families, independently, and publish the two booleans of §6.1. That is the
+only place the two are combined, and it is combined into a response, not into a decision.
+
+**Signature.** Each predicate takes `(actor, action, facts)`:
+
+- `actor` — **identity**, not just a tier: `{user_id, role}`, because self-acceptance, assignment
+  and "the submitter cannot accept" are all comparisons against the actor's *id*. The W4 reviews
+  already established that a retry loop must revalidate the acting account under the locks, so the
+  identity is re-read there, not cached from the dependency.
+- `action` — the action name, and for field-scoped actions the **payload field set**
+  (`payload.model_fields_set`), which is what `FIELD_NOT_PERMITTED` is decided from.
+- `facts` — a **preloaded** bundle of the related rows the rule needs, never a `Session`:
+  `{project_authority, task, member, milestone, manager_count, milestone_task_count, is_submitter}`.
+  Pure functions cannot query, and that is the point — the caller decides how the facts were
+  fetched, so the write path fetches them under its locks and a read model fetches them in a batch.
+  `(actor_role, project_authority, row)` alone would have been unable to decide assignment,
+  self-acceptance, `LAST_MANAGER` or `MILESTONE_NOT_EMPTY` at all.
+
+### 6.3 Where the facts come from in a read
+
+A read model must not fetch facts per object — that is the §3.1 N+1 in a different costume. Each
+read assembles one page-scoped fact set and passes slices of it to the predicates:
+
+- **Project authority** comes from the caller's page-scoped membership batch (§3.1, query 1), never
+  from a per-item `project_authority` call.
+- **`manager_count`** per project comes from the same grouped membership query, adding a
+  `count(*) CASE WHEN kind='manager' AND users.role IN ('admin','manager')` column — so
+  `member.remove` / `member.update` can report `LAST_MANAGER` without another query.
+- **`milestone_task_count`** per milestone comes from the §3.4 grouped rollup, so `milestone.delete`
+  can report `MILESTONE_NOT_EMPTY`.
+- **`is_submitter`** is `task.submitted_by_user_id == actor.user_id`, already on the row.
+
+No read gains a query in order to compute `allowed_actions`; every fact it needs is a column on a
+row the page already fetched or a column added to a grouped query it already runs.
+
+### 6.4 How it stays honest
+
+1. **Tests assert the identity, not the two implementations.** For every cell of the authorization
+   matrix, a test asserts `allowed_actions[action].authorized` is `true` **iff** driving the
+   corresponding write gets past authorization (2xx, or a 409/422 that is *not* an authorization
+   refusal), and that `eligible: false` with a non-null `reason` predicts that write's exact
+   `error.code`. The matrix is already parametrized and already the source of record
+   (`backend/tests/test_w4_authz_matrix.py`, mirrored into `docs/authz-matrix.md`), so this is a
+   second assertion over an existing table rather than a new table.
+2. **A replay-purity test.** A test asserts that the replay path reaches **no** `eligible_*`
+   predicate — by spying on the module and asserting zero calls during a replayed submit, accept,
+   reopen and delete — and that the existing `test_w4_review2_fixes.py` replay regressions still
+   pass unchanged. This is the guard that stops a later refactor from quietly folding state back
+   into authorization.
+3. **An ordering test.** For each `If-Match` route, a request that is both stale **and** ineligible
+   returns **412**, not 409 — the W4 ordering, re-asserted after the refactor.
+4. The Reviews-queue SQL predicate (§4) is the one place an authorization rule *must* exist twice,
+   because a cross-project filter cannot be a Python function. It gets a dedicated test: for a
+   fixture matrix of roles × membership kinds × projects, the set of project ids the SQL returns
+   must equal the set for which `project_authority` resolves to `admin` or `manager`.
 
 `allowed_actions` is advisory in exactly one direction: it may never be the only check. Every write
-re-authorizes under its own locks regardless of what any read said — a read is a snapshot, and
-authority can change between the two.
+re-authorizes under its own locks regardless of what any read said — a read is a snapshot, and both
+authority and state can change between the two.
 
 ## 7. Project icons — **proposed** contract for Donatello
 
@@ -397,7 +541,7 @@ validation has a structural gap and the re-review was interrupted
 | Method | Path | Who | Headers | Success |
 |---|---|---|---|---|
 | `PUT` | `/api/v1/platform/projects/{project_id}/icon` | `admin`, project `manager` | `If-Match` (project version) **and** `Idempotency-Key` | 200, `data` = `{icon: {version, width, height, byte_size, content_type, updated_at}, project}` |
-| `DELETE` | `/api/v1/platform/projects/{project_id}/icon` | `admin`, project `manager` | `If-Match` (project version) | 200, `{deleted: true}` |
+| `DELETE` | `/api/v1/platform/projects/{project_id}/icon` | `admin`, project `manager` | `If-Match` (project version), `Idempotency-Key` **optional** | 200, `{deleted: true}` |
 | `GET` | `/api/v1/platform/projects/{project_id}/icon` | authority ≠ `none` | — | 200, image bytes |
 
 - **One icon per project**, so upload and replace are the *same* idempotent route: `PUT`, not
@@ -408,11 +552,20 @@ validation has a structural gap and the re-review was interrupted
   tokens for one screen. `If-Match` missing → 428 `IF_MATCH_REQUIRED`; malformed or `*` → 400
   `IF_MATCH_INVALID`; stale → 412 `VERSION_CONFLICT` with `details.current_version` — unchanged
   from the W4 header contract (`docs/plans/w4-delivery-core.md:929-945`).
-- `Idempotency-Key` is **required on `PUT`** and not on `DELETE`. A retried upload of a 2 MiB body
-  over a flaky connection is exactly the case the key exists for; a retried delete is naturally
-  idempotent, and the W4 replay rule already says a delete's replay must still succeed when the
-  object is gone. The fingerprint covers `(method, route template, path params, SHA-256 of the
-  image bytes)` — the bytes, not a parsed body, since this route takes no JSON.
+- `Idempotency-Key` is **required on `PUT`** and **optional on `DELETE`**, exactly as the other W4
+  deletes have it. A retried upload of a 2 MiB body over a flaky connection is exactly the case the
+  key exists for. For `PUT`, the fingerprint covers `(method, route template, path params, SHA-256
+  of the image bytes)` — the bytes, not a parsed body, since this route takes no JSON.
+
+  **A keyless `DELETE` retry carrying the original `If-Match` is a `412`, and that is correct, not a
+  gap.** The first delete bumped the project version, so the retried `If-Match` is genuinely stale;
+  without a stored receipt there is nothing to replay, and the version guard is what stops the retry
+  from deleting a *replacement* icon uploaded in between — the same stale-`If-Match`-deletes-the-
+  replacement defect QA found on `DELETE /repo-link` and that W5 is fixing. A client that wants a
+  retry to come back **200 `{deleted: true}`** sends an `Idempotency-Key`, and the W4 replay rule
+  then applies unchanged: the stored receipt is returned after re-authorization, no version or state
+  precondition is re-run, and the replay still succeeds when the icon is already gone
+  (`backend/tests/test_w4_review2_fixes.py:358`). Both behaviours are contract and both get a test.
 - **`GET` is authorized on every request**, with no signed URL, no token in a query string and no
   public path. Authority `none` → the generic 404, byte-identical to a project that does not exist.
   Response carries `Cache-Control: no-store` like every other `/api/v1/platform` response, plus
@@ -423,29 +576,72 @@ validation has a structural gap and the re-review was interrupted
 - Upload and delete are **audited** through the Built `audit` helper (`concurrency.py:293`) with the
   project scope, as every other delivery write is.
 
-### 7.2 Accepted input (proposed limits)
+### 7.2 Request handling order — who holds the body, and when
+
+The earlier draft said Donatello's validator "refuses oversized uploads before a full read" while
+also handing it complete raw bytes. Those cannot both be true: by the time a function receives
+`bytes`, the buffering already happened. The ownership boundary is therefore drawn at the byte cap,
+not inside the decoder.
+
+**Leonardo's route, in this exact order — nothing before it touches the body:**
+
+1. **Authenticate.** The session cookie or bearer, via the Built `get_current_user`. No credential →
+   401. A 2 MiB body from an anonymous caller is never read.
+2. **CSRF.** `X-CSRF-Token` on this unsafe method, by the Built check → 403 on missing or invalid.
+3. **Area gate** `require_area("projects", write=True)`, then **object authorization**:
+   `project_authority` must be `admin` or `manager` → generic 404 otherwise.
+4. **`If-Match`.** Parsed and checked against the live project version → 428 / 400 / 412. A caller
+   holding a stale version does not get to upload 2 MiB first.
+5. **Only now read the body**, as a bounded stream: the route consumes the single `multipart/form-data`
+   part named `file` in chunks, maintaining a running byte count, and **aborts at the first chunk
+   that would exceed 2 MiB** — 413 `ICON_TOO_LARGE`, connection closed, nothing buffered beyond the
+   cap. A `Content-Length` above the cap is refused immediately, but its *absence or dishonesty
+   changes nothing*, because the running count is what enforces the limit. The whole-request limit
+   (one part, no nested multipart, bounded header size) is the route's too.
+6. **Hand the bounded bytes to Donatello's validator** — at most 2 MiB, already in memory, with the
+   declared part `Content-Type` passed alongside as *untrusted metadata*.
+
+So the ordering guarantee is Leonardo's and the cap is enforced before Donatello's code is reached;
+what Donatello receives is by construction small enough to hold.
+
+**Donatello's validator, on those bounded bytes:**
+
+1. **Sniff the format from the magic bytes**, not from the declared type or the filename. Not one of
+   the three accepted formats → `ICON_FORMAT_UNSUPPORTED`.
+2. **Read the header only** to get dimensions and frame count, and check the min/max/pixel-cap/aspect
+   and multi-frame rules **before** a full decode → `ICON_DIMENSIONS_INVALID` / `ICON_ANIMATED`.
+   This is the step that stops a decode bomb: a 1 × 500 000 000 image is refused from a header, never
+   expanded into memory. A declared type that disagrees with the sniffed one is
+   `ICON_DECODE_FAILED` (the polyglot case).
+3. **Only then decode in full**, and re-encode to 256 × 256 PNG.
+
+Each of the three steps bounds the next: bytes bound the header read, the header bounds the decode.
+
+### 7.3 Accepted input (proposed limits)
+
+These numbers are the **opening proposal** to Donatello, not an owner decision:
 
 | Limit | Proposed value | Why |
 |---|---|---|
 | Request `Content-Type` | `multipart/form-data`, one part named `file` | A raw body gives no filename and no clean size framing |
-| Accepted formats | `image/png`, `image/jpeg`, `image/webp` | Decided by **decode**, never by the declared type or the extension |
-| Max encoded bytes | 2 MiB, enforced by **streaming byte count**, refused before a full read | A length header is attacker-controlled |
+| Accepted formats | `image/png`, `image/jpeg`, `image/webp` | Decided by **sniff + decode**, never by the declared type or the extension |
+| Max encoded bytes | 2 MiB, enforced by the route's **streaming byte count** (§7.2 step 5) | A `Content-Length` header is attacker-controlled |
 | Min dimensions | 64 × 64 | Below this an icon is unusable at any UI size |
 | Max dimensions | 4096 × 4096, **and** a total-pixel cap of 16 Mpx | Dimension caps alone do not stop a 1 × 500 000 000 decode bomb |
 | Aspect ratio | Must be square within 1 % | An icon slot is square; cropping is a product decision, not an API one |
 | Stored output | Re-encoded to `image/png`, 256 × 256 | One stored form means the serve route has no format negotiation |
 | Animation / multi-frame | Rejected | A single frame is all an icon needs, and multi-frame decoding is the larger attack surface |
 
-### 7.3 Error codes (proposed, all new)
+### 7.4 Error codes (proposed, all new)
 
 All are **422** except where noted, and all fire only on a project the actor can already write, so
 none discloses existence:
 
 | Code | When |
 |---|---|
-| `ICON_FORMAT_UNSUPPORTED` | Decoded successfully but is not one of the three accepted formats |
+| `ICON_FORMAT_UNSUPPORTED` | Sniffed format is not one of the three accepted formats |
 | `ICON_DECODE_FAILED` | Bytes are not a decodable image, or are a polyglot whose decode disagrees with its declared type |
-| `ICON_TOO_LARGE` | **413**, encoded bytes exceed the cap. 413 rather than 422 because the refusal is about the request's size, not its content |
+| `ICON_TOO_LARGE` | **413**, encoded bytes exceed the 2 MiB cap — raised by the route's streaming count (§7.2 step 5), before the validator is reached. 413 rather than 422 because the refusal is about the request's size, not its content |
 | `ICON_DIMENSIONS_INVALID` | Outside the min/max/pixel-cap/aspect rules; `details` names the offending measurement and the limit |
 | `ICON_ANIMATED` | Multi-frame input |
 | `ICON_NOT_FOUND` | **Not used.** A project with no icon returns the **generic 404** on `GET`, so "no icon" and "no access" are one response |
@@ -455,28 +651,62 @@ none discloses existence:
 without the client ever deciding acceptability, which is the gap that caused the original
 correction.
 
-### 7.4 The split
+### 7.5 The split
 
 | Leonardo (this lane) | Donatello |
 |---|---|
 | The three routes, their router, OpenAPI entries and the `contracts/` snapshot | Storage: where bytes live, how they are keyed, retention on project delete |
-| Authorization, generic 404, area gate | Decode, validate, re-encode — the single server-side function the routes call |
-| `If-Match` / `Idempotency-Key` / `ETag` / `Retry-After` / `no-store` handling | Enforcing the §7.2 limits inside that function, including the streaming byte cap |
-| The `error.code` union and `details` payloads | Malformed, oversized, polyglot and decode-bomb fixtures in the test suite |
-| Audit rows | The Alembic migration for the new schema, proven up **and** down on PG17 |
-| The API's schema *requirements* (§7.1 response fields) | The actual columns/table satisfying them |
+| Authenticate → CSRF → authorize → `If-Match`, **all before the body is read** (§7.2 steps 1–4) | Decode, validate, re-encode — the single server-side function the route calls |
+| Reading the body as a bounded stream and enforcing the **2 MiB cap and the whole-request/part limits** (§7.2 step 5), including `413 ICON_TOO_LARGE` | Enforcing **format, dimension, pixel-cap, aspect and frame-count limits on the bounded bytes, header-first, before a full decode** (§7.2) |
+| `If-Match` / `Idempotency-Key` / `ETag` / `Retry-After` / `no-store` handling | Malformed, oversized, polyglot, decode-bomb and animated fixtures in the test suite |
+| The `error.code` union and `details` payloads | The Alembic migration for the new schema, proven up **and** down on PG17 |
+| Audit rows, generic 404, area gate | The actual columns/table satisfying the API's §7.1 response fields |
 
-The seam is one function: the route hands over raw bytes and gets back either validated, re-encoded
-bytes plus `(width, height, byte_size, content_type)` or a typed refusal. The route never inspects
-image bytes; the validator never raises HTTP.
+The seam is one function and one invariant: **the route owns the byte cap, the validator owns
+everything the bytes mean.** The route hands over at most 2 MiB plus the untrusted declared type,
+and gets back either validated, re-encoded bytes plus `(width, height, byte_size, content_type)` or
+a typed refusal. The route never inspects image bytes; the validator never reads a socket and never
+raises HTTP.
 
 **Open to Donatello:** whether icon bytes live in PostgreSQL or on a filesystem path changes nothing
 above except the serve route's read, which is deliberately the only place that touches storage.
 
 ## 8. How `web/` consumes `contracts/`
 
-`contracts/` is already the contract of record (`contracts/README.md`); W5 is where `web/` actually
-adopts it, and `web/src/lib/types.ts` stops being a second source of truth.
+`contracts/` is already the contract of record (`contracts/README.md`); W5 is where `web/` starts
+consuming it.
+
+### 8.0 What the generated types can and cannot cover in W5
+
+**Scope: the delivery responses, and only those.** The delivery routes declare
+`response_model=Envelope[ProjectList]`, `Envelope[TaskOut]`, `Envelope[ProgressOut]` and so on
+(`delivery/routes.py:142`, `delivery/tasks.py:251`), so their payload schemas are in
+`openapi.json` and the generated types describe them field by field. The new and extended reads of
+§3–§6 are all in that family, so this wave's adoption is real type safety where the screens actually
+live.
+
+**Home, Performance, People and Administration are *not* in that family and are out of scope for
+this wave.** Those routes declare a bare `response_model=Envelope` (`read_routes.py:81, 111, 161,
+183, 194, 210, 228, 236`), whose `data` is an unconstrained object in the snapshot. Their real
+shapes are hand-written parsers in `web/src/lib/w3Api.ts:25-85` (`HomeData`, `AttendanceFollowup`,
+`Person`, `PerformanceItem`, `PlatformUser`), which validate at runtime. Narrowing `client.ts`'s
+`path` type does nothing for them: a generated `paths` entry would type the *route*, while `data`
+stays `unknown`, so the new `person_display_name` field of §5 would be neither typed nor noticed if
+it disappeared.
+
+**Decision: those surfaces stay on their hand-written parsers in W5.** Typing them properly means
+adding explicit backend response models to `read_routes.py` — pydantic models for the home summary,
+the attention items, the person and user allowlists — and that is a contract change to four W3
+surfaces with their own tests and their own consumers. **W5 does not add them.** It is a clean,
+separable follow-up (a WISHLIST/W6 item), and bundling it with the first delivery screens would put
+a W3 contract change and a W5 feature in one review. The §5 Home name fields are therefore covered
+by `w3Api.ts`'s parser and its tests, not by a generated type — stated here so nobody later mistakes
+"`web/` consumes `contracts/`" for "every platform response is typed".
+
+**Frontend-only state types stay.** Router state, view models, form state and the mock-API fixtures
+are not API shapes and are not generated; nothing in this section touches them.
+
+### 8.1 The adoption
 
 1. **Types come from the generated file, by path alias, with no copy step.** `web/tsconfig.json`
    gains `"paths": {"@contracts/*": ["../contracts/typescript/*"]}` and the directory is added to
@@ -496,13 +726,15 @@ adopts it, and `web/src/lib/types.ts` stops being a second source of truth.
 3. **Typed paths are a precondition.** `client.ts` takes `path: string` today, so routes are not
    type-checked (QA minor). Phase 1 narrows it to `keyof paths` with the method constrained per
    path; until that lands, `web/` adopting the types buys names but not safety.
-4. **Drift is caught before the UI compiles.** `contracts/check_drift.sh` stays the local gate, and
-   `web/`'s `npm run typecheck` becomes a *second* consumer of it: a server field that disappears
-   fails the frontend type-check, not a screen at runtime. That is the whole point of generating in
-   this direction.
-5. **`web/src/lib/types.ts` is reduced, not deleted, in W5.** It keeps only the legacy
-   `/api/v1` shapes that are not in the platform OpenAPI document; every platform type is imported
-   from `@contracts/api`. Deleting it outright would drag the legacy screens into this wave.
+4. **Drift is caught before the UI compiles — for the delivery surfaces.** `contracts/check_drift.sh`
+   stays the local gate, and `web/`'s `npm run typecheck` becomes a *second* consumer of it: a
+   delivery field that disappears fails the frontend type-check, not a screen at runtime. Per §8.0
+   this guarantee covers the modeled delivery responses and **not** Home/People, whose protection
+   remains their runtime parsers.
+5. **`web/src/lib/types.ts` is narrowed, not deleted, in W5.** It keeps the legacy `/api/v1` shapes,
+   the envelope/meta helpers `api.ts` imports, and the frontend-only state types; the **delivery**
+   types it would otherwise duplicate come from `@contracts/api` instead. Deleting it outright would
+   drag the legacy screens, and the W3 surfaces of §8.0, into this wave.
 6. **Regeneration is a reviewed commit, never automatic.** The additive fields in §3–§6 land in one
    `./contracts/generate.sh` run per API change, with the snapshot diff in the same commit as the
    route change, so the review sees the contract move.
@@ -514,28 +746,51 @@ Backend tests for this lane, all on **PG17 and SQLite**:
 1. **Field provenance** — for each added field, a test asserting the response value equals the
    named column for a fixture where that column differs from every other candidate. This is what
    makes "never invent a source" checkable rather than a promise.
-2. **`allowed_actions` ≡ the write** — the §6.2 identity test over every matrix cell.
-3. **Reviews queue authority** — the §4 set-equality test, plus: a `viewer` and an unassigned
+2. **`allowed_actions` ≡ the write** — the §6.4 identity test over every matrix cell, in both
+   halves: `authorized` against the write's authorization outcome, `eligible`/`reason` against the
+   write's business outcome.
+3. **Replay purity and ordering** — the §6.4 tests: no `eligible_*` predicate is reached on any
+   replay path (spy, zero calls, across submit/accept/reopen/delete); the W4 replay regressions in
+   `backend/tests/test_w4_review2_fixes.py` still pass unchanged; and a request that is both stale
+   and ineligible returns **412**, not 409, on every `If-Match` route.
+4. **Reviews queue authority** — the §4 set-equality test, plus: a `viewer` and an unassigned
    manager get an empty list; a `project_id` filter naming a project without manager authority
    returns an empty list and no 404 that confirms existence; self-submitted rows appear with
-   `accept: false`.
-4. **Generic 404 preserved** — every new and extended read driven as an outsider, as a non-member
+   `authorized: true, eligible: false, reason: SELF_ACCEPTANCE_FORBIDDEN`.
+5. **Reviews queue plan check** — the §4 `EXPLAIN` / `EXPLAIN QUERY PLAN` assertion against a
+   representative large backlog on **both** engines: page and count queries use the proposed partial
+   index, neither plan sorts the full matching set. Output goes in the receipts. This gate is
+   independent of query counts and does not pass without Donatello's index.
+6. **Generic 404 preserved** — every new and extended read driven as an outsider, as a non-member
    and with a cross-project child id, asserting 404 / `HTTP_ERROR` / `Not found` with no version in
    the body and no `ETag`, and that no added name field leaks on the refusal path.
-5. **Query counts** — each list read asserted to issue a *fixed* number of queries at page size 1
-   and page size 100 (an instrumented `before_cursor_execute` counter). A failing count is the only
-   reliable alarm for a reintroduced N+1.
-6. **Pagination totality** — a fixture whose rows tie on every sort key except `id`, paged through
+7. **Query counts** — each list read asserted to issue a *fixed* number of queries at page size 1
+   and page size 100 (an instrumented `before_cursor_execute` counter), with the portfolio asserted
+   at **7 for a non-admin and 6 for an admin** so the caller-membership batch of §3.1 is counted and
+   a per-item `project_authority` regression fails the test. A failing count is the only reliable
+   alarm for a reintroduced N+1.
+8. **Pagination totality** — a fixture whose rows tie on every sort key except `id`, paged through
    at size 1, must yield every row exactly once for each `order` value.
-7. **`complete` is never a rounding artefact** — the 60000/60001 fixture asserted through the
+9. **`complete` is never a rounding artefact** — the 60000/60001 fixture asserted through the
    portfolio's per-project progress as well as `/progress`.
-8. **Home names disclose nothing new** — a `viewer` gets the same `person_display_name` from
-   `/home` and from `/people`, and no user/session column appears in either.
-9. **Contract snapshot** — `contracts/check_drift.sh` clean, and the new route present in the
-   snapshot with its codes.
+10. **Member references are actionable** — a `PATCH`/`DELETE` on a membership succeeds using only
+    the `member_id` and `member_version` returned by the portfolio and the workspace header, with no
+    intervening `GET /members`.
+11. **Task history excludes baselines by design** — a fixture with a baseline event asserts the
+    per-task `history` omits it and that the same event is present in
+    `GET /{project_id}/activity?kind=baseline_set`, so §3.6's split is pinned rather than assumed.
+12. **Home names disclose nothing new** — a `viewer` gets the same `person_display_name` from
+    `/home` and from `/people`, and no user/session column appears in either.
+13. **Contract snapshot** — `contracts/check_drift.sh` clean, and the new route present in the
+    snapshot with its codes.
 
-Icon tests (§7) belong to this list only once Donatello agrees the contract; the malformed,
-oversized, polyglot, decode-bomb and animated fixtures are named in §7.4 as Donatello's.
+Icon tests (§7) belong to this list only once Donatello agrees the contract. The split follows §7.5:
+Leonardo's half is the ordering and the cap — unauthenticated, CSRF-less, unauthorized and
+stale-`If-Match` uploads are all refused **without the body being read** (asserted by a request whose
+body is larger than the cap: it must still get 401/403/404/412, not 413), an oversized body is
+`413 ICON_TOO_LARGE` from the streaming count with no honest `Content-Length`, and the DELETE pair
+(keyless retry → 412, keyed retry → replayed 200). Donatello's half is the malformed, oversized,
+polyglot, decode-bomb and animated fixtures.
 
 ## 10. Open items — not decided here
 
@@ -549,6 +804,13 @@ oversized, polyglot, decode-bomb and animated fixtures are named in §7.4 as Don
   undecided answer into the contract.
 - **Leo's restyle sign-off.** Open. W5 screens in `web/` stay held until Jorvis unlocks phase 2;
   this plan covers the API only, which is why it can land first.
-- **Icon storage and decode contract** — **proposed** until Donatello agrees (§7).
+- **Icon storage and decode contract** — **proposed** until Donatello agrees (§7), including the
+  ownership split at the byte cap (§7.2, §7.5) and the opening limits of §7.3.
+- **The Reviews-queue index** (§4) is a **request to Donatello's lane**: a partial index on
+  `(submitted_at, id) WHERE status = 'in_review'` plus the migration for it. The route's `EXPLAIN`
+  gate does not pass without it, so this is a sequencing dependency, not a nice-to-have.
+- **Explicit backend response models for the W3 read surfaces** (Home, Performance, People,
+  Administration) — **deliberately deferred out of W5** (§8.0). Until they exist those payloads
+  cannot be covered by generated types, whatever `web/` imports.
 - Decision 2 (storage consolidation) and Decision 9 (legacy DB copy) remain open and are untouched
   by this wave.
