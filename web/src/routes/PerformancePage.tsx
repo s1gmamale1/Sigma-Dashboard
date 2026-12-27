@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { useW3Query, w3Api, type Evaluation, type Feedback, type PerformanceItem } from "../lib/w3Api";
-import { Empty, Facts, Metrics, PageHead, QueryState, Records, Section, Table, isRecordId, isUnusableId, valueText } from "../components/w3/primitives";
+import { Empty, Facts, Metrics, PageHead, QueryState, Records, Section, Table, formatDate, formatTimestamp, isRecordId, isUnusableId, valueText, type ValueRenderers } from "../components/w3/primitives";
 import NotFoundPage from "./NotFoundPage";
 
 /**
@@ -22,6 +22,16 @@ const evaluationLabels: Record<Exclude<keyof Evaluation, "id" | "person_id">, st
 const feedbackLabels: Record<Exclude<keyof Feedback, "id" | "person_id">, string> = {
   feedback_date: "Date", note: "Note", source: "Source", grade_adjustment: "Grade adjustment", created_at: "Recorded",
 };
+/**
+ * Period bounds and a feedback date are date-only; `created_at` and
+ * `updated_at` are instants. Rendered by that distinction so neither a period
+ * boundary nor a recorded date slides a day for a reader west of UTC.
+ */
+const evaluationRender: ValueRenderers = {
+  period_start: formatDate, period_end: formatDate,
+  created_at: formatTimestamp, updated_at: formatTimestamp,
+};
+const feedbackRender: ValueRenderers = { feedback_date: formatDate, created_at: formatTimestamp };
 
 export default function PerformancePage() {
   const [days, setDays] = useState(30);
@@ -48,8 +58,8 @@ export function PerformanceDetailPage() {
     <QueryState query={query} />
     {query.data && <>
       <Section title="Person"><Facts data={{ ...query.data }} labels={summaryLabels} /></Section>
-      <Section title="Evaluations"><Records items={query.data.evaluations} labels={evaluationLabels} /></Section>
-      <Section title="Feedback"><Records items={query.data.feedback} labels={feedbackLabels} /></Section>
+      <Section title="Evaluations"><Records items={query.data.evaluations} labels={evaluationLabels} render={evaluationRender} /></Section>
+      <Section title="Feedback"><Records items={query.data.feedback} labels={feedbackLabels} render={feedbackRender} /></Section>
     </>}
   </>;
 }

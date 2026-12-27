@@ -603,6 +603,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const recheckQueuedRef = useRef(false);
   /** The mount check is reserved once per provider lifetime, effect replay or not. */
   const mountCheckStartedRef = useRef(false);
+  /**
+   * Is this tab at the front? A mount happens in the tab the visitor is looking
+   * at, and it has just asked the server, so it starts there. A ref rather than
+   * an effect-local, so an effect replay cannot forget that the tab is away.
+   */
+  const atFrontRef = useRef(true);
   /** Numbers each login/logout, so feedback can tell older from newer. */
   const mutationSeqRef = useRef(0);
   /** An uncertain login awaiting the session check that may vindicate it. */
@@ -1068,6 +1074,76 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     window.addEventListener("pageshow", onPageShow);
     return () => window.removeEventListener("pageshow", onPageShow);
   }, [refreshSession]);
+
+  /**
+   * A tab brought back to the front *without* a persisted `pageshow` — switched
+   * away from and back, or left for another application — keeps every byte of
+   * its React state and its query cache. Inside the client's 30s staleTime
+   * window nothing re-asks the server, so a session revoked, expired or put
+   * under a password-change obligation while the tab was in the background
+   * stayed invisible, and the records read under it stayed on screen (W4 gate,
+   * *Minor*).
+   *
+   * The revalidation is deliberately *quiet*: it does not raise an ask, so the
+   * derived gate stays open and the page does not blank to "Checking your
+   * session…" on every tab switch. Concealment does not depend on the gate —
+   * `writeKnowledge` clears the whole query cache the moment the answer is a
+   * confirmed absence or an account that owes a password change, and the guards
+   * then move the visitor to `/login` or `/change-password`. A persisted
+   * `pageshow` keeps its gate-closing ask: a restored page is an unverified
+   * render, while a tab that merely lost focus has been running all along.
+   */
+  useEffect(() => {
+    const revalidateFront = () => {
+      // A login or logout owns the queue: its own answer is the authority on the
+      // session, and a read sent now could sit in front of a revocation.
+      if (pendingMutationsRef.current > 0) return;
+      // A change-password POST renders its own form and is in flight; nothing
+      // here may queue work in front of it or re-ask the session it is about to
+      // invalidate itself.
+      if (changePasswordControllerRef.current) return;
+      // An answer is already owed (the mount check, a pageshow, a 401
+      // reconciliation): that check will speak for this moment too.
+      if (gateIsClosed() || recheckQueuedRef.current) return;
+      const { user } = knowledgeRef.current;
+      // Nobody is signed in, or the viewer is a preview standing over no claim
+      // about the server. Preview is entered deliberately and may not be ended
+      // by a tab switch.
+      if (!user || user.isMocked) return;
+      void enqueueSessionCheck();
+      // The visible reads, not just the session: a 403 the backend would now
+      // give is only seen by asking. `refetchType: "active"` refetches the
+      // mounted observers whatever their staleTime, and leaves the rest to be
+      // re-asked by whichever page mounts them next.
+      void queryClient?.invalidateQueries({ queryKey: ["w3"], refetchType: "active" });
+    };
+    /**
+     * One revalidation per return to the front. Switching tabs fires `blur`
+     * then `visibilitychange`, and coming back fires `visibilitychange` then
+     * `focus`; switching applications fires only `blur` / `focus`. Tracking
+     * whether this tab is *away* is what coalesces the pair — the first event to
+     * find it away revalidates and marks it back, and the second finds nothing
+     * to do.
+     */
+    const onHidden = () => { atFrontRef.current = false; };
+    const onVisible = () => {
+      if (atFrontRef.current) return;
+      atFrontRef.current = true;
+      revalidateFront();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") onHidden();
+      else onVisible();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("blur", onHidden);
+    window.addEventListener("focus", onVisible);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("blur", onHidden);
+      window.removeEventListener("focus", onVisible);
+    };
+  }, [enqueueSessionCheck, gateIsClosed, queryClient]);
 
   /* ---------------------------------------------------------------------- */
   /* Mutations                                                               */
