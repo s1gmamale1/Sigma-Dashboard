@@ -17,9 +17,14 @@ function number(value: unknown): number { return typeof value === "number" && Nu
 function count(value: unknown): number { const n = number(value); return Number.isInteger(n) && n >= 0 ? n : invalid(); }
 function id(value: unknown): string | number { return typeof value === "string" && value.length ? value : count(value); }
 function nullable<T>(value: unknown, parser: Parser<T>): T | null { return value === null ? null : parser(value); }
-/** A field the server may send as null, or not send at all: an older payload,
- * from before the field existed, reads exactly as "the server has no value". */
-function optional<T>(value: unknown, parser: Parser<T>): T | null { return value === undefined ? null : nullable(value, parser); }
+/**
+ * A field joined onto a row the server already identifies by its own id: the
+ * name is decoration on a reference that works without it. So every value this
+ * build cannot read as a name — null, a field an older payload never sent, and
+ * anything outside the `string | null` contract — reads as "the server has no
+ * value" for that one row, instead of refusing the whole page over it.
+ */
+function joined(value: unknown): string | null { return typeof value === "string" ? value : null; }
 function array<T>(value: unknown, parser: Parser<T>): T[] { return Array.isArray(value) ? value.map(parser) : invalid(); }
 function areas(value: unknown): AreaMap { try { return parseAreas(value); } catch { return invalid(); } }
 function counts(value: unknown, keys: string[]): Record<string, number> {
@@ -82,7 +87,7 @@ function attentionItem(value: unknown): AttentionItem {
   return {
     type: string(r.type), attendance_id: id(r.attendance_id), person_id: id(r.person_id),
     shift_date: string(r.shift_date), chase_state: string(r.chase_state),
-    person_display_name: optional(r.person_display_name, string), person_slug: optional(r.person_slug, string),
+    person_display_name: joined(r.person_display_name), person_slug: joined(r.person_slug),
   };
 }
 export interface HomeData { role: string; areas: AreaMap; summary: HomeSummary; needs_attention: AttentionItem[] }

@@ -22,6 +22,7 @@
  */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { RouterProvider, createMemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -260,7 +261,8 @@ describe("sign out while the change-password POST is in flight", () => {
     fireEvent.click(submitButton());
     await waitFor(() => expect(changePosts()).toBe(1));
 
-    expect(submitButton()).toBeDisabled();
+    // Marked unavailable without being removed from the keyboard (see §5).
+    expect(submitButton()).toHaveAttribute("aria-disabled", "true");
     expect(screen.getByRole("button", { name: /sign out/i })).not.toBeDisabled();
   });
 
@@ -416,5 +418,240 @@ describe("the session-recovery banner", () => {
     expect(region).toHaveTextContent(/your server session could not be verified/i);
     // The retry control belongs to the same announcement.
     expect(region).toHaveTextContent(/check session/i);
+  });
+
+  /**
+   * QA `sigma-w5-gate` **M-28**. A live region has to *exist* before its text
+   * changes for the change to be announced: a `role="status"` node inserted
+   * already carrying its message is the one shape most screen readers stay
+   * quiet about. The same codebase gets this right for the W3 read state
+   * (`primitives.tsx` — one host, mounted in every state).
+   */
+  it("exists before its text, and the text is inserted into the node that was already there", async () => {
+    // A session read that has not answered yet: the gate is still deciding, so
+    // the recovery copy is not shown — but the region it will go in must be.
+    let release: (response: Response) => void = () => undefined;
+    sessionResponse = () => new Promise<Response>((resolve) => (release = resolve));
+    mountApp("/");
+
+    const host = await screen.findByTestId("auth-feedback");
+    const region = host.querySelector("[role='status']");
+    expect(region).not.toBeNull();
+    expect(region).toHaveTextContent("");
+
+    // Empty, it may not cost the grid above it a gap track or a padded box.
+    const empty = getComputedStyle(region!);
+    expect(empty.position).toBe("absolute");
+    expect(empty.padding).toBe("0px");
+
+    // Now let the read settle with no answer about the cookie. The copy has to
+    // arrive *inside the same node*, not with a replacement for it.
+    await act(async () => {
+      release(json(500, { detail: "boom" }));
+    });
+
+    await waitFor(() =>
+      expect(region).toHaveTextContent(/your server session could not be verified/i),
+    );
+    expect(host.querySelector("[role='status']")).toBe(region);
+    expect(getComputedStyle(region!).position).not.toBe("absolute");
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* 5. The pending submit control keeps the keyboard (QA M-29)                   */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Disabling the focused element blurs it, so the real `disabled` attribute on
+ * the pressed submit button dropped the keyboard to `<body>` for the whole 15 s
+ * the POST may take. `primitives.tsx:120-128` names this hazard and answers it
+ * for Retry: stay mounted, mark `aria-disabled`, and let the handler be what
+ * refuses the second press.
+ */
+describe("the change-password submit control while the POST is pending", () => {
+  it("keeps the keyboard on itself instead of dropping it to <body>", async () => {
+    changePasswordResponse = hangs;
+    await reachChangeScreen();
+
+    fillValidForm();
+    const submit = submitButton();
+    submit.focus();
+    fireEvent.click(submit);
+    await waitFor(() => expect(changePosts()).toBe(1));
+
+    // Same element, still focused, and announced as unavailable rather than
+    // removed from the accessibility tree.
+    expect(submitButton()).toBe(submit);
+    expect(document.activeElement).toBe(submit);
+    expect(submit).toHaveAttribute("aria-disabled", "true");
+    expect(submit).not.toHaveAttribute("disabled");
+    expect(submit).toHaveAttribute("aria-busy", "true");
+    // The one way out of a request that may never answer.
+    expect(screen.getByRole("button", { name: /sign out/i })).not.toBeDisabled();
+  });
+
+  it("refuses a second submit in the handler, so no second POST is sent", async () => {
+    changePasswordResponse = hangs;
+    await reachChangeScreen();
+
+    fillValidForm();
+    const submit = submitButton();
+    submit.focus();
+    fireEvent.click(submit);
+    await waitFor(() => expect(changePosts()).toBe(1));
+
+    // An `aria-disabled` control is still clickable — and still activates the
+    // form from the keyboard — so the refusal has to live in the handler.
+    fireEvent.click(submit);
+    fireEvent.keyDown(submit, { key: "Enter" });
+    submit.click();
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(changePosts()).toBe(1);
+    expect(document.activeElement).toBe(submit);
+  });
+
+  /**
+   * The other way this form is submitted: Enter from one of the password
+   * fields. The pressed control is then the *field*, not the button, so making
+   * the button `aria-disabled` saves nothing — the real `disabled` attribute on
+   * the three inputs blurs whichever one the visitor was typing in, and the
+   * keyboard ends on `<body>` for the whole deadline again.
+   *
+   * jsdom does not implement implicit submission, so Enter is spelled out the
+   * way the browser performs it: the key event on the field, then `submit` on
+   * the field's own form. Focus is not moved by either.
+   *
+   * jsdom also does not blur an element when it is disabled, so the
+   * `activeElement` assertions below pass either way here — the attribute
+   * assertions are what hold the fix in this suite, and the real blur is
+   * checked in headless Chrome (`w5-carry/focus-check/`).
+   */
+  it("keeps the keyboard in the form when Enter is pressed from a field", async () => {
+    changePasswordResponse = hangs;
+    await reachChangeScreen();
+
+    fillValidForm();
+    const field = screen.getByLabelText(/confirm new password/i);
+    field.focus();
+    fireEvent.keyDown(field, { key: "Enter" });
+    fireEvent.submit(field.closest("form")!);
+    await waitFor(() => expect(changePosts()).toBe(1));
+
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement).toBe(field);
+    expect(field).not.toHaveAttribute("disabled");
+    // Still in the tab order and still announced, just not editable.
+    expect(field).toHaveAttribute("readonly");
+    expect(screen.getByLabelText(/current password/i)).toHaveAttribute("readonly");
+    expect(screen.getByLabelText(/^new password$/i)).toHaveAttribute("readonly");
+    expect(screen.getByRole("button", { name: /sign out/i })).not.toBeDisabled();
+  });
+
+  it("does not let the fields be edited while the POST is pending", async () => {
+    changePasswordResponse = hangs;
+    await reachChangeScreen();
+
+    fillValidForm("temp-pass", "newpassword");
+    const field = screen.getByLabelText(/^new password$/i) as HTMLInputElement;
+    field.focus();
+    fireEvent.keyDown(field, { key: "Enter" });
+    fireEvent.submit(field.closest("form")!);
+    await waitFor(() => expect(changePosts()).toBe(1));
+
+    // Typing is what a person does; `user-event` honours `readonly` where
+    // `fireEvent.change` writes straight past it.
+    await userEvent.type(field, "typed-while-pending");
+    expect(field.value).toBe("newpassword");
+    expect(changePosts()).toBe(1);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* 6. Focus after the deadline remounts the form (QA M-3)                       */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The deadline is the one rejection path that unmounts this form: it is an
+ * *unverified* outcome, so the provider drops session knowledge to unknown, the
+ * derived gate closes, and the form is remounted only when `GET /session`
+ * answers that the visitor is still signed in and still owes a password. The
+ * focus the catch placed on the message went with the old tree, so the keyboard
+ * ended on `<body>` and the provider's explanation — the only thing that submit
+ * produced — was not in the tab order either.
+ */
+describe("focus after the change-password deadline", () => {
+  it("lands on the recovery message the remounted form shows", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    changePasswordResponse = hangs;
+    await reachChangeScreen();
+
+    fillValidForm();
+    const submit = submitButton();
+    submit.focus();
+    fireEvent.click(submit);
+    await waitFor(() => expect(changePosts()).toBe(1));
+
+    await act(async () => {
+      vi.advanceTimersByTime(20_000);
+    });
+
+    const alert = await screen.findByText(/could not confirm whether your password was changed/i);
+    // The gate really did take the form away and bring it back.
+    expect(changeScreen()).toBeTruthy();
+    expect(submitButton()).not.toBe(submit);
+    expect(document.activeElement).toBe(alert);
+  });
+
+  it("does not take focus from a visitor who moved elsewhere", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    changePasswordResponse = hangs;
+    await reachChangeScreen();
+
+    fillValidForm();
+    fireEvent.click(submitButton());
+    await waitFor(() => expect(changePosts()).toBe(1));
+    await act(async () => {
+      vi.advanceTimersByTime(20_000);
+    });
+    await screen.findByText(/could not confirm whether your password was changed/i);
+
+    // They read the message and tabbed on to the way out.
+    const signOut = screen.getByRole("button", { name: /sign out/i });
+    signOut.focus();
+    // Anything that re-renders the form with the same message standing.
+    fireEvent.change(screen.getByLabelText(/current password/i), {
+      target: { value: "temp-pass-2" },
+    });
+
+    expect(document.activeElement).toBe(signOut);
+  });
+
+  it("still lands on the field for a 400 and on the message for a 429", async () => {
+    // The paths that do *not* unmount keep the behaviour the W4 gate closed:
+    // the remount handler may not pull focus off the field that needs fixing.
+    for (const [status, expected] of [
+      [400, "current"],
+      [429, "alert"],
+    ] as const) {
+      changePasswordResponse = () => json(status, { detail: "refused" });
+      const { view } = await reachChangeScreen();
+
+      fillValidForm();
+      fireEvent.click(submitButton());
+      await screen.findByRole("alert");
+
+      expect(document.activeElement).toBe(
+        expected === "current"
+          ? screen.getByLabelText(/current password/i)
+          : screen.getByRole("alert"),
+      );
+      view.unmount();
+      fetchMock.mockClear();
+      signedIn = null;
+    }
   });
 });
