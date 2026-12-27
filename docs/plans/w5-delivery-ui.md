@@ -361,9 +361,9 @@ the same `/api/v1/platform` prefix, tags and error responses.
 | `task` | the §3.5 task shape, including `assignee`, `submitted_by`, `milestone` |
 | `project: {id, slug, name}` | `delivery_projects` via the join |
 | `waiting_since` | `delivery_tasks.submitted_at` (same column, named for the screen; no new source) |
-| `allowed_actions` | §6 — `accept` is `{authorized: true, eligible: false, reason: "SELF_ACCEPTANCE_FORBIDDEN"}` when `submitted_by_user_id == actor.id` |
+| `allowed_actions` | §6 — `task.accept` is `{authorized: true, eligible: false, reason: "SELF_ACCEPTANCE_FORBIDDEN"}` when `submitted_by_user_id == actor.id` |
 
-- **Self-submitted work stays visible** with `accept.eligible: false` and a reason, rather than
+- **Self-submitted work stays visible** with `task.accept.eligible: false` and a reason, rather than
   being filtered out. The actor submitted it, so they demonstrably can see it; hiding it would be
   theatre, and the screen needs to explain *why* — the same reasoning the matrix uses for returning
   409 `SELF_ACCEPTANCE_FORBIDDEN` instead of 404 (`docs/authz-matrix.md:72-74`).
@@ -406,58 +406,82 @@ the contract.
 Goal, from the assignment: the frontend has **no business logic**. A screen must not decide whether
 to show an Accept button by reasoning about roles, membership, status and submitter.
 
-### 6.1 Shape — concrete capabilities, nothing speculative
+### 6.1 The capability table — one authoritative map
 
-`allowed_actions` publishes **only actions whose outcome is decidable at read time**, from facts the
-read already batches. Everything else is left to the write's own error. An entry is
-`{authorized, eligible, reason}`:
-
-```jsonc
-"allowed_actions": {
-  "accept":   {"authorized": true,  "eligible": false, "reason": "SELF_ACCEPTANCE_FORBIDDEN"},
-  "submit":   {"authorized": true,  "eligible": false, "reason": "INVALID_TRANSITION"},
-  "reopen":   {"authorized": true,  "eligible": true,  "reason": null},
-  "commit":   {"authorized": true,  "eligible": true,  "reason": null},
-  "uncommit": {"authorized": true,  "eligible": false, "reason": "SCOPE_UNCHANGED"}
-},
-"allowed_status_targets": ["in_progress"],
-"editable_fields": ["description", "status"]
-```
+Every entry is `{authorized, eligible, reason}`:
 
 - `authorized` — may this actor perform this action on this object: role, area, project authority,
   assignment. Never depends on the object's status.
-- `eligible` — would it succeed against this object's **current state**. `null` means *not decidable
-  at read time*; the write's own error is the answer, and the UI must not pretend otherwise.
+- `eligible` — would it succeed against this object's **current state**.
 - `reason` — when `eligible` is `false`, the exact stable `error.code` the write would return.
 
-**The published set, per object:**
+Each key is one of two kinds, and the kind is fixed per key, not per request:
 
-| Object | Capabilities | Instead of a generic `update` |
-|---|---|---|
-| **Task** | `submit`, `accept`, `reopen`, `commit`, `uncommit` | `allowed_status_targets` — the statuses this actor may move this task to *from its current status*, and `editable_fields` — the fields this actor may edit on it |
-| **Member row** | `delete` | — |
-| **Milestone** | `delete` | — |
-| **Repo link** | `delete` — on `DELETE /projects/{project_id}/repo-link/{repo_link_id}` (§2.1) | — |
-| **Icon** (§7) | `delete` | — |
+- **full** — `authorized` and `eligible` are both booleans, because the outcome is decidable from
+  facts the read already batches (§6.3).
+- **authorization-only** — `authorized` is a boolean and **`eligible` is always `null`**, because
+  the outcome depends on the *request body* a read does not have. `null` means "not decidable at
+  read time"; the write's own error is the answer, and the UI must not pretend otherwise.
 
-**There is no `update` capability and no `update.eligible`.** A field set cannot predict a
-transition: with a task at `todo`, `{status: "todo"}` is refused `INVALID_TRANSITION` and
-`{status: "in_progress"}` succeeds, and both have the identical field set
-(`_PATCH_EDGES`, `delivery/tasks.py:584-591`). Member update has the same problem — eligibility
-depends on the requested `kind`, not on whether `kind` was sent. So the two things a screen actually
-needs are published as **values, not verdicts**: `allowed_status_targets` is computed by filtering
-`_PATCH_EDGES` on the task's live status and the actor's authority, and `editable_fields` is the
-field list that authority permits (`{title, weight, milestone_id, assignee_user_id, description,
-status}` for manager authority, `{description, status}` for an assignee). A board can then render
-exactly the drop targets that will be accepted, which a boolean never could.
+**Every key listed below is always present on its object**, for every caller, whatever their
+authority. An authorization-only key is *not* an absent key: it tells a screen whether to render the
+control, and says nothing about whether the submission will be accepted. Absence means only one
+thing — the key is not in this table.
 
-**Deliberately not published, with the reason:**
+| Object carrying it | Key | Kind | `eligible` is decided by |
+|---|---|---|---|
+| **Portfolio** (`GET /projects`, on `meta`) | `project.create` | authorization-only | slug collision is in the body |
+| **Project** | `project.update` | authorization-only | `INVALID_TRANSITION` depends on the requested `status` |
+| | `member.add` | authorization-only | eligibility depends on the requested `user_id` and `kind` |
+| | `milestone.create` | authorization-only | title collision is in the body |
+| | `task.create` | authorization-only | weight, milestone and assignee are in the body |
+| | `scope.baseline_set` | authorization-only | `BASELINE_UNCHANGED` compares the committed task-id set against the latest baseline's `task_ids_json` (`delivery/tasks.py:1065-1072`) — a per-project aggregate plus a JSON parse, not batchable across a page |
+| | `repo_link.create` | authorization-only | the provider repo id is in the body |
+| | `icon.upload` | authorization-only | the image bytes are the body |
+| **Milestone** | `milestone.update` | authorization-only | title collision is in the body |
+| | `milestone.delete` | **full** | `MILESTONE_NOT_EMPTY` — total task count per milestone (§6.3) |
+| **Member** | `member.update` | authorization-only | eligibility depends on the requested `kind` |
+| | `member.delete` | **full** | `LAST_MANAGER` and `MEMBER_HAS_TASKS` (§6.3) |
+| **Task** | `task.update` | authorization-only | which edit, and to what value, is in the body — see `allowed_status_targets` and `editable_fields` below |
+| | `task.submit` | **full** | status and assignment, both columns on the row |
+| | `task.accept` | **full** | status, and `submitted_by_user_id == actor` |
+| | `task.reopen` | **full** | status |
+| | `task.commit` | **full** | `committed` |
+| | `task.uncommit` | **full** | `committed` and status |
+| **Repo link** | `repo_link.delete` | **full** | existence — the row is loaded by the detail read. Targets `DELETE /projects/{project_id}/repo-link/{repo_link_id}` (§2.1) |
+| **Icon** (§7) | `icon.delete` | **full** | existence — whether the project has an icon row |
 
-| Action | Why not |
-|---|---|
-| `scope.baseline_set` | `BASELINE_UNCHANGED` compares the project's current committed task-id set against the latest baseline's `task_ids_json` (`delivery/tasks.py:1065-1072`). That is a per-project aggregate *plus* a JSON parse, not batchable across a page. The button is always offered to an authorized actor; a no-op re-baseline returns 409 and the UI shows it. |
-| `member.update`, `milestone.update`, `project.update`, every create | Eligibility depends on the payload (`kind`, a title that may collide, a slug), which a read does not have. Authorization is published for these as `authorized` with `eligible: null`, so a screen still knows whether to show the control. |
-| `task.accept` self-check on *lists* | Published — `is_submitter` is a column already on the row, so this one *is* free. |
+Nothing else is published. `project.delete` is absent because there is no such route.
+
+**Two sibling fields carry what `task.update` cannot.** A field set cannot predict a transition:
+with a task at `todo`, `{status: "todo"}` is refused `INVALID_TRANSITION` and
+`{status: "in_progress"}` succeeds, and both have the identical field set (`_PATCH_EDGES`,
+`delivery/tasks.py:584-591`). So the two things a board actually needs are published as **values,
+not verdicts**, beside `allowed_actions` on every task:
+
+```jsonc
+"allowed_actions": {
+  "task.update":   {"authorized": true, "eligible": null,  "reason": null},
+  "task.submit":   {"authorized": true, "eligible": false, "reason": "INVALID_TRANSITION"},
+  "task.accept":   {"authorized": true, "eligible": false, "reason": "SELF_ACCEPTANCE_FORBIDDEN"},
+  "task.reopen":   {"authorized": true, "eligible": true,  "reason": null},
+  "task.commit":   {"authorized": true, "eligible": true,  "reason": null},
+  "task.uncommit": {"authorized": true, "eligible": false, "reason": "SCOPE_UNCHANGED"}
+},
+"allowed_status_targets": ["in_progress"],
+"editable_fields": ["title", "milestone_id", "assignee_user_id", "description", "status"]
+```
+
+- `allowed_status_targets` — the statuses this actor may move this task to **from its current
+  status**, computed by filtering `_PATCH_EDGES` on the live status and the actor's authority.
+- `editable_fields` — the fields this actor may edit on **this** task now. Authority sets the
+  baseline list (`{title, weight, milestone_id, assignee_user_id, description, status}` for manager
+  authority, `{description, status}` for an assignee), **and `weight` is omitted once the task is
+  `committed`**: a committed task refuses even a valid weight with `409 WEIGHT_IMMUTABLE`
+  (`delivery/tasks.py:570-577`), so leaving it in the list would offer an edit that always fails.
+  `committed` is a column on the row, so this costs nothing.
+
+Both lists are `[]` for an actor with no authority to patch at all.
 
 `reason` only ever appears on an object the caller can already read, which is the same condition
 under which the matrix permits a non-404 refusal (`docs/authz-matrix.md:74-76`).
@@ -465,8 +489,7 @@ under which the matrix permits a non-404 refusal (`docs/authz-matrix.md:74-76`).
 **An unauthorized action never carries a reason.** `authorized: false` always comes with
 `reason: null`, even when a specific code exists (`FIELD_NOT_PERMITTED` is reported by the write,
 not pre-announced by the read), because "you are not a manager here" and "this is not actionable"
-must not be distinguishable beyond what `my_authority` already says. `allowed_status_targets` and
-`editable_fields` are `[]` for an actor with no authority to patch at all.
+must not be distinguishable beyond what `my_authority` already says.
 
 ### 6.2 Two predicate families, kept apart — and why that is not optional
 
@@ -525,17 +548,18 @@ only place the two are combined, and it is combined into a response, not into a 
 ### 6.3 The facts each capability needs, and the query that loads them
 
 A read model must not fetch facts per object — that is the §3.1 N+1 in a different costume. Every
-published capability below names its facts and the **one batched query** that supplies them; a
-capability whose facts cannot be batched is not published (§6.1).
+**full** key of §6.1 names its facts and the **one batched query** that supplies them below. An
+authorization-only key needs no state facts at all — that is what makes it authorization-only — so
+only the full keys appear here.
 
 | Capability | Facts it needs | Batched query that loads them |
 |---|---|---|
-| `submit`, `accept`, `reopen`, `commit`, `uncommit`; `allowed_status_targets`; `editable_fields` | `status`, `committed`, `assignee_user_id`, `submitted_by_user_id` | **None.** All four are columns on the task row the page already fetched. `is_submitter` is `submitted_by_user_id == actor.user_id`. |
+| `task.submit`, `task.accept`, `task.reopen`, `task.commit`, `task.uncommit`; `allowed_status_targets`; `editable_fields` | `status`, `committed`, `assignee_user_id`, `submitted_by_user_id` | **None.** All four are columns on the task row the page already fetched. `is_submitter` is `submitted_by_user_id == actor.user_id`. |
 | project authority (every capability) | the caller's membership `kind` on each project in the page | the §3.1 page-scoped membership batch, query 1 — never a per-item `project_authority` call |
-| member `delete` → `LAST_MANAGER` | `manager_count` per project | `SELECT project_id, count(*) FROM delivery_project_members WHERE project_id IN (...) AND kind = 'manager' GROUP BY 1` |
-| member `delete` → `MEMBER_HAS_TASKS` | assigned-task count per member | `SELECT assignee_user_id, count(*) FROM delivery_tasks WHERE project_id = :p AND assignee_user_id IN (:page_member_user_ids) GROUP BY 1`, served by `ix_delivery_tasks_assignee_status` (`models.py:493`). One query for the whole members list; the write re-counts the same thing under the lock (`delivery/routes.py:566-571`). |
-| milestone `delete` → `MILESTONE_NOT_EMPTY` | **total** task count per milestone | the §3.4 grouped rollup, with a plain `count(*)` column added beside its committed-only counts — emptiness is about *all* tasks, not committed ones |
-| repo link / icon `delete` | existence of the row | already loaded by the detail read |
+| `member.delete` → `LAST_MANAGER` | `manager_count` per project | `SELECT project_id, count(*) FROM delivery_project_members WHERE project_id IN (...) AND kind = 'manager' GROUP BY 1` |
+| `member.delete` → `MEMBER_HAS_TASKS` | assigned-task count per member | `SELECT assignee_user_id, count(*) FROM delivery_tasks WHERE project_id = :p AND assignee_user_id IN (:page_member_user_ids) GROUP BY 1`, served by `ix_delivery_tasks_assignee_status` (`models.py:493`). One query for the whole members list; the write re-counts the same thing under the lock (`delivery/routes.py:566-571`). |
+| `milestone.delete` → `MILESTONE_NOT_EMPTY` | **total** task count per milestone | the §3.4 grouped rollup, with a plain `count(*)` column added beside its committed-only counts — emptiness is about *all* tasks, not committed ones |
+| `repo_link.delete`, `icon.delete` | existence of the row | already loaded by the detail read |
 
 **`manager_count` uses W4's predicate exactly — manager *rows*, no account-role join.**
 `count_project_managers` counts every `kind='manager'` row and deliberately does not join `users`
@@ -554,28 +578,43 @@ a rollup the Milestones tab already runs, and nothing at all on task lists or th
 
 ### 6.4 How it stays honest
 
-1. **Tests assert the identity, not the two implementations.** For every cell of the authorization
-   matrix, a test asserts `allowed_actions[action].authorized` is `true` **iff** driving the
-   corresponding write gets past authorization (2xx, or a 409/422 that is *not* an authorization
-   refusal), and that `eligible: false` with a non-null `reason` predicts that write's exact
-   `error.code`. The matrix is already parametrized and already the source of record
-   (`backend/tests/test_w4_authz_matrix.py`, mirrored into `docs/authz-matrix.md`), so this is a
-   second assertion over an existing table rather than a new table.
-2. **A replay-purity test.** A test asserts that the replay path reaches **no** `eligible_*`
+1. **The key set equals the §6.1 table, exactly.** For each object — portfolio, project, milestone,
+   member, task, repo link, icon — a test asserts `set(allowed_actions.keys())` equals that object's
+   row set in §6.1: no key missing, **and no key present that the table does not list**. Driven for
+   every role and authority, so the key set is proven independent of the caller — a screen can rely
+   on reading `allowed_actions["task.accept"].authorized` without an existence check.
+2. **Authorization-only keys are present with `eligible: null`.** For every key the table marks
+   authorization-only, a test asserts the entry exists, `eligible is None` and `reason is None`,
+   under every authority — including authorities that would succeed. This is the test that stops
+   "unknown eligibility" from degrading into "absent capability".
+3. **Full keys match the write outcome.** For every cell of the authorization matrix, a test asserts
+   `allowed_actions[key].authorized` is `true` **iff** driving the corresponding write gets past
+   authorization (2xx, or a 409/422 that is *not* an authorization refusal), and for **full** keys
+   that `eligible: false` with a non-null `reason` predicts that write's exact `error.code` while
+   `eligible: true` reaches a 2xx. The matrix is already parametrized and already the source of
+   record (`backend/tests/test_w4_authz_matrix.py`, mirrored into `docs/authz-matrix.md`), so this
+   is a second assertion over an existing table rather than a new table.
+4. **A replay-purity test.** A test asserts that the replay path reaches **no** `eligible_*`
    predicate — by spying on the module and asserting zero calls during a replayed submit, accept,
    reopen and delete — and that the existing `test_w4_review2_fixes.py` replay regressions still
    pass unchanged. This is the guard that stops a later refactor from quietly folding state back
    into authorization.
-3. **An ordering test.** For each `If-Match` route, a request that is both stale **and** ineligible
+5. **An ordering test.** For each `If-Match` route, a request that is both stale **and** ineligible
    returns **412**, not 409 — the W4 ordering, re-asserted after the refactor.
-4. **`manager_count` equals `count_project_managers`.** A fixture with one manager account plus a
+6. **`manager_count` equals `count_project_managers`.** A fixture with one manager account plus a
    `viewer` holding a stale `kind='manager'` row asserts the read's batched count and
    `count_project_managers` return the same number (2), and that `member.delete` reports
    `eligible: true` there — the read must not be stricter than the write.
-5. **`allowed_status_targets` is exactly the accepted set.** For each (authority, current status)
+7. **`allowed_status_targets` is exactly the accepted set.** For each (authority, current status)
    pair, every status in the list is accepted by `PATCH` and every status outside it is refused
-   `INVALID_TRANSITION` or `FIELD_NOT_PERMITTED`. Same for `editable_fields`.
-6. The Reviews-queue SQL predicate (§4) is the one place an authorization rule *must* exist twice,
+   `INVALID_TRANSITION` or `FIELD_NOT_PERMITTED`.
+8. **`editable_fields` is exactly the accepted set, including the committed case.** For each
+   authority, patching any single field in the list succeeds and any field outside it is refused
+   `FIELD_NOT_PERMITTED`. The committed-task case is asserted directly: a manager reading a
+   `committed` task gets a list **without** `weight`, and patching `weight` there returns
+   `409 WEIGHT_IMMUTABLE`; after an uncommit, `weight` is back in the list and the same patch
+   succeeds.
+9. The Reviews-queue SQL predicate (§4) is the one place an authorization rule *must* exist twice,
    because a cross-project filter cannot be a Python function. It gets a dedicated test: for a
    fixture matrix of roles × membership kinds × projects, the set of project ids the SQL returns
    must equal the set for which `project_authority` resolves to `admin` or `manager`.
@@ -807,7 +846,7 @@ Backend tests for this lane, all on **PG17 and SQLite**:
 4. **Reviews queue authority** — the §4 set-equality test, plus: a `viewer` and an unassigned
    manager get an empty list; a `project_id` filter naming a project without manager authority
    returns an empty list and no 404 that confirms existence; self-submitted rows appear with
-   `authorized: true, eligible: false, reason: SELF_ACCEPTANCE_FORBIDDEN`.
+   `task.accept` = `{authorized: true, eligible: false, reason: "SELF_ACCEPTANCE_FORBIDDEN"}`.
 5. **Reviews queue plan check** — the §4 `EXPLAIN` / `EXPLAIN QUERY PLAN` assertion against a
    representative large backlog on **both** engines: page and count queries use the proposed partial
    index, neither plan sorts the full matching set. Output goes in the receipts. This gate is
@@ -849,7 +888,11 @@ Backend tests for this lane, all on **PG17 and SQLite**:
 - **Receipt before version.** An identical `PUT` retried with the **same `Idempotency-Key` and the
   now-stale original `If-Match`** returns the **stored 200**, not 412 — the regression that this
   ordering exists for. A *different* body under the same key is still `409
-  IDEMPOTENCY_KEY_REUSED`, and a stale `If-Match` with **no** key is still 412.
+  IDEMPOTENCY_KEY_REUSED`. And the stale case proper: a `PUT` with a **fresh `Idempotency-Key`** and
+  a stale `If-Match` is **412** — a new key has no receipt to replay, so the version check decides.
+  (`Idempotency-Key` stays **required** on `PUT`; omitting it is `400 IDEMPOTENCY_KEY_REQUIRED`
+  before any version check, `concurrency.py:181-199`, so a keyless request can never be the stale
+  test.)
 - **DELETE pair.** Keyless retry → 412; keyed retry → replayed 200, including when the icon is
   already gone.
 - **Serve.** `GET` returns `image/png` with `nosniff` and `no-store`; a non-member and a project
