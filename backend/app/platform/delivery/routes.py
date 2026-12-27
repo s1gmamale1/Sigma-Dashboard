@@ -265,17 +265,13 @@ def patch_project(
         values: dict = {key: fields[key] for key in ("name", "description") if key in fields}
         if "status" in fields and fields["status"] is not None:
             new_status = fields["status"]
-            if new_status == project.status:
-                # Re-asserting the current status is not a transition. Saying so keeps
-                # "archive" and "already archived" distinguishable for the UI.
-                raise DeliveryError(
-                    409,
-                    "INVALID_TRANSITION",
-                    f"This project is already {new_status}.",
-                    {"status": project.status},
-                )
-            values["status"] = new_status
-            values["archived_at"] = ctx.now if new_status == "archived" else None
+            # Re-asserting the current status is a **no-op for that field**, not a
+            # conflict: a client editing a project sends the whole form back, so
+            # `{name, status}` with an unchanged status must rename it rather than
+            # 409. Only a real edge writes `status`/`archived_at`.
+            if new_status != project.status:
+                values["status"] = new_status
+                values["archived_at"] = ctx.now if new_status == "archived" else None
         before = {"name": project.name, "status": project.status, "version_before": project.version}
         updated = versioned_update(ctx.db, DeliveryProject, project.id, expected, values, now=ctx.now)
         if updated is None:  # pragma: no cover - no guard predicate on this route

@@ -124,6 +124,142 @@ via `/viper/project-condition`; admins additionally create/edit/archive/delete f
 | `POST` | `/projects/{topic_id}/logs` | Admin | Append a timestamped log entry and bump `last_activity_at`. |
 | `DELETE` | `/projects/{topic_id}/logs/{log_id}` | Admin | Remove a single log entry. |
 
+### Delivery (W4) — `/api/v1/platform/projects`
+
+The W4 delivery API. **Separate from the legacy `/projects` family above**, which tracks
+per-topic project *condition*: these are `delivery_*` tables and the `projects` platform area,
+and the two never share a row. Full authorization table: `docs/authz-matrix.md`. Generated
+types and a typed client: `contracts/`.
+
+Auth is the cookie session (`X-CSRF-Token` on unsafe methods) or the legacy bearer. Every route
+gates on the `projects` area — `read`+`write` for `admin` and `manager`, `read` for `viewer` —
+and then on **object authority**: `admin` on every project, `manager` on the projects whose
+membership row says `kind='manager'`, `member` on any other membership, `none` otherwise.
+Authority `none` is the generic **404** on every project-scoped route, read or write: a Project
+Manager who is not assigned to a project cannot tell it exists.
+
+#### Headers
+
+| Header | Direction | Rule |
+|---|---|---|
+| `If-Match: "<version>"` | request | Required on every write to an existing row. Missing → **428** `IF_MATCH_REQUIRED`. `*`, a weak validator (`W/"1"`), a list or a non-integer → **400** `IF_MATCH_INVALID` — an exact version is required; "any existing version" is not accepted. Stale → **412** `VERSION_CONFLICT` with `error.details.current_version`. |
+| `ETag: "<version>"` | response | On every single-object read and every successful write. Always the quoted integer `version`. |
+| `Idempotency-Key` | request | Required on every create: missing or blank → **400** `IDEMPOTENCY_KEY_REQUIRED`, longer than 200 characters → **400** `IDEMPOTENCY_KEY_INVALID` (with `error.details.max_length`). Optional on updates. Same key + a different body → **409** `IDEMPOTENCY_KEY_REUSED`. Keys are scoped per account, so one user's key can never replay another's. |
+| `Idempotency-Replayed: true` | response | Present only when the server replayed a stored response instead of acting again. The body is byte-for-byte the original. |
+| `Retry-After: 1` | response | Only on the **503** `WRITE_CONFLICT_RETRY` that follows exhausted lock-contention retries. |
+| `Cache-Control: no-store` + `Pragma: no-cache` | response | On every `/api/v1/platform` response, reads and errors included. |
+| `X-Viper-Token` | request | Never authenticates a platform route — the allowlist confines it to `/api/v1/viper/*`. A request presenting only this header is **401**. |
+
+`ETag`, `Idempotency-Replayed`, `Retry-After` and `X-Sigma-Auth-State` are listed in
+`Access-Control-Expose-Headers`, so browser JS can read them.
+
+**When a create is retried, send the same `Idempotency-Key`.** When an update is retried, send
+the key *and* the original `If-Match`: the key is resolved **first**, so a retry of a request
+that already succeeded replays its stored 200 rather than failing the now-stale `If-Match`.
+
+#### Reads
+
+| Method | Path | Who | Returns |
+|---|---|---|---|
+| `GET` | `/` | `projects:read` | `{items, total}`. Admin sees every project; everyone else sees their memberships, and a non-member gets an empty list. Query: `status`, `limit` (1–100, default 50), `offset`. |
+| `GET` | `/{project_id}` | authority ≠ none | The project plus `my_authority`, `repo_link` and `counts {milestones, tasks, committed_tasks, members}`. Carries `ETag`. |
+| `GET` | `/{project_id}/members` | authority ≠ none | `{items, total}` — each with `user_id`, `username`, `display_name`, `account_role`, `kind`, `version`. |
+| `GET` | `/{project_id}/milestones` | authority ≠ none | `{items, total}`, ordered by `sort_order` then `id`. |
+| `GET` | `/{project_id}/tasks` | authority ≠ none | `{items, total}`. Query: `milestone_id`, `status`, `assignee_user_id`, `committed`, `limit`, `offset`. |
+| `GET` | `/{project_id}/tasks/{task_id}` | authority ≠ none | One task. Carries `ETag`. |
+| `GET` | `/{project_id}/progress` | authority ≠ none | The derived progress payload below. |
+| `GET` | `/{project_id}/activity` | authority ≠ none | `{items, total}` of scope and reopen events, newest first. Query: `kind`, `limit`, `offset`. Never truncated by a baseline. |
+
+#### Writes
+
+`Idem` = `Idempotency-Key` required. `IM` = `If-Match` required, on the row in parentheses.
+
+| Method | Path | Who | Headers | Body | Success | Conflicts |
+|---|---|---|---|---|---|---|
+| `POST` | `/` | admin, manager | Idem | `{slug, name, description?}` | **201** — the creator also gets a `kind='manager'` membership in the same transaction | 409 `SLUG_TAKEN` |
+| `PATCH` | `/{project_id}` | admin, PM | IM (project) | subset of `{name, description, status}` | 200 | — |
+| `POST` | `/{project_id}/members` | admin, PM | Idem | `{user_id, kind?}` | **201** | 409 `ALREADY_MEMBER`; 422 `MEMBER_ROLE_NOT_ELIGIBLE`; 404 if the account is unknown or inactive |
+| `PATCH` | `/{project_id}/members/{member_id}` | admin, PM | IM (member) | `{kind}` | 200 | 422 `MEMBER_ROLE_NOT_ELIGIBLE`; 409 `LAST_MANAGER` |
+| `DELETE` | `/{project_id}/members/{member_id}` | admin, PM | IM (member) | — | 200 `{deleted: true}` | 409 `LAST_MANAGER`; 409 `MEMBER_HAS_TASKS` |
+| `POST` | `/{project_id}/milestones` | admin, PM | Idem | `{title, description?, due_date?, sort_order?}` | **201** | 409 `MILESTONE_TITLE_TAKEN` |
+| `PATCH` | `/{project_id}/milestones/{id}` | admin, PM | IM (milestone) | subset of `{title, description, due_date, sort_order, status}` | 200 | 409 `MILESTONE_TITLE_TAKEN` |
+| `DELETE` | `/{project_id}/milestones/{id}` | admin, PM | IM (milestone) | — | 200 `{deleted: true}` | 409 `MILESTONE_NOT_EMPTY` |
+| `POST` | `/{project_id}/tasks` | admin, PM | Idem | `{title, description?, weight, milestone_id?, assignee_user_id?}` | **201** (`status='todo'`, `committed=false`) | 422 `WEIGHT_INVALID`; 404 on a foreign `milestone_id`; 409 `ASSIGNEE_NOT_MEMBER` |
+| `PATCH` | `/{project_id}/tasks/{task_id}` | gates on `projects` **read**; field set decided by object authority | IM (task) | subset of `{title, description, weight, milestone_id, assignee_user_id, status}` | 200 | 409 `WEIGHT_IMMUTABLE`; 409 `INVALID_TRANSITION`; 409 `ASSIGNEE_NOT_MEMBER`; 422 `FIELD_NOT_PERMITTED`; 404 with member authority and not the assignee |
+| `POST` | `/{project_id}/tasks/{task_id}/submit` | admin, PM, or a member-authority assignee | IM (task) | `{note?}` | 200 (`in_review`) | 409 `INVALID_TRANSITION` — only `in_progress` may be submitted |
+| `POST` | `/{project_id}/tasks/{task_id}/accept` | admin, PM, **not** the submitter | IM (task) | `{note?}` | 200 (`accepted`) | **409 `SELF_ACCEPTANCE_FORBIDDEN`**; 409 `TASK_NOT_IN_REVIEW` |
+| `POST` | `/{project_id}/tasks/{task_id}/reopen` | admin, PM | IM (task) | `{reason}` | 200 (`in_progress`, `reopen_count+1`) | 409 `INVALID_TRANSITION`; 422 on a blank `reason` |
+| `POST` | `/{project_id}/tasks/{task_id}/commit` | admin, PM | IM (task) | `{reason?}` | 200 (`committed=true`) | 409 `SCOPE_UNCHANGED` |
+| `POST` | `/{project_id}/tasks/{task_id}/uncommit` | admin, PM | IM (task) | `{reason}` | 200 (`committed=false`) | 409 `SCOPE_UNCHANGED`; 409 `CANNOT_UNCOMMIT_ACCEPTED` |
+| `POST` | `/{project_id}/scope/baseline` | admin, PM | Idem **and** IM (project) | `{reason?}` | **201** `{baseline, project}` | 409 `BASELINE_UNCHANGED` |
+| `POST` | `/{project_id}/repo-link` | admin, PM | Idem | `{provider, provider_repo_id, provider_repo_name?}` | **201** | 409 `PROJECT_ALREADY_LINKED`; 409 `REPO_ALREADY_LINKED` |
+| `DELETE` | `/{project_id}/repo-link` | admin, PM | IM (repo link) | — | 200 `{deleted: true}` | — |
+
+There is **no** task `DELETE`: a task leaves the picture by being uncommitted, which is recorded
+as a scope event, not by vanishing.
+
+#### Task lifecycle
+
+`todo → in_progress → in_review → accepted`, plus `in_review → in_progress` and
+`accepted → in_progress` (reopen) and `in_progress → todo` (park). No other edge exists; anything
+else is **409** `INVALID_TRANSITION`. `accepted` is not terminal — reopen is the only way out of
+it, and it is recorded. `PATCH` may drive only `todo ↔ in_progress`; `in_review` and `accepted`
+are reachable only through submit/accept/reopen, which record *who* did it.
+
+A reopen clears `submitted_by_user_id`, so the next submitter is the one barred from accepting.
+A member-authority assignee may `PATCH` only `description` and `status ∈ {todo, in_progress}`;
+sending `title`, `weight`, `milestone_id` or `assignee_user_id` is **422** `FIELD_NOT_PERMITTED`
+with the offending field names in `error.details.fields` — never a silent drop.
+
+#### Progress (derived, read-only)
+
+`GET /{project_id}/progress` is computed at read time. Nothing is stored, nothing is cached and
+nothing is settable — there is no percentage field anywhere in the schema.
+
+- `ratio` is **two integers** (`{numerator, denominator}` = accepted / committed weight), never a
+  float and never a percentage. The client formats it.
+- `complete` is `committed_task_count > 0 AND accepted_task_count == committed_task_count AND
+  accepted_weight == committed_weight`. **Empty scope is not complete**: zero committed units is
+  "nothing committed", not "everything accepted", and `0/0` is reported as-is, never divided.
+- `uncommitted` exists so uncommitted work is visible **without being counted**; it never enters
+  `ratio` or `complete`, accepted or not.
+- `baseline` is the current baseline (`MAX(sequence)`), `original_baseline` is `sequence = 1`.
+  Both are reported, so re-baselining cannot quietly become the new "original". `null` before any
+  baseline is set, and so is `scope_delta`.
+- `scope_changes` counters are **since the current baseline** — they answer "how far has scope
+  moved since we last agreed it". `GET /{project_id}/activity` keeps the full history.
+- `milestones[]` applies the same `complete` rule per milestone, with the same empty-scope rule.
+
+#### Delivery error codes
+
+Every code below is a frozen `Literal` union exported through OpenAPI, so a client branches on
+`error.code` instead of matching messages.
+
+| Status | Codes |
+|---|---|
+| `400` | `IF_MATCH_INVALID`, `IDEMPOTENCY_KEY_REQUIRED`, `IDEMPOTENCY_KEY_INVALID` |
+| `409` | `SLUG_TAKEN`, `ALREADY_MEMBER`, `LAST_MANAGER`, `MEMBER_HAS_TASKS`, `MILESTONE_TITLE_TAKEN`, `MILESTONE_NOT_EMPTY`, `ASSIGNEE_NOT_MEMBER`, `INVALID_TRANSITION`, `WEIGHT_IMMUTABLE`, `SCOPE_UNCHANGED`, `CANNOT_UNCOMMIT_ACCEPTED`, `BASELINE_UNCHANGED`, `SELF_ACCEPTANCE_FORBIDDEN`, `TASK_NOT_IN_REVIEW`, `PROJECT_ALREADY_LINKED`, `REPO_ALREADY_LINKED`, `IDEMPOTENCY_KEY_REUSED`, `IDEMPOTENCY_IN_PROGRESS`, `USER_HAS_DELIVERY_HISTORY` |
+| `412` | `VERSION_CONFLICT` (with `details.current_version`) |
+| `422` | `FIELD_NOT_PERMITTED`, `MEMBER_ROLE_NOT_ELIGIBLE`, `WEIGHT_INVALID`, plus the usual `VALIDATION_ERROR` |
+| `503` | `WRITE_CONFLICT_RETRY` (with `Retry-After: 1`) |
+
+**401, 403 and 404 keep the generic `HTTP_ERROR`**, deliberately: an unauthorized response must
+not reveal anything through its code either. Only refusals about an object the actor can already
+read carry a specific code — which is why `SELF_ACCEPTANCE_FORBIDDEN` and `FIELD_NOT_PERMITTED`
+are the only two that diverge from the generic 404.
+
+A **503 `WRITE_CONFLICT_RETRY`** is not a conflict with the request: it means the project write
+lock was contended past three whole-transaction retries. Retry it, after `Retry-After` seconds.
+
+#### One change to a legacy endpoint
+
+`DELETE /api/v1/users/{user_id}` gains one refusal: **409 `USER_HAS_DELIVERY_HISTORY`** when the
+account is named by any delivery history column (it created a project, is assigned a task,
+submitted or accepted one, reserved a repo link, created a scope baseline, or appears as a
+scope-event actor). Disable the account instead (`PATCH active=false`). It also refuses with
+**409 `LAST_MANAGER`** when deleting it would leave a project without a manager. The success
+contract and response shape are unchanged.
+
 ### Viper ingest (write API)
 | Method | Path | Auth | Purpose |
 |---|---|---|---|

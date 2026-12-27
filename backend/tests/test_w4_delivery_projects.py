@@ -381,22 +381,39 @@ def test_idempotency_key_on_an_update_wins_over_a_stale_if_match(env):
     assert retry.headers["Idempotency-Replayed"] == "true"
 
 
-def test_archive_transition_and_its_one_conflict(env):
-    client, _, settings = env
+def test_archive_transition_and_the_unchanged_status_no_op(env):
+    """Owner decision (stage 1 review): re-asserting the current status is a no-op for
+    that field, so a client can send its whole form back as `{name, status}`."""
+    client, db, settings = env
     project, _ = make_project(client, settings, "admin")
     archived = client.patch(
         f"{PREFIX}/{project['id']}", json={"status": "archived"}, headers=headers(settings, "admin", if_match=1)
     )
     data = envelope(archived, 200)["data"]
     assert data["status"] == "archived" and data["archived_at"] is not None
+    archived_at = data["archived_at"]
+
+    # The same status again succeeds and leaves `archived_at` exactly where it was —
+    # the timestamp must not be re-stamped by a repeat.
     repeat = client.patch(
-        f"{PREFIX}/{project['id']}", json={"status": "archived"}, headers=headers(settings, "admin", if_match=2)
+        f"{PREFIX}/{project['id']}",
+        json={"name": "Renamed", "status": "archived"},
+        headers=headers(settings, "admin", if_match=2),
     )
-    envelope(repeat, 409, code="INVALID_TRANSITION")
+    repeated = envelope(repeat, 200)["data"]
+    assert repeated["name"] == "Renamed" and repeated["status"] == "archived"
+    assert repeated["archived_at"] == archived_at
+    assert repeated["version"] == 3
+
     restored = client.patch(
-        f"{PREFIX}/{project['id']}", json={"status": "active"}, headers=headers(settings, "admin", if_match=2)
+        f"{PREFIX}/{project['id']}", json={"status": "active"}, headers=headers(settings, "admin", if_match=3)
     )
     assert envelope(restored, 200)["data"]["archived_at"] is None
+    # And re-asserting `active` on an active project is a no-op too.
+    again = client.patch(
+        f"{PREFIX}/{project['id']}", json={"status": "active"}, headers=headers(settings, "admin", if_match=4)
+    )
+    assert envelope(again, 200)["data"]["status"] == "active"
 
 
 # --------------------------------------------------------------------------- #
