@@ -212,6 +212,9 @@ def create_app() -> FastAPI:
     from .platform.delivery.reviews import router as delivery_reviews_router
     app.include_router(delivery_reviews_router)
 
+    from .platform.delivery.icon_routes import router as delivery_icon_router
+    app.include_router(delivery_icon_router)
+
     @app.middleware("http")
     async def _no_store_platform(request, call_next):
         # Every /api/v1/platform response — auth *and* the per-area reads, successes and

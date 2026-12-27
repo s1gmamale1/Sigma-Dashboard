@@ -88,6 +88,16 @@ DeliveryErrorCode = Literal[
     "TASK_NOT_IN_REVIEW",
     "PROJECT_ALREADY_LINKED",
     "REPO_ALREADY_LINKED",
+    # Project icons (§7.5). All 422 except `ICON_TOO_LARGE`, which is 413 — the refusal
+    # is about the request's size, not its content. Every one of them fires only on a
+    # project the actor can already write, so none discloses existence. The codes are
+    # `backend/app/icons.py`'s; this union is where they enter the published contract.
+    "ICON_EMPTY",
+    "ICON_TOO_LARGE",
+    "ICON_UNSUPPORTED_FORMAT",
+    "ICON_INVALID_IMAGE",
+    "ICON_DIMENSIONS_EXCEEDED",
+    "ICON_ANIMATED",
     # Legacy `delete_user`, refusing on delivery history it must not erase (§2.0)
     "USER_HAS_DELIVERY_HISTORY",
     # Contention, not conflict (503)

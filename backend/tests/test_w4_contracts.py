@@ -132,7 +132,8 @@ def test_the_delivery_error_envelope_is_referenced_by_the_delivery_routes(snapsh
         for path, operations in snapshot["paths"].items()
         if "/platform/projects" in path
         for method in operations
-        if method.upper() in ("POST", "PATCH", "DELETE")
+        # `PUT` joined the family with the W5 icon upload; it is a write like any other.
+        if method.upper() in ("POST", "PUT", "PATCH", "DELETE")
     }
     documented = {(method, path) for method, path, _ in referencing}
     assert writes == documented, sorted(writes - documented)

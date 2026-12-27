@@ -18,7 +18,12 @@ import os
 
 from sqlalchemy import delete, select
 
-from backend.app.models import DeliveryProject, DeliveryProjectMember, DeliveryRepoLink
+from backend.app.models import (
+    DeliveryMilestone,
+    DeliveryProject,
+    DeliveryProjectMember,
+    DeliveryRepoLink,
+)
 from backend.app.platform.delivery import concurrency
 from backend.app.platform.ids import MAX_PLATFORM_ID, parsed_path_id, path_id_in_range
 from backend.app.platform.sessions import CSRF_HEADER
@@ -83,22 +88,18 @@ def test_a_stale_repo_link_delete_is_404_and_leaves_the_replacement_alone(env):
 
     link_b = _link(client, settings, pid, "R_b", key="r-b")
     assert link_b["version"] == link_a["version"] == 1, "the stale version still matches B"
+    # **The same on both engines now.** SQLite used to hand the freed rowid straight to B,
+    # so A's id *was* B's id and this route had nothing left to tell apart. That was the
+    # separate id-reuse finding, closed in W5 by `sqlite_autoincrement=True` on every
+    # delivery table (`SQLITE_AUTOINCREMENT` in `models.py`), and with ids never reused
+    # the strict assertion below is the only branch there is.
+    assert link_b["id"] != link_a["id"], "a freed id was reused, so a stale delete is blind"
 
     retry = client.delete(
         f"{PREFIX}/{pid}/repo-link/{link_a['id']}",
         headers=headers(settings, "admin", if_match=link_a["version"]),
     )
     db.expire_all()
-    if link_b["id"] == link_a["id"]:
-        # SQLite reuses the freed rowid, so A's id *is* B's id and there is nothing
-        # left for this route to tell apart. That is the separate `models.py` id-reuse
-        # finding, which Donatello owns in W5 and whose regression lands after his lane
-        # is folded — not this route's defect. Pinned as the engine difference it is:
-        # when his fix lands, this branch stops being taken and the strict branch below
-        # runs on both engines.
-        assert retry.status_code == 200, retry.text
-        assert db.scalar(select(DeliveryRepoLink.id)) is None
-        return
     envelope(retry, 404)
     surviving = db.scalars(select(DeliveryRepoLink)).all()
     assert [(row.id, row.provider_repo_id) for row in surviving] == [(link_b["id"], "R_b")]
@@ -139,6 +140,88 @@ def test_a_stale_repo_link_delete_cannot_reach_a_replacement_on_either_engine(en
     db.expire_all()
     assert sorted((row.id, row.provider_repo_id) for row in db.scalars(select(DeliveryRepoLink))) == \
         sorted([(filler["id"], "R_filler"), (link_b["id"], "R_b")])
+
+
+def test_a_stale_milestone_delete_is_404_and_leaves_the_replacement_alone(env):
+    """The same shape on the other two delete routes, because the defect was never about
+    repo links: a freed id handed to the next insert makes *every* `If-Match` route blind.
+
+    Create, delete, create again — then the stale delete of the old id must miss. Both
+    rows are `version=1`, so the validator alone cannot tell them apart; only the id can.
+    """
+    client, db, settings = env
+    pid = make_project(client, settings, "admin")["id"]
+
+    first = data_of(
+        client.post(
+            f"{PREFIX}/{pid}/milestones",
+            json={"title": "Phase one"},
+            headers=headers(settings, "admin", key="ms-a"),
+        ),
+        201,
+    )
+    envelope(
+        client.delete(
+            f"{PREFIX}/{pid}/milestones/{first['id']}",
+            headers=headers(settings, "admin", if_match=first["version"]),
+        ),
+        200,
+    )
+    second = data_of(
+        client.post(
+            f"{PREFIX}/{pid}/milestones",
+            json={"title": "Phase two"},
+            headers=headers(settings, "admin", key="ms-b"),
+        ),
+        201,
+    )
+    assert second["version"] == first["version"] == 1
+    assert second["id"] != first["id"], "a freed id was reused, so a stale delete is blind"
+
+    envelope(
+        client.delete(
+            f"{PREFIX}/{pid}/milestones/{first['id']}",
+            headers=headers(settings, "admin", if_match=first["version"]),
+        ),
+        404,
+    )
+    db.expire_all()
+    assert [(row.id, row.title) for row in db.scalars(select(DeliveryMilestone))] == [
+        (second["id"], "Phase two")
+    ]
+
+
+def test_a_stale_member_delete_is_404_and_leaves_the_replacement_alone(env):
+    """Membership rows are the id-reuse case with teeth: the replacement is a *different
+    person*, so a blind stale delete would remove somebody who was never named."""
+    client, db, settings = env
+    pid = make_project(client, settings, "admin")["id"]
+
+    first = add_member(client, settings, pid, user_id(db, "viewer"), key="m-a")
+    envelope(
+        client.delete(
+            f"{PREFIX}/{pid}/members/{first['id']}",
+            headers=headers(settings, "admin", if_match=first["version"]),
+        ),
+        200,
+    )
+    second = add_member(client, settings, pid, user_id(db, "viewer2"), key="m-b")
+    assert second["version"] == first["version"] == 1
+    assert second["id"] != first["id"], "a freed id was reused, so a stale delete is blind"
+
+    envelope(
+        client.delete(
+            f"{PREFIX}/{pid}/members/{first['id']}",
+            headers=headers(settings, "admin", if_match=first["version"]),
+        ),
+        404,
+    )
+    db.expire_all()
+    surviving = db.scalars(
+        select(DeliveryProjectMember).where(DeliveryProjectMember.project_id == pid)
+    ).all()
+    assert second["id"] in {row.id for row in surviving}
+    assert user_id(db, "viewer2") in {row.user_id for row in surviving}
 
 
 def test_a_repo_link_id_from_another_project_is_the_generic_404(env):

@@ -42,12 +42,14 @@ from backend.tests.test_w5_read_models import (
     portfolio,
     tasks_of,
 )
+from backend.tests.test_w5_icon_routes import ICON_PNG, icon_path, project_version, upload
 
 REVIEWS = "/api/v1/platform/reviews"
 
-#: The authoritative key set per object (plan §6.1). Icon keys are **not** here: the icon
-#: routes land with Donatello's storage lane, so `icon.upload` and `icon.delete` are not
-#: published yet and the Icon object does not exist. Everything else in the table is.
+#: The authoritative key set per object (plan §6.1), icon keys included now that §7 has
+#: landed: `icon.upload` is on the **project**, because it must be published when there is
+#: no icon at all, and `icon.delete` is on the **icon**, which exists only when there is a
+#: row to delete — the same split `repo_link.create` / `repo_link.delete` already uses.
 PORTFOLIO_KEYS = {"project.create"}
 PROJECT_KEYS = {
     "project.update",
@@ -56,6 +58,7 @@ PROJECT_KEYS = {
     "task.create",
     "scope.baseline_set",
     "repo_link.create",
+    "icon.upload",
 }
 MILESTONE_KEYS = {"milestone.update", "milestone.delete"}
 MEMBER_KEYS = {"member.update", "member.delete"}
@@ -68,6 +71,7 @@ TASK_KEYS = {
     "task.uncommit",
 }
 REPO_LINK_KEYS = {"repo_link.delete"}
+ICON_KEYS = {"icon.delete"}
 
 #: Keys whose `eligible` is **always** `null`, because the outcome depends on the request
 #: body a read does not have.
@@ -119,6 +123,9 @@ def populated(env):
         ),
         201,
     )
+    # An icon too, so the Icon object is part of the key-set assertion rather than a
+    # `null` that proves nothing about `icon.delete`.
+    upload(client, settings, project["id"], key="icon-caps")
     return client, db, settings, project, milestone, task
 
 
@@ -148,6 +155,8 @@ def test_the_key_set_is_the_table_whatever_the_callers_authority(populated, acto
     detail = get_project(client, settings, project["id"], actor=actor)
     assert set(detail["allowed_actions"]) == PROJECT_KEYS
     assert set(detail["repo_link"]["allowed_actions"]) == REPO_LINK_KEYS
+    assert set(detail["icon"]["allowed_actions"]) == ICON_KEYS
+    assert_action_shape(detail["icon"]["allowed_actions"]["icon.delete"])
     for entry in detail["allowed_actions"].values():
         assert_action_shape(entry)
 
@@ -295,6 +304,28 @@ def test_project_capabilities_predict_the_writes_authorization(populated, actor)
             # that would confirm the object's state.
             assert response.status_code == 404, (key, response.text)
             assert response.json()["error"]["code"] == "HTTP_ERROR"
+
+    # `icon.upload` is the one capability whose write carries raw bytes rather than a
+    # JSON body, so it is driven beside the loop. Its 404 for an unauthorized caller is
+    # also the §7.4 guarantee that authorization ran before the body was read.
+    response = client.put(
+        icon_path(project["id"]),
+        content=ICON_PNG,
+        headers={
+            **headers(
+                settings,
+                actor,
+                key=f"icon-upload-{actor}",
+                if_match=project_version(client, settings, project["id"], actor=actor),
+            ),
+            "Content-Type": "image/png",
+        },
+    )
+    if state(detail, "icon.upload")["authorized"]:
+        assert response.status_code == 200, response.text
+    else:
+        assert response.status_code == 404, response.text
+        assert response.json()["error"]["code"] == "HTTP_ERROR"
 
 
 @pytest.mark.parametrize("actor", ("admin", "manager", "viewer"))
@@ -969,7 +1000,7 @@ def _spy_on_every_eligible_predicate(monkeypatch) -> list[str]:
     return calls
 
 
-@pytest.mark.parametrize("target", ("member", "milestone"))
+@pytest.mark.parametrize("target", ("member", "milestone", "icon"))
 def test_no_eligibility_predicate_is_reached_on_a_replayed_delete(env, monkeypatch, target):
     """**Round-2 minor.** Plan §9.3 requires `delete` in the replay-purity set, and it is
     the most load-bearing of the four: a `DELETE`'s replay must still succeed **when the
@@ -991,9 +1022,16 @@ def test_no_eligibility_predicate_is_reached_on_a_replayed_delete(env, monkeypat
             if item["user_id"] == user_id(db, "manager")
         )
         path = f"{PREFIX}/{project['id']}/members/{row['id']}"
-    else:
+    elif target == "milestone":
         row = make_milestone(client, settings, project["id"], title="Doomed")
         path = f"{PREFIX}/{project['id']}/milestones/{row['id']}"
+    else:
+        # The icon's `If-Match` is the **project's** version, which the upload itself
+        # bumped — so the "fresh key" probe below has to carry the version left after the
+        # first delete, not the one the delete consumed.
+        upload(client, settings, project["id"], key="doomed-icon")
+        row = {"version": project_version(client, settings, project["id"])}
+        path = icon_path(project["id"])
 
     calls = _spy_on_every_eligible_predicate(monkeypatch)
     key = f"replay-delete-{target}"
@@ -1008,9 +1046,14 @@ def test_no_eligibility_predicate_is_reached_on_a_replayed_delete(env, monkeypat
     assert calls == [], f"a replayed delete reached {calls}"
 
     # A *different* key against the gone row is the generic 404: the replay succeeded
-    # because of the receipt, not because deletes became idempotent.
+    # because of the receipt, not because deletes became idempotent. The icon's validator
+    # is the project's, which the delete just bumped, so it is re-read — a stale one would
+    # answer 412 and the test would never reach the question it is asking.
+    fresh_version = (
+        project_version(client, settings, project["id"]) if target == "icon" else row["version"]
+    )
     fresh = client.delete(
-        path, headers=headers(settings, "admin", key=f"{key}-fresh", if_match=row["version"])
+        path, headers=headers(settings, "admin", key=f"{key}-fresh", if_match=fresh_version)
     )
     assert fresh.status_code == 404, fresh.text
 
@@ -1420,6 +1463,32 @@ def test_by_status_is_always_all_four_statuses_in_order(env):
     }
 
 
+def test_a_week_bucket_is_the_utc_week_not_the_servers_local_week():
+    """The trend's buckets are ISO weeks **in UTC**, and an aware timestamp has to be
+    converted before its date is taken.
+
+    PostgreSQL returns `timestamptz` in the *server's* timezone, so for the hours of every
+    day when the local date is already tomorrow, `accepted_at.date()` is a different day
+    from `utc_now().date()` — the task lands in a week after the last published point and
+    silently leaves the series, which is exactly the failure this pins (seen live on PG17
+    at 00:07 +03:00 on 2026-12-28, 21:07 UTC on the 27th).
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from backend.app.platform.delivery.tasks import _iso_week_start
+
+    plus_three = timezone(timedelta(hours=3))
+    # Monday 00:30 +03:00 is still Sunday 21:30 UTC, so its ISO week starts the *previous*
+    # Monday. Taking the local date would answer the 28th and shift the bucket a week on.
+    assert _iso_week_start(datetime(2026, 12, 28, 0, 30, tzinfo=plus_three)) == __import__(
+        "datetime"
+    ).date(2026, 12, 21)
+    # The same instant expressed as UTC, and the naive UTC value SQLite stores, must agree.
+    assert _iso_week_start(datetime(2026, 12, 27, 21, 30, tzinfo=timezone.utc)) == _iso_week_start(
+        datetime(2026, 12, 27, 21, 30)
+    ) == _iso_week_start(datetime(2026, 12, 28, 0, 30, tzinfo=plus_three))
+
+
 def test_the_accepted_trend_ends_at_the_ratio_and_a_reopen_empties_it(env):
     client, db, settings = env
     project = make_project(client, settings, slug="trend")
@@ -1496,6 +1565,7 @@ def test_the_snapshot_publishes_capabilities_as_required_properties():
         ("MemberActions", MEMBER_KEYS),
         ("TaskActions", TASK_KEYS),
         ("RepoLinkActions", REPO_LINK_KEYS),
+        ("IconActions", ICON_KEYS),
     ):
         schema = schemas[name]
         assert set(schema["properties"]) == expected, name
@@ -1505,5 +1575,134 @@ def test_the_snapshot_publishes_capabilities_as_required_properties():
     # `ActionState` keeps its three fields and the coded `reason`.
     assert set(schemas["ActionState"]["properties"]) == {"authorized", "eligible", "reason"}
     assert "/api/v1/platform/reviews" in snapshot["paths"]
+    # §7: the icon routes and the codes they surface are part of the published contract.
+    icon_path_item = snapshot["paths"]["/api/v1/platform/projects/{project_id}/icon"]
+    assert set(icon_path_item) >= {"get", "put", "delete"}
+    assert icon_path_item["get"]["responses"]["200"]["content"]["image/png"]
+    codes = set(schemas["DeliveryErrorBody"]["properties"]["code"]["enum"])
+    assert {
+        "ICON_EMPTY",
+        "ICON_TOO_LARGE",
+        "ICON_UNSUPPORTED_FORMAT",
+        "ICON_INVALID_IMAGE",
+        "ICON_DIMENSIONS_EXCEEDED",
+        "ICON_ANIMATED",
+    } <= codes
+    for name in ("IconOut", "IconDetail", "IconUploaded"):
+        assert name in schemas, name
     for name in ("ReviewSummary", "AgeBucket", "SubmitterRef", "StatusBreakdown", "AcceptedTrendPoint"):
         assert name in schemas, name
+
+
+#: The one field a W5 read model may publish without requiring it: `repo_link` is a **W4**
+#: field, and tightening a W4 response shape is not this wave's to make. Every other
+#: property of every model reachable from a W5 read's `data` must be required.
+READ_MODEL_OPTIONAL_EXCEPTIONS = {("ProjectDetail", "repo_link")}
+
+#: Where the walk starts: the reads this lane owns. A write's `responses` are declared for
+#: documentation and share their models with these, so starting from the GETs is both the
+#: narrower and the honest definition of "read model".
+READ_PREFIXES = ("/api/v1/platform/projects", "/api/v1/platform/reviews")
+
+
+def _snapshot() -> dict:
+    import json
+    from pathlib import Path
+
+    return json.loads(
+        (Path(__file__).resolve().parents[2] / "contracts" / "openapi.json").read_text()
+    )
+
+
+def _refs(node) -> set[str]:
+    """Every `#/components/schemas/X` name reachable from one schema node."""
+    found: set[str] = set()
+    if isinstance(node, dict):
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/components/schemas/"):
+            found.add(ref.rsplit("/", 1)[1])
+        for value in node.values():
+            found |= _refs(value)
+    elif isinstance(node, list):
+        for value in node:
+            found |= _refs(value)
+    return found
+
+
+def read_model_names(snapshot: dict) -> set[str]:
+    """Every model reachable from the `data` of a W5 read's 200 response.
+
+    Starting at `data` rather than at the envelope is deliberate: `Envelope.meta` and
+    `error` keep their defaults by design, and the envelope is not a read model.
+    """
+    schemas = snapshot["components"]["schemas"]
+    roots: set[str] = set()
+    for path, operations in snapshot["paths"].items():
+        if not path.startswith(READ_PREFIXES):
+            continue
+        response = operations.get("get", {}).get("responses", {}).get("200", {})
+        schema = response.get("content", {}).get("application/json", {}).get("schema")
+        if schema is None:  # `GET /icon` serves `image/png`, not an envelope.
+            continue
+        for envelope in _refs(schema):
+            data = schemas[envelope].get("properties", {}).get("data")
+            roots |= _refs(data) if data is not None else set()
+    assert roots, "the walk found no read payload models"
+
+    seen: set[str] = set()
+    queue = list(roots)
+    while queue:
+        name = queue.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        queue.extend(_refs(schemas[name]) - seen)
+    return seen
+
+
+def test_every_property_of_every_read_model_is_required():
+    """**Derived, not enumerated.** The hand-written list this replaces missed
+    `ReopenedTask.task_title` and `ReviewList.submitters_total` — a list of fields to check
+    is one more thing to keep in step, and it fails open. This walks the snapshot from each
+    read's `data` and demands that every property of every model it reaches appears in that
+    model's `required`, so a newly added field with a default fails on its own.
+
+    A field the server builds on every code path must be required: a default generates as
+    `field?: T`, which asks `web/` to narrow a value that is never absent and turns a
+    server that stopped sending it into a silent `undefined` rather than a compile error.
+    "Required" is about the key — a nullable field stays `T | null`.
+    """
+    snapshot = _snapshot()
+    schemas = snapshot["components"]["schemas"]
+    offenders: list[tuple[str, str]] = []
+    checked = 0
+    for name in sorted(read_model_names(snapshot)):
+        schema = schemas[name]
+        properties = set(schema.get("properties", {}))
+        if not properties:  # enums, plain dicts
+            continue
+        checked += 1
+        optional = properties - set(schema.get("required", []))
+        offenders.extend(
+            (name, field)
+            for field in sorted(optional)
+            if (name, field) not in READ_MODEL_OPTIONAL_EXCEPTIONS
+        )
+    assert checked > 10, f"only {checked} read models walked; the traversal is too narrow"
+    assert not offenders, f"optional properties on read models: {offenders}"
+
+
+def test_the_only_tolerated_optional_read_field_is_still_the_w4_one():
+    """The exception list is itself asserted, so it cannot quietly grow: every entry must
+    name a property that really is optional today, and `repo_link` must really be in a
+    model the walk reaches."""
+    snapshot = _snapshot()
+    schemas = snapshot["components"]["schemas"]
+    reachable = read_model_names(snapshot)
+    for model, field in READ_MODEL_OPTIONAL_EXCEPTIONS:
+        assert model in reachable, model
+        schema = schemas[model]
+        assert field in schema["properties"], (model, field)
+        assert field not in set(schema.get("required", [])), (
+            f"{model}.{field} is required now — drop it from the exception list"
+        )
