@@ -201,7 +201,7 @@ class _StopLoop(Exception):
 
 def _drive_sync_loop(monkeypatch, interval_minutes: int, import_fn, stop_after: int = 1):
     """Drive the DB-backed periodic sheet-sync job for `stop_after` runs, capturing each scheduled delay."""
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timezone
 
     from sqlalchemy import create_engine, select
     from sqlalchemy.orm import Session
@@ -227,7 +227,7 @@ def _drive_sync_loop(monkeypatch, interval_minutes: int, import_fn, stop_after: 
 
     clock = [datetime(2026, 12, 27, 0, 0, 0, tzinfo=timezone.utc)]
 
-    def fake_import(_settings, db: Session) -> SheetSyncRun:
+    def fake_import(_settings, db: Session, **_) -> SheetSyncRun:
         status = import_fn()
         run = SheetSyncRun(
             sync_type="attendance_import",

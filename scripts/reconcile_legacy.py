@@ -255,9 +255,12 @@ _presanitize_env()
 # malformed or unsupported URL raises out of `create_engine` with the connection
 # string in the message, and at import time there is no CliError handler yet.
 try:
-    from sqlalchemy import Boolean, and_, create_engine, func, inspect, or_, select  # noqa: E402
+    from sqlalchemy import (  # noqa: E402
+        Boolean, and_, create_engine, func, inspect, or_, select, type_coerce,
+    )
     from sqlalchemy.engine import Connection, Engine, make_url  # noqa: E402
     from sqlalchemy.schema import Table  # noqa: E402
+    from sqlalchemy.types import NullType  # noqa: E402
 
     from backend.app.db import Base  # noqa: E402
     from backend.app import models  # noqa: E402,F401  (importing it registers the tables)
@@ -355,6 +358,17 @@ SHIFT_LOCAL_COLUMNS: frozenset[tuple[str, str]] = frozenset(
 
 #: What a naive value means in a column that is *not* shift-local.
 METADATA_NAIVE_TZ = timezone.utc
+
+#: The (table, column) pairs the models declare ``Boolean``. SQLite does not
+#: enforce column types, so a legacy row can hold `2` — or `'yes'` — in one of
+#: these, and both the read and the comparison have to keep that visible. See
+#: :func:`readable` and :func:`_canonical_boolean`.
+BOOLEAN_COLUMNS: frozenset[tuple[str, str]] = frozenset(
+    (table_name, col.name)
+    for table_name, table in Base.metadata.tables.items()
+    for col in table.columns
+    if isinstance(col.type, Boolean)
+)
 
 NULL_TOKEN = "\x00NULL"
 _FIELD_SEP = "\x1f"
@@ -595,17 +609,77 @@ class TimestampProvenanceError(ValueError):
     """A naive wall clock cannot identify one instant in its declared timezone."""
 
 
-def canonical(value: Any, naive_tz: tzinfo) -> str:
+#: Prefix for a *text* value that spells some other type's canonical form.
+TEXT_TAG = "text:"
+#: Prefix for a value stored in a ``Boolean`` column that is not a boolean.
+NOT_A_BOOLEAN_TAG = "not-a-boolean:"
+
+# The canonical forms the non-text branches below produce. A stored string that
+# spells one of them is tagged rather than rendered bare, because otherwise it
+# would compare equal to a value of that other type: `b'ab'` and the text
+# `'0x6162'` both rendered `0x6162`, so a bytes column whose value arrived as
+# text reconciled clean. Ordinary text — slugs, names, statuses, notes, JSON —
+# matches none of these and is still rendered as itself.
+_NUMERIC_FORM = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+_FLOAT_WORD_FORM = re.compile(r"[-+]?(?:inf|nan)")
+_BYTES_FORM = re.compile(r"0x(?:[0-9a-f]{2})*")
+_TEMPORAL_FORM = re.compile(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}\.\d{6}\+00:00)?")
+
+
+def _imitates_another_type(text: str) -> bool:
+    """True when a stored text value is indistinguishable from a non-text value."""
+    return (
+        text == NULL_TOKEN
+        or text in ("true", "false")
+        or text.startswith((TEXT_TAG, NOT_A_BOOLEAN_TAG))
+        or bool(
+            _NUMERIC_FORM.fullmatch(text)
+            or _FLOAT_WORD_FORM.fullmatch(text)
+            or _BYTES_FORM.fullmatch(text)
+            or _TEMPORAL_FORM.fullmatch(text)
+        )
+    )
+
+
+def _canonical_boolean(value: Any, naive_tz: tzinfo) -> str:
+    """Render the value stored in a ``Boolean`` column, invalid ones included.
+
+    PostgreSQL ``boolean`` holds true/false and nothing else; SQLite holds
+    whatever was written. ``0``/``1`` are the same two values and must keep
+    comparing equal across the two — but ``2`` is not ``true``, and reading it
+    through the model's Boolean type (which maps every nonzero integer to
+    ``True``) is what let ``active = 2`` reconcile clean against ``active =
+    true``. Anything that is not one of the four accepted spellings is reported
+    as the stray value it is.
+    """
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int) and value in (0, 1):
+        return "true" if value else "false"
+    return NOT_A_BOOLEAN_TAG + canonical(value, naive_tz)
+
+
+def canonical(value: Any, naive_tz: tzinfo, *, boolean: bool = False) -> str:
     """Render one column value as a side-independent string.
+
+    Side-independent, **not** type-independent: two values canonicalize to the
+    same string only if they are the same value *of the same kind*. Equal
+    renderings across the two databases are the whole output of this tool, so a
+    collision between two kinds is a false "match" — see
+    :func:`_imitates_another_type`.
 
     The only interesting case is ``datetime``: a naive value is read as wall
     clock in ``naive_tz`` and an aware one is taken as-is, and both end up as UTC
     ISO-8601 with fixed-width microseconds. Naive DST folds/gaps are refused:
     SQLite does not retain the offset/fold needed to resolve them. Booleans are
-    normalized because SQLite stores 0/1 where PostgreSQL stores true/false.
+    normalized because SQLite stores 0/1 where PostgreSQL stores true/false;
+    ``boolean=True`` says the column is declared ``Boolean``, which is what makes
+    a non-boolean stored in one visible instead of coerced away.
     """
     if value is None:
         return NULL_TOKEN
+    if boolean:
+        return _canonical_boolean(value, naive_tz)
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, datetime):
@@ -637,6 +711,8 @@ def canonical(value: Any, naive_tz: tzinfo) -> str:
         return repr(value)
     if isinstance(value, (bytes, bytearray, memoryview)):
         return "0x" + bytes(value).hex()
+    if isinstance(value, str):
+        return TEXT_TAG + value if _imitates_another_type(value) else value
     return str(value)
 
 
@@ -656,6 +732,22 @@ def naive_tz_for_column(table_name: str, column_name: str, shift_tz: tzinfo) -> 
     if (table_name, column_name) in SHIFT_LOCAL_COLUMNS:
         return shift_tz
     return METADATA_NAIVE_TZ
+
+
+def readable(column: Any) -> Any:
+    """``column`` as a select item that yields the value the database *stores*.
+
+    Reading a ``Boolean`` column through its model type runs SQLAlchemy's
+    ``int_to_boolean`` result processor, which maps every nonzero SQLite integer
+    to ``True`` — erasing exactly the invalid legacy values this tool exists to
+    report. ``type_coerce`` to ``NullType`` emits the identical SQL (no cast, so
+    PostgreSQL still decodes its own ``boolean`` by OID) and skips the
+    processing. Every other column keeps its type: that is what turns SQLite's
+    stored timestamp text into a ``datetime`` for :func:`canonical` to localize.
+    """
+    if isinstance(column.type, Boolean):
+        return type_coerce(column, NullType()).label(column.name)
+    return column
 
 
 # --------------------------------------------------------------------------- #
@@ -688,7 +780,11 @@ class Side:
     def canon(self, table_name: str, column_name: str, value: Any) -> str:
         """Canonicalize one column value with that column's own naive-tz rule."""
         try:
-            return canonical(value, self.naive_tz_for(table_name, column_name))
+            return canonical(
+                value,
+                self.naive_tz_for(table_name, column_name),
+                boolean=(table_name, column_name) in BOOLEAN_COLUMNS,
+            )
         except TimestampProvenanceError as exc:
             raise TimestampProvenanceError(
                 f"{self.label} {table_name}.{column_name}: {exc}"
@@ -860,7 +956,7 @@ def _row_index(table: Table, side: Side) -> tuple[dict[str, tuple[Any, ...]], di
     pk_positions = _pk_positions(columns, pk_cols)
     raw: dict[str, tuple[Any, ...]] = {}
     hashes: dict[str, str] = {}
-    result = side.conn.execute(select(*columns).order_by(*pk_cols))
+    result = side.conn.execute(select(*[readable(c) for c in columns]).order_by(*pk_cols))
     for row in result:
         values = tuple(row)
         pk_raw = tuple(values[i] for i in pk_positions)
@@ -1020,14 +1116,13 @@ def _check_distributions(table: Table, left: Side, right: Side) -> CheckResult:
         per_side: dict[str, dict[str, int]] = {}
         for side in (left, right):
             rows = side.conn.execute(
-                select(col, func.count()).group_by(col).order_by(col)
+                select(readable(col), func.count()).group_by(col).order_by(col)
             ).all()
             dist: dict[str, int] = {}
             for value, count in rows:
-                # SQLite hands booleans back as 0/1 even through a Boolean
-                # column when the value was written as an int; normalize first.
-                if isinstance(col.type, Boolean) and value is not None:
-                    value = bool(value)
+                # Rendered, not coerced: `side.canon` knows this column is a
+                # Boolean and renders 0/1/true/false alike, so SQLite and
+                # PostgreSQL agree — while a stray `2` stays a stray `2`.
                 rendered = display(side.canon(table.name, col.name, value))
                 dist[rendered] = count
                 if domain is not None and domain.violates(value):
@@ -1064,7 +1159,11 @@ def _fetch_rows(
     columns = reconciled_columns(table)
     pk_cols = _pk_columns(table)
     pk_positions = _pk_positions(columns, pk_cols)
-    stmt = select(*columns).where(_pk_in_clause(table, raw_pks)).order_by(*pk_cols)
+    stmt = (
+        select(*[readable(c) for c in columns])
+        .where(_pk_in_clause(table, raw_pks))
+        .order_by(*pk_cols)
+    )
     out: dict[str, dict[str, str]] = {}
     for row in side.conn.execute(stmt):
         values = tuple(row)
