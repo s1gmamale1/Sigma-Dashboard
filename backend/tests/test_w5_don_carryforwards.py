@@ -32,8 +32,7 @@ from time import monotonic, sleep
 
 import pytest
 from sqlalchemy import (
-    CheckConstraint,
-    MetaData,
+    Index,
     TextClause,
     create_engine,
     func,
@@ -48,6 +47,7 @@ from sqlalchemy.orm import Session
 from backend.app import bootstrap
 from backend.app import db as app_db
 from backend.app.db import Base, utc_now
+from backend.app.sqlite_w4_schema import W4_SQLITE_SCHEMA
 from backend.app.jobs import sheet_sync
 from backend.app.jobs.queue import claim_next_job, enqueue_job
 from backend.app.models import (
@@ -184,23 +184,22 @@ def test_deleting_the_highest_row_does_not_hand_its_id_to_the_next_insert(
 # --- the upgrade path for a file that already exists ------------------------ #
 
 
-def _write_w4_sqlite(path: Path, customize: Callable[[MetaData], None] | None = None) -> None:
-    """A file shaped like one this app wrote in W4: today's schema, but with
-    every integer primary key created *without* ``AUTOINCREMENT``.
-
-    Built from a copy of the metadata with the dialect keyword cleared, which is
-    exactly what the W4 DDL was. ``customize`` stands in for an operator who
-    added something to that file which the models do not know about — the only
-    way to get a table-level constraint in, since SQLite has no ``ADD CHECK``.
-    """
-    stale = MetaData()
-    for table in Base.metadata.sorted_tables:
-        table.to_metadata(stale).dialect_kwargs["sqlite_autoincrement"] = False
-    if customize is not None:
-        customize(stale)
+def _write_w4_sqlite(
+    path: Path, customize: Callable[[str, str], str] | None = None,
+) -> None:
+    """Use frozen W4 DDL for every table subject to the rebuild."""
     engine = create_engine(f"sqlite:///{path}")
     try:
-        stale.create_all(engine)
+        with engine.begin() as conn:
+            Base.metadata.create_all(conn, tables=[
+                table for table in Base.metadata.sorted_tables
+                if table.name not in W4_SQLITE_SCHEMA
+            ])
+            for name, rows in W4_SQLITE_SCHEMA.items():
+                for kind, _, sql in sorted(rows, key=lambda row: row[0] != "table"):
+                    if customize is not None and kind == "table":
+                        sql = customize(name, sql)
+                    conn.exec_driver_sql(sql)
     finally:
         engine.dispose()
 
@@ -300,9 +299,11 @@ def test_the_upgrade_command_rebuilds_a_w4_file_and_stops_the_reuse(tmp_path: Pa
     assert {change.split()[1] for change in applied if change.startswith("rebuilt")} == (
         EXPECTED_AUTOINCREMENT_TABLES
     )
-    # Same tables, same columns, same named constraints, same indexes — the only
-    # difference the rebuild is allowed to make is the AUTOINCREMENT itself.
-    assert _sqlite_schema(target) == before
+    after = _sqlite_schema(target)
+    for name in EXPECTED_AUTOINCREMENT_TABLES:
+        # Current models may add indexes; every W4 index must survive.
+        assert set(after[name].pop("indexes")) >= set(before[name].pop("indexes"))
+    assert after == before
     assert _autoincrement_ddl(target) == EXPECTED_AUTOINCREMENT_TABLES
 
     engine = create_engine(f"sqlite:///{target}")
@@ -341,10 +342,17 @@ def test_the_upgrade_command_rebuilds_a_w4_file_and_stops_the_reuse(tmp_path: Pa
 MILESTONES = "delivery_milestones"
 
 
-def _extra_check(stale: MetaData) -> None:
-    stale.tables[MILESTONES].append_constraint(
-        CheckConstraint("title <> ''", name="ck_ops_milestone_title")
-    )
+def _extra_check(name: str, sql: str) -> str:
+    if name == MILESTONES:
+        return sql[:-2] + ",\n\tCONSTRAINT ck_ops_milestone_title CHECK (title <> '')\n)"
+    return sql
+
+
+def _nocase_title(name: str, sql: str) -> str:
+    if name == MILESTONES:
+        assert "title VARCHAR(180)" in sql
+        return sql.replace("title VARCHAR(180)", "title VARCHAR(180) COLLATE NOCASE")
+    return sql
 
 
 def _sql(path: Path, *statements: str) -> None:
@@ -372,7 +380,7 @@ def _objects(path: Path) -> set[tuple[str, str]]:
         engine.dispose()
 
 
-@pytest.mark.parametrize("case", ["column", "index", "expression index", "check", "trigger"])
+@pytest.mark.parametrize("case", ["column", "index", "expression index", "check", "trigger", "collation"])
 def test_the_upgrade_refuses_a_file_carrying_more_than_the_models(
     case: str, tmp_path: Path
 ) -> None:
@@ -389,7 +397,7 @@ def test_the_upgrade_refuses_a_file_carrying_more_than_the_models(
     drops an operator's *uniqueness rule* without a word.
     """
     target = tmp_path / "customized.db"
-    _write_w4_sqlite(target, customize=_extra_check if case == "check" else None)
+    _write_w4_sqlite(target, customize={"check": _extra_check, "collation": _nocase_title}.get(case))
     ids = _populate(target)
     if case == "column":
         _sql(
@@ -397,7 +405,7 @@ def test_the_upgrade_refuses_a_file_carrying_more_than_the_models(
             f"ALTER TABLE {MILESTONES} ADD COLUMN ops_note TEXT",
             f"UPDATE {MILESTONES} SET ops_note = 'keep me'",
         )
-        named = "ops_note"
+        named = MILESTONES
     elif case == "index":
         _sql(target, f"CREATE INDEX ix_ops_milestone_title ON {MILESTONES} (title)")
         named = "ix_ops_milestone_title"
@@ -408,8 +416,8 @@ def test_the_upgrade_refuses_a_file_carrying_more_than_the_models(
             f" ON {MILESTONES} (project_id, lower(title))",
         )
         named = "uq_ops_milestone_title_ci"
-    elif case == "check":
-        named = "ck_ops_milestone_title"
+    elif case in {"check", "collation"}:
+        named = MILESTONES
     else:
         _sql(
             target,
@@ -446,12 +454,13 @@ def test_the_upgrade_refuses_a_file_carrying_more_than_the_models(
                             " VALUES (1, '', '2026-01-01 00:00:00', '2026-01-01 00:00:00')"
                         )
                     )
-            if case == "expression index":
+            if case in {"expression index", "collation"}:
                 # The operator's case-insensitive uniqueness rule is still armed.
                 project_id, title = conn.execute(
                     text(f"SELECT project_id, title FROM {MILESTONES} LIMIT 1")
                 ).one()
-                with pytest.raises(IntegrityError, match="uq_ops_milestone_title_ci"):
+                match = "uq_ops_milestone_title_ci" if case == "expression index" else "UNIQUE"
+                with pytest.raises(IntegrityError, match=match):
                     conn.execute(
                         text(
                             f"INSERT INTO {MILESTONES} (project_id, title, created_at,"
@@ -469,6 +478,86 @@ def test_the_upgrade_refuses_a_file_carrying_more_than_the_models(
         engine.dispose()
 
 
+@pytest.mark.parametrize("kind", ["view", "trigger"])
+def test_the_upgrade_refuses_external_dependencies(kind: str, tmp_path: Path) -> None:
+    target = tmp_path / "dependent.db"
+    _write_w4_sqlite(target)
+    _populate(target)
+    _sql(target, "CREATE TABLE ops_notes (id INTEGER PRIMARY KEY, note TEXT)")
+    name = f"ops_{kind}"
+    if kind == "view":
+        statement = f'CREATE VIEW {name} AS SELECT title FROM "DeLiVeRy_MiLeStOnEs"'
+    else:
+        statement = (
+            f"CREATE TRIGGER {name} AFTER INSERT ON ops_notes BEGIN"
+            ' SELECT title FROM [DELIVERY_MILESTONES]; END'
+        )
+    _sql(target, statement, "INSERT INTO ops_notes (note) VALUES ('keep me')")
+    before = _digest(target)
+
+    with pytest.raises(app_db.SqliteUpgradeError) as err:
+        app_db.upgrade_sqlite_audit_columns(target)
+
+    assert f"{MILESTONES} is referenced by {kind} {name}" in str(err.value)
+    assert _digest(target) == before
+
+
+@pytest.mark.parametrize("change", ["missing", "different", "whitespace"])
+def test_the_upgrade_requires_exact_index_ddl(change: str, tmp_path: Path) -> None:
+    target = tmp_path / "index-ddl.db"
+    _write_w4_sqlite(target)
+    _populate(target)
+    _, name, sql = next(row for row in W4_SQLITE_SCHEMA[MILESTONES] if row[0] == "index")
+    _sql(target, f'DROP INDEX "{name}"')
+    if change == "different":
+        _sql(target, f'CREATE INDEX "{name}" ON {MILESTONES} (title)')
+    elif change == "whitespace":
+        _sql(target, sql.replace(" ON ", "  ON "))
+    before = _digest(target)
+
+    with pytest.raises(app_db.SqliteUpgradeError) as err:
+        app_db.upgrade_sqlite_audit_columns(target)
+
+    assert MILESTONES in str(err.value) and name in str(err.value)
+    assert _digest(target) == before
+
+
+def test_genuine_w4_upgrades_with_a_later_model_index(tmp_path: Path) -> None:
+    target = tmp_path / "genuine-w4.db"
+    table = Base.metadata.tables["delivery_tasks"]
+    index = next((ix for ix in table.indexes if ix.name == "ix_delivery_tasks_review_queue"), None)
+    added = index is None
+    if added:
+        index = Index("ix_delivery_tasks_review_queue", table.c.project_id, table.c.status)
+    try:
+        _write_w4_sqlite(target)
+        ids = _populate(target)
+        engine = create_engine(f"sqlite:///{target}")
+        try:
+            with engine.connect() as conn:
+                for name, expected in W4_SQLITE_SCHEMA.items():
+                    actual = set(conn.execute(text(
+                        "SELECT type, name, sql FROM sqlite_master"
+                        " WHERE tbl_name = :name AND sql IS NOT NULL"
+                    ), {"name": name}).all())
+                    assert actual == expected
+            assert ("index", index.name) not in _objects(target)
+
+            app_db.upgrade_sqlite_audit_columns(target)
+
+            assert ("index", index.name) in _objects(target)
+            assert _autoincrement_ddl(target) == EXPECTED_AUTOINCREMENT_TABLES
+            with engine.connect() as conn:
+                for name, expected_ids in ids.items():
+                    kept = conn.execute(text(f'SELECT id FROM "{name}" ORDER BY id')).scalars().all()
+                    assert kept == sorted(expected_ids)
+        finally:
+            engine.dispose()
+    finally:
+        if added:
+            table.indexes.remove(index)
+
+
 def test_the_upgrade_ignores_additions_outside_the_tables_it_rebuilds(tmp_path: Path) -> None:
     """The refusal above is scoped to the tables being rebuilt: an operator's own
     table, or an index on a table the command only adds columns to, is no reason
@@ -481,6 +570,8 @@ def test_the_upgrade_ignores_additions_outside_the_tables_it_rebuilds(tmp_path: 
         "CREATE TABLE ops_notes (id INTEGER PRIMARY KEY, note TEXT)",
         "INSERT INTO ops_notes (note) VALUES ('keep me')",
         "CREATE INDEX ix_ops_audit_action ON audit_logs (action)",
+        "CREATE VIEW ops_view AS SELECT note FROM ops_notes",
+        "CREATE TRIGGER ops_trigger AFTER INSERT ON ops_notes BEGIN SELECT 1; END",
     )
 
     applied = app_db.upgrade_sqlite_audit_columns(target)

@@ -1,3 +1,4 @@
+import re
 import sqlite3
 from collections.abc import Generator
 from datetime import datetime, timezone
@@ -11,6 +12,7 @@ from sqlalchemy.pool import NullPool
 from sqlalchemy.schema import CreateIndex
 
 from .config import Settings, get_settings
+from .sqlite_w4_schema import W4_SQLITE_SCHEMA
 
 
 class Base(DeclarativeBase):
@@ -233,136 +235,44 @@ def sqlite_tables_missing_autoincrement(target: Engine | Connection) -> tuple[st
     )
 
 
-def _render(value) -> str:
-    """A reflected value as comparable text.
-
-    Rendered rather than compared structurally because a partial index reflects
-    its ``WHERE`` as a ``TextClause``, whose repr carries the object's address —
-    two reflections of the same index would never compare equal.
-    """
-    if isinstance(value, dict):
-        return "{" + ", ".join(f"{key}: {_render(item)}" for key, item in sorted(value.items())) + "}"
-    if isinstance(value, (list, tuple)):
-        return "[" + ", ".join(_render(item) for item in value) + "]"
-    return str(value)
-
-
-def _index_shapes(conn: Connection, name: str) -> dict[str, str]:
-    """Every explicitly created index on ``name``, by index name.
-
-    Inventoried from ``sqlite_master`` and not from reflection alone, because
-    SQLAlchemy's SQLite dialect *skips* an index over an expression —
-    ``... ON delivery_milestones (project_id, lower(title))`` — with a warning
-    and no entry. A preflight built on ``get_indexes`` alone therefore reports
-    nothing for one, including for a ``UNIQUE`` one carrying an operator's own
-    uniqueness rule, and the rebuild below drops it with the old table.
-    (``get_unique_constraints`` skips it too, so there is no second chance.)
-
-    Reflected detail is used wherever reflection supports the index, so an
-    ordinary index is still compared structurally rather than by DDL text; an
-    index reflection could not describe falls back to its own ``CREATE INDEX``
-    text, whitespace-normalized. The models declare no expression index, so such
-    an index can only ever be an addition this command must refuse.
-    """
-    shapes = {index["name"]: _render(index) for index in inspect(conn).get_indexes(name)}
-    for index_name, sql in conn.execute(
-        text(
-            "SELECT name, sql FROM sqlite_master WHERE type = 'index'"
-            " AND tbl_name = :name AND sql IS NOT NULL"
-        ),
-        {"name": name},
-    ):
-        shapes.setdefault(index_name, " ".join(str(sql).split()))
-    return shapes
-
-
-def _reflected_shape(conn: Connection, name: str) -> dict[str, dict[str, str]]:
-    """Everything a rebuild of ``name`` would have to carry, by kind and by name:
-    its columns, primary key, named constraints, indexes and triggers.
-
-    Reflected, not parsed out of ``CREATE TABLE`` text, because ``AUTOINCREMENT``
-    legitimately moves the primary key from a table constraint into the column
-    and reflection reports both spellings the same way. Triggers come from
-    ``sqlite_master``, which is the only place they appear, and indexes from
-    there as well (see :func:`_index_shapes`) because reflection drops the ones
-    built over an expression.
-    """
-    inspector = inspect(conn)
-    return {
-        "column": {
-            column["name"]: _render((column["type"], column["nullable"], column["default"]))
-            for column in inspector.get_columns(name)
-        },
-        "primary key": {"definition": _render(inspector.get_pk_constraint(name))},
-        "unique constraint": {
-            constraint["name"] or _render(constraint): _render(constraint)
-            for constraint in inspector.get_unique_constraints(name)
-        },
-        "check constraint": {
-            constraint["name"] or _render(constraint): _render(constraint)
-            for constraint in inspector.get_check_constraints(name)
-        },
-        "foreign key": {
-            constraint["name"] or _render(constraint["constrained_columns"]): _render(constraint)
-            for constraint in inspector.get_foreign_keys(name)
-        },
-        "index": _index_shapes(conn, name),
-        "trigger": {
-            trigger: sql
-            for trigger, sql in conn.execute(
-                text(
-                    "SELECT name, sql FROM sqlite_master"
-                    " WHERE type = 'trigger' AND tbl_name = :name"
-                ),
-                {"name": name},
-            )
-        },
-    }
-
-
-def _model_shapes(names: tuple[str, ...]) -> dict[str, dict[str, dict[str, str]]]:
-    """:func:`_reflected_shape` for each named table as the *models* define it.
-
-    The models are turned into DDL in a scratch in-memory database and that is
-    reflected back, so both sides of the comparison below come from the same
-    reflection code and only a real difference can show up.
-    """
-    _register_models()
-    scratch = create_engine("sqlite://")
-    try:
-        Base.metadata.create_all(scratch, tables=[Base.metadata.tables[name] for name in names])
-        with scratch.connect() as conn:
-            return {name: _reflected_shape(conn, name) for name in names}
-    finally:
-        scratch.dispose()
-
-
 def unrecognized_sqlite_schema(conn: Connection, names: tuple[str, ...]) -> tuple[str, ...]:
-    """What the named tables carry that this app's models do not account for.
-
-    The rebuild below recreates a table from ``Base.metadata``, so it can only
-    carry what the models know about: an operator's extra column (and its data),
-    index, CHECK constraint or trigger would be dropped with the old table and
-    never come back. Nothing can infer that intent, so the command refuses on
-    anything it finds here rather than rebuilding over it.
-
-    Scoped to the tables being rebuilt. Another table of the operator's own, or
-    an index on a table this command only adds columns to, is untouched by the
-    rebuild and is therefore not reported.
-    """
-    expected = _model_shapes(names)
+    """Require exact W4 DDL and refuse dependent views or triggers."""
     problems: list[str] = []
     for name in names:
-        found = _reflected_shape(conn, name)
-        for kind, wanted in expected[name].items():
-            actual = found[kind]
-            problems += [f"{name} has an unexpected {kind} {key}" for key in sorted(set(actual) - set(wanted))]
-            problems += [f"{name} is missing the {kind} {key}" for key in sorted(set(wanted) - set(actual))]
-            problems += [
-                f"{name} has a {kind} {key} that does not match the models"
-                for key in sorted(set(wanted) & set(actual))
-                if actual[key] != wanted[key]
-            ]
+        expected = W4_SQLITE_SCHEMA.get(name)
+        if expected is None:
+            problems.append(f"{name} has no frozen W4 table definition")
+            continue
+        actual = set(conn.execute(
+            text(
+                "SELECT type, name, sql FROM sqlite_master"
+                " WHERE tbl_name = :name AND sql IS NOT NULL"
+            ),
+            {"name": name},
+        ).all())
+        if actual == expected:
+            continue
+        wanted = {(kind, obj): sql for kind, obj, sql in expected}
+        found = {(kind, obj): sql for kind, obj, sql in actual}
+        for kind, obj in sorted(found.keys() - wanted.keys()):
+            problems.append(f"{name} has an unexpected {kind} {obj}")
+        for kind, obj in sorted(wanted.keys() - found.keys()):
+            problems.append(f"{name} is missing the {kind} {obj}")
+        for kind, obj in sorted(wanted.keys() & found.keys()):
+            if wanted[kind, obj] != found[kind, obj]:
+                problems.append(f"{name} has a differing {kind} {obj} from frozen W4 DDL")
+
+    references = {
+        name: re.compile(rf"(?<![\w$]){re.escape(name)}(?![\w$])", re.IGNORECASE)
+        for name in names
+    }
+    for kind, obj, sql in conn.execute(text(
+        "SELECT type, name, sql FROM sqlite_master"
+        " WHERE type IN ('view', 'trigger') AND sql IS NOT NULL ORDER BY type, name"
+    )):
+        for name, pattern in references.items():
+            if pattern.search(sql):
+                problems.append(f"{name} is referenced by {kind} {obj}")
     return tuple(problems)
 
 
@@ -481,11 +391,8 @@ def upgrade_sqlite_audit_columns(path: str | Path) -> tuple[str, ...]:
     * a path that does not exist, or is not a regular file;
     * a file that is not a SQLite database, by its own header.
 
-    And one refusal inside the transaction, which rolls back before writing: a
-    table to be rebuilt that carries something the models do not describe
-    (:func:`unrecognized_sqlite_schema`). The rebuild recreates a table from the
-    models, so it cannot carry an operator's own column, index, constraint or
-    trigger, and dropping those silently is worse than stopping.
+    Inside the transaction, preflight requires exact frozen W4 DDL and refuses
+    views or triggers referencing rebuilt tables before any write.
 
     The foreign keys are added as column-level ``CONSTRAINT ... REFERENCES``
     clauses, which is the only form SQLite's ``ALTER TABLE ADD COLUMN`` accepts
@@ -529,9 +436,7 @@ def upgrade_sqlite_audit_columns(path: str | Path) -> tuple[str, ...]:
                     f"{target} has no audit_logs table, so it is not a Sigma Dashboard"
                     " database. Refusing rather than guessing."
                 )
-            # Preflight, before the first write: a table the models no longer
-            # describe cannot be rebuilt from them without losing the
-            # difference, so the whole command stops here.
+            # Refuse unknown DDL and dependencies before the first write.
             rebuild = sqlite_tables_missing_autoincrement(conn)
             unrecognized = unrecognized_sqlite_schema(conn, rebuild)
             if unrecognized:
