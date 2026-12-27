@@ -14,9 +14,15 @@ from .auth import AUTH_STATE_HEADER
 from .bootstrap import init_db
 from .config import get_settings, validate_runtime_secrets
 from .jobs.sheet_sync import run_attendance_sync_worker
+from .platform.delivery.errors import DeliveryError
 from .routes import router
 from .services import UnknownPersonError
 from .schemas import Envelope, ErrorBody
+
+# Headers the SPA must be able to read off a platform response. `X-Sigma-Auth-State`
+# drives the temp-password flow; `ETag` is the `If-Match` token a client echoes back;
+# `Idempotency-Replayed` tells a retry it was a replay; `Retry-After` paces a 503.
+_EXPOSED_PLATFORM_HEADERS = (AUTH_STATE_HEADER, "ETag", "Idempotency-Replayed", "Retry-After")
 
 # Use uvicorn's logger so scheduler + sync messages appear in the normal server output.
 logger = logging.getLogger("uvicorn.error")
@@ -172,6 +178,14 @@ def create_app() -> FastAPI:
     async def unknown_person_handler(_: Request, exc: UnknownPersonError) -> JSONResponse:
         return error_response(422, "UNKNOWN_PERSON", str(exc))
 
+    @app.exception_handler(DeliveryError)
+    async def delivery_error_handler(_: Request, exc: DeliveryError) -> JSONResponse:
+        # Delivery refusals carry a *stable* code through `error.code` and a structured
+        # `error.details` (current_version, offending fields). The generic HTTPException
+        # handler above would flatten every one of them to `HTTP_ERROR`, which is right
+        # for 401/403/404 and wrong for a conflict the actor can already see.
+        return error_response(exc.status_code, exc.code, exc.message, exc.details, headers=exc.headers)
+
     app.include_router(router)
 
     from .assistant import router as assistant_router
@@ -188,6 +202,9 @@ def create_app() -> FastAPI:
 
     from .platform.read_routes import router as platform_read_router
     app.include_router(platform_read_router)
+
+    from .platform.delivery.routes import router as delivery_router
+    app.include_router(delivery_router)
 
     @app.middleware("http")
     async def _no_store_platform(request, call_next):
@@ -218,8 +235,8 @@ def create_app() -> FastAPI:
         if is_platform:
             response.headers["Cache-Control"] = "no-store"
             response.headers["Pragma"] = "no-cache"
-            # Browser JS can only read this header cross-origin if it is exposed.
-            response.headers["Access-Control-Expose-Headers"] = AUTH_STATE_HEADER
+            # Browser JS can only read these headers cross-origin if they are exposed.
+            response.headers["Access-Control-Expose-Headers"] = ", ".join(_EXPOSED_PLATFORM_HEADERS)
         return response
 
     dist = Path(settings.frontend_dist_path)

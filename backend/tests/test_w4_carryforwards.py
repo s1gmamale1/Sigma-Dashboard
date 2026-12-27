@@ -242,7 +242,10 @@ def test_change_password_works_while_password_change_is_required(w3_env):
     gated = client.get(PREFIX + "/home")
     assert gated.status_code == 403
     assert gated.headers[AUTH_STATE_HEADER] == AUTH_STATE_PASSWORD_CHANGE
-    assert gated.headers["access-control-expose-headers"] == AUTH_STATE_HEADER
+    # W4 widened the exposed set (ETag / Idempotency-Replayed / Retry-After for the
+    # delivery API); the auth-state header the SPA gates on must still be in it.
+    exposed = [name.strip() for name in gated.headers["access-control-expose-headers"].split(",")]
+    assert AUTH_STATE_HEADER in exposed
     assert "PASSWORD_CHANGE_REQUIRED" in gated.json()["error"]["message"]
     # ...but not the change-password route itself.
     response = client.post(

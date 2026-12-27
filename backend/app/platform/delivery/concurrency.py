@@ -1,0 +1,642 @@
+"""The delivery write transaction: locks, idempotency, versions, audit, authority.
+
+Three primitives only (§3): the **project write lock**, a **conditional UPDATE on
+`version`**, and **unique constraints**. No `SELECT ... FOR UPDATE` in any write
+path — SQLite does not have it and both engines are required.
+
+Lock order, application-wide and never reversed (§3.0.1):
+`users` (ascending id) → `delivery_projects` (ascending id) → child delivery rows
+→ `auth_sessions`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from fastapi import HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.orm import Session
+
+from ...db import utc_now
+from ...models import AuditLog, DeliveryProject, DeliveryProjectMember, IdempotencyRecord, User
+from ...schemas import Envelope
+from .errors import DeliveryError
+
+#: Lock contention survives this many *whole-transaction* attempts before 503.
+MAX_WRITE_ATTEMPTS = 3
+#: `Idempotency-Key` column is String(200); a longer key is a protocol error, not a hash input.
+MAX_IDEMPOTENCY_KEY_LENGTH = 200
+
+ETAG_HEADER = "ETag"
+IF_MATCH_HEADER = "If-Match"
+IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
+IDEMPOTENCY_REPLAYED_HEADER = "Idempotency-Replayed"
+
+# A declared constraint firing is a *bug* — a missing service-layer check (§3.5) —
+# but it must fail safely as the matching conflict rather than as a 500.
+_INTEGRITY_CONFLICTS: tuple[tuple[str, int, str, str], ...] = (
+    ("uq_delivery_project_slug", 409, "SLUG_TAKEN", "That project slug is already taken."),
+    ("uq_delivery_member_project_user", 409, "ALREADY_MEMBER", "That user is already a member of this project."),
+    (
+        "uq_delivery_milestone_project_title",
+        409,
+        "MILESTONE_TITLE_TAKEN",
+        "That milestone title is already used in this project.",
+    ),
+)
+
+# PostgreSQL deadlock / serialization failure. SQLite reports contention through
+# OperationalError text instead ("database is locked" / "database table is locked").
+_PG_CONTENTION_SQLSTATES = ("40001", "40P01", "55P03")
+_SQLITE_CONTENTION_TEXT = ("database is locked", "database table is locked", "database is busy")
+
+
+def not_found() -> HTTPException:
+    """The one indistinguishable refusal: denied area, authority `none`, or gone."""
+    return HTTPException(status_code=404, detail="Not found")
+
+
+# --------------------------------------------------------------------------- #
+# Header parsing (§5.1)
+# --------------------------------------------------------------------------- #
+
+
+def parse_if_match(request: Request) -> int:
+    """The exact integer version a write is conditioned on.
+
+    Missing → 428. `*`, a weak validator or anything that is not an integer → 400:
+    "any existing version" is deliberately not a thing this API accepts, because
+    it would turn a lost update into a silent success.
+    """
+    raw = request.headers.get(IF_MATCH_HEADER)
+    if raw is None or not raw.strip():
+        raise DeliveryError(
+            428, "IF_MATCH_REQUIRED", "This write requires an If-Match header carrying the version you read."
+        )
+    candidate = raw.strip()
+    if candidate.startswith('"') and candidate.endswith('"') and len(candidate) >= 2:
+        candidate = candidate[1:-1]
+    if not candidate.isdigit():
+        raise DeliveryError(
+            400, "IF_MATCH_INVALID", "If-Match must be a quoted integer version, not a wildcard or a list."
+        )
+    return int(candidate)
+
+
+def etag(version: int) -> str:
+    return f'"{version}"'
+
+
+def _idempotency_key(request: Request, *, required: bool) -> str | None:
+    raw = request.headers.get(IDEMPOTENCY_KEY_HEADER)
+    if raw is None or not raw.strip():
+        if required:
+            raise DeliveryError(
+                400, "IDEMPOTENCY_KEY_REQUIRED", "This create requires a non-blank Idempotency-Key header."
+            )
+        return None
+    key = raw.strip()
+    if len(key) > MAX_IDEMPOTENCY_KEY_LENGTH:
+        raise DeliveryError(
+            400,
+            "IDEMPOTENCY_KEY_INVALID",
+            f"Idempotency-Key must be at most {MAX_IDEMPOTENCY_KEY_LENGTH} characters.",
+            {"max_length": MAX_IDEMPOTENCY_KEY_LENGTH},
+        )
+    return key
+
+
+def route_template(request: Request) -> str:
+    """The matched route *template*, never the concrete path (which carries row ids)."""
+    path = getattr(request.scope.get("route"), "path", None)
+    return path if isinstance(path, str) else request.url.path
+
+
+def request_fingerprint(request: Request, body: Any) -> str:
+    """SHA-256 over canonicalized (method, route template, path params, sorted body).
+
+    Sorted keys and separators without spaces make "the same body" mean the same
+    thing regardless of how the client serialized it; the route template and path
+    params keep one key from replaying across two different objects.
+    """
+    payload = {
+        "method": request.method.upper(),
+        "route": route_template(request),
+        "path_params": {str(k): str(v) for k, v in sorted(request.scope.get("path_params", {}).items())},
+        "body": jsonable_encoder(body) if body is not None else None,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+# --------------------------------------------------------------------------- #
+# Authorization (§4.2)
+# --------------------------------------------------------------------------- #
+
+
+def project_authority(db: Session, user: User, project: DeliveryProject) -> str:
+    """`"admin" | "manager" | "member" | "none"` for this actor on this project.
+
+    Project authority comes from the *assignment*, never from the account tier:
+    a `manager` account holding `kind='member'` has member authority, and a
+    `viewer` holding a stale `kind='manager'` row has member authority too — the
+    live `users.role` is re-read here, which is what makes that stale row a
+    data-hygiene issue rather than a security hole (§2.2).
+    """
+    if user.role == "admin":
+        return "admin"
+    kind = db.scalar(
+        select(DeliveryProjectMember.kind).where(
+            DeliveryProjectMember.project_id == project.id,
+            DeliveryProjectMember.user_id == user.id,
+        )
+    )
+    if kind is None:
+        return "none"
+    if kind == "manager" and user.role in ("admin", "manager"):
+        return "manager"
+    return "member"
+
+
+def visible_project_ids(db: Session, user: User) -> set[int] | None:
+    """Project ids this actor may see, or None for "every project" (Global Admin)."""
+    if user.role == "admin":
+        return None
+    rows = db.scalars(
+        select(DeliveryProjectMember.project_id).where(DeliveryProjectMember.user_id == user.id)
+    ).all()
+    return set(rows)
+
+
+def require_readable_project(db: Session, user: User, project_id: int) -> tuple[DeliveryProject, str]:
+    """A project the actor may read, or the generic 404. Reads take no locks."""
+    project = db.get(DeliveryProject, project_id)
+    if project is None:
+        raise not_found()
+    authority = project_authority(db, user, project)
+    if authority == "none":
+        raise not_found()
+    return project, authority
+
+
+# --------------------------------------------------------------------------- #
+# Audit (§2.9)
+# --------------------------------------------------------------------------- #
+
+
+def audit(
+    db: Session,
+    actor: User,
+    action: str,
+    resource: str,
+    detail: dict | None = None,
+    *,
+    project_id: int | None = None,
+) -> None:
+    """Append one audit row **in the caller's transaction** — never its own.
+
+    `actor` keeps carrying the username string exactly as the legacy writer does;
+    `actor_user_id` and `project_id` are the W4 additions that make "every event
+    for this project" an indexed query.
+    """
+    db.add(
+        AuditLog(
+            actor=actor.username,
+            action=action,
+            resource=resource,
+            detail_json=json.dumps(detail or {}, sort_keys=True, default=str),
+            created_at=utc_now(),
+            actor_user_id=actor.id,
+            project_id=project_id,
+        )
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Locks (§3.0, §3.0.1)
+# --------------------------------------------------------------------------- #
+
+
+def _is_postgres(db: Session) -> bool:
+    bind = db.get_bind()
+    return bind.dialect.name == "postgresql"
+
+
+def lock_users(db: Session, user_ids: Sequence[int]) -> None:
+    """Position 1 of the lock order: the actor's row and every referenced row.
+
+    PostgreSQL takes `FOR KEY SHARE`, not `FOR UPDATE`: delivery needs the account
+    to keep existing with its current role for the duration, not exclusive
+    ownership of it, so two concurrent writes by the same actor still proceed.
+
+    SQLite has no row locks, so position 1 is satisfied by making a **no-op write
+    the first statement of the transaction** — it takes the engine-wide write lock
+    up front instead of at first flush, which is strictly stronger. The
+    self-assignment keeps `TimestampMixin.onupdate` from bumping `updated_at`.
+    """
+    ids = sorted({int(user_id) for user_id in user_ids})
+    if not ids:
+        return
+    if _is_postgres(db):
+        db.execute(
+            select(User.id).where(User.id.in_(ids)).order_by(User.id).with_for_update(key_share=True)
+        ).all()
+        return
+    db.execute(
+        update(User)
+        .where(User.id.in_(ids))
+        .values(updated_at=User.__table__.c.updated_at)
+        .execution_options(synchronize_session=False)
+    )
+
+
+def lock_project(db: Session, project_id: int) -> None:
+    """Position 2: serialize every write inside a project behind one row write.
+
+    `write_seq` is internal — never in a response, a request or OpenAPI. It is a
+    lock, not a concurrency token; `version` stays the client-facing one. The
+    explicit `updated_at = updated_at` matters: without it every lock acquisition
+    would bump a client-visible timestamp without changing `version`, so a project
+    would look edited because somebody renamed a task in it.
+    """
+    result = db.execute(
+        update(DeliveryProject)
+        .where(DeliveryProject.id == project_id)
+        .values(
+            write_seq=DeliveryProject.__table__.c.write_seq + 1,
+            updated_at=DeliveryProject.__table__.c.updated_at,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount == 0:
+        # The project does not exist, or was deleted mid-flight. Same answer either way.
+        raise not_found()
+
+
+# --------------------------------------------------------------------------- #
+# Conditional version update (§3.1)
+# --------------------------------------------------------------------------- #
+
+
+def versioned_update(
+    db: Session,
+    model: Any,
+    row_id: int,
+    expected_version: int,
+    values: dict,
+    *,
+    extra_where: Sequence = (),
+    now: datetime | None = None,
+) -> Any | None:
+    """`UPDATE ... WHERE id = ? AND version = ?` plus any guard predicates.
+
+    Returns the committed-shape row on success. Returns **None** when the row is
+    present at the expected version but a guard predicate failed — the caller owns
+    that classification, because only it knows which 409 the guard means. 404 and
+    412 are classified here, since they mean the same thing on every route.
+    """
+    result = db.execute(
+        update(model)
+        .where(model.id == row_id, model.version == expected_version, *extra_where)
+        .values(
+            **values,
+            version=model.__table__.c.version + 1,
+            updated_at=now or utc_now(),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount == 0:
+        row = db.get(model, row_id, populate_existing=True)
+        if row is None:
+            raise not_found()
+        if row.version != expected_version:
+            raise version_conflict(row.version)
+        return None
+    return db.get(model, row_id, populate_existing=True)
+
+
+def versioned_delete(
+    db: Session,
+    model: Any,
+    row_id: int,
+    expected_version: int,
+    *,
+    extra_where: Sequence = (),
+) -> bool:
+    """`DELETE ... WHERE id = ? AND version = ?`, classified exactly like §3.1.
+
+    Returns True on success and False when the row is present at the expected
+    version but a guard predicate failed; 404 and 412 are raised here.
+    """
+    result = db.execute(
+        delete(model)
+        .where(model.id == row_id, model.version == expected_version, *extra_where)
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount == 0:
+        row = db.get(model, row_id, populate_existing=True)
+        if row is None:
+            raise not_found()
+        if row.version != expected_version:
+            raise version_conflict(row.version)
+        return False
+    return True
+
+
+def version_conflict(current_version: int) -> DeliveryError:
+    return DeliveryError(
+        412,
+        "VERSION_CONFLICT",
+        "The object changed since you read it; re-read it and retry.",
+        {"current_version": current_version},
+    )
+
+
+# --------------------------------------------------------------------------- #
+# The write transaction runner (§3.0–§3.0.3, §3.2, §3.6)
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class WriteContext:
+    """What a handler is handed *after* the locks are held and objects refreshed."""
+
+    db: Session
+    actor: User
+    project: DeliveryProject | None
+    authority: str
+    now: datetime
+
+
+Perform = Callable[[WriteContext], tuple[int, Any]]
+
+
+def _integrity_error_to_delivery(exc: IntegrityError) -> DeliveryError | None:
+    text_blob = str(getattr(exc, "orig", exc))
+    for fragment, status_code, code, message in _INTEGRITY_CONFLICTS:
+        if fragment in text_blob:
+            return DeliveryError(status_code, code, message)
+    return None
+
+
+def _is_contention(exc: OperationalError) -> bool:
+    sqlstate = getattr(getattr(exc, "orig", None), "pgcode", None)
+    if sqlstate in _PG_CONTENTION_SQLSTATES:
+        return True
+    blob = str(getattr(exc, "orig", exc)).lower()
+    return any(fragment in blob for fragment in _SQLITE_CONTENTION_TEXT)
+
+
+def _data_version(data: Any) -> int | None:
+    version = getattr(data, "version", None)
+    if version is None and isinstance(data, dict):
+        version = data.get("version")
+    return version if isinstance(version, int) else None
+
+
+def _json_response(status_code: int, body: dict, headers: dict[str, str] | None = None) -> JSONResponse:
+    return JSONResponse(status_code=status_code, content=body, headers=headers)
+
+
+def _lookup_replay(db: Session, user_id: int, key: str, fingerprint: str) -> JSONResponse | None:
+    """One stored receipt → the verbatim original response, or the reuse refusal."""
+    record = db.scalar(
+        select(IdempotencyRecord).where(
+            IdempotencyRecord.user_id == user_id, IdempotencyRecord.key == key
+        )
+    )
+    if record is None:
+        return None
+    if record.request_hash != fingerprint:
+        raise DeliveryError(
+            409,
+            "IDEMPOTENCY_KEY_REUSED",
+            "That Idempotency-Key was already used for a different request body.",
+        )
+    body = json.loads(record.response_body_json)
+    headers = {IDEMPOTENCY_REPLAYED_HEADER: "true"}
+    stored = body.get("data")
+    version = _data_version(stored) if isinstance(stored, dict) else None
+    if version is not None:
+        headers[ETAG_HEADER] = etag(version)
+    return _json_response(record.response_status, body, headers)
+
+
+def run_write(
+    *,
+    request: Request,
+    db: Session,
+    actor: User,
+    perform: Perform,
+    project_id: int | None = None,
+    require_authority: Sequence[str] = ("admin", "manager"),
+    user_ids: Sequence[int] = (),
+    idempotency: str = "none",
+    body: Any = None,
+) -> JSONResponse:
+    """Run one delivery write as a bounded-retry, lock-ordered transaction.
+
+    `idempotency` is `"required"` (creates), `"optional"` (updates) or `"none"`.
+    `require_authority` is checked **after** the locks against refreshed objects;
+    pass `()` to authorize inside `perform` (the one route that decides by field).
+    """
+    actor_id = actor.id
+    referenced_ids = [int(user_id) for user_id in user_ids]
+    key = None if idempotency == "none" else _idempotency_key(request, required=idempotency == "required")
+    fingerprint = request_fingerprint(request, body) if key is not None else ""
+
+    if key is not None:
+        # Cheap early exit for the common retry: no lock, no effect, no audit row.
+        replay = _lookup_replay(db, actor_id, key, fingerprint)
+        if replay is not None:
+            return replay
+
+    collided_without_receipt = False
+    for attempt in range(1, MAX_WRITE_ATTEMPTS + 1):
+        try:
+            return _attempt_write(
+                request=request,
+                db=db,
+                actor_id=actor_id,
+                referenced_ids=referenced_ids,
+                project_id=project_id,
+                require_authority=tuple(require_authority),
+                perform=perform,
+                key=key,
+                fingerprint=fingerprint,
+            )
+        except (DeliveryError, HTTPException):
+            # A refusal must not leave the lock's uncommitted `write_seq` bump behind.
+            db.rollback()
+            raise
+        except IntegrityError as exc:
+            db.rollback()
+            # Any rollback re-checks the key, not just an idempotency collision: a
+            # concurrent duplicate often trips `uq_delivery_project_slug` or
+            # `uq_delivery_member_project_user` first, and a retry of a request that
+            # already succeeded must never surface as a spurious 409 (§3.2).
+            if key is not None:
+                replay = _lookup_replay(db, actor_id, key, fingerprint)
+                if replay is not None:
+                    return replay
+                if "uq_platform_idempotency_user_key" in str(getattr(exc, "orig", exc)):
+                    # The winner rolled back; retry the whole handler once.
+                    if collided_without_receipt:
+                        raise DeliveryError(
+                            409,
+                            "IDEMPOTENCY_IN_PROGRESS",
+                            "A request with that Idempotency-Key is still in flight; retry shortly.",
+                        ) from exc
+                    collided_without_receipt = True
+                    continue
+            mapped = _integrity_error_to_delivery(exc)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+        except OperationalError as exc:
+            db.rollback()
+            if not _is_contention(exc):
+                raise
+            # Contention is not a conflict: nothing is wrong with the request, so it
+            # is never 409/412. A retry is a *fresh* transaction from the top — the
+            # idempotency lookup, the locks, the refresh, authorization and every
+            # invariant re-run, because reusing a failed attempt's read defeats it.
+            if attempt == MAX_WRITE_ATTEMPTS:
+                raise DeliveryError(
+                    503,
+                    "WRITE_CONFLICT_RETRY",
+                    "The project is busy with another write; retry this request.",
+                    {"attempts": MAX_WRITE_ATTEMPTS},
+                    headers={"Retry-After": "1"},
+                ) from exc
+
+    raise DeliveryError(  # pragma: no cover - the loop above always returns or raises
+        503,
+        "WRITE_CONFLICT_RETRY",
+        "The project is busy with another write; retry this request.",
+        {"attempts": MAX_WRITE_ATTEMPTS},
+        headers={"Retry-After": "1"},
+    )
+
+
+def _attempt_write(
+    *,
+    request: Request,
+    db: Session,
+    actor_id: int,
+    referenced_ids: Sequence[int],
+    project_id: int | None,
+    require_authority: tuple[str, ...],
+    perform: Perform,
+    key: str | None,
+    fingerprint: str,
+) -> JSONResponse:
+    # End the read transaction `get_current_user` opened. On SQLite a transaction
+    # that has already read holds a shared snapshot, so the no-op write below would
+    # be a *lock upgrade* — which SQLITE_BUSYs instead of queueing — and any value
+    # read before it would be an obsolete snapshot anyway. Every id this function
+    # needs was captured before the rollback for exactly that reason.
+    db.rollback()
+
+    lock_users(db, [actor_id, *referenced_ids])
+    if project_id is not None:
+        lock_project(db, project_id)
+
+    # `expire_on_commit=False` means a repeated SELECT returns the *cached* instance,
+    # so a pre-lock read would silently survive into the post-lock decision. Expire
+    # everything — including the actor, whose `role` and `active` the decision needs.
+    db.expire_all()
+    actor = db.get(User, actor_id, populate_existing=True)
+    if actor is None or not actor.active:
+        raise not_found()
+
+    project = None
+    authority = "admin" if actor.role == "admin" else "manager"
+    if project_id is not None:
+        project = db.get(DeliveryProject, project_id, populate_existing=True)
+        if project is None:
+            raise not_found()
+        authority = project_authority(db, actor, project)
+
+    if key is not None:
+        # The first lookup may have missed a duplicate still in flight; by the time
+        # the lock reaches us that duplicate has committed, so this is the lookup
+        # that actually makes concurrent duplicates replay rather than double-apply.
+        replay = _lookup_replay(db, actor.id, key, fingerprint)
+        if replay is not None:
+            db.rollback()
+            return replay
+
+    if require_authority and authority not in require_authority:
+        raise not_found()
+
+    now = utc_now()
+    status_code, data = perform(WriteContext(db=db, actor=actor, project=project, authority=authority, now=now))
+
+    # The stored body must be the final body, so it is built before the commit.
+    envelope = jsonable_encoder(Envelope(data=data, meta={}, error=None))
+    if key is not None:
+        db.add(
+            IdempotencyRecord(
+                user_id=actor.id,
+                key=key,
+                method=request.method.upper(),
+                route=route_template(request),
+                request_hash=fingerprint,
+                response_status=status_code,
+                response_body_json=json.dumps(envelope, sort_keys=True, default=str),
+                created_at=now,
+            )
+        )
+    db.commit()
+
+    headers: dict[str, str] = {}
+    version = _data_version(data)
+    if version is not None:
+        headers[ETAG_HEADER] = etag(version)
+    return _json_response(status_code, envelope, headers or None)
+
+
+def count_project_managers(db: Session, project_id: int) -> int:
+    """Manager *rows*, re-read after the lock — a precondition read before it is worthless."""
+    return (
+        db.scalar(
+            select(func.count())
+            .select_from(DeliveryProjectMember)
+            .where(
+                DeliveryProjectMember.project_id == project_id,
+                DeliveryProjectMember.kind == "manager",
+            )
+        )
+        or 0
+    )
+
+
+__all__ = [
+    "ETAG_HEADER",
+    "IDEMPOTENCY_REPLAYED_HEADER",
+    "MAX_WRITE_ATTEMPTS",
+    "WriteContext",
+    "audit",
+    "count_project_managers",
+    "etag",
+    "lock_project",
+    "lock_users",
+    "not_found",
+    "parse_if_match",
+    "project_authority",
+    "require_readable_project",
+    "run_write",
+    "version_conflict",
+    "versioned_delete",
+    "versioned_update",
+    "visible_project_ids",
+]

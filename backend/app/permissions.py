@@ -37,14 +37,15 @@ def permissions_for(role: str) -> dict[str, list[str]]:
     return {area: list(actions) for area, actions in ROLE_PERMISSIONS.get(role, {}).items()}
 
 
-# W3 platform surfaces only. Legacy permissions above remain the legacy contract.
-PLATFORM_AREAS = ("home", "team", "performance", "people", "administration")
+# W3/W4 platform surfaces only. Legacy permissions above remain the legacy contract.
+PLATFORM_AREAS = ("home", "team", "performance", "people", "projects", "administration")
 _PLATFORM_ROLE_AREAS: dict[str, dict[str, tuple[str, ...]]] = {
     "admin": {
         "home": ("read",),
         "team": ("read", "write"),
         "performance": ("read", "write"),
         "people": ("read", "write"),
+        "projects": ("read", "write"),
         "administration": ("read", "write"),
     },
     "manager": {
@@ -52,8 +53,16 @@ _PLATFORM_ROLE_AREAS: dict[str, dict[str, tuple[str, ...]]] = {
         "team": ("read", "write"),
         "performance": ("read", "write"),
         "people": ("read", "write"),
+        # Project Managers may create projects and manage the ones assigned to
+        # them; *which* projects is object-level authority (§4.2), never an area.
+        "projects": ("read", "write"),
     },
-    "viewer": {area: ("read",) for area in ("home", "team", "performance", "people")},
+    # A `viewer` gets read only on `projects`. The deliberate asymmetry (§4.1): an
+    # assignee must still update and submit *their own* tasks, so those two routes
+    # gate on read and authorize at the object level by assignment.
+    "viewer": {
+        area: ("read",) for area in ("home", "team", "performance", "people", "projects")
+    },
 }
 
 
