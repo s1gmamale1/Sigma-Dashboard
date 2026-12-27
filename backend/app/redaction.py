@@ -6,6 +6,7 @@ pattern reliably catches, so only these fixed messages are ever persisted or log
 from __future__ import annotations
 
 import re
+from zoneinfo import ZoneInfoNotFoundError
 
 from googleapiclient.errors import HttpError
 from sqlalchemy.exc import SQLAlchemyError
@@ -18,12 +19,13 @@ SHEET_NOT_FOUND = "Could not find the configured Google spreadsheet shared with 
 SHEET_AMBIGUOUS = "Found multiple matching Google spreadsheets; set SIGMA_GOOGLE_SHEET_ID explicitly"
 GOOGLE_FAILED = "Google Sheets request failed"
 DATABASE_FAILED = "Attendance import failed while writing to the database"
+INVALID_TIMEZONE = "SIGMA_TIMEZONE is not a known time zone"
 IMPORT_FAILED = "Attendance import failed"
 UNEXPECTED = "Attendance import raised unexpectedly"
 
 _ALLOWED = frozenset({
     UNCONFIGURED, QUOTA_EXCEEDED, SHEET_NOT_FOUND, SHEET_AMBIGUOUS,
-    GOOGLE_FAILED, DATABASE_FAILED, IMPORT_FAILED, UNEXPECTED,
+    GOOGLE_FAILED, DATABASE_FAILED, INVALID_TIMEZONE, IMPORT_FAILED, UNEXPECTED,
 })
 _GOOGLE_STATUS = re.compile(r"Google API error [1-5][0-9]{2}")
 
@@ -62,4 +64,7 @@ def failure_message(exc: BaseException) -> str:
         return GOOGLE_FAILED
     if isinstance(exc, SQLAlchemyError):
         return DATABASE_FAILED
+    if isinstance(exc, ZoneInfoNotFoundError):
+        # Its text embeds the configured key; only the fixed message is reported.
+        return INVALID_TIMEZONE
     return IMPORT_FAILED

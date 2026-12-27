@@ -25,7 +25,13 @@ from backend.app.jobs import sheet_sync
 from backend.app.jobs.queue import LeaseLostError, claim_next_job, complete_job, enqueue_job, fail_job
 from backend.app.jobs.sheet_sync import enqueue_attendance_import, process_next_sheet_sync_job
 from backend.app.models import AttendanceRecord, BackgroundJob, Person, SheetSyncRun
-from backend.app.redaction import IMPORT_FAILED, UNCONFIGURED, controlled_failure, failure_message
+from backend.app.redaction import (
+    IMPORT_FAILED,
+    INVALID_TIMEZONE,
+    UNCONFIGURED,
+    controlled_failure,
+    failure_message,
+)
 from backend.tests.conftest import assert_envelope, user_headers
 
 NOW = datetime(2026, 12, 27, tzinfo=timezone.utc)
@@ -707,6 +713,49 @@ def test_import_withholds_unescaped_url_passwords(db, settings, monkeypatch, cap
 
 def test_known_configuration_failure_keeps_its_message():
     assert failure_message(attendance_sheet.GoogleSheetError(UNCONFIGURED)) == UNCONFIGURED
+
+
+BAD_TIMEZONE = "Not/AZone"
+
+
+def _persisted_run(engine, run_id):
+    with Session(engine) as session:
+        return session.get(SheetSyncRun, run_id)
+
+
+def test_import_records_failed_run_for_unknown_timezone(db, db_engine, settings, monkeypatch):
+    # Regression: ZoneInfo() ran before the try block, so an unknown SIGMA_TIMEZONE
+    # raised out of the importer and recorded no SheetSyncRun at all.
+    fetched = False
+
+    def fetch(_):
+        nonlocal fetched
+        fetched = True
+        return []
+
+    monkeypatch.setattr(attendance_sheet, "_fetch_attendance_rows", fetch)
+    bad_tz = settings.model_copy(update={"timezone": BAD_TIMEZONE})
+    run = attendance_sheet.import_attendance_sheet(bad_tz, db)
+    assert not fetched  # The timezone fails before any Google call.
+    assert run.status == "failed" and run.id is not None
+    assert run.error_message == INVALID_TIMEZONE and BAD_TIMEZONE not in run.error_message
+    persisted = _persisted_run(db_engine, run.id)
+    assert persisted is not None and persisted.status == "failed"
+    assert persisted.error_message == INVALID_TIMEZONE
+
+
+def test_queued_job_records_unknown_timezone(db, db_engine, settings, monkeypatch):
+    monkeypatch.setattr(attendance_sheet, "_fetch_attendance_rows", lambda _: [])
+    enqueue_attendance_import(db, run_after=NOW)
+    db.commit()
+    bad_tz = settings.model_copy(update={"timezone": BAD_TIMEZONE})
+    job, run = process_next_sheet_sync_job(db, bad_tz, worker_id="bad-timezone", now=NOW)
+    assert run.status == "failed" and run.error_message == INVALID_TIMEZONE
+    assert job.status == "pending" and job.last_error == INVALID_TIMEZONE
+    assert controlled_failure(job.last_error) == job.last_error
+    assert BAD_TIMEZONE not in (job.last_error + run.error_message)
+    persisted = _persisted_run(db_engine, run.id)
+    assert persisted is not None and persisted.error_message == INVALID_TIMEZONE
 
 
 def test_periodic_history_cannot_go_stale_before_enqueue(db_engine, tmp_path, settings, monkeypatch):

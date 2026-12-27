@@ -291,13 +291,15 @@ def _record_failed_run(db: Session, started: datetime, message: str) -> SheetSyn
 def import_attendance_sheet(settings: Settings, db: Session) -> SheetSyncRun:
     """Fetch + parse + apply the attendance tab; records (and commits) a `SheetSyncRun` either way.
 
-    Never raises: a fetch, apply, *or commit* failure is rolled back and recorded as a failed
-    run. The Google fetch runs unsynchronized (per-call client); the DB apply + commit run under
-    ``_import_lock`` so concurrent attendance imports can't race the (person, shift_date) upserts.
+    Never raises: a settings, fetch, apply, *or commit* failure is rolled back and recorded as a
+    failed run. The Google fetch runs unsynchronized (per-call client); the DB apply + commit run
+    under ``_import_lock`` so concurrent attendance imports can't race the (person, shift_date)
+    upserts.
     """
     started = utc_now()
-    tz = ZoneInfo(settings.timezone)
     try:
+        # Inside the try: an unknown SIGMA_TIMEZONE is a recorded failed run, not a raise.
+        tz = ZoneInfo(settings.timezone)
         rows = _fetch_attendance_rows(settings)
         with _import_lock:
             imported = apply_attendance_rows(db, rows, tz)
