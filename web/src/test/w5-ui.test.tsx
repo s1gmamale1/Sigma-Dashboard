@@ -15,7 +15,7 @@
  *    the tab was in the background stays invisible.
  */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { RouterProvider, createMemoryRouter } from "react-router-dom";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -59,6 +59,14 @@ let w3Status = 200;
 let w3Payloads: Record<string, unknown> = {};
 /** A read whose response never arrives, so the read's own deadline is what ends it. */
 let hangReads = false;
+/** Reads parked by `hangReads`, each resolvable with its own real payload. */
+let heldReads: Array<() => void> = [];
+/** Answers every parked read, which is how a held refetch is let through. */
+function releaseHeldReads() {
+  const held = heldReads;
+  heldReads = [];
+  held.forEach(answer => answer());
+}
 /** Per-call `POST /auth/login` overrides, consumed in request order. */
 let loginQueue: Array<() => Response | Promise<Response>> = [];
 
@@ -97,14 +105,17 @@ const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => 
   }
   if (url.includes("/auth/change-password")) return json(200, { data: { changed: true }, meta: {}, error: null });
   const path = url.replace(/^.*\/api\/v1\/platform/, "").replace(/\?.*$/, "");
+  const w3 = path in w3Payloads ? w3Payloads[path] : w3ReadData(url);
   if (hangReads) {
     // Rejects only when somebody aborts it: the read's deadline is the only
     // thing that ends this, which is the case the retry control exists for.
-    return new Promise<Response>((_, reject) => {
+    // `releaseHeldReads` is the other way out, so a test can hold a refetch
+    // in flight, look at the page, and only then let the records arrive.
+    return new Promise<Response>((resolve, reject) => {
+      heldReads.push(() => resolve(json(200, { data: w3, meta: {}, error: null })));
       init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
     });
   }
-  const w3 = path in w3Payloads ? w3Payloads[path] : w3ReadData(url);
   if (w3 !== undefined) {
     return w3Status === 200
       ? json(200, { data: w3, meta: {}, error: null })
@@ -172,6 +183,7 @@ beforeEach(() => {
   signedIn = { ...ADMIN };
   w3Status = 200;
   hangReads = false;
+  heldReads = [];
   loginQueue = [];
   w3Payloads = {
     "/people": { items: [MARKER_PERSON], total: 1 },
@@ -223,13 +235,100 @@ describe("a timed-out read", () => {
     expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
   });
 
-  it("says the read timed out and keeps the control mounted while it refetches", () => {
-    const refetch = vi.fn();
-    render(<QueryState query={{ preview: false, isLoading: false, isFetching: true, error: new ApiError("too slow", { status: 408, code: "read_timeout" }), concealed: false, denied: false, refetch }} />);
+  /**
+   * The read hangs, its own 15s deadline ends it, and the page settles on the
+   * timed-out message with a Retry control. Driven through the real router, the
+   * real provider and a real React Query read, because the whole of the focus
+   * finding lives in the *transition* a component rendered from static props
+   * cannot have: pending → error → fetching again → settled. Fake timers stay
+   * installed throughout (the 15s deadline is a timer, and so is React Query's
+   * own notify scheduler), so `userEvent` is given the clock to advance.
+   */
+  async function timeOutInitialRead() {
+    vi.useFakeTimers();
+    hangReads = true;
+    const rendered = renderAt("/people");
+    // The mount's session check settles and the read goes out...
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(screen.getByText(/Loading records/)).toBeTruthy();
+    // ...then its own deadline ends it: React Query cannot time out a fetch
+    // nobody aborts. The extra millisecond runs the `setTimeout(0)` notify that
+    // renders the error.
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_001); });
+    const retry = screen.getByRole("button", { name: /retry/i });
+    expect(screen.queryByText(/Synthetic Marker Person/)).toBeNull();
+    return { ...rendered, retry };
+  }
+  /**
+   * Enter on the focused control, the way a keyboard activates a button: the
+   * keydown, the activation click the browser synthesizes from it (jsdom does
+   * not, so it is dispatched here), then the keyup. No pointer is involved, so
+   * focus is only ever where the keyboard put it. `userEvent.keyboard` cannot
+   * be used: its RTL async wrapper awaits a macrotask, which a fake clock never
+   * reaches, and the 15s read deadline needs that clock.
+   */
+  async function pressEnter(control: HTMLElement) {
+    await act(async () => {
+      fireEvent.keyDown(control, { key: "Enter", code: "Enter" });
+      control.click();
+      fireEvent.keyUp(control, { key: "Enter", code: "Enter" });
+    });
+  }
+
+  it("keeps keyboard focus off <body> while a retry it was pressed from runs", async () => {
+    const { retry } = await timeOutInitialRead();
+    const before = callsTo("/people");
+
+    retry.focus();
+    expect(document.activeElement).toBe(retry);
+    await pressEnter(retry);
+    expect(callsTo("/people")).toBe(before + 1);
+    // React Query notifies from a `setTimeout(0)` scheduler, so the render that
+    // *shows* the refetch is a queued timer: without this the page is still the
+    // one the press happened on, and the regression would go unseen.
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    // Mid-refetch — the read is held, so this is the loading state the finding
+    // is about. The control the visitor is standing on may not be taken out
+    // from under them, and focus may not fall to the document.
+    expect(screen.getByRole("button", { name: /retry/i })).toBe(retry);
+    expect(document.activeElement).toBe(retry);
+    expect(retry.getAttribute("aria-disabled")).toBe("true");
+
+    // ...and once the records arrive the error block goes with them, so focus
+    // lands on the live region that stood in its place, not on <body>.
+    await act(async () => { releaseHeldReads(); await vi.advanceTimersByTimeAsync(10); });
+    expect(screen.getByText(/Synthetic Marker Person/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement?.getAttribute("role")).toBe("status");
+  });
+
+  it("leaves focus on Retry when the retry times out again", async () => {
+    const { retry } = await timeOutInitialRead();
+    retry.focus();
+    await pressEnter(retry);
+    // The loading render has to be committed on its own, or React coalesces it
+    // with the error that follows and the transition under test never happens.
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(document.activeElement).toBe(retry);
+    // Held again, so the second read ends the same way the first one did.
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_001); });
+
     expect(screen.getByText(/timed out/i)).toBeTruthy();
-    // Still mounted, so the keyboard focus that pressed it has somewhere to be.
-    const retry = screen.getByRole("button", { name: /retry/i }) as HTMLButtonElement;
-    expect(retry.disabled).toBe(true);
+    expect(screen.getByRole("button", { name: /retry/i })).toBe(retry);
+    expect(document.activeElement).toBe(retry);
+  });
+
+  it("does not take focus back once the visitor has moved elsewhere", async () => {
+    const { retry } = await timeOutInitialRead();
+    retry.focus();
+    await pressEnter(retry);
+    const search = screen.getByLabelText(/Search people/i);
+    search.focus();
+
+    await act(async () => { releaseHeldReads(); await vi.advanceTimersByTimeAsync(10); });
+    expect(screen.getByText(/Synthetic Marker Person/)).toBeTruthy();
+    expect(document.activeElement).toBe(search);
   });
 });
 

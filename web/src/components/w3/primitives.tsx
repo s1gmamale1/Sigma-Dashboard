@@ -34,25 +34,77 @@ function isRetryable(error: unknown): boolean {
  * this is reached. An inline not-found line here would have sat beside the
  * cached records it was supposed to replace.
  *
- * The Retry control is a real `<button>` in the flow of the page, so a keyboard
- * reaches it in reading order and a screen reader announces it with the message
- * it belongs to. It stays mounted — disabled — while the refetch runs, because
- * unmounting the control that was just pressed drops focus to `<body>`.
+ * Everything it has to say goes inside one host element that is mounted for
+ * every state, records included. That is what makes the live region a live
+ * region — an `aria-live` node has to exist *before* the text changes for the
+ * change to be announced — and it is where the keyboard stands when the thing
+ * it was standing on goes away.
+ *
+ * Focus through a retry, which is the whole of the W5 round-2 finding:
+ *
+ * - The Retry control is a real `<button>` in the flow of the page, so a
+ *   keyboard reaches it in reading order and a screen reader announces it with
+ *   the message it belongs to.
+ * - While the refetch runs it stays mounted and keeps focus. Two things make
+ *   that true. It is marked `aria-disabled` rather than `disabled`, because
+ *   disabling the focused element blurs it — "mounted but disabled" drops focus
+ *   to `<body>` just as surely as unmounting does — and the click handler is
+ *   what actually refuses the second press. And the retry is tracked here,
+ *   because React Query cannot be asked: refetching a query that failed with no
+ *   data resets `error` to null and `status` to pending (query-core's
+ *   `fetchState`), which is exactly the bare "Loading records…" paragraph that
+ *   used to replace the button mid-press.
+ * - When the retry succeeds the message and the button go with it, so focus is
+ *   parked on the host, in the same place in the reading order. It is moved
+ *   only from `<body>` — i.e. only when the unmount is what dropped it. A
+ *   visitor who has moved on keeps the focus they chose.
  */
-export function QueryState({ query }: { query: { preview: boolean; isLoading: boolean; error: unknown; denied?: boolean; concealed?: boolean; isFetching?: boolean; refetch?: () => void } }) {
-  if (query.preview) return <Empty>Preview only. No live data is loaded.</Empty>;
-  if (query.isLoading) return <p className="empty" role="status">Loading records…</p>;
-  if (query.denied) return null;
-  if (query.error) {
-    const canRetry = !query.concealed && isRetryable(query.error) && !!query.refetch;
-    return <div className="empty" role="status">
-      <p>{isTimedOut(query.error)
+export function QueryState({ query }: { query: { preview: boolean; isLoading: boolean; error: unknown; denied?: boolean; concealed?: boolean; isFetching?: boolean; refetch?: () => unknown } }) {
+  const host = useRef<HTMLDivElement | null>(null);
+  const retryControl = useRef<HTMLButtonElement | null>(null);
+  /** The visitor pressed Retry, so their focus is this component's to look after. */
+  const pressedRetry = useRef(false);
+  /**
+   * ...and the read they asked for is still out. Held by `refetch`'s own
+   * promise rather than by `isFetching`: React Query notifies its observers
+   * from a scheduler, so the render right after the press still reads
+   * `isFetching === false` and anything deriving this from the query would
+   * clear it one render before the loading state it exists to cover.
+   */
+  const [retrying, setRetrying] = useState(false);
+  // Layout effect: focus is restored before paint, so nothing renders a frame
+  // with the keyboard sitting on the document. Runs after every render, because
+  // what it watches for is the render the control disappeared in.
+  useLayoutEffect(() => {
+    if (!pressedRetry.current || retryControl.current) return;
+    pressedRetry.current = false;
+    // `<body>` is the signature of a focus dropped by an unmount. Anything else
+    // is a place the visitor went, and may not be taken from them.
+    if (document.activeElement === document.body) host.current?.focus();
+  });
+  const canRetry = (retrying || !!query.error) && !query.denied && !query.concealed && isRetryable(query.error) && !!query.refetch;
+  const retry = () => {
+    if (retrying) return;
+    pressedRetry.current = true;
+    setRetrying(true);
+    // `refetch` settles with a result object either way — it rejects nothing —
+    // so this is the read's own end, not a guess about when it ended.
+    void Promise.resolve(query.refetch?.()).finally(() => setRetrying(false));
+  };
+  // Each branch is the paragraph alone: the host already carries `.empty`, and
+  // nesting <Empty /> inside it would stack the same padding twice.
+  const content = query.preview ? <p>Preview only. No live data is loaded.</p>
+    : query.denied ? null
+    // A retry the visitor started outranks the query's own pending state: that
+    // state is what takes the control away from under their keyboard.
+    : retrying || query.error ? <>
+      <p>{retrying ? "Asking again…" : isTimedOut(query.error)
         ? "This read timed out before the server answered."
         : canRetry ? "Data is unavailable." : "Data is unavailable. Try again later."}</p>
-      {canRetry && <button type="button" className="action action--quiet" disabled={query.isFetching === true} onClick={() => query.refetch?.()}>Retry</button>}
-    </div>;
-  }
-  return null;
+      {canRetry && <button type="button" className="action action--quiet" ref={retryControl}
+        aria-disabled={retrying || undefined} onClick={retry}>Retry</button>}
+    </> : query.isLoading ? <p>Loading records…</p> : null;
+  return <div className={content ? "empty" : undefined} role="status" tabIndex={-1} ref={host}>{content}</div>;
 }
 export function Metrics({ values, labels }: { values?: Record<string, unknown>; labels: Record<string, string> }) {
   return <dl className="w3-metrics">{Object.entries(labels).map(([key, label]) => <div className="record" key={key}><dt className="support">{label}</dt><dd className="w3-number">{typeof values?.[key] === "number" ? String(values[key]) : "—"}</dd></div>)}</dl>;
