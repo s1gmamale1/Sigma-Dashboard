@@ -55,6 +55,16 @@ const styles: Record<string, CSSProperties> = {
     color: "var(--success, var(--ink))",
     fontSize: "var(--fs-support, 13px)",
   },
+  /* Not an error and not a success: something that may have happened. Attention
+     roles, the same the preview notice uses, rather than the error red. */
+  unverified: {
+    padding: "var(--sp-3, 12px) var(--sp-4, 16px)",
+    borderRadius: "var(--r-action)",
+    border: "1px solid var(--attention)",
+    background: "var(--attention-bg)",
+    color: "var(--attention)",
+    fontSize: "var(--fs-support, 13px)",
+  },
   mocked: {
     display: "grid",
     gap: "var(--sp-2, 8px)",
@@ -89,6 +99,7 @@ export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = 
     loginError,
     previewReason,
     passwordChangedNotice,
+    passwordChangeMessage,
   } = useAuth();
 
   const usernameId = useId();
@@ -150,6 +161,16 @@ export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = 
         {passwordChangedNotice ? (
           <div className="status" role="status" style={styles.changed}>
             {PASSWORD_CHANGED_MESSAGE}
+          </div>
+        ) : null}
+
+        {/* A change whose outcome nobody could vouch for, reconciled against
+            GET /session: the session is gone — which is what a completed change
+            does — so they are here, and owed the "it may have gone through"
+            explanation rather than the confirmed one above. */}
+        {!passwordChangedNotice && passwordChangeMessage ? (
+          <div className="status" role="status" style={styles.unverified}>
+            {passwordChangeMessage}
           </div>
         ) : null}
 

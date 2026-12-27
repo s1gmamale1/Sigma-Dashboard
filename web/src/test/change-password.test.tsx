@@ -10,7 +10,7 @@
  * provider; only `fetch` is a stand-in.
  */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { RouterProvider, createMemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -503,6 +503,294 @@ describe("preview (MOCKED)", () => {
     await waitFor(() => expect(router.state.location.pathname).toBe("/"));
     expect(changeScreen()).toBeNull();
     expect(screen.queryAllByRole("navigation").length).toBeGreaterThan(0);
+  });
+});
+
+/* --------------------------------------------------------------------------
+   W4 review round 1, Important: an *uncertain* change-password outcome.
+
+   The backend changes the password and revokes every session for the account,
+   then the answer is lost — a dead socket, a gateway, a 5xx, a timeout, a 2xx
+   that never said `password_changed: true`. Nothing about the POST's own status
+   can say whether the change happened, so the UI may not keep standing on an
+   authenticated state (offering another attempt at a password that may already
+   have changed) and may not resend the POST either. It reconciles against
+   GET /session, exactly as an uncertain sign-in or sign-out does.
+   -------------------------------------------------------------------------- */
+describe("a change-password outcome nobody can vouch for", () => {
+  /** Fill the three fields with a valid, accepted combination and submit. */
+  async function submitValid(user: ReturnType<typeof userEvent.setup>) {
+    await user.type(screen.getByLabelText(/current password/i), "temp-pass");
+    await user.type(screen.getByLabelText(/^new password$/i), "newpassword");
+    await user.type(screen.getByLabelText(/confirm new password/i), "newpassword");
+    await user.click(screen.getByRole("button", { name: /change password/i }));
+  }
+
+  /** Mount on the change-password screen with the obligation standing. */
+  async function mountOwing() {
+    signedIn = { ...VIEWER, must_change_password: true };
+    const mounted = mountApp("/");
+    await waitFor(() => expect(changeScreen()).toBeTruthy());
+    return mounted;
+  }
+
+  it("asks GET /session after a network failure and, with the session gone, signs in again", async () => {
+    const user = userEvent.setup();
+    const { router } = await mountOwing();
+    const before = sessionCalls();
+    // The change went through server-side and every session was revoked; the
+    // response never made it back.
+    changePasswordResponse = () => {
+      signedIn = null;
+      throw new TypeError("Failed to fetch");
+    };
+
+    await submitValid(user);
+
+    await waitFor(() => expect(sessionCalls()).toBeGreaterThan(before));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/login"));
+    // The explanation survives the gate that unmounted the form, and says the
+    // password *may* have changed rather than claiming either way.
+    const notice = await screen.findByText(/your password may have been changed/i);
+    expect(notice.textContent).toMatch(/sign in again/i);
+    // Exactly one POST: a password change is never retried on the visitor's behalf.
+    expect(changePosts()).toBe(1);
+  });
+
+  it("keeps the visitor on the form, with a clear message, when the session is still there", async () => {
+    const user = userEvent.setup();
+    const { router } = await mountOwing();
+    const before = sessionCalls();
+    // A 5xx: the server answered badly, and said nothing about the password.
+    changePasswordResponse = () => json(503, { detail: "upstream down" });
+
+    await submitValid(user);
+
+    await waitFor(() => expect(sessionCalls()).toBeGreaterThan(before));
+    await waitFor(() => expect(changeScreen()).toBeTruthy());
+    expect(router.state.location.pathname).toBe("/change-password");
+    const message = await screen.findByText(/could not confirm whether your password was changed/i);
+    expect(message.textContent).toMatch(/your session is still active/i);
+    // Submittable again — by the visitor, not by the app.
+    expect(screen.getByRole("button", { name: /change password/i })).not.toBeDisabled();
+    expect(changePosts()).toBe(1);
+  });
+
+  it("reconciles a 2xx that never confirmed the change", async () => {
+    const user = userEvent.setup();
+    const { router } = await mountOwing();
+    const before = sessionCalls();
+    changePasswordResponse = () => {
+      signedIn = null;
+      // A 200 with no `password_changed: true` is not a confirmation — and not
+      // proof that nothing happened either.
+      return json(200, { data: {}, meta: {}, error: null });
+    };
+
+    await submitValid(user);
+
+    await waitFor(() => expect(sessionCalls()).toBeGreaterThan(before));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/login"));
+    expect(await screen.findByText(/your password may have been changed/i)).toBeTruthy();
+    // Not the confirmed-change notice: that claim was never earned.
+    expect(screen.queryByText(/your password was changed\. sign in again/i)).toBeNull();
+    expect(changePosts()).toBe(1);
+  });
+
+  it("reconciles a timeout status the same way", async () => {
+    const user = userEvent.setup();
+    await mountOwing();
+    const before = sessionCalls();
+    changePasswordResponse = () => json(408, { detail: "Request Timeout" });
+
+    await submitValid(user);
+
+    await waitFor(() => expect(sessionCalls()).toBeGreaterThan(before));
+    expect(changePosts()).toBe(1);
+  });
+
+  it("says nothing about the session when the server answered 422, and asks for no check", async () => {
+    const user = userEvent.setup();
+    await mountOwing();
+    const before = sessionCalls();
+    changePasswordResponse = () => json(422, { detail: [{ loc: ["body", "new_password"] }] });
+
+    await submitValid(user);
+
+    expect(await screen.findByText(/was not accepted/i)).toBeTruthy();
+    // The server answered about the request itself: the password did not change,
+    // so there is nothing to reconcile and no reason to close the gate.
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(sessionCalls()).toBe(before);
+    expect(screen.queryByText(/may have been changed/i)).toBeNull();
+  });
+
+  it("asks for no check after a wrong current password (400)", async () => {
+    const user = userEvent.setup();
+    await mountOwing();
+    const before = sessionCalls();
+    changePasswordResponse = () =>
+      json(400, { data: null, meta: {}, error: { code: "bad_request", message: "wrong" } });
+
+    await submitValid(user);
+
+    expect(await screen.findByText(/current password is not correct/i)).toBeTruthy();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(sessionCalls()).toBe(before);
+  });
+
+  it("drops the explanation when the next attempt starts", async () => {
+    const user = userEvent.setup();
+    await mountOwing();
+    changePasswordResponse = () => json(500, { detail: "boom" });
+
+    await submitValid(user);
+    expect(
+      await screen.findByText(/could not confirm whether your password was changed/i),
+    ).toBeTruthy();
+
+    // A second attempt, this time answered properly: the stale explanation goes
+    // and the server's own answer about the input is what shows.
+    changePasswordResponse = () =>
+      json(400, { data: null, meta: {}, error: { code: "bad_request", message: "wrong" } });
+    await waitFor(() => expect(changeScreen()).toBeTruthy());
+    await submitValid(user);
+
+    expect(await screen.findByText(/current password is not correct/i)).toBeTruthy();
+    expect(screen.queryByText(/could not confirm whether your password was changed/i)).toBeNull();
+  });
+});
+
+/* --------------------------------------------------------------------------
+   W4 review round 1, Minor: character limits are Unicode code points, and the
+   422 guidance has to match the policy the server enforces.
+   -------------------------------------------------------------------------- */
+describe("character limits and policy copy", () => {
+  /** Three characters a person typed; `.length` says six. */
+  const THREE_ASTRAL = "😀".repeat(3);
+
+  it("refuses three supplementary characters, which .length counts as six", async () => {
+    const user = userEvent.setup();
+    expect(THREE_ASTRAL.length).toBe(6);
+    expect([...THREE_ASTRAL].length).toBe(3);
+    signedIn = { ...VIEWER, must_change_password: true };
+    mountApp("/");
+    await waitFor(() => expect(changeScreen()).toBeTruthy());
+
+    await user.type(screen.getByLabelText(/current password/i), "temp-pass");
+    await user.type(screen.getByLabelText(/^new password$/i), THREE_ASTRAL);
+    await user.type(screen.getByLabelText(/confirm new password/i), THREE_ASTRAL);
+    await user.click(screen.getByRole("button", { name: /change password/i }));
+
+    expect(await screen.findByText(/must be at least 6 characters/i)).toBeTruthy();
+    expect(changePosts()).toBe(0);
+  });
+
+  it("accepts a current password of 300 supplementary characters", async () => {
+    const user = userEvent.setup();
+    // 300 characters, 600 UTF-16 units: a `.length` check would refuse a
+    // password the server accepts.
+    const current = "😀".repeat(300);
+    expect(current.length).toBe(600);
+    signedIn = { ...VIEWER, must_change_password: true };
+    mountApp("/");
+    await waitFor(() => expect(changeScreen()).toBeTruthy());
+
+    await user.type(screen.getByLabelText(/^new password$/i), "newpassword");
+    await user.type(screen.getByLabelText(/confirm new password/i), "newpassword");
+    // Typing 600 UTF-16 units through userEvent is slow; one change event with
+    // the whole value is the same thing as far as the field is concerned.
+    fireEvent.change(screen.getByLabelText(/current password/i), {
+      target: { value: current },
+    });
+    await user.click(screen.getByRole("button", { name: /change password/i }));
+
+    await waitFor(() => expect(changePosts()).toBe(1));
+    expect(screen.queryByText(/longer than 300 characters/i)).toBeNull();
+  }, 20000);
+
+  it("states the real policy after a 422: at least 6 characters, at most 72 UTF-8 bytes", async () => {
+    const user = userEvent.setup();
+    signedIn = { ...VIEWER, must_change_password: true };
+    changePasswordResponse = () => json(422, { detail: [{ loc: ["body", "new_password"] }] });
+    mountApp("/");
+    await waitFor(() => expect(changeScreen()).toBeTruthy());
+
+    await user.type(screen.getByLabelText(/current password/i), "temp-pass");
+    await user.type(screen.getByLabelText(/^new password$/i), "newpassword");
+    await user.type(screen.getByLabelText(/confirm new password/i), "newpassword");
+    await user.click(screen.getByRole("button", { name: /change password/i }));
+
+    const message = await screen.findByText(/was not accepted/i);
+    expect(message.textContent).toMatch(/at least 6 characters/i);
+    expect(message.textContent).toMatch(/72 UTF-8 bytes/i);
+    // The old copy quoted the *current* password's bound, which the server
+    // refuses for a new one.
+    expect(message.textContent).not.toMatch(/300/);
+  });
+});
+
+/* --------------------------------------------------------------------------
+   W4 review round 1, Minor: a rejected submit left focus on the button, with
+   nothing said about what was wrong.
+   -------------------------------------------------------------------------- */
+describe("focus on a rejected submit", () => {
+  async function mountOwing() {
+    signedIn = { ...VIEWER, must_change_password: true };
+    mountApp("/");
+    await waitFor(() => expect(changeScreen()).toBeTruthy());
+  }
+
+  /** The error text the focused field points `aria-describedby` at. */
+  function describedText(field: HTMLElement) {
+    return (field.getAttribute("aria-describedby") ?? "")
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((id) => document.getElementById(id)?.textContent ?? "")
+      .join(" ");
+  }
+
+  it("moves to the current-password field and describes its error", async () => {
+    const user = userEvent.setup();
+    await mountOwing();
+
+    // Current empty, new too short: the first invalid field is the current one.
+    await user.type(screen.getByLabelText(/^new password$/i), "short");
+    await user.click(screen.getByRole("button", { name: /change password/i }));
+
+    const field = screen.getByLabelText(/current password/i);
+    expect(document.activeElement).toBe(field);
+    expect(field).toHaveAttribute("aria-invalid", "true");
+    expect(describedText(field)).toMatch(/enter your current password/i);
+  });
+
+  it("moves to the new-password field when only it is invalid", async () => {
+    const user = userEvent.setup();
+    await mountOwing();
+
+    await user.type(screen.getByLabelText(/current password/i), "temp-pass");
+    await user.type(screen.getByLabelText(/^new password$/i), "short");
+    await user.type(screen.getByLabelText(/confirm new password/i), "short");
+    await user.click(screen.getByRole("button", { name: /change password/i }));
+
+    const field = screen.getByLabelText(/^new password$/i);
+    expect(document.activeElement).toBe(field);
+    expect(describedText(field)).toMatch(/at least 6 characters/i);
+  });
+
+  it("moves to the confirmation field when that is the only mismatch", async () => {
+    const user = userEvent.setup();
+    await mountOwing();
+
+    await user.type(screen.getByLabelText(/current password/i), "temp-pass");
+    await user.type(screen.getByLabelText(/^new password$/i), "newpassword");
+    await user.type(screen.getByLabelText(/confirm new password/i), "newpassward");
+    await user.click(screen.getByRole("button", { name: /change password/i }));
+
+    const field = screen.getByLabelText(/confirm new password/i);
+    expect(document.activeElement).toBe(field);
+    expect(field).toHaveAttribute("aria-invalid", "true");
+    expect(describedText(field)).toMatch(/do not match/i);
   });
 });
 

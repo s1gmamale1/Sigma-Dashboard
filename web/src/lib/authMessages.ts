@@ -39,8 +39,38 @@ export const PASSWORD_CHANGED_MESSAGE =
  * matched at most, never shown, so nothing internal reaches the screen. */
 export const PASSWORD_CHANGE_MESSAGES = {
   wrongCurrent: "That current password is not correct.",
-  rejected: "That new password was not accepted. Use between 6 and 300 characters.",
+  // The policy the server actually enforces: at least 6 characters, and at most
+  // 72 UTF-8 bytes, because `new_password` is hashed with bcrypt. The old copy
+  // said "between 6 and 300 characters", which is the *current* password's
+  // bound and would send the visitor back with a password the server refuses.
+  rejected:
+    "That new password was not accepted. Use at least 6 characters, and at most 72 UTF-8 bytes.",
   generic: "Could not change your password right now. Please try again.",
+} as const;
+
+/**
+ * A `POST /auth/change-password` whose outcome is unknown: a network failure, a
+ * timeout, a 5xx, or a 2xx that never confirmed. The backend may well have
+ * changed the password and revoked every session for the account before the
+ * answer was lost, so none of this copy claims the change failed — and no retry
+ * is sent on the visitor's behalf. `GET /session` decides which line they get,
+ * exactly as it does for an uncertain sign-in or sign-out.
+ */
+export const PASSWORD_CHANGE_UNVERIFIED_MESSAGES = {
+  /** The POST has settled with no answer and the session check is in flight. */
+  checking: "Could not confirm whether your password was changed. Checking your session…",
+  /** `GET /session` found the session still standing: it most likely did not go through. */
+  sessionActive:
+    "Could not confirm whether your password was changed. Your session is still active, " +
+    "so it probably was not — check the details and submit again if you still need to.",
+  /** The session is gone, which is what a completed change does. Shown on sign-in. */
+  signedOut:
+    "Your session has ended, and your password may have been changed. Sign in again — " +
+    "with your new password if the change went through, or your current one if it did not.",
+  /** The check settled with no answer either, so nothing is known about either fact. */
+  unknown:
+    "Could not confirm whether your password was changed, and your session could not be " +
+    "verified. Your password may have been changed, so try the new one when you sign in.",
 } as const;
 
 export function messageForPasswordChangeError(error: unknown): string {

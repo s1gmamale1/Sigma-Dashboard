@@ -13,7 +13,8 @@
  * provider state, no query cache, no URL. They are arguments to one POST and go
  * away with the component.
  */
-import { useId, useState, type CSSProperties, type FormEvent } from "react";
+import { useId, useRef, useState, type CSSProperties, type FormEvent } from "react";
+import { flushSync } from "react-dom";
 
 import { useAuth } from "../lib/auth";
 import { messageForPasswordChangeError } from "../lib/authMessages";
@@ -25,6 +26,12 @@ import { messageForPasswordChangeError } from "../lib/authMessages";
  * not characters. A 40-character accented or emoji password is over the limit
  * at 80 bytes, so the length that matters here is the UTF-8 encoding's, and a
  * character count would send a password the server cannot accept.
+ *
+ * The *character* bounds are a separate measurement and are counted in Unicode
+ * code points, not UTF-16 units: `"𝅘𝅥𝅮".repeat(3)` is three characters a person
+ * typed but `.length === 6`, so a `.length` minimum waves it through, and a
+ * `.length` maximum refuses a current password that is inside the server's
+ * bound. `[...value]` iterates code points, which is what a person counts.
  */
 const CURRENT_MAX = 300;
 const NEW_MIN = 6;
@@ -32,6 +39,8 @@ const NEW_MAX_BYTES = 72;
 
 const encoder = new TextEncoder();
 const byteLength = (value: string) => encoder.encode(value).length;
+/** Characters as a person counts them, not UTF-16 units. */
+const charLength = (value: string) => [...value].length;
 
 /* Mirrors the sign-in screen's Paper Desk roles, applied inline so the screen is
    correct on its own; .record/.field/.action carry the shared geometry. */
@@ -93,10 +102,10 @@ interface FieldErrors {
 function validate(current: string, next: string, confirm: string): FieldErrors {
   const errors: FieldErrors = {};
   if (current.length === 0) errors.current = "Enter your current password.";
-  else if (current.length > CURRENT_MAX) {
+  else if (charLength(current) > CURRENT_MAX) {
     errors.current = `Your current password cannot be longer than ${CURRENT_MAX} characters.`;
   }
-  if (next.length < NEW_MIN) {
+  if (charLength(next) < NEW_MIN) {
     errors.next = `Your new password must be at least ${NEW_MIN} characters.`;
   } else if (byteLength(next) > NEW_MAX_BYTES) {
     // Named in bytes *and* explained, because 73 characters and 40 accented
@@ -112,7 +121,7 @@ function validate(current: string, next: string, confirm: string): FieldErrors {
 }
 
 export default function ChangePasswordPage() {
-  const { user, changePassword, logout } = useAuth();
+  const { user, changePassword, logout, passwordChangeMessage } = useAuth();
 
   const currentId = useId();
   const nextId = useId();
@@ -131,9 +140,33 @@ export default function ChangePasswordPage() {
   const [pending, setPending] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
 
+  /* The fields themselves, so a rejected submit can put the caret in the first
+     one that needs fixing instead of leaving it on a button whose press
+     produced nothing a screen reader would announce. */
+  const currentRef = useRef<HTMLInputElement>(null);
+  const nextRef = useRef<HTMLInputElement>(null);
+  const confirmRef = useRef<HTMLInputElement>(null);
+
   /** Re-check after the first submit, so a corrected field clears as it is typed. */
   function revalidate(nextCurrent: string, nextNew: string, nextConfirm: string) {
     if (submitted) setErrors(validate(nextCurrent, nextNew, nextConfirm));
+  }
+
+  /**
+   * Move focus to the first field in document order that has an error. Its
+   * `aria-invalid` and its `aria-describedby` → error text are rendered in the
+   * same commit, so focusing it is what announces the message: the error is
+   * part of the field's own description rather than a note beside it.
+   */
+  function focusFirstInvalid(found: FieldErrors) {
+    const target = found.current
+      ? currentRef.current
+      : found.next
+        ? nextRef.current
+        : found.confirm
+          ? confirmRef.current
+          : null;
+    target?.focus();
   }
 
   const describedBy = (fieldError: string | undefined, errorId: string, extra?: string) =>
@@ -144,11 +177,18 @@ export default function ChangePasswordPage() {
     if (pending || signingOut) return;
     setSubmitted(true);
     const found = validate(current, next, confirm);
-    setErrors(found);
     if (Object.keys(found).length > 0) {
-      setServerMessage(null);
+      // Commit the errors *before* moving focus: the field has to carry its
+      // `aria-invalid` and point at its message by the time it is focused, or
+      // the visitor arrives on a field with nothing said about it.
+      flushSync(() => {
+        setErrors(found);
+        setServerMessage(null);
+      });
+      focusFirstInvalid(found);
       return;
     }
+    setErrors(found);
 
     setPending(true);
     setServerMessage(null);
@@ -176,6 +216,11 @@ export default function ChangePasswordPage() {
     }
   }
 
+  /* The provider's explanation outranks this screen's own: it is the one the
+     session check settled, and the only one that survives the gate remounting
+     this form. A new attempt clears both before anything is sent. */
+  const shownMessage = passwordChangeMessage ?? serverMessage;
+
   const currentErrorId = `${currentId}-error`;
   const nextErrorId = `${nextId}-error`;
   const confirmErrorId = `${confirmId}-error`;
@@ -192,9 +237,9 @@ export default function ChangePasswordPage() {
           </p>
         </header>
 
-        {serverMessage ? (
+        {shownMessage ? (
           <div className="status status--error" role="alert" id={serverMessageId} style={styles.alert}>
-            {serverMessage}
+            {shownMessage}
           </div>
         ) : null}
 
@@ -205,6 +250,7 @@ export default function ChangePasswordPage() {
             </label>
             <input
               id={currentId}
+              ref={currentRef}
               className="field"
               style={styles.input}
               name="current_password"
@@ -233,6 +279,7 @@ export default function ChangePasswordPage() {
             </label>
             <input
               id={nextId}
+              ref={nextRef}
               className="field"
               style={styles.input}
               name="new_password"
@@ -265,6 +312,7 @@ export default function ChangePasswordPage() {
             </label>
             <input
               id={confirmId}
+              ref={confirmRef}
               className="field"
               style={styles.input}
               name="confirm_new_password"

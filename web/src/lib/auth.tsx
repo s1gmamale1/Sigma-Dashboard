@@ -91,6 +91,7 @@ import { ApiError, apiFetch, getCsrfToken, readCsrfCookie, setCsrfToken } from "
 import {
   LOGIN_RECOVERED_MESSAGE,
   LOGOUT_FAILED_MESSAGE,
+  PASSWORD_CHANGE_UNVERIFIED_MESSAGES,
   SESSION_TIMED_OUT_MESSAGE,
   SESSION_UNVERIFIED_MESSAGE,
   messageForError,
@@ -237,6 +238,16 @@ export interface AuthContextValue extends AuthState {
   changePassword(currentPassword: string, newPassword: string): Promise<void>;
   /** A change completed: the sign-in screen tells them to sign in again. */
   passwordChangedNotice: boolean;
+  /**
+   * A change whose outcome could not be confirmed, reconciled against
+   * `GET /session` and explained in the visitor's own terms. Held by the
+   * provider because the reconciliation's gate unmounts the form that asked, so
+   * the message has to survive onto whichever screen the answer leads to — the
+   * form itself if the session is still standing, sign-in if it is gone.
+   */
+  passwordChangeMessage: string | null;
+  /** Dismiss that explanation; a new attempt and a sign-in clear it too. */
+  clearPasswordChangeMessage(): void;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -331,6 +342,23 @@ const CREDENTIAL_REJECTIONS = new Set([401, 403, 422, 429]);
 
 function provesNoSessionWasWritten(error: unknown): boolean {
   return error instanceof ApiError && CREDENTIAL_REJECTIONS.has(error.status);
+}
+
+/**
+ * Did the server answer `POST /change-password` *about the request itself*, so
+ * the password certainly did not change? A 4xx other than 401 (handled on its
+ * own, as the session's business) and 408 (a timeout, which is nobody's answer)
+ * is the backend refusing what was sent: a wrong current password, a rejected
+ * new one, a rate limit, a route that is not there.
+ *
+ * Everything else — a dead socket, a gateway, a 5xx, a 2xx that never said
+ * `password_changed: true` — may well have changed the password and revoked
+ * every session for the account before its answer was lost, so it proves
+ * nothing and has to be reconciled against `GET /session`.
+ */
+function changePasswordWasRefused(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return false;
+  return error.status >= 400 && error.status < 500 && error.status !== 401 && error.status !== 408;
 }
 
 /**
@@ -560,6 +588,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
    * than a sign-out that failed. Only a confirmed absence settles it that way.
    */
   const previewSignOutRef = useRef<{ id: number } | null>(null);
+  /**
+   * A password change whose outcome nobody can vouch for — a network failure, a
+   * 5xx, a 2xx that never confirmed — waiting on the `GET /session` that says
+   * whether the account's sessions were revoked (which is what a completed
+   * change does). No second POST is ever sent: the only thing asked again is
+   * the session.
+   */
+  const passwordChangeRecoveryRef = useRef<{ id: number } | null>(null);
   /** Watermarks that keep dismissed/superseded operations from publishing again. */
   const loginSuppressedRef = useRef(0);
   const logoutSuppressedRef = useRef(0);
@@ -590,6 +626,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
    */
   const [refusedForPasswordChange, setRefusedForPasswordChange] = useState(false);
   const [passwordChangedNotice, setPasswordChangedNotice] = useState(false);
+  /**
+   * Copy for an *unverified* change, held here rather than on the screen that
+   * asked: the reconciliation closes the gate, and the gate unmounts the
+   * change-password form. The same message then reaches whichever screen the
+   * answer sends the visitor to — the form again, or sign-in.
+   */
+  const [passwordChangeMessage, setPasswordChangeMessage] = useState<string | null>(null);
 
   /** Is a fresh server answer still owed to somebody? */
   const sessionAnswerOwed = useCallback(
@@ -799,6 +842,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (confirmedAbsent) clearLogoutFeedbackThrough(previewSignOut.id);
         else recordLogoutFailure(previewSignOut.id);
       };
+      /** The unverified password change, if any, this check is reconciling. */
+      const passwordRecovery = passwordChangeRecoveryRef.current;
+      /**
+       * Tell the visitor what the session answer means for their change. A
+       * standing session is the sign it did not go through (the backend revokes
+       * every session for the account when it does); an absent one is the sign
+       * it may well have; no answer at all leaves both open, and says so.
+       */
+      const settlePasswordChange = (outcome: "present" | "absent" | "unknown") => {
+        if (!passwordRecovery) return;
+        setPasswordChangeMessage(
+          outcome === "present"
+            ? PASSWORD_CHANGE_UNVERIFIED_MESSAGES.sessionActive
+            : outcome === "absent"
+              ? PASSWORD_CHANGE_UNVERIFIED_MESSAGES.signedOut
+              : PASSWORD_CHANGE_UNVERIFIED_MESSAGES.unknown,
+        );
+      };
       const controller = new AbortController();
       sessionControllerRef.current = controller;
       /** Our deadline fired, as opposed to a logout cancelling this read. */
@@ -833,21 +894,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           // A session is standing, so a preview sign-out that 401'd did not
           // end it: that failure is real and the visitor has to hear about it.
           settlePreviewSignOut(false);
+          settlePasswordChange("present");
           return user;
         }
         if (data === null) {
           // An explicit `{ data: null }` envelope is the server saying "no one".
           applyConfirmedAbsence(forced);
           settlePreviewSignOut(true);
+          settlePasswordChange("absent");
           return null;
         }
         // A 2xx carrying something that is not a user proves nothing either way.
         applyUncertain(forced);
         settlePreviewSignOut(false);
+        settlePasswordChange("unknown");
         return null;
       } catch (error) {
         const status = error instanceof ApiError ? error.status : -1;
         settlePreviewSignOut(status === 401);
+        settlePasswordChange(status === 401 ? "absent" : "unknown");
         if (status === 401) {
           // The backend answered: this is a *real* signed-out state.
           applyConfirmedAbsence(forced);
@@ -882,6 +947,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
         if (previewSignOut && previewSignOutRef.current?.id === previewSignOut.id) {
           previewSignOutRef.current = null;
+        }
+        if (passwordRecovery && passwordChangeRecoveryRef.current?.id === passwordRecovery.id) {
+          passwordChangeRecoveryRef.current = null;
         }
         // A logout-cancelled read did not answer its revalidation ask. Leave it
         // owed so the queue gets a fresh answer after the mutation completes.
@@ -986,8 +1054,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // A fresh attempt supersedes whatever the previous ones had to say; a
       // sign-out failure is a different channel and is left standing.
       clearLoginFeedbackThrough(id - 1);
-      // They are acting on the "sign in again" notice, so it has been read.
+      // They are acting on the "sign in again" notice, so it has been read —
+      // and so is the explanation left by a change nobody could vouch for.
       setPasswordChangedNotice(false);
+      setPasswordChangeMessage(null);
       return enqueue(async () => {
         loginRecoveryRef.current = null;
         const forced = mockAuthForced();
@@ -1196,13 +1266,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setRefusedForPasswordChange(true);
   }, []);
 
+  const clearPasswordChangeMessage = useCallback(() => {
+    setPasswordChangeMessage(null);
+  }, []);
+
   const changePassword = useCallback(
-    (currentPassword: string, newPassword: string): Promise<void> =>
+    (currentPassword: string, newPassword: string): Promise<void> => {
+      // This attempt supersedes whatever the previous one could not confirm.
+      // Cleared here rather than inside the queued body, so the form's own
+      // message is not outranked by a stale explanation while it waits a turn.
+      setPasswordChangeMessage(null);
       // Queued like every other auth call, so it cannot interleave with a
       // session check — but deliberately *not* counted as a pending mutation:
       // the derived gate would unmount the form mid-submit, and the form owns
       // its own pending state (and its own fields, which are the password).
-      enqueue(async () => {
+      return enqueue(async () => {
         const forced = mockAuthForced();
         try {
           const { data } = await apiFetch<{ password_changed?: boolean } | null>(
@@ -1231,6 +1309,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             // the cookie, so hold nothing and let GET /session have the word.
             applyUncertain(undefined, false);
             void askForSessionCheck();
+          } else if (!changePasswordWasRefused(error)) {
+            // Nobody answered about *this request*: a dead socket, a gateway, a
+            // 5xx, or a 2xx that never confirmed. The server may have changed
+            // the password and revoked every session for the account before the
+            // response was lost, so the UI may not keep standing on an
+            // authenticated state it has no evidence for — and may not retry the
+            // POST either, which could change a password a second time. Exactly
+            // the login/logout reconciliation: drop to unknown, hold the gate,
+            // and let one fresh GET /session say what the cookie is.
+            passwordChangeRecoveryRef.current = { id: (mutationSeqRef.current += 1) };
+            setPasswordChangeMessage(PASSWORD_CHANGE_UNVERIFIED_MESSAGES.checking);
+            applyUncertain(undefined, apiWasUnreachable(error));
+            void askForSessionCheck();
           }
           throw error;
         }
@@ -1241,6 +1332,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setCsrfToken(null);
         setRefusedForPasswordChange(false);
         setPasswordChangedNotice(true);
+        setPasswordChangeMessage(null);
         writeKnowledge({
           user: null,
           serverSession: "confirmed-absent",
@@ -1248,7 +1340,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           apiUnreachable: false,
           sessionTimedOut: false,
         });
-      }),
+      });
+    },
     [applyUncertain, askForSessionCheck, enqueue, writeKnowledge],
   );
 
@@ -1343,6 +1436,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       requirePasswordChange,
       changePassword,
       passwordChangedNotice,
+      passwordChangeMessage,
+      clearPasswordChangeMessage,
     };
   }, [
     knowledge,
@@ -1360,6 +1455,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     requirePasswordChange,
     changePassword,
     passwordChangedNotice,
+    passwordChangeMessage,
+    clearPasswordChangeMessage,
   ]);
 
   return (
