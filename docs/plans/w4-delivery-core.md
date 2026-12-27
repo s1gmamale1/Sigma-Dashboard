@@ -61,22 +61,46 @@ unless a sentence cites an existing file, which is then **Built**.
 
 ## 2. Schema contract (Donatello builds this)
 
+**Status: agreed between Leonardo and Donatello** (schema review, 2026-12-27). The review's required
+changes are folded in below and the open items it answered are recorded in §10. Donatello builds
+from this section; Leonardo builds the API in §5 against it. Either lane amends it here, in the same
+commit as the code.
+
 Conventions for every table below:
 
 - SQLAlchemy models go in `backend/app/models.py` (Donatello's file); migration
   `backend/migrations/versions/0003_delivery_core.py`, `down_revision = "0002_background_jobs"`.
 - `id` is `Integer` primary key, autoincrement, not null.
 - `created_at` / `updated_at` are `DateTime(timezone=True)`, not null, from the **Built**
-  `TimestampMixin` in `backend/app/db.py`. Immutable (append-only) tables carry `created_at` only
-  and inherit from `Base`, like the **Built** `AuditLog` (`backend/app/models.py:230-238`).
+  `TimestampMixin` in `backend/app/db.py:18-20`. Immutable (append-only) tables carry `created_at`
+  only and inherit from `Base`, like the **Built** `AuditLog` (`backend/app/models.py:230-238`).
 - **`version`**: `Integer`, not null, `default=1`, `server_default="1"`, `CHECK version >= 1`, on
   every *mutable* row. Immutable rows have no `version`: `delivery_scope_baselines`,
   `delivery_scope_events`, `platform_idempotency_keys`, `audit_logs`.
 - People are the existing **Built** `users` table (`backend/app/models.py:16-31`). No new person
   table; `Person` (never logs in) stays out of delivery entirely.
+- **Defaults: every non-timestamp default is declared twice — a Python `default=` *and* a matching
+  `server_default=`** — identically in the model and in the migration, because the repo's parity
+  test compares server defaults. **Timestamps are the single exception: Python-only**, matching
+  `TimestampMixin`, which supplies `default=utc_now` / `onupdate=utc_now` and no server default
+  (`backend/app/db.py:18-20`). So `version` is `default=1, server_default="1"`; `write_seq` is
+  `default=0, server_default="0"`; `committed` is `default=False, server_default=false()`;
+  `reopen_count` is `default=0, server_default="0"`; every `''` text default and every status
+  default carries its literal server default too.
+- **Every CHECK constraint is named, and both new `audit_logs` FKs are named.** Unnamed CHECKs
+  cannot be dropped on downgrade and the repo has a test that asserts no CHECK is unnamed
+  (`backend/tests/test_pg_check_constraints.py`). This includes the ones the first draft left
+  implicit: `ck_delivery_project_write_seq`, `ck_delivery_baseline_sequence`,
+  `ck_delivery_baseline_committed_weight`, `ck_delivery_baseline_task_count`,
+  `ck_delivery_scope_event_committed_weight_after`, `ck_delivery_repo_link_provider`,
+  `ck_delivery_repo_link_version`, `ck_platform_idempotency_response_status`, and the FKs
+  `fk_audit_logs_actor_user_id` / `fk_audit_logs_project_id`. **Donatello records the exact final
+  names in this section in his migration commit**, so the schema tests assert names that exist.
 - Status/kind/provider vocabularies are module-level tuples beside the **Built** `USER_ROLES`
-  pattern (`backend/app/models.py:9-13`) and are rendered into `CheckConstraint` the same way, so
-  Python and the DB cannot drift.
+  pattern (`backend/app/models.py:9-13`). **The existing `f"... in {TUPLE}"` rendering is not safe
+  for a single-element tuple**: `('github',)` interpolates a trailing comma and produces invalid
+  SQL. Single-value vocabularies — today only `provider` — render as an explicit `IN ('github')`
+  (or an SQLAlchemy `in_()` expression); multi-value tuples keep the existing pattern.
 
 ### 2.0 Two facts about this codebase that shape every FK decision below
 
@@ -103,6 +127,23 @@ Consequences, decided:
   **409** `USER_HAS_DELIVERY_HISTORY` and says to disable the account instead (`PATCH active=false`).
   The check lives in code, not in the FK, because SQLite would not raise at all and PG17 would raise
   an `IntegrityError` that surfaces as a 500 rather than a usable error.
+- **The check must be inside the serialized transaction, not before it.** The existing
+  `with_for_update` is a no-op on SQLite and the handler's first *write* only happens at the end, so
+  a naive implementation reads "no delivery history", a concurrent delivery transaction commits one,
+  and the delete then proceeds on a stale answer. So `delete_user` acquires in the shared order of
+  §3.0.1: **take the SQLite write lock first** (the no-op write, before any history query), **lock
+  the `users` row**, **then lock every project where the user holds a membership, in ascending
+  `id`**, and only then re-check history and perform the cleanup.
+- **Membership cleanup can orphan a project, so it carries the `LAST_MANAGER` guard too.** A user
+  with no delivery *history* can still be a project's sole remaining manager; deleting them would
+  silently strip the project of management through the cleanup path, bypassing the guard that
+  `DELETE /members/{id}` enforces. `delete_user` therefore refuses with **409** `LAST_MANAGER` if
+  removing any of the user's memberships would leave that project without a manager.
+- **If a membership appears on a project that was not locked** — created between enumerating the
+  memberships and taking the locks — the transaction **rolls back and retries** (§3.6). Locking a
+  set enumerated before the locks were held is only safe if a changed set is detected, so the
+  post-lock re-enumeration is compared against the locked set and a mismatch is a retry, not a
+  warning.
 - **Otherwise `delete_user` cleans up explicitly, in the same transaction**: it deletes that user's
   `delivery_project_members` rows and `platform_idempotency_keys` rows, and nulls the `SET NULL`
   references (`delivery_project_members.added_by_user_id`, `audit_logs.actor_user_id`). A reused
@@ -203,7 +244,7 @@ SQLite anyway, and authorization already ignores the stale row.
 | `milestone_id` | Integer | yes | NULL | composite FK, see below |
 | `title` | String(240) | no | — | |
 | `description` | Text | no | `''` | |
-| `weight` | Integer | no | `1` | `CHECK weight > 0`. Fixed once committed (§5). |
+| `weight` | Integer | no | `1` | `CHECK weight > 0 AND weight <= 1000`. Fixed once committed (§5). |
 | `committed` | Boolean | no | `false` | In the committed scope baseline iff true |
 | `assignee_user_id` | Integer | yes | NULL | FK `users.id` **ON DELETE RESTRICT** |
 | `status` | String(24) | no | `'todo'` | `CHECK status in ('todo','in_progress','in_review','accepted')` |
@@ -229,7 +270,7 @@ CHECK constraints (all written without `IS DISTINCT FROM`, which SQLite lacks):
 | Name | Expression | Why |
 |---|---|---|
 | `ck_delivery_task_status` | `status in ('todo','in_progress','in_review','accepted')` | lifecycle vocabulary |
-| `ck_delivery_task_weight` | `weight > 0` | fixed positive integer weight |
+| `ck_delivery_task_weight` | `weight > 0 and weight <= 1000` | fixed positive integer weight, with an upper bound so no plausible number of tasks can overflow an aggregate. The API rejects anything outside the range with **422** `WEIGHT_INVALID` before the DB sees it; the CHECK is the backstop. |
 | `ck_delivery_task_version` | `version >= 1` | |
 | `ck_delivery_task_reopen_count` | `reopen_count >= 0` | |
 | `ck_delivery_task_submitted_fields` | `status not in ('in_review','accepted') or (submitted_by_user_id is not null and submitted_at is not null)` | a reviewable task always names its submitter |
@@ -257,7 +298,7 @@ reopen is the only way out of it, and it is recorded.
 | `id` | Integer | no | — | PK |
 | `project_id` | Integer | no | — | FK `delivery_projects.id` **ON DELETE CASCADE** |
 | `sequence` | Integer | no | — | 1 = original baseline; `CHECK sequence >= 1` |
-| `committed_weight` | Integer | no | — | `CHECK committed_weight >= 0` |
+| `committed_weight` | **BigInteger** | no | — | `CHECK committed_weight >= 0` (`ck_delivery_baseline_committed_weight`). BigInteger because it is a *stored aggregate*: individually valid `Integer` task weights can sum past `Integer` range, and the sum is what gets persisted. |
 | `committed_task_count` | Integer | no | — | `CHECK committed_task_count >= 0` |
 | `task_ids_json` | Text | no | `'[]'` | JSON array of committed task ids at snapshot time |
 | `reason` | Text | no | `''` | |
@@ -288,7 +329,7 @@ numerator differ from the baseline", and splitting them would make §6's activit
 | `to_weight` | Integer | yes | NULL | |
 | `from_status` | String(24) | yes | NULL | |
 | `to_status` | String(24) | yes | NULL | |
-| `committed_weight_after` | Integer | no | — | `CHECK >= 0`; running denominator so history reads without replay |
+| `committed_weight_after` | **BigInteger** | no | — | `CHECK committed_weight_after >= 0` (`ck_delivery_scope_event_committed_weight_after`); running denominator so history reads without replay. BigInteger for the same reason as the baseline aggregate. |
 | `reason` | Text | no | `''` | required non-empty by the API for `reopened` and `task_uncommitted` |
 | `created_at` | DateTime(tz) | no | `utc_now` | no `version` |
 
@@ -341,8 +382,9 @@ delivery (ADR 0003 decision 12). It cannot clash with any legacy table (§10 dec
 - UNIQUE: `uq_platform_idempotency_user_key` (`user_id`, `key`) — exactly as specified. Keys are
   scoped per account, so one user's key choice can never collide with or replay another's.
 - CHECK `ck_platform_idempotency_key_nonblank`: `length(trim(key)) > 0`.
+- CHECK `ck_platform_idempotency_response_status`: `response_status between 100 and 599`.
 - Index: `ix_platform_idempotency_created_at` (`created_at`) — for a later reaper job. W4 does not
-  reap; retention is an open item in §10.
+  reap; retention is deferred (§10 decision 4).
 
 ### 2.9 Audit extension (existing table, not a new one)
 
@@ -355,12 +397,35 @@ the brief and ROADMAP both say extend. The **Built** writer `_audit()`
 
 | Column | Type | Null | Default | Notes |
 |---|---|---|---|---|
-| `actor_user_id` | Integer | **yes** | NULL | FK `users.id` **ON DELETE SET NULL**. Numeric actor for joins; `actor` keeps carrying the username string exactly as today. |
-| `project_id` | Integer | **yes** | NULL | FK `delivery_projects.id` **ON DELETE SET NULL**. Lets "every audit event for this project" be an indexed query. |
+| `actor_user_id` | Integer | **yes** | NULL | FK `fk_audit_logs_actor_user_id` → `users.id` **ON DELETE SET NULL**. Numeric actor for joins; `actor` keeps carrying the username string exactly as today. |
+| `project_id` | Integer | **yes** | NULL | FK `fk_audit_logs_project_id` → `delivery_projects.id` **ON DELETE SET NULL**. Lets "every audit event for this project" be an indexed query. |
 
 - Index: `ix_audit_logs_project_created` (`project_id`, `created_at`, `id`).
-- Both are nullable with no server default, so the migration is a pure `ADD COLUMN` on PG17 and on
-  SQLite (no table rebuild), and every existing row stays valid.
+- Both are nullable with no server default, so no existing row is invalidated.
+
+**How each engine actually gets these columns — corrected from the first draft.** Alembic in this
+repo runs **only on PostgreSQL**: `env.py` refuses any non-PostgreSQL URL outright with "This schema
+is PostgreSQL-only; refusing to migrate it" (`backend/migrations/env.py:244-249`). So:
+
+- **PG17:** ordinary `op.add_column` with the named `SET NULL` FKs plus the index, in
+  `0003_delivery_core`. Upgrade creates `delivery_projects` **before** the `project_id` FK; downgrade
+  drops the index, both named FKs and both columns **before** dropping the delivery tables, and
+  children before parents. Original audit rows and their original columns survive both directions.
+  Alembic's `render_as_batch=True` (`backend/migrations/env.py:315`) guides *generated* migrations
+  and does not wrap handwritten operations, so the ordering above is written out explicitly.
+- **SQLite:** the schema comes from `Base.metadata.create_all()` at startup, not from Alembic
+  (`backend/app/bootstrap.py:205-211`). A fresh SQLite file therefore gets all eight delivery tables
+  and both audit columns automatically. **An existing SQLite file does not** — `create_all` never
+  adds a column to a table that already exists, which is exactly why the two legacy rebuilds
+  (`migrate_off_day`, `migrate_report_rating`) sit beside it.
+
+**Pending Jorvis's approval:** an explicit W4 SQLite upgrade that adds the two `audit_logs` columns
+to an existing file, in the same style as those two legacy rebuilds. **Donatello owns the upgrade
+function itself, in `backend/app/db.py`.** The call site — wiring it into `init_db()` in
+`backend/app/bootstrap.py` — touches legacy startup, so it is **not** taken as agreed here and
+waits on Jorvis. Until that approval lands, an existing SQLite file is missing the two columns and
+delivery audit writes against it would fail; no production SQLite file is in scope for W4 either
+way, and `:8001` stays untouched regardless.
 
 **Nothing else is added.** The remaining needs fit existing fields:
 
@@ -411,26 +476,67 @@ UPDATE delivery_projects
   same guarantee, no engine branch — and no `FOR UPDATE`.
 - `write_seq` is internal (§2.1): not in any response, not accepted in any request, not in OpenAPI.
   It is a lock, not a concurrency token. The client-facing optimistic token stays `version`.
+- **The lock update must preserve `updated_at`**: write it as
+  `SET write_seq = write_seq + 1, updated_at = updated_at`. `TimestampMixin.updated_at` carries
+  `onupdate=utc_now` (`backend/app/db.py:20`), so without the explicit self-assignment every
+  lock acquisition would bump a client-visible timestamp without changing `version` — a project
+  that looks edited because somebody renamed a task in it.
 
-**Ordering and re-evaluation, which are the parts that are easy to get wrong:**
+### 3.0.1 One shared lock order
 
-1. **Idempotency replay lookup happens before the lock** (cheap early exit for the common retry)
-   **and again after it** (the first lookup may have missed a duplicate that was still in flight).
-   See §3.2.
-2. **Take the project lock.**
-3. **Re-evaluate authorization after the lock.** Membership may have changed between the request's
-   first authority resolution and acquiring the lock; the decision that counts is the one made
-   while holding it.
-4. **Re-evaluate every invariant after the lock** — manager counts, task counts per member and per
-   milestone, committed aggregates. A precondition read before the lock is worthless.
-5. **Then** issue the row-level conditional `UPDATE ... WHERE version = ?` on the child row.
+Mixed lock order between two code paths is how deadlocks happen on PG17. The existing code already
+cares about this — `delete_user` takes the `users` row before touching `auth_sessions` specifically
+to mirror `change_password` (`backend/app/routes.py:1175-1181`). W4 makes that discipline explicit
+and global. **Every write path in the application, delivery and legacy alike, acquires in this
+order and never the reverse:**
 
-**Lock order is always project first, then child rows, never the reverse.** Mixed order between
-two code paths is how deadlocks happen on PG17, and the existing codebase already pays attention to
-this: `delete_user` takes the `users` row before touching `auth_sessions` specifically to mirror
-`change_password` (`backend/app/routes.py:1175-1181`). Delivery follows the same discipline.
+1. **`users` rows, in ascending `id`.**
+2. **`delivery_projects` rows, in ascending `id`.**
+3. **Child delivery rows** (members, milestones, tasks, repo links, scope rows).
+4. **`auth_sessions` rows.**
 
-Reads never take the lock. Writes that touch no project — none exist today — would not either.
+Consequences, spelled out:
+
+- **Every delivery write locks the actor's `users` row — and any referenced user's row — before the
+  project lock.** "Referenced" means the assignee, the member being added/changed/removed, or any
+  other user id in the request body. Several users means ascending `id`, always.
+- **On PG17 the `users` lock is `FOR KEY SHARE`**, not `FOR UPDATE`: delivery only needs the account
+  to keep existing with its current role for the duration, not exclusive ownership of it. `FOR KEY
+  SHARE` blocks deletion and key changes while still letting two concurrent delivery writes by the
+  same actor proceed, which `FOR UPDATE` would needlessly serialize.
+- **On SQLite there are no row locks**, so position 1 is instead satisfied by making **the first
+  statement of the transaction a no-op write**, which acquires the engine-wide write lock up front
+  rather than at first flush. That no-op write preserves `updated_at` by self-assignment, exactly as
+  the `write_seq` update does.
+- **Reads take no locks at all.**
+
+### 3.0.2 Ordering and re-evaluation within a request
+
+1. **Idempotency replay lookup happens before any lock** (cheap early exit for the common retry)
+   **and again after the locks are held** (the first lookup may have missed a duplicate still in
+   flight). See §3.2.
+2. **Take the `users` locks, then the project lock**, per §3.0.1.
+3. **Refresh every ORM object loaded before the lock.** The session is configured
+   `expire_on_commit=False` (`backend/app/db.py:26`), so a repeated `SELECT` returns the *cached*
+   instance and a pre-lock read can silently survive into the post-lock decision. After acquiring
+   the locks, `session.expire_all()` (or `populate_existing=True` on each re-read) — **including the
+   actor's own `User` object**, whose `role` and `active` the authorization decision depends on.
+   This is the difference between re-reading and actually re-reading.
+4. **Re-evaluate authorization.** Membership, role and `active` may all have changed between the
+   request's first authority resolution and acquiring the locks; the decision that counts is the one
+   made while holding them, against refreshed objects.
+5. **Re-evaluate every invariant** — manager counts, task counts per member and per milestone,
+   committed aggregates. A precondition read before the lock is worthless.
+6. **Then** issue the row-level conditional `UPDATE ... WHERE version = ?` on the child row.
+
+### 3.0.3 The one exemption: project creation
+
+`POST /api/v1/platform/projects` has no pre-existing project row to lock, and must not invent one.
+It locks the actor's `users` row, then relies on `uq_delivery_project_slug` and
+`uq_platform_idempotency_user_key` for its serialization. Its inserts — the project, the creator's
+`kind='manager'` membership, the audit row — and its **idempotency receipt all stay in one
+transaction**, so the receipt still cannot exist without the project or the project without the
+receipt.
 
 ### 3.1 Conditional version update
 
@@ -587,6 +693,29 @@ service-layer check is missing. Handlers map it to the matching 409 rather than 
 safely, and the PG17 test suite asserts that the service check fires *first* — a test that only
 proves PG17 rejects the row proves nothing about SQLite.
 
+### 3.6 Lock contention is not a conflict — bounded whole-transaction retry
+
+The failure modes in §3.1–§3.3 are *logical* conflicts, reported as 409/412. Lock contention is a
+different thing entirely and must not be reported as either: nothing is wrong with the request.
+
+- **SQLite** raises `OperationalError` — `database is locked` / `database is busy` (`SQLITE_BUSY`)
+  — when it cannot get the write lock, and can also invalidate a transaction's read snapshot, which
+  surfaces as the same error class rather than as an `IntegrityError`.
+- **PG17** raises deadlock (`40P01`) and serialization failures (`40001`).
+
+**Rule: all of these roll back and retry the whole transaction, up to 3 attempts total.** A retry is
+a fresh transaction from the top, not a resumed one — which means re-running, in order:
+the idempotency lookup, the lock acquisition, the ORM refresh, **authorization**, and every
+invariant check. Reusing any value read in the failed attempt defeats the point of retrying.
+
+When the attempts run out, the response is **503 `WRITE_CONFLICT_RETRY`** with **`Retry-After: 1`**.
+503 rather than 409 because the request is valid and retrying it is expected to succeed; the header
+tells a client exactly that. (This is the second reason the generic `HTTPException` handler must stop
+dropping `exc.headers`, §5.4.)
+
+Retry is confined to the write transaction. It never replays a side effect: the idempotency lookup
+at the top of each attempt means a retry that races a duplicate still resolves to one effect.
+
 ---
 
 ## 4. Authorization
@@ -723,6 +852,7 @@ cookie session (`X-CSRF-Token` required on unsafe methods) or the legacy bearer,
 | `ETag: "<version>"` | response | On every single-object read and every successful write. Always the quoted integer `version`. |
 | `Idempotency-Key` | request | **Required on every create.** Missing or blank → **400** `IDEMPOTENCY_KEY_REQUIRED`. Same key + different body → **409** `IDEMPOTENCY_KEY_REUSED`. Max 200 chars → **400** if longer. |
 | `Idempotency-Replayed: true` | response | Present only on a replayed create. |
+| `Retry-After: 1` | response | Present only on the **503** `WRITE_CONFLICT_RETRY` that follows exhausted lock-contention retries (§3.6). |
 | `Cache-Control: no-store` + `Pragma: no-cache` | response | On **every** `/api/v1/platform` response, reads included (W3 carry-forward). The **Built** middleware at `backend/app/main.py:155-163` currently covers only the auth prefix; W4 widens it to the whole `/api/v1/platform` namespace. |
 | `X-Viper-Token` | request | Never authenticates a platform route — the allowlist confines it to `/api/v1/viper/*`. A request presenting only this header carries no platform credential and is **401**. |
 
@@ -785,6 +915,7 @@ both is `scope/baseline`, because it also bumps the project row.
 | 422 | request-body validation (`VALIDATION_ERROR` via the **Built** handler at `backend/app/main.py:123-128`, which already strips the echoed input) |
 | 428 | `IF_MATCH_REQUIRED` |
 | 429 | rate limit (existing limiter) |
+| 503 | `WRITE_CONFLICT_RETRY` — lock contention survived 3 attempts (§3.6); carries `Retry-After: 1` |
 
 #### How the stable codes actually reach the client
 
@@ -987,21 +1118,42 @@ lanes build against in this wave.
 | **Michelangelo** | `web/**`, `design/mockups/**` | §4.1 (`projects` area arrives in `areas_for_role`), §8.1 (temp-password contract) |
 | **Raphael** | QA on the folded `wave4` tip | everything, on PG17 **and** SQLite |
 
-**Only the delivery build waits on schema agreement.** Neither backend lane starts delivery code
-until Donatello confirms §2 or amends it here. The §8 carry-forwards are independent of the schema
-and **may proceed immediately** — they touch existing tables and existing routes only, so blocking
-them on §2 would waste the wave. §10 lists what still needs Donatello's answer.
+**§2 is agreed between Leonardo and Donatello** (schema review, 2026-12-27), so the delivery build is
+unblocked. Either lane amends §2 here, in the same commit as the code. The §8 carry-forwards never
+depended on the schema and may proceed independently — they touch existing tables and existing
+routes only. The one remaining approval is the `bootstrap.py` call site in §2.9, which blocks nothing
+else in the wave.
 
 ### 9.2 Tests
 
-**Donatello** — `backend/tests/test_w4_delivery_schema.py`:
-`alembic upgrade head` then `downgrade` on a disposable PG17 cluster (per ADR 0002 decision 3) and
-on SQLite; every CHECK rejects its violation server-side (weight 0, weight −1, bad status, bad
-kind, bad provider, accepted-without-accepted_by, in_review-without-submitted_by, self-accept);
-every UNIQUE rejects its duplicate; the composite milestone FK rejects a cross-project
-`milestone_id`; `ON DELETE CASCADE` and `RESTRICT` behave as specified; `audit_logs` gains both
-columns with existing rows intact. Use the **Built** `requires_pg` gate
-(`backend/tests/_pg_helper.py`): a silent SQLite fallback shows up as skips, so a PG run must skip 0.
+**Donatello** — `backend/tests/test_w4_delivery_schema.py`. **Migration up/down is a PostgreSQL-only
+test**, because Alembic is PostgreSQL-only here (`backend/migrations/env.py:244-249`); the SQLite
+schema is tested through `create_all`, which is how SQLite actually gets it
+(`backend/app/bootstrap.py:205-211`). Concretely:
+
+- **PG17 (disposable cluster, per ADR 0002 decision 3):** `alembic upgrade head` then `downgrade`
+  back to `0002_background_jobs`, with an **existing `audit_logs` row present before the upgrade**
+  and asserted intact — original columns and values — after both directions. Asserts the named FKs,
+  the index, and the drop ordering (audit index and FKs before the delivery tables; children before
+  parents).
+- **SQLite:** `create_all` on a fresh file produces all eight tables and both audit columns; every
+  CHECK and UNIQUE is exercised there too, since those *are* enforced on SQLite even with FKs off.
+- **Both engines:** every CHECK rejects its violation server-side — weight 0, weight −1,
+  **weight 1001**, bad status, bad kind, bad provider, negative `write_seq`, negative aggregate,
+  out-of-range `response_status`, accepted-without-`accepted_by`, `in_review`-without-`submitted_by`,
+  self-accept; every UNIQUE rejects its duplicate. The named-CHECK coverage cases in
+  `backend/tests/test_pg_check_constraints.py` are extended for every new name, including the
+  multi-column acceptance checks — that test asserts coverage equality, so it fails if a name is
+  missed.
+- **PG17 only:** the composite milestone FK rejects a cross-project `milestone_id`, and
+  `ON DELETE CASCADE` / `RESTRICT` behave as specified. The SQLite equivalents are service-layer
+  tests (`test_w4_service_layer_fk.py`), not schema tests, because SQLite enforces none of it.
+- **Pending Jorvis's approval (§2.9):** the existing-SQLite-file upgrade path — an existing
+  `audit_logs` table gains both columns, with an existing row preserved. The repo's SQLite-refusal
+  test for Alembic is updated to match whatever entry point is approved.
+
+Use the **Built** `requires_pg` gate (`backend/tests/_pg_helper.py`): a silent SQLite fallback shows
+up as skips, so a PG run must skip 0.
 
 **Leonardo** —
 
@@ -1031,11 +1183,24 @@ columns with existing rows intact. Use the **Built** `requires_pg` gate
   cross-project `milestone_id` → 404, non-empty milestone delete → 409, unknown/inactive
   `user_id` → 404, non-member assignee → 409. Each asserted without relying on an `IntegrityError`.
 - `test_w4_delete_user.py`: `DELETE /api/v1/users/{id}` refuses with 409
-  `USER_HAS_DELIVERY_HISTORY` when the account submitted, accepted, is assigned, created a project,
-  reserved a repo link or appears as a scope-event actor; otherwise succeeds and leaves no
+  `USER_HAS_DELIVERY_HISTORY` for **every** historical reference — the account submitted, accepted,
+  is assigned, created a project, reserved a repo link, appears as a scope-event actor, **or created
+  a scope baseline**. The baseline creator is a required case, not an afterthought: it is the
+  reference most easily forgotten. Separately, deleting a history-free account that is a project's
+  sole manager refuses with 409 `LAST_MANAGER`. Otherwise the delete succeeds and leaves no
   `delivery_project_members` row, no `platform_idempotency_keys` row, and nulled `SET NULL`
-  references. On SQLite, a subsequently reused id inherits nothing. Existing `delete_user` tests
-  keep passing unchanged.
+  references; on SQLite a subsequently reused id inherits nothing. Plus three race tests, each
+  asserting the delete and the delivery write cannot both commit: **deletion vs task assignment**,
+  **deletion vs membership creation** (including a membership on a project that was not in the
+  locked set, which must retry), and **deletion vs history creation** (a submit/accept committing
+  while the history check is in flight). Existing `delete_user` tests keep passing unchanged.
+- `test_w4_retry.py`: §3.6's contract — induced SQLite `database is locked` and PG17
+  deadlock/serialization failures retry the whole transaction, re-running authorization and the
+  invariant checks each attempt (asserted by flipping authority between attempts and proving the
+  later decision wins); exhausted retries return **503 `WRITE_CONFLICT_RETRY`** with
+  `Retry-After: 1`; a retry never produces two effects. Also asserts the lock update leaves
+  `delivery_projects.updated_at` unchanged, and that project creation takes no project lock while
+  still committing its inserts and idempotency receipt atomically.
 - `test_w4_progress.py`: all seven §6 invariants, plus a randomized command sequence asserting
   numerator ≤ denominator and `complete` ⇒ every committed unit accepted, at every step.
 - `test_w4_repo_link.py`: one repo to one project; second project reserving the same
@@ -1057,11 +1222,11 @@ backend with screenshots. Two standing notes for the gate: the frontend contrast
 
 ---
 
-## 10. Decisions and the remaining questions for Donatello
+## 10. Decisions
 
-Items 1–5 were open in the first draft of this document and are now **decided** — they are recorded
-here so the reasoning is not lost, not to be re-litigated. Items 6–8 need Donatello's answer, and
-his answers amend §2 in this file.
+Items 1–6 were decided by Leonardo before the schema review; items 7–10 are Donatello's answers from
+it. All are recorded so the reasoning survives, not to be re-litigated. The schema contract in §2 is
+agreed; nothing in it is open.
 
 ### Decided
 
@@ -1086,22 +1251,45 @@ his answers amend §2 in this file.
    `audit_logs` columns. A split would allow a partial upgrade that leaves delivery writes unable to
    audit, which is worse than a larger single revision.
 
+### Answered by Donatello's schema review
+
+7. **Index and constraint names — now a build obligation, not a question.** Every index and
+   constraint in §2 is named, including the ones the first draft left implicit (listed in the §2
+   conventions). Unnamed CHECKs cannot be dropped on downgrade and the repo asserts that none are
+   unnamed. **Donatello records the exact final names in §2 in his migration commit**; if `0003`
+   deviates from a single name, this file is edited in the same commit, otherwise the schema tests
+   assert names that do not exist.
+8. **Alembic batch mode for the `audit_logs` columns: moot — Alembic never runs on SQLite here.**
+   `env.py` refuses any non-PostgreSQL URL outright (`backend/migrations/env.py:244-249`), so the
+   migration is ordinary `ALTER` on PG17 and SQLite gets its schema from `create_all` instead
+   (§2.9). The draft's "pure `ADD COLUMN` on PG17 and on SQLite" claim was wrong on the SQLite half
+   and is corrected. The real SQLite gap is an **existing** file, whose `audit_logs` table
+   `create_all` will never alter: that needs an explicit upgrade, which Donatello owns in
+   `backend/app/db.py`, with the `bootstrap.py` call site **pending Jorvis's approval** because it
+   touches legacy startup. Note that `render_as_batch=True` (`backend/migrations/env.py:315`) guides
+   *generated* migrations only — it does not wrap handwritten operations and does not bypass the
+   URL refusal.
+9. **PG fixtures need no hand-maintained list — confirmed.** The disposable database is migrated to
+   head by the test fixture and `truncate_all` builds one
+   `TRUNCATE ... RESTART IDENTITY CASCADE` from `Base.metadata.tables`
+   (`backend/tests/_pg_helper.py`), so the eight new tables are discovered automatically once the
+   models land; `CASCADE` makes the new FK graph's ordering irrelevant and `alembic_version` stays
+   excluded. SQLite fixtures likewise build current metadata automatically — which is precisely why
+   they do not test upgrades.
+10. **`PG_ONLY_TABLES` is not in the test helpers — it is in the reconciliation script.** It lives
+    at `scripts/reconcile_legacy.py:300` (today `("auth_sessions", "background_jobs")`), where it
+    means "absent from the **legacy snapshot**", not "unsupported by SQLite". **Donatello adds all
+    eight delivery tables to that existing script list** — no new backend list. Excluding the tables
+    is necessary but not sufficient: reconciliation selects every current model column and follows
+    every model FK, so an old snapshot's `audit_logs` lacks both new columns and has no
+    `delivery_projects` to point at. **The legacy `audit_logs` comparison therefore keeps running
+    against its original columns only**, via an explicit legacy-column projection, with the new
+    target-only references handled separately. The 15 reconciled legacy tables stay at 15.
+
 ### Still open
 
-7. **Index and constraint names (note, not a question).** Every index and constraint in §2 is named
-   explicitly so the migration and the schema tests agree. If `0003` deviates from a single name,
-   edit this file in the same commit — otherwise the tests will assert names that do not exist.
-8. **Does adding the two FK columns to `audit_logs` need Alembic batch mode on SQLite?** Both are
-   nullable with no server default, so a plain `ADD COLUMN` should suffice — but they carry
-   `ForeignKeyConstraint`s, and SQLite cannot add a column *with* a table-level FK via
-   `ALTER TABLE`. Please confirm whether `op.batch_alter_table` is required (which rebuilds the
-   table), or whether the FK can be declared in the model and simply not emitted on SQLite, where it
-   would not be enforced in any case. This decides whether the migration is a one-liner or a table
-   rebuild on the SQLite path.
-9. **Do the PG test fixtures need the new tables added by hand?** `truncate_all`
-   (`backend/tests/_pg_helper.py:573`) builds its statement from `Base.metadata.tables`, so it
-   should pick the eight new tables up automatically once the models land — please confirm that
-   holds with `CASCADE` across the new FK graph, and that nothing in the fixture path keeps a
-   separate hand-maintained table list. There is no `PG_ONLY_TABLES` constant anywhere in
-   `backend/` today; if the delivery tables need one (for example because a test wants them present
-   on PG17 only), that is yours to introduce and worth saying so here.
+- **Nothing in the schema contract.** §2 is agreed between Leonardo and Donatello.
+- **One approval, outside the schema:** wiring the existing-SQLite-file audit-column upgrade into
+  `init_db()` in `backend/app/bootstrap.py` is **pending Jorvis**, since it changes legacy startup.
+  The upgrade function itself is Donatello's and does not wait on that. No production SQLite file is
+  in W4 scope either way, and `:8001` stays untouched.
