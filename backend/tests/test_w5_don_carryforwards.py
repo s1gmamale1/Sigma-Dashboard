@@ -8,8 +8,9 @@ its fix.
    declares ``sqlite_autoincrement``; an existing file is rebuilt by the opt-in
    ``python -m backend.app.db upgrade-sqlite <path>`` and by nothing else, and a
    file that still reuses ids is refused at boot. The guarantee runs from the
-   rebuild forward, not backwards: an id freed before the upgrade, above the
-   maximum the rebuild could see, is still reissued once.
+   rebuild forward, not backwards: each id freed before the upgrade, above the
+   maximum the rebuild could see, may still be issued once by a subsequent
+   insert.
 2. **A heartbeat that reconnected lost its bounds.** SQLAlchemy recovers from a
    disconnect by quietly checking a replacement connection out of the pool, and
    that replacement never passed through ``_bound_renewal_waits`` — so one
@@ -27,6 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import sqlite3
 import threading
 from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
@@ -330,13 +332,13 @@ def test_the_upgrade_command_rebuilds_a_w4_file_and_stops_the_reuse(tmp_path: Pa
             # And the point of the whole exercise: the reuse stops from here on.
             # It is not retroactive. The sequence is seeded from MAX(id) of the
             # rows that survived, because a table with no AUTOINCREMENT kept no
-            # sequence to read the real high-water mark from — so an id freed
-            # *before* the upgrade, above that surviving maximum, is reissued
-            # once, to the first insert after it, and a retained If-Match can
-            # still land on the row that takes it. The guarantee starts at the
-            # upgrade, which is why boot refuses rather than rebuilding. The id
-            # deleted below is a post-upgrade delete, which is the case this
-            # asserts.
+            # sequence to read the real high-water mark from — so each id freed
+            # *before* the upgrade, above that surviving maximum, may be issued
+            # once again, one per subsequent insert in ascending order, and a
+            # retained If-Match can land on a row that takes one. The guarantee
+            # starts at the upgrade, which is why boot refuses rather than
+            # rebuilding. The id deleted below is a post-upgrade delete, which
+            # is the case this asserts.
             deleted = max(ids["delivery_milestones"])
             db.delete(db.get(DeliveryMilestone, deleted))
             db.commit()
@@ -498,23 +500,34 @@ def test_the_upgrade_refuses_a_file_carrying_more_than_the_models(
 
 #: DDL that does and does not give its primary key ``AUTOINCREMENT``, as text.
 #: These are the shapes a substring test gets wrong: the word as part of an
-#: identifier, as a quoted identifier, inside a string default, in either comment
-#: form, and on a table constraint (where SQLite does not accept it at all).
+#: identifier (including one that starts with a non-ASCII character, which a
+#: word pattern limited to ASCII splits in two and reads as the bare keyword),
+#: as a quoted identifier, inside a string default, and in either comment form.
+#: SQLite does accept the keyword on a single-column table constraint — the
+#: sequence is created and ids stop being reused — so that form is a declaration
+#: too, while a two-column list is an error and declares nothing.
 DECLARES = [
     'CREATE TABLE t (id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, note TEXT)',
     'CREATE TABLE t ("id" INTEGER PRIMARY KEY ASC AUTOINCREMENT)',
     'CREATE TABLE t (id INTEGER PRIMARY KEY ON CONFLICT ROLLBACK AUTOINCREMENT)',
     'CREATE TABLE t (\n\t-- autoincrement\n\tid INTEGER PRIMARY KEY AUTOINCREMENT)',
+    'CREATE TABLE t (id INTEGER NOT NULL, PRIMARY KEY (id AUTOINCREMENT))',
+    'CREATE TABLE t (id INTEGER, PRIMARY KEY ("id" DESC AUTOINCREMENT))',
+    'CREATE TABLE t (id INTEGER, PRIMARY KEY (id COLLATE NOCASE AUTOINCREMENT))',
+    'CREATE TABLE t (id INTEGER, PRIMARY KEY (id AUTOINCREMENT) ON CONFLICT ROLLBACK)',
 ]
 DOES_NOT_DECLARE = [
     'CREATE TABLE t (id INTEGER NOT NULL, PRIMARY KEY (id))',
     'CREATE TABLE t (id INTEGER PRIMARY KEY, autoincrement_note TEXT)',
+    'CREATE TABLE t (id INTEGER PRIMARY KEY, éAUTOINCREMENT TEXT)',
+    'CREATE TABLE t (id INTEGER, PRIMARY KEY (id), éautoincrement TEXT)',
     'CREATE TABLE t (id INTEGER PRIMARY KEY, "AUTOINCREMENT" TEXT)',
     'CREATE TABLE t (id INTEGER PRIMARY KEY, [AUTOINCREMENT] TEXT)',
     "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT DEFAULT 'AUTOINCREMENT')",
     'CREATE TABLE t (id INTEGER PRIMARY KEY) -- no AUTOINCREMENT here, deliberately',
     'CREATE TABLE t (/* AUTOINCREMENT was dropped */ id INTEGER PRIMARY KEY)',
     'CREATE TABLE t (id INTEGER, note TEXT, PRIMARY KEY (id, note))',
+    'CREATE TABLE t (id INTEGER, note TEXT, PRIMARY KEY (id, note AUTOINCREMENT))',
 ]
 
 
@@ -528,26 +541,78 @@ def test_declares_autoincrement_ignores_the_word_everywhere_else(sql: str) -> No
     assert app_db.declares_autoincrement(sql) is False, sql
 
 
+@pytest.mark.parametrize("sql", DECLARES + DOES_NOT_DECLARE)
+def test_the_two_lists_agree_with_sqlite_itself(sql: str) -> None:
+    """Both lists are only worth asserting against if SQLite reads them the same
+    way, and SQLite says so itself: it creates the ``sqlite_sequence`` table for
+    exactly the tables that have ``AUTOINCREMENT``. DDL it rejects outright — a
+    two-column list carrying the keyword — can never be a file's stored DDL, so
+    reading it as no declaration is right as well."""
+    conn = sqlite3.connect(":memory:")
+    try:
+        try:
+            conn.execute(sql)
+        except sqlite3.DatabaseError:
+            declared = False
+        else:
+            declared = bool(
+                conn.execute(
+                    "SELECT count(*) FROM sqlite_master WHERE name = 'sqlite_sequence'"
+                ).fetchone()[0]
+            )
+    finally:
+        conn.close()
+    assert declared is (sql in DECLARES), sql
+
+
+def _nonascii_word_after_an_inline_pk(name: str, sql: str) -> str:
+    """Move the milestones primary key onto its column and follow it, directly,
+    with a column whose name merely *starts* with a non-ASCII character.
+
+    A word pattern that stops at ASCII drops the ``é`` and reads the rest as a
+    bare keyword sitting exactly where the grammar accepts one, so this valid W4
+    table was reported as already carrying AUTOINCREMENT.
+    """
+    if name != MILESTONES:
+        return sql
+    assert "\tid INTEGER NOT NULL, \n" in sql and "\tPRIMARY KEY (id), \n" in sql, sql
+    return sql.replace(
+        "\tid INTEGER NOT NULL, \n",
+        "\tid INTEGER NOT NULL PRIMARY KEY, \n\téautoincrement TEXT, \n",
+    ).replace("\tPRIMARY KEY (id), \n", "")
+
+
 @pytest.mark.parametrize(
-    "column",
-    ["autoincrement_note TEXT", "ops_note TEXT DEFAULT 'autoincrement'"],
+    ("column", "customize"),
+    [
+        ("autoincrement_note TEXT", None),
+        ("ops_note TEXT DEFAULT 'autoincrement'", None),
+        (None, _nonascii_word_after_an_inline_pk),
+    ],
+    ids=["identifier", "default", "non-ascii-identifier"],
 )
 def test_a_w4_table_carrying_the_word_is_still_missing_autoincrement(
-    column: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    column: str | None,
+    customize: Callable[[str, str], str] | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The W5 detection used a substring test, so an operator's column — or a
-    default — carrying the word read as "already upgraded".
+    default — carrying the word read as "already upgraded"; the tokenizer that
+    replaced it was ASCII-only, so a column named ``éautoincrement`` right after
+    an inline primary key read the same way.
 
-    That dropped the table out of the rebuild *and*, because both are driven off
-    the same tuple, out of the DDL preflight that would otherwise have refused
-    the extra column: the command exited 0 having rebuilt the other tables,
-    never naming the one it skipped, and the boot guard then passed the file
-    through to serve ids it still reuses.
+    Either way the table dropped out of the rebuild *and*, because both are
+    driven off the same tuple, out of the DDL preflight that would otherwise
+    have refused the extra column: the command exited 0 having rebuilt the other
+    tables, never naming the one it skipped, and the boot guard then passed the
+    file through to serve ids it still reuses.
     """
     target = tmp_path / "worded.db"
-    _write_w4_sqlite(target)
+    _write_w4_sqlite(target, customize=customize)
     ids = _populate(target)
-    _sql(target, f"ALTER TABLE {MILESTONES} ADD COLUMN {column}")
+    if column is not None:
+        _sql(target, f"ALTER TABLE {MILESTONES} ADD COLUMN {column}")
     before, objects, schema = _digest(target), _objects(target), _sqlite_schema(target)
 
     engine = create_engine(f"sqlite:///{target}")
@@ -582,6 +647,70 @@ def test_a_w4_table_carrying_the_word_is_still_missing_autoincrement(
         with engine.connect() as conn:
             kept = conn.execute(text(f"SELECT id FROM {MILESTONES} ORDER BY id")).scalars().all()
             assert kept == sorted(ids[MILESTONES])
+    finally:
+        engine.dispose()
+
+
+def _table_level_autoincrement(name: str, sql: str) -> str:
+    """Give milestones the keyword the other way SQLite accepts it: on the
+    single-column ``PRIMARY KEY`` table constraint the W4 DDL already has."""
+    if name != MILESTONES:
+        return sql
+    assert "\tPRIMARY KEY (id), \n" in sql, sql
+    return sql.replace("\tPRIMARY KEY (id), \n", "\tPRIMARY KEY (id AUTOINCREMENT), \n")
+
+
+def _table_sql(path: Path, name: str) -> str:
+    engine = create_engine(f"sqlite:///{path}")
+    try:
+        with engine.connect() as conn:
+            return conn.execute(
+                text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = :name"),
+                {"name": name},
+            ).scalar_one()
+    finally:
+        engine.dispose()
+
+
+def test_a_table_level_autoincrement_counts_and_is_left_alone(tmp_path: Path) -> None:
+    """A table constraint carrying the keyword is the real thing, not a word in
+    the DDL: SQLite creates the sequence and stops reusing ids. So this table is
+    already up to date — it must not be reported missing (which would refuse the
+    file at boot) and the upgrade must not rebuild it."""
+    target = tmp_path / "table-level.db"
+    _write_w4_sqlite(target, customize=_table_level_autoincrement)
+    ids = _populate(target)
+    milestones_ddl = _table_sql(target, MILESTONES)
+    assert "PRIMARY KEY (id AUTOINCREMENT)" in milestones_ddl
+
+    engine = create_engine(f"sqlite:///{target}")
+    try:
+        assert set(app_db.sqlite_tables_missing_autoincrement(engine)) == (
+            EXPECTED_AUTOINCREMENT_TABLES - {MILESTONES}
+        )
+        with Session(engine, expire_on_commit=False) as db:
+            # SQLite's own record of the keyword, and the behaviour behind it.
+            highest = max(ids[MILESTONES])
+            assert db.scalar(
+                text("SELECT seq FROM sqlite_sequence WHERE name = :name"), {"name": MILESTONES}
+            ) == highest
+            db.delete(db.get(DeliveryMilestone, highest))
+            db.commit()
+            replacement = DeliveryMilestone(
+                project_id=db.scalar(select(DeliveryProject.id)), title="after-delete",
+            )
+            db.add(replacement)
+            db.commit()
+            assert replacement.id > highest, "the table constraint's AUTOINCREMENT did nothing"
+    finally:
+        engine.dispose()
+
+    # The rest of the file still upgrades, and this table is not touched by it.
+    app_db.upgrade_sqlite_audit_columns(target)
+    assert _table_sql(target, MILESTONES) == milestones_ddl
+    engine = create_engine(f"sqlite:///{target}")
+    try:
+        assert app_db.sqlite_tables_missing_autoincrement(engine) == ()
     finally:
         engine.dispose()
 
