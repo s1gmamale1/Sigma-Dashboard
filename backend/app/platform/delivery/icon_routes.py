@@ -121,6 +121,33 @@ ICON_RESPONSES: dict[int | str, dict] = {
     },
 }
 
+#: The raw image body of `PUT /icon`, declared **for the document only**.
+#:
+#: A FastAPI body parameter (`bytes`, `Body(...)`, `UploadFile`) would make the framework
+#: read and buffer the upload before any dependency runs, which is exactly the ordering
+#: §7.4 forbids — authorization has to come first. `openapi_extra` is merged into the
+#: generated operation and never reaches the request pipeline, so the contract gains the
+#: body while the handler keeps declaring none.
+#:
+#: The three media types are `icons.ALLOWED_FORMATS`; the *response* is always PNG,
+#: because the pipeline re-encodes. `openapi-typescript` renders a `format: binary`
+#: string as `string`, so the typed client reads only which of these keys are present
+#: (`BinaryMediaType` in `contracts/typescript/client.ts`).
+ICON_REQUEST_BODY: dict = {
+    "requestBody": {
+        "required": True,
+        "description": (
+            "The raw image bytes — **not** `multipart/form-data` and not JSON. "
+            f"At most {MAX_ICON_BYTES} bytes; the server decodes, validates and "
+            "re-encodes to PNG."
+        ),
+        "content": {
+            media_type: {"schema": {"type": "string", "format": "binary"}}
+            for media_type in ("image/png", "image/jpeg", "image/webp")
+        },
+    }
+}
+
 
 def icon_error(code: str, message: str) -> DeliveryError:
     """One `IconRejected` code as the route's stable, coded refusal."""
@@ -279,6 +306,9 @@ def _store_icon_write(request: Request, db: Session, actor_id: int, project_id: 
     "/{project_id}/icon",
     summary="Upload or replace the project icon",
     responses={**write_envelope(IconUploaded), **ICON_RESPONSES},
+    # Document-only: the handler still declares no body parameter, so FastAPI never
+    # parses or buffers the upload before authorization.
+    openapi_extra=ICON_REQUEST_BODY,
 )
 async def put_project_icon(
     request: Request,

@@ -6073,7 +6073,14 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        /** @description The raw image bytes — **not** `multipart/form-data` and not JSON. At most 2097152 bytes; the server decodes, validates and re-encodes to PNG. */
+        requestBody: {
+            content: {
+                "image/jpeg": string;
+                "image/png": string;
+                "image/webp": string;
+            };
+        };
         responses: {
             /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
             200: {
