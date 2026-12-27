@@ -88,6 +88,8 @@ DeliveryErrorCode = Literal[
     "TASK_NOT_IN_REVIEW",
     "PROJECT_ALREADY_LINKED",
     "REPO_ALREADY_LINKED",
+    # Legacy `delete_user`, refusing on delivery history it must not erase (§2.0)
+    "USER_HAS_DELIVERY_HISTORY",
     # Contention, not conflict (503)
     "WRITE_CONFLICT_RETRY",
 ]

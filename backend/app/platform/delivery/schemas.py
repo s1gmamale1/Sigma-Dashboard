@@ -162,3 +162,210 @@ class MilestonePatch(StrictModel):
     status: MilestoneStatus | None = None
 
     _title_not_blank = field_validator("title")(lambda value: value if value is None else _blank_to_error(value))
+
+
+# --------------------------------------------------------------------------- #
+# Stage 2: tasks, scope, progress, repo links, activity.
+# --------------------------------------------------------------------------- #
+
+TaskStatus = Literal["todo", "in_progress", "in_review", "accepted"]
+#: The two edges a `PATCH` may drive. Everything else is submit/accept/reopen.
+PatchableTaskStatus = Literal["todo", "in_progress"]
+ScopeEventKind = Literal[
+    "baseline_set", "task_committed", "task_uncommitted", "weight_changed", "task_removed", "reopened"
+]
+RepoProvider = Literal["github"]
+
+#: `ck_delivery_task_weight` is the backstop; the API refuses out-of-range first.
+MAX_TASK_WEIGHT = 1000
+
+
+class TaskOut(StrictModel):
+    id: int
+    project_id: int
+    milestone_id: int | None
+    title: str
+    description: str
+    weight: int
+    committed: bool
+    assignee_user_id: int | None
+    status: TaskStatus
+    submitted_by_user_id: int | None
+    submitted_at: datetime | None
+    accepted_by_user_id: int | None
+    accepted_at: datetime | None
+    reopen_count: int
+    version: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class TaskList(StrictModel):
+    items: list[TaskOut]
+    total: int
+
+
+class TaskCreate(StrictModel):
+    title: str = Field(min_length=1, max_length=240)
+    description: str = Field(default="", max_length=20000)
+    #: Out-of-range weight is 422 `WEIGHT_INVALID`, raised by the handler rather than
+    #: by pydantic, because the plan names a stable code for it.
+    weight: int
+    milestone_id: int | None = None
+    assignee_user_id: int | None = None
+
+    _title_not_blank = field_validator("title")(_blank_to_error)
+
+
+class TaskPatch(StrictModel):
+    """One route, two field sets: object authority decides which (§4.3).
+
+    `title`, `weight`, `milestone_id` and `assignee_user_id` are manager-only; a
+    member-authority assignee may send `description` and `status` and nothing else.
+    """
+
+    title: str | None = Field(default=None, min_length=1, max_length=240)
+    description: str | None = Field(default=None, max_length=20000)
+    weight: int | None = None
+    milestone_id: int | None = None
+    assignee_user_id: int | None = None
+    status: PatchableTaskStatus | None = None
+
+    _title_not_blank = field_validator("title")(lambda value: value if value is None else _blank_to_error(value))
+
+
+MANAGER_ONLY_TASK_FIELDS = ("title", "weight", "milestone_id", "assignee_user_id")
+
+
+class NoteBody(StrictModel):
+    note: str = Field(default="", max_length=2000)
+
+
+class ReasonBody(StrictModel):
+    """`reopen` and `uncommit` demand a reason: scope history has to stay honest."""
+
+    reason: str = Field(min_length=1, max_length=2000)
+
+    _reason_not_blank = field_validator("reason")(_blank_to_error)
+
+
+class OptionalReasonBody(StrictModel):
+    reason: str = Field(default="", max_length=2000)
+
+
+class ScopeEventOut(StrictModel):
+    id: int
+    project_id: int
+    task_id: int | None
+    task_title: str | None
+    kind: ScopeEventKind
+    actor_user_id: int
+    from_weight: int | None
+    to_weight: int | None
+    from_status: str | None
+    to_status: str | None
+    committed_weight_after: int
+    reason: str
+    created_at: datetime
+
+
+class ActivityList(StrictModel):
+    items: list[ScopeEventOut]
+    total: int
+
+
+class BaselineOut(StrictModel):
+    id: int
+    project_id: int
+    sequence: int
+    committed_weight: int
+    committed_task_count: int
+    task_ids: list[int]
+    reason: str
+    created_by_user_id: int
+    created_at: datetime
+
+
+class BaselineCreated(StrictModel):
+    baseline: BaselineOut
+    project: ProjectOut
+
+
+class RepoLinkCreate(StrictModel):
+    provider: RepoProvider
+    #: The provider's *immutable* id, as text. GitHub node ids are strings, not ints.
+    provider_repo_id: str = Field(min_length=1, max_length=64)
+    provider_repo_name: str | None = Field(default=None, max_length=200)
+
+    _id_not_blank = field_validator("provider_repo_id")(_blank_to_error)
+
+
+class Ratio(StrictModel):
+    """Two integers, never a float and never a percentage. The client formats it."""
+
+    numerator: int
+    denominator: int
+
+
+class ProgressBaseline(StrictModel):
+    sequence: int
+    committed_weight: int
+    committed_task_count: int
+    created_at: datetime
+
+
+class ScopeDelta(StrictModel):
+    weight: int
+    task_count: int
+
+
+class ScopeChanges(StrictModel):
+    total: int
+    committed_weight_added: int
+    committed_weight_removed: int
+    weight_changed_count: int
+    last_at: datetime | None
+
+
+class ReopenedTask(StrictModel):
+    task_id: int
+    count: int
+    last_at: datetime
+
+
+class Reopens(StrictModel):
+    total: int
+    tasks: list[ReopenedTask]
+
+
+class UncommittedScope(StrictModel):
+    task_count: int
+    weight: int
+
+
+class MilestoneProgress(StrictModel):
+    milestone_id: int
+    committed_weight: int
+    accepted_weight: int
+    committed_task_count: int
+    accepted_task_count: int
+    complete: bool
+
+
+class ProgressOut(StrictModel):
+    """Derived at read time. Nothing stored, nothing cached, nothing settable."""
+
+    project_id: int
+    committed_weight: int
+    accepted_weight: int
+    committed_task_count: int
+    accepted_task_count: int
+    ratio: Ratio
+    complete: bool
+    baseline: ProgressBaseline | None
+    original_baseline: ProgressBaseline | None
+    scope_delta: ScopeDelta | None
+    scope_changes: ScopeChanges
+    reopens: Reopens
+    uncommitted: UncommittedScope
+    milestones: list[MilestoneProgress]

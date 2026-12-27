@@ -23,6 +23,11 @@ from .config import Settings, get_settings
 from .db import get_db, utc_now
 from .google_sheets import GoogleSheetError, get_sheet_preview, import_google_sheet_dashboard_data
 from .permissions import permissions_for
+# Safe at module scope: the delivery cleanup/concurrency modules import only models,
+# db and schemas — never `routes` — so this does not close a cycle.
+from .platform.delivery import cleanup as delivery_cleanup
+from .platform.delivery.concurrency import lock_project, lock_users
+from .platform.delivery.errors import DeliveryError
 from .platform.sessions import claim_login, revoke_user_sessions
 from .models import (
     Assignment,
@@ -1193,24 +1198,91 @@ def delete_user(
     admin: User = Depends(require_admin),
 ) -> Envelope:
     """Permanently delete a user. You cannot delete yourself or the last active admin —
-    disable those instead (PATCH active=false)."""
-    # Take the `users` row lock *first*, before anything touches `auth_sessions`.
-    # `change_password` and `reset_user_password` lock in that order (users →
-    # auth_sessions, see the flush in each), so a delete that revoked sessions first
-    # would be the mirror image and the two could deadlock on PostgreSQL when they
-    # race on the same user. `with_for_update` emits `SELECT ... FOR UPDATE` there and
-    # is a plain (lock-free) SELECT on SQLite, which has no row locks to take.
-    user = db.get(User, user_id, with_for_update=True)
+    disable those instead (PATCH active=false).
+
+    W4 adds one refusal path (§2.0): an account named by any delivery *history* column
+    cannot be deleted, because who submitted or accepted what must not be erasable.
+    The success contract and response shape are unchanged.
+    """
+    for attempt in range(1, _DELETE_USER_ATTEMPTS + 1):
+        try:
+            return _delete_user_locked(db, admin, user_id)
+        except delivery_cleanup.MembershipSetChanged:
+            # A membership appeared on a project outside the locked set. A set
+            # enumerated before the locks is only safe if a change is detected, so
+            # this is a retry from the top, not a warning.
+            db.rollback()
+            if attempt == _DELETE_USER_ATTEMPTS:
+                raise DeliveryError(
+                    503,
+                    "WRITE_CONFLICT_RETRY",
+                    "This account is busy with concurrent delivery writes; retry this request.",
+                    {"attempts": _DELETE_USER_ATTEMPTS},
+                    headers={"Retry-After": "1"},
+                ) from None
+        except (HTTPException, DeliveryError):
+            db.rollback()
+            raise
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+#: `delete_user` retries the whole transaction when the locked project set turns out
+#: to be stale, exactly as the delivery write runner does (§3.6).
+_DELETE_USER_ATTEMPTS = 3
+
+
+def _delete_user_locked(db: Session, admin: User, user_id: int) -> Envelope:
+    """One attempt, acquiring in the shared lock order of §3.0.1.
+
+    `users` (ascending id) → `delivery_projects` (ascending id) → child delivery rows
+    → `auth_sessions`. The pre-W4 code took the `users` row first for exactly this
+    reason — to mirror `change_password` — and W4 only extends the same discipline to
+    the projects this account is a member of.
+    """
+    # End the read transaction auth opened: on SQLite the first *write* must be the
+    # lock acquisition, not an upgrade of a snapshot that is already stale.
+    db.rollback()
+    # Enumerated before the locks, so it is advisory only; re-enumerated below.
+    locked_projects = delivery_cleanup.membership_project_ids(db, user_id)
+    lock_users(db, sorted({admin.id, user_id}))
+    for project_id in locked_projects:
+        if not lock_project(db, project_id, missing_ok=True):
+            raise delivery_cleanup.MembershipSetChanged()
+    db.expire_all()
+
+    user = db.get(User, user_id, populate_existing=True)
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="user not found")
     if user.id == admin.id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="You cannot delete your own account")
     if user.role == "admin" and user.active and _active_admin_count(db) <= 1:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot delete the last active admin")
+
+    if delivery_cleanup.membership_project_ids(db, user_id) != locked_projects:
+        raise delivery_cleanup.MembershipSetChanged()
+
+    history = delivery_cleanup.delivery_history_references(db, user_id)
+    if history:
+        raise DeliveryError(
+            409,
+            "USER_HAS_DELIVERY_HISTORY",
+            "This account is referenced by delivery history. Disable it instead (PATCH active=false).",
+            {"references": history},
+        )
+    orphaned = delivery_cleanup.projects_left_managerless(db, user_id)
+    if orphaned:
+        raise DeliveryError(
+            409,
+            "LAST_MANAGER",
+            "Removing this account would leave a project without a manager.",
+            {"project_ids": orphaned},
+        )
+
+    cleaned = delivery_cleanup.cleanup_user_delivery_rows(db, user_id)
     # Sessions must not outlive their user: SQLite does not enforce the FK by default,
     # and a reused user id would otherwise let an old cookie resolve to a new account.
     db.execute(delete(AuthSession).where(AuthSession.user_id == user.id))
     db.delete(user)
-    _audit(db, admin.username, "delete_user", f"user:{user.username}")
+    _audit(db, admin.username, "delete_user", f"user:{user.username}", cleaned)
     db.commit()
     return ok(UserDeleted(id=user_id))

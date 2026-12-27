@@ -258,7 +258,7 @@ def lock_users(db: Session, user_ids: Sequence[int]) -> None:
     )
 
 
-def lock_project(db: Session, project_id: int) -> None:
+def lock_project(db: Session, project_id: int, *, missing_ok: bool = False) -> bool:
     """Position 2: serialize every write inside a project behind one row write.
 
     `write_seq` is internal — never in a response, a request or OpenAPI. It is a
@@ -277,8 +277,13 @@ def lock_project(db: Session, project_id: int) -> None:
         .execution_options(synchronize_session=False)
     )
     if result.rowcount == 0:
-        # The project does not exist, or was deleted mid-flight. Same answer either way.
+        # The project does not exist, or was deleted mid-flight. Same answer either way —
+        # except for `delete_user`, which locks a *set* of projects and treats one that
+        # vanished as a changed set to retry, not as a 404 on the account it is deleting.
+        if missing_ok:
+            return False
         raise not_found()
+    return True
 
 
 # --------------------------------------------------------------------------- #
@@ -396,9 +401,21 @@ def _is_contention(exc: OperationalError) -> bool:
 
 
 def _data_version(data: Any) -> int | None:
+    """The `version` an `ETag` is built from — the payload's own, or its project's.
+
+    `POST /scope/baseline` returns `{baseline, project}`: the baseline row has no
+    version (it is append-only), so the ETag comes from the project row the same
+    call bumped, which is also what the client's next `If-Match` must carry.
+    """
     version = getattr(data, "version", None)
     if version is None and isinstance(data, dict):
         version = data.get("version")
+    if version is None:
+        nested = data.get("project") if isinstance(data, dict) else getattr(data, "project", None)
+        if nested is not None:
+            version = getattr(nested, "version", None)
+            if version is None and isinstance(nested, dict):
+                version = nested.get("version")
     return version if isinstance(version, int) else None
 
 

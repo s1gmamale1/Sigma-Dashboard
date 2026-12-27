@@ -1,0 +1,1161 @@
+"""Delivery stage 2: tasks, acceptance, scope, progress, repo links, activity (§5–§6).
+
+Every guard that can be a predicate *is* one (§3.3, §3.4): the self-acceptance
+refusal, the status gate and the committed gate live inside the conditional UPDATE,
+so no interleaving can produce a row that violates them. Everything a predicate
+cannot express is a service-layer check taken after the project write lock (§3.5),
+never a driver error. Scope events and audit rows are written in the same
+transaction as the effect they describe.
+"""
+
+import json
+
+from fastapi import APIRouter, Depends, Query, Request, Response
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from ...db import get_db
+from ...models import (
+    DeliveryMilestone,
+    DeliveryProject,
+    DeliveryProjectMember,
+    DeliveryRepoLink,
+    DeliveryScopeBaseline,
+    DeliveryScopeEvent,
+    DeliveryTask,
+    User,
+)
+from ...permissions import require_area
+from ...routes import ok
+from ...schemas import Envelope
+from .concurrency import (
+    ETAG_HEADER,
+    WriteContext,
+    audit,
+    etag,
+    not_found,
+    parse_if_match,
+    require_readable_project,
+    run_write,
+    versioned_delete,
+    versioned_update,
+)
+from .errors import DeliveryError
+from .schemas import (
+    MANAGER_ONLY_TASK_FIELDS,
+    MAX_TASK_WEIGHT,
+    ActivityList,
+    BaselineCreated,
+    BaselineOut,
+    DeletedOut,
+    MilestoneProgress,
+    NoteBody,
+    OptionalReasonBody,
+    ProgressBaseline,
+    ProgressOut,
+    ProjectOut,
+    Ratio,
+    ReasonBody,
+    ReopenedTask,
+    Reopens,
+    RepoLinkCreate,
+    RepoLinkOut,
+    ScopeChanges,
+    ScopeDelta,
+    ScopeEventOut,
+    TaskCreate,
+    TaskList,
+    TaskOut,
+    TaskPatch,
+    UncommittedScope,
+)
+
+router = APIRouter(prefix="/api/v1/platform/projects", tags=["Delivery"])
+
+read_user = require_area("projects")
+write_user = require_area("projects", write=True)
+
+#: `PATCH` may only drive the two parked/working edges; `in_review` and `accepted`
+#: are reachable only through submit/accept/reopen, which record who did it.
+_PATCH_EDGES = {("todo", "in_progress"), ("in_progress", "todo")}
+
+
+def _task_out(task: DeliveryTask) -> TaskOut:
+    return TaskOut.model_validate(task)
+
+
+def _project_out(project: DeliveryProject) -> ProjectOut:
+    return ProjectOut.model_validate(project)
+
+
+def _event_out(event: DeliveryScopeEvent) -> ScopeEventOut:
+    return ScopeEventOut.model_validate(event)
+
+
+def _committed_aggregate(db: Session, project_id: int) -> tuple[int, int, list[int]]:
+    """`(weight, count, task_ids)` over the committed set — the live denominator."""
+    rows = db.execute(
+        select(DeliveryTask.id, DeliveryTask.weight).where(
+            DeliveryTask.project_id == project_id, DeliveryTask.committed.is_(True)
+        )
+    ).all()
+    return sum(weight for _, weight in rows), len(rows), sorted(task_id for task_id, _ in rows)
+
+
+def _committed_weight(db: Session, project_id: int) -> int:
+    return _committed_aggregate(db, project_id)[0]
+
+
+def _require_task(ctx: WriteContext, task_id: int) -> DeliveryTask:
+    """A task of *this* project, re-read under the lock. Foreign ids are a 404."""
+    assert ctx.project is not None
+    task = ctx.db.get(DeliveryTask, task_id, populate_existing=True)
+    if task is None or task.project_id != ctx.project.id:
+        raise not_found()
+    return task
+
+
+def _scope_event(
+    ctx: WriteContext,
+    task: DeliveryTask | None,
+    kind: str,
+    *,
+    committed_weight_after: int,
+    reason: str = "",
+    from_weight: int | None = None,
+    to_weight: int | None = None,
+    from_status: str | None = None,
+    to_status: str | None = None,
+) -> None:
+    """Append-only history, in the effect's own transaction.
+
+    `committed_weight_after` is the running denominator, so the activity feed and
+    §6's counters read without replaying anything.
+    """
+    assert ctx.project is not None
+    ctx.db.add(
+        DeliveryScopeEvent(
+            project_id=ctx.project.id,
+            task_id=None if task is None else task.id,
+            task_title=None if task is None else task.title,
+            kind=kind,
+            actor_user_id=ctx.actor.id,
+            from_weight=from_weight,
+            to_weight=to_weight,
+            from_status=from_status,
+            to_status=to_status,
+            committed_weight_after=committed_weight_after,
+            reason=reason,
+            created_at=ctx.now,
+        )
+    )
+
+
+def _check_weight(weight: int) -> int:
+    if weight <= 0 or weight > MAX_TASK_WEIGHT:
+        raise DeliveryError(
+            422,
+            "WEIGHT_INVALID",
+            f"Task weight must be an integer between 1 and {MAX_TASK_WEIGHT}.",
+            {"weight": weight, "max_weight": MAX_TASK_WEIGHT},
+        )
+    return weight
+
+
+def _check_milestone(ctx: WriteContext, milestone_id: int | None) -> None:
+    """Containment, checked in code because SQLite enforces no FK (§3.5)."""
+    assert ctx.project is not None
+    if milestone_id is None:
+        return
+    found = ctx.db.scalar(
+        select(DeliveryMilestone.id).where(
+            DeliveryMilestone.id == milestone_id, DeliveryMilestone.project_id == ctx.project.id
+        )
+    )
+    if found is None:
+        # A foreign milestone id must not confirm that it exists.
+        raise not_found()
+
+
+def _check_assignee(ctx: WriteContext, assignee_user_id: int | None) -> None:
+    assert ctx.project is not None
+    if assignee_user_id is None:
+        return
+    target = ctx.db.get(User, assignee_user_id, populate_existing=True)
+    if target is None or not target.active:
+        raise not_found()
+    member = ctx.db.scalar(
+        select(DeliveryProjectMember.id).where(
+            DeliveryProjectMember.project_id == ctx.project.id,
+            DeliveryProjectMember.user_id == assignee_user_id,
+        )
+    )
+    if member is None:
+        raise DeliveryError(
+            409,
+            "ASSIGNEE_NOT_MEMBER",
+            "Add this user to the project before assigning work to them.",
+            {"user_id": assignee_user_id},
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Task reads (§5.2)
+# --------------------------------------------------------------------------- #
+
+
+@router.get("/{project_id}/tasks", response_model=Envelope[TaskList], summary="List project tasks")
+def list_tasks(
+    project_id: int,
+    milestone_id: int | None = Query(default=None),
+    status: str | None = Query(default=None, pattern="^(todo|in_progress|in_review|accepted)$"),
+    assignee_user_id: int | None = Query(default=None),
+    committed: bool | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    user: User = Depends(read_user),
+    db: Session = Depends(get_db),
+) -> Envelope:
+    project, _ = require_readable_project(db, user, project_id)
+    conditions = [DeliveryTask.project_id == project.id]
+    if milestone_id is not None:
+        conditions.append(DeliveryTask.milestone_id == milestone_id)
+    if status is not None:
+        conditions.append(DeliveryTask.status == status)
+    if assignee_user_id is not None:
+        conditions.append(DeliveryTask.assignee_user_id == assignee_user_id)
+    if committed is not None:
+        conditions.append(DeliveryTask.committed.is_(committed))
+    total = db.scalar(select(func.count()).select_from(DeliveryTask).where(*conditions)) or 0
+    rows = db.scalars(
+        select(DeliveryTask).where(*conditions).order_by(DeliveryTask.id).limit(limit).offset(offset)
+    ).all()
+    return ok(TaskList(items=[_task_out(row) for row in rows], total=total))
+
+
+@router.get("/{project_id}/tasks/{task_id}", response_model=Envelope[TaskOut], summary="Read one task")
+def read_task(
+    project_id: int,
+    task_id: int,
+    response: Response,
+    user: User = Depends(read_user),
+    db: Session = Depends(get_db),
+) -> Envelope:
+    project, _ = require_readable_project(db, user, project_id)
+    task = db.get(DeliveryTask, task_id)
+    if task is None or task.project_id != project.id:
+        raise not_found()
+    response.headers[ETAG_HEADER] = etag(task.version)
+    return ok(_task_out(task))
+
+
+@router.get("/{project_id}/activity", response_model=Envelope[ActivityList], summary="Scope and reopen history")
+def read_activity(
+    project_id: int,
+    kind: str | None = Query(
+        default=None,
+        pattern="^(baseline_set|task_committed|task_uncommitted|weight_changed|task_removed|reopened)$",
+    ),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    user: User = Depends(read_user),
+    db: Session = Depends(get_db),
+) -> Envelope:
+    """Newest first, and never truncated by a baseline — unlike §6's counters."""
+    project, _ = require_readable_project(db, user, project_id)
+    conditions = [DeliveryScopeEvent.project_id == project.id]
+    if kind is not None:
+        conditions.append(DeliveryScopeEvent.kind == kind)
+    total = db.scalar(select(func.count()).select_from(DeliveryScopeEvent).where(*conditions)) or 0
+    rows = db.scalars(
+        select(DeliveryScopeEvent)
+        .where(*conditions)
+        .order_by(DeliveryScopeEvent.created_at.desc(), DeliveryScopeEvent.id.desc())
+        .limit(limit)
+        .offset(offset)
+    ).all()
+    return ok(ActivityList(items=[_event_out(row) for row in rows], total=total))
+
+
+# --------------------------------------------------------------------------- #
+# Progress (§6) — derived at read time, nothing stored, nothing settable
+# --------------------------------------------------------------------------- #
+
+
+@router.get("/{project_id}/progress", response_model=Envelope[ProgressOut], summary="Derived delivery progress")
+def read_progress(
+    project_id: int,
+    user: User = Depends(read_user),
+    db: Session = Depends(get_db),
+) -> Envelope:
+    project, _ = require_readable_project(db, user, project_id)
+    rows = db.execute(
+        select(
+            DeliveryTask.committed,
+            DeliveryTask.status,
+            DeliveryTask.milestone_id,
+            DeliveryTask.weight,
+        ).where(DeliveryTask.project_id == project.id)
+    ).all()
+
+    committed_weight = sum(weight for committed, _, _, weight in rows if committed)
+    committed_count = sum(1 for committed, _, _, _ in rows if committed)
+    accepted_weight = sum(
+        weight for committed, status, _, weight in rows if committed and status == "accepted"
+    )
+    accepted_count = sum(1 for committed, status, _, _ in rows if committed and status == "accepted")
+    uncommitted_weight = sum(weight for committed, _, _, weight in rows if not committed)
+    uncommitted_count = sum(1 for committed, _, _, _ in rows if not committed)
+
+    # Empty scope is not complete: zero committed units is "nothing committed", not
+    # "everything accepted", and 0/0 is reported as-is and never divided.
+    complete = (
+        committed_count > 0 and accepted_count == committed_count and accepted_weight == committed_weight
+    )
+
+    per_milestone: dict[int, dict[str, int]] = {}
+    for committed, status, milestone_id, weight in rows:
+        if milestone_id is None or not committed:
+            continue
+        bucket = per_milestone.setdefault(
+            milestone_id, {"committed_weight": 0, "accepted_weight": 0, "committed": 0, "accepted": 0}
+        )
+        bucket["committed_weight"] += weight
+        bucket["committed"] += 1
+        if status == "accepted":
+            bucket["accepted_weight"] += weight
+            bucket["accepted"] += 1
+
+    current = db.scalar(
+        select(DeliveryScopeBaseline)
+        .where(DeliveryScopeBaseline.project_id == project.id)
+        .order_by(DeliveryScopeBaseline.sequence.desc())
+        .limit(1)
+    )
+    original = db.scalar(
+        select(DeliveryScopeBaseline).where(
+            DeliveryScopeBaseline.project_id == project.id, DeliveryScopeBaseline.sequence == 1
+        )
+    )
+
+    def _baseline_out(row: DeliveryScopeBaseline | None) -> ProgressBaseline | None:
+        if row is None:
+            return None
+        return ProgressBaseline(
+            sequence=row.sequence,
+            committed_weight=row.committed_weight,
+            committed_task_count=row.committed_task_count,
+            created_at=row.created_at,
+        )
+
+    # Counters are *since the current baseline*: they answer "how far has scope moved
+    # since we last agreed it", not "ever". The activity feed keeps the full history.
+    event_conditions = [DeliveryScopeEvent.project_id == project.id]
+    if current is not None:
+        event_conditions.append(DeliveryScopeEvent.created_at >= current.created_at)
+    events = db.execute(
+        select(
+            DeliveryScopeEvent.kind,
+            DeliveryScopeEvent.task_id,
+            DeliveryScopeEvent.from_weight,
+            DeliveryScopeEvent.to_weight,
+            DeliveryScopeEvent.created_at,
+        ).where(*event_conditions)
+    ).all()
+    scope_kinds = ("task_committed", "task_uncommitted", "weight_changed", "task_removed")
+    scope_events = [event for event in events if event[0] in scope_kinds]
+    added = sum(event[3] or 0 for event in scope_events if event[0] == "task_committed")
+    removed = sum(event[2] or 0 for event in scope_events if event[0] in ("task_uncommitted", "task_removed"))
+    weight_changed = sum(1 for event in scope_events if event[0] == "weight_changed")
+    last_at = max((event[4] for event in scope_events), default=None)
+
+    reopen_events = [event for event in events if event[0] == "reopened"]
+    reopen_by_task: dict[int, ReopenedTask] = {}
+    for _, task_id, _, _, created_at in reopen_events:
+        if task_id is None:
+            continue
+        held = reopen_by_task.get(task_id)
+        if held is None:
+            reopen_by_task[task_id] = ReopenedTask(task_id=task_id, count=1, last_at=created_at)
+        else:
+            reopen_by_task[task_id] = ReopenedTask(
+                task_id=task_id, count=held.count + 1, last_at=max(held.last_at, created_at)
+            )
+
+    payload = ProgressOut(
+        project_id=project.id,
+        committed_weight=committed_weight,
+        accepted_weight=accepted_weight,
+        committed_task_count=committed_count,
+        accepted_task_count=accepted_count,
+        ratio=Ratio(numerator=accepted_weight, denominator=committed_weight),
+        complete=complete,
+        baseline=_baseline_out(current),
+        original_baseline=_baseline_out(original),
+        scope_delta=None
+        if current is None
+        else ScopeDelta(
+            weight=committed_weight - current.committed_weight,
+            task_count=committed_count - current.committed_task_count,
+        ),
+        scope_changes=ScopeChanges(
+            total=len(scope_events),
+            committed_weight_added=added,
+            committed_weight_removed=removed,
+            weight_changed_count=weight_changed,
+            last_at=last_at,
+        ),
+        reopens=Reopens(
+            total=len(reopen_events),
+            tasks=sorted(reopen_by_task.values(), key=lambda item: item.task_id),
+        ),
+        uncommitted=UncommittedScope(task_count=uncommitted_count, weight=uncommitted_weight),
+        milestones=[
+            MilestoneProgress(
+                milestone_id=milestone_id,
+                committed_weight=bucket["committed_weight"],
+                accepted_weight=bucket["accepted_weight"],
+                committed_task_count=bucket["committed"],
+                accepted_task_count=bucket["accepted"],
+                complete=bucket["committed"] > 0
+                and bucket["accepted"] == bucket["committed"]
+                and bucket["accepted_weight"] == bucket["committed_weight"],
+            )
+            for milestone_id, bucket in sorted(per_milestone.items())
+        ],
+    )
+    return ok(payload)
+
+
+# --------------------------------------------------------------------------- #
+# Task writes (§5.3)
+# --------------------------------------------------------------------------- #
+
+
+@router.post("/{project_id}/tasks", status_code=201, summary="Create a task")
+def create_task(
+    request: Request,
+    project_id: int,
+    payload: TaskCreate,
+    user: User = Depends(write_user),
+    db: Session = Depends(get_db),
+):
+    def perform(ctx: WriteContext) -> tuple[int, TaskOut]:
+        assert ctx.project is not None
+        _check_weight(payload.weight)
+        _check_milestone(ctx, payload.milestone_id)
+        _check_assignee(ctx, payload.assignee_user_id)
+        task = DeliveryTask(
+            project_id=ctx.project.id,
+            milestone_id=payload.milestone_id,
+            title=payload.title,
+            description=payload.description,
+            weight=payload.weight,
+            committed=False,
+            assignee_user_id=payload.assignee_user_id,
+            status="todo",
+            reopen_count=0,
+            version=1,
+        )
+        ctx.db.add(task)
+        ctx.db.flush()
+        audit(
+            ctx.db,
+            ctx.actor,
+            "delivery.task.created",
+            f"delivery_task:{task.id}",
+            {"title": task.title, "weight": task.weight, "version_after": task.version},
+            project_id=ctx.project.id,
+        )
+        return 201, _task_out(task)
+
+    return run_write(
+        request=request,
+        db=db,
+        actor=user,
+        perform=perform,
+        project_id=project_id,
+        user_ids=[payload.assignee_user_id] if payload.assignee_user_id else [],
+        idempotency="required",
+        body=payload,
+    )
+
+
+@router.patch("/{project_id}/tasks/{task_id}", summary="Update a task")
+def patch_task(
+    request: Request,
+    project_id: int,
+    task_id: int,
+    payload: TaskPatch,
+    # Gates on `projects` **read** (§4.1's one deliberate asymmetry): an assignee with
+    # no area write must still update and park their own work. The field set is then
+    # decided by object authority, below.
+    user: User = Depends(read_user),
+    db: Session = Depends(get_db),
+):
+    def perform(ctx: WriteContext) -> tuple[int, TaskOut]:
+        assert ctx.project is not None
+        if ctx.authority == "none":
+            raise not_found()
+        expected = parse_if_match(request)
+        task = _require_task(ctx, task_id)
+        fields = payload.model_dump(exclude_unset=True)
+        manager_authority = ctx.authority in ("admin", "manager")
+
+        if not manager_authority:
+            if task.assignee_user_id != ctx.actor.id:
+                # Non-assignment is an existence-style refusal: it discloses nothing
+                # about the task's state.
+                raise not_found()
+            offending = [name for name in MANAGER_ONLY_TASK_FIELDS if name in fields]
+            if offending:
+                # Named, never silently dropped — and only on a task the actor can
+                # already read, so the 422 discloses nothing.
+                raise DeliveryError(
+                    422,
+                    "FIELD_NOT_PERMITTED",
+                    "Those fields are manager-only on this project.",
+                    {"fields": offending},
+                )
+
+        values: dict = {}
+        if "description" in fields:
+            values["description"] = fields["description"]
+        if manager_authority:
+            if "title" in fields and fields["title"] is not None:
+                values["title"] = fields["title"]
+            if "weight" in fields and fields["weight"] is not None:
+                if task.committed:
+                    # A committed task's weight is fixed: the denominator must not move
+                    # without a scope event.
+                    raise DeliveryError(
+                        409, "WEIGHT_IMMUTABLE", "Uncommit this task before changing its weight."
+                    )
+                values["weight"] = _check_weight(fields["weight"])
+            if "milestone_id" in fields:
+                _check_milestone(ctx, fields["milestone_id"])
+                values["milestone_id"] = fields["milestone_id"]
+            if "assignee_user_id" in fields:
+                _check_assignee(ctx, fields["assignee_user_id"])
+                values["assignee_user_id"] = fields["assignee_user_id"]
+        if "status" in fields and fields["status"] is not None:
+            if (task.status, fields["status"]) not in _PATCH_EDGES:
+                raise DeliveryError(
+                    409,
+                    "INVALID_TRANSITION",
+                    "Use submit, accept or reopen for that transition.",
+                    {"from_status": task.status, "to_status": fields["status"]},
+                )
+            values["status"] = fields["status"]
+
+        before_weight, before_status = task.weight, task.status
+        updated = versioned_update(
+            ctx.db,
+            DeliveryTask,
+            task.id,
+            expected,
+            values,
+            extra_where=(DeliveryTask.project_id == ctx.project.id,),
+            now=ctx.now,
+        )
+        if updated is None:  # pragma: no cover - containment already 404s above
+            raise not_found()
+        if "weight" in values:
+            _scope_event(
+                ctx,
+                updated,
+                "weight_changed",
+                committed_weight_after=_committed_weight(ctx.db, ctx.project.id),
+                from_weight=before_weight,
+                to_weight=updated.weight,
+            )
+            audit(
+                ctx.db,
+                ctx.actor,
+                "delivery.scope.weight_changed",
+                f"delivery_task:{updated.id}",
+                {
+                    "from_weight": before_weight,
+                    "to_weight": updated.weight,
+                    "version_before": expected,
+                    "version_after": updated.version,
+                },
+                project_id=ctx.project.id,
+            )
+        audit(
+            ctx.db,
+            ctx.actor,
+            "delivery.task.updated",
+            f"delivery_task:{updated.id}",
+            {
+                "fields": sorted(values),
+                "from_status": before_status,
+                "to_status": updated.status,
+                "version_before": expected,
+                "version_after": updated.version,
+            },
+            project_id=ctx.project.id,
+        )
+        return 200, _task_out(updated)
+
+    return run_write(
+        request=request,
+        db=db,
+        actor=user,
+        perform=perform,
+        project_id=project_id,
+        # Authority is decided inside `perform`, by field: this is the one route where
+        # member authority is a legitimate writer.
+        require_authority=(),
+        user_ids=[payload.assignee_user_id] if payload.assignee_user_id else [],
+        idempotency="optional",
+        body=payload,
+    )
+
+
+@router.post("/{project_id}/tasks/{task_id}/submit", summary="Submit a task for review")
+def submit_task(
+    request: Request,
+    project_id: int,
+    task_id: int,
+    payload: NoteBody,
+    user: User = Depends(read_user),
+    db: Session = Depends(get_db),
+):
+    """Admin, PM, or any member-authority actor the task is assigned to."""
+
+    def perform(ctx: WriteContext) -> tuple[int, TaskOut]:
+        assert ctx.project is not None
+        if ctx.authority == "none":
+            raise not_found()
+        expected = parse_if_match(request)
+        task = _require_task(ctx, task_id)
+        if ctx.authority not in ("admin", "manager") and task.assignee_user_id != ctx.actor.id:
+            raise not_found()
+        updated = versioned_update(
+            ctx.db,
+            DeliveryTask,
+            task.id,
+            expected,
+            {
+                "status": "in_review",
+                "submitted_by_user_id": ctx.actor.id,
+                "submitted_at": ctx.now,
+            },
+            # Submission is allowed from `in_progress` only: there is no
+            # `todo → in_review` edge, so the assignee moves it along first.
+            extra_where=(
+                DeliveryTask.project_id == ctx.project.id,
+                DeliveryTask.status == "in_progress",
+            ),
+            now=ctx.now,
+        )
+        if updated is None:
+            raise DeliveryError(
+                409,
+                "INVALID_TRANSITION",
+                "Only an in-progress task can be submitted for review.",
+                {"from_status": task.status},
+            )
+        audit(
+            ctx.db,
+            ctx.actor,
+            "delivery.task.submitted",
+            f"delivery_task:{updated.id}",
+            {
+                "from_status": "in_progress",
+                "to_status": updated.status,
+                "submitted_by_user_id": ctx.actor.id,
+                "note": payload.note,
+                "version_before": expected,
+                "version_after": updated.version,
+            },
+            project_id=ctx.project.id,
+        )
+        return 200, _task_out(updated)
+
+    return run_write(
+        request=request,
+        db=db,
+        actor=user,
+        perform=perform,
+        project_id=project_id,
+        require_authority=(),
+        idempotency="optional",
+        body=payload,
+    )
+
+
+@router.post("/{project_id}/tasks/{task_id}/accept", summary="Accept a submitted task")
+def accept_task(
+    request: Request,
+    project_id: int,
+    task_id: int,
+    payload: NoteBody,
+    user: User = Depends(write_user),
+    db: Session = Depends(get_db),
+):
+    """Acceptance is human and never self (§3.3).
+
+    The refusal lives **inside** the UPDATE predicate, so no interleaving can produce
+    a self-accepted row; `ck_delivery_task_no_self_accept` is the second line of
+    defence for any future code path that forgets it.
+    """
+
+    def perform(ctx: WriteContext) -> tuple[int, TaskOut]:
+        assert ctx.project is not None
+        expected = parse_if_match(request)
+        task = _require_task(ctx, task_id)
+        updated = versioned_update(
+            ctx.db,
+            DeliveryTask,
+            task.id,
+            expected,
+            {
+                "status": "accepted",
+                "accepted_by_user_id": ctx.actor.id,
+                "accepted_at": ctx.now,
+            },
+            extra_where=(
+                DeliveryTask.project_id == ctx.project.id,
+                DeliveryTask.status == "in_review",
+                DeliveryTask.submitted_by_user_id.is_not(None),
+                DeliveryTask.submitted_by_user_id != ctx.actor.id,
+            ),
+            now=ctx.now,
+        )
+        if updated is None:
+            # Classified in this order, against the row as it actually is.
+            if task.submitted_by_user_id == ctx.actor.id:
+                raise DeliveryError(
+                    409,
+                    "SELF_ACCEPTANCE_FORBIDDEN",
+                    "You submitted this task, so you cannot accept it. It needs a different reviewer.",
+                    {"submitted_by_user_id": task.submitted_by_user_id},
+                )
+            raise DeliveryError(
+                409,
+                "TASK_NOT_IN_REVIEW",
+                "Only a task awaiting review can be accepted.",
+                {"status": task.status},
+            )
+        audit(
+            ctx.db,
+            ctx.actor,
+            "delivery.task.accepted",
+            f"delivery_task:{updated.id}",
+            {
+                "from_status": "in_review",
+                "to_status": updated.status,
+                "submitted_by_user_id": updated.submitted_by_user_id,
+                "accepted_by_user_id": ctx.actor.id,
+                "note": payload.note,
+                "version_before": expected,
+                "version_after": updated.version,
+            },
+            project_id=ctx.project.id,
+        )
+        return 200, _task_out(updated)
+
+    return run_write(
+        request=request,
+        db=db,
+        actor=user,
+        perform=perform,
+        project_id=project_id,
+        idempotency="optional",
+        body=payload,
+    )
+
+
+@router.post("/{project_id}/tasks/{task_id}/reopen", summary="Reopen a submitted or accepted task")
+def reopen_task(
+    request: Request,
+    project_id: int,
+    task_id: int,
+    payload: ReasonBody,
+    user: User = Depends(write_user),
+    db: Session = Depends(get_db),
+):
+    def perform(ctx: WriteContext) -> tuple[int, TaskOut]:
+        assert ctx.project is not None
+        expected = parse_if_match(request)
+        task = _require_task(ctx, task_id)
+        before_status = task.status
+        updated = versioned_update(
+            ctx.db,
+            DeliveryTask,
+            task.id,
+            expected,
+            {
+                "status": "in_progress",
+                "accepted_by_user_id": None,
+                "accepted_at": None,
+                # Clearing the submitter is intentional: after a reopen the *next*
+                # submitter is recorded, so the previous one is no longer barred from
+                # accepting somebody else's resubmission.
+                "submitted_by_user_id": None,
+                "submitted_at": None,
+                "reopen_count": DeliveryTask.__table__.c.reopen_count + 1,
+            },
+            extra_where=(
+                DeliveryTask.project_id == ctx.project.id,
+                DeliveryTask.status.in_(("in_review", "accepted")),
+            ),
+            now=ctx.now,
+        )
+        if updated is None:
+            raise DeliveryError(
+                409,
+                "INVALID_TRANSITION",
+                "Only a submitted or accepted task can be reopened.",
+                {"from_status": task.status},
+            )
+        _scope_event(
+            ctx,
+            updated,
+            "reopened",
+            committed_weight_after=_committed_weight(ctx.db, ctx.project.id),
+            reason=payload.reason,
+            from_status=before_status,
+            to_status=updated.status,
+        )
+        audit(
+            ctx.db,
+            ctx.actor,
+            "delivery.task.reopened",
+            f"delivery_task:{updated.id}",
+            {
+                "from_status": before_status,
+                "to_status": updated.status,
+                "reason": payload.reason,
+                "reopen_count": updated.reopen_count,
+                "version_before": expected,
+                "version_after": updated.version,
+            },
+            project_id=ctx.project.id,
+        )
+        return 200, _task_out(updated)
+
+    return run_write(
+        request=request,
+        db=db,
+        actor=user,
+        perform=perform,
+        project_id=project_id,
+        idempotency="optional",
+        body=payload,
+    )
+
+
+def _commit_toggle(
+    request: Request,
+    db: Session,
+    user: User,
+    project_id: int,
+    task_id: int,
+    payload,
+    *,
+    committed: bool,
+):
+    """`commit` and `uncommit` share one shape: a predicate on the current flag."""
+
+    def perform(ctx: WriteContext) -> tuple[int, TaskOut]:
+        assert ctx.project is not None
+        expected = parse_if_match(request)
+        task = _require_task(ctx, task_id)
+        if not committed and task.committed and task.status == "accepted":
+            raise DeliveryError(
+                409,
+                "CANNOT_UNCOMMIT_ACCEPTED",
+                "Reopen this task before taking it out of committed scope.",
+                {"status": task.status},
+            )
+        updated = versioned_update(
+            ctx.db,
+            DeliveryTask,
+            task.id,
+            expected,
+            {"committed": committed},
+            extra_where=(
+                DeliveryTask.project_id == ctx.project.id,
+                DeliveryTask.committed.is_(not committed),
+            ),
+            now=ctx.now,
+        )
+        if updated is None:
+            # A no-op repeat is a conflict, not a silent success: scope history has
+            # to stay honest about what actually moved.
+            raise DeliveryError(
+                409,
+                "SCOPE_UNCHANGED",
+                "That task is already in the state you asked for.",
+                {"committed": task.committed},
+            )
+        after = _committed_weight(ctx.db, ctx.project.id)
+        _scope_event(
+            ctx,
+            updated,
+            "task_committed" if committed else "task_uncommitted",
+            committed_weight_after=after,
+            reason=payload.reason,
+            from_weight=None if committed else updated.weight,
+            to_weight=updated.weight if committed else None,
+        )
+        audit(
+            ctx.db,
+            ctx.actor,
+            "delivery.scope.committed" if committed else "delivery.scope.uncommitted",
+            f"delivery_task:{updated.id}",
+            {
+                "weight": updated.weight,
+                "committed_weight_after": after,
+                "reason": payload.reason,
+                "version_before": expected,
+                "version_after": updated.version,
+            },
+            project_id=ctx.project.id,
+        )
+        return 200, _task_out(updated)
+
+    return run_write(
+        request=request,
+        db=db,
+        actor=user,
+        perform=perform,
+        project_id=project_id,
+        idempotency="optional",
+        body=payload,
+    )
+
+
+@router.post("/{project_id}/tasks/{task_id}/commit", summary="Put a task into committed scope")
+def commit_task(
+    request: Request,
+    project_id: int,
+    task_id: int,
+    payload: OptionalReasonBody,
+    user: User = Depends(write_user),
+    db: Session = Depends(get_db),
+):
+    return _commit_toggle(request, db, user, project_id, task_id, payload, committed=True)
+
+
+@router.post("/{project_id}/tasks/{task_id}/uncommit", summary="Take a task out of committed scope")
+def uncommit_task(
+    request: Request,
+    project_id: int,
+    task_id: int,
+    payload: ReasonBody,
+    user: User = Depends(write_user),
+    db: Session = Depends(get_db),
+):
+    return _commit_toggle(request, db, user, project_id, task_id, payload, committed=False)
+
+
+# --------------------------------------------------------------------------- #
+# Scope baseline (§3.4, §5.3)
+# --------------------------------------------------------------------------- #
+
+
+@router.post("/{project_id}/scope/baseline", status_code=201, summary="Snapshot the committed scope")
+def set_baseline(
+    request: Request,
+    project_id: int,
+    payload: OptionalReasonBody,
+    user: User = Depends(write_user),
+    db: Session = Depends(get_db),
+):
+    """The one create that carries both `Idempotency-Key` and `If-Match`, because it
+    also bumps the project row. `uq_delivery_baseline_project_sequence` is the guard:
+    two concurrent baselines collide there, not in a lock."""
+
+    def perform(ctx: WriteContext) -> tuple[int, BaselineCreated]:
+        assert ctx.project is not None
+        expected = parse_if_match(request)
+        weight, count, task_ids = _committed_aggregate(ctx.db, ctx.project.id)
+        current = ctx.db.scalar(
+            select(DeliveryScopeBaseline)
+            .where(DeliveryScopeBaseline.project_id == ctx.project.id)
+            .order_by(DeliveryScopeBaseline.sequence.desc())
+            .limit(1)
+        )
+        if current is not None and json.loads(current.task_ids_json) == task_ids:
+            raise DeliveryError(
+                409,
+                "BASELINE_UNCHANGED",
+                "The committed set is identical to the current baseline.",
+                {"sequence": current.sequence},
+            )
+        baseline = DeliveryScopeBaseline(
+            project_id=ctx.project.id,
+            sequence=1 if current is None else current.sequence + 1,
+            committed_weight=weight,
+            committed_task_count=count,
+            task_ids_json=json.dumps(task_ids),
+            reason=payload.reason,
+            created_by_user_id=ctx.actor.id,
+            created_at=ctx.now,
+        )
+        ctx.db.add(baseline)
+        ctx.db.flush()
+        # The project's own `version` is bumped by the same conditional update, so the
+        # client's `If-Match` genuinely applies to this write.
+        project = versioned_update(ctx.db, DeliveryProject, ctx.project.id, expected, {}, now=ctx.now)
+        if project is None:  # pragma: no cover - no guard predicate on the project row
+            raise not_found()
+        _scope_event(ctx, None, "baseline_set", committed_weight_after=weight, reason=payload.reason)
+        audit(
+            ctx.db,
+            ctx.actor,
+            "delivery.scope.baseline_set",
+            f"delivery_scope_baseline:{baseline.id}",
+            {
+                "sequence": baseline.sequence,
+                "committed_weight": weight,
+                "committed_task_count": count,
+                "version_before": expected,
+                "version_after": project.version,
+            },
+            project_id=ctx.project.id,
+        )
+        return 201, BaselineCreated(
+            baseline=BaselineOut(
+                id=baseline.id,
+                project_id=baseline.project_id,
+                sequence=baseline.sequence,
+                committed_weight=baseline.committed_weight,
+                committed_task_count=baseline.committed_task_count,
+                task_ids=task_ids,
+                reason=baseline.reason,
+                created_by_user_id=baseline.created_by_user_id,
+                created_at=baseline.created_at,
+            ),
+            project=_project_out(project),
+        )
+
+    return run_write(
+        request=request,
+        db=db,
+        actor=user,
+        perform=perform,
+        project_id=project_id,
+        idempotency="required",
+        body=payload,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Repo link (§2.7, §5.3)
+# --------------------------------------------------------------------------- #
+
+
+@router.post("/{project_id}/repo-link", status_code=201, summary="Reserve a repository for a project")
+def create_repo_link(
+    request: Request,
+    project_id: int,
+    payload: RepoLinkCreate,
+    user: User = Depends(write_user),
+    db: Session = Depends(get_db),
+):
+    """One repo to one project, keyed on the provider's immutable id. The two unique
+    constraints are the reservation; these pre-checks only turn them into usable codes."""
+
+    def perform(ctx: WriteContext) -> tuple[int, RepoLinkOut]:
+        assert ctx.project is not None
+        held = ctx.db.scalar(
+            select(DeliveryRepoLink.id).where(DeliveryRepoLink.project_id == ctx.project.id)
+        )
+        if held is not None:
+            raise DeliveryError(
+                409, "PROJECT_ALREADY_LINKED", "This project already has a repository link."
+            )
+        reserved = ctx.db.scalar(
+            select(DeliveryRepoLink.id).where(
+                DeliveryRepoLink.provider == payload.provider,
+                DeliveryRepoLink.provider_repo_id == payload.provider_repo_id,
+            )
+        )
+        if reserved is not None:
+            raise DeliveryError(
+                409, "REPO_ALREADY_LINKED", "That repository is already reserved by another project."
+            )
+        link = DeliveryRepoLink(
+            project_id=ctx.project.id,
+            provider=payload.provider,
+            provider_repo_id=payload.provider_repo_id,
+            provider_repo_name=payload.provider_repo_name,
+            reserved_by_user_id=ctx.actor.id,
+            version=1,
+        )
+        ctx.db.add(link)
+        ctx.db.flush()
+        audit(
+            ctx.db,
+            ctx.actor,
+            "delivery.repo_link.created",
+            f"delivery_repo_link:{link.id}",
+            {
+                "provider": link.provider,
+                "provider_repo_id": link.provider_repo_id,
+                "version_after": link.version,
+            },
+            project_id=ctx.project.id,
+        )
+        return 201, RepoLinkOut.model_validate(link)
+
+    return run_write(
+        request=request,
+        db=db,
+        actor=user,
+        perform=perform,
+        project_id=project_id,
+        idempotency="required",
+        body=payload,
+    )
+
+
+@router.delete("/{project_id}/repo-link", summary="Release a project's repository reservation")
+def delete_repo_link(
+    request: Request,
+    project_id: int,
+    user: User = Depends(write_user),
+    db: Session = Depends(get_db),
+):
+    def perform(ctx: WriteContext) -> tuple[int, DeletedOut]:
+        assert ctx.project is not None
+        expected = parse_if_match(request)
+        link = ctx.db.scalar(
+            select(DeliveryRepoLink).where(DeliveryRepoLink.project_id == ctx.project.id)
+        )
+        if link is None:
+            raise not_found()
+        detail = {"provider": link.provider, "provider_repo_id": link.provider_repo_id}
+        link_id = link.id
+        removed = versioned_delete(
+            ctx.db,
+            DeliveryRepoLink,
+            link.id,
+            expected,
+            extra_where=(DeliveryRepoLink.project_id == ctx.project.id,),
+        )
+        if not removed:  # pragma: no cover - containment already 404s above
+            raise not_found()
+        audit(
+            ctx.db,
+            ctx.actor,
+            "delivery.repo_link.deleted",
+            f"delivery_repo_link:{link_id}",
+            {**detail, "version_before": expected},
+            project_id=ctx.project.id,
+        )
+        return 200, DeletedOut(deleted=True)
+
+    return run_write(
+        request=request,
+        db=db,
+        actor=user,
+        perform=perform,
+        project_id=project_id,
+        idempotency="optional",
+    )
