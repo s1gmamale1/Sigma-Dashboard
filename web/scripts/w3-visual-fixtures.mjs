@@ -1,5 +1,5 @@
 /** Explicit test-only fixtures. Never imported by the app or used as fallback data. */
-const keys = ["home", "team", "performance", "people", "administration"];
+const keys = ["home", "team", "performance", "people", "projects", "administration"];
 const areasFor = role => Object.fromEntries(keys.map(area => [area, {
   read: area !== "administration" || role === "admin",
   write: area !== "home" && (role === "admin" || (role === "manager" && area !== "administration")),
@@ -8,9 +8,16 @@ const person = { id: 71, slug: "synthetic-person-with-a-long-handle-for-overflow
 const user = { id: 81, username: "synthetic_user", display_name: "Synthetic User", role: "viewer", active: true, must_change_password: false, created_at: "2026-12-20T12:00:00Z", last_login_at: null };
 /** The flat `_performance_summary` both performance reads return. */
 const performanceSummary = { person_id: 71, slug: person.slug, display_name: person.display_name, active: true, evaluation_count: 4, latest_rating: 87, feedback_count: 6 };
-export async function installMockApi(context, signedIn) {
+/**
+ * `mustChangePassword` stands the session up as one that owes the server a new
+ * password, which is the only way the change-password screen renders: its gate
+ * sends everybody else away. The payload is otherwise the same admin session.
+ */
+export async function installMockApi(context, signedIn, { mustChangePassword = false } = {}) {
   const payloads = {
-    "/auth/session": signedIn ? { username: "synthetic_admin", display_name: "Synthetic Admin", role: "admin", areas: areasFor("admin") } : null,
+    "/auth/session": signedIn
+      ? { username: "synthetic_admin", display_name: "Synthetic Admin", role: "admin", areas: areasFor("admin"), must_change_password: mustChangePassword }
+      : null,
     "/home": { role: "admin", areas: areasFor("admin"), summary: { active_people: 12, pending_attendance_followups: 2, recent_reports_7d: 8, users_total: 15 }, needs_attention: [{ type: "attendance_followup", attendance_id: 91, person_id: 71, shift_date: "2026-12-22", chase_state: "needs_chase" }] },
     "/performance": { items: [performanceSummary], totals: { people_count: 1, evaluation_count: 4, feedback_count: 6 } },
     "/performance/71": {

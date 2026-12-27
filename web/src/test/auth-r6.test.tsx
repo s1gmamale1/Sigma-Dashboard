@@ -81,6 +81,16 @@ const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => 
   }
   if (url.includes("/auth/logout") && method === "POST") {
     if (logoutFails) return json(500, { detail: "Logout exploded" });
+    // What the real backend answers a sign-out carrying no session at all — the
+    // preview case, where the POST still goes out and there is nothing to end
+    // (QA §2: `401 HTTP_ERROR / Missing bearer token`).
+    if (!signedIn) {
+      return json(401, {
+        data: null,
+        meta: {},
+        error: { code: "HTTP_ERROR", message: "Missing bearer token", details: {} },
+      });
+    }
     signedIn = null;
     return json(200, { data: { logged_out: true }, meta: {}, error: null });
   }

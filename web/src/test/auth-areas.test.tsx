@@ -51,7 +51,18 @@ const INCOMPLETE: Array<[string, Record<string, unknown>]> = [
   ["areas: undefined", { username: "test", role: "admin", areas: undefined }],
   ["areas missing administration", {
     username: "test", role: "admin",
-    areas: { home: { read: true, write: false }, team: { read: true, write: true }, performance: { read: true, write: true }, people: { read: true, write: true } },
+    areas: { home: { read: true, write: false }, team: { read: true, write: true }, performance: { read: true, write: true }, people: { read: true, write: true }, projects: { read: true, write: true } },
+  }],
+  // W4: `projects` is required exactly like every other area. A server that
+  // answers the pre-W4 map leaves the frontend with nothing to say about the
+  // projects area, and guessing is what the fail-closed rule forbids.
+  ["areas missing projects", {
+    username: "test", role: "admin",
+    areas: { home: { read: true, write: false }, team: { read: true, write: true }, performance: { read: true, write: true }, people: { read: true, write: true }, administration: { read: true, write: true } },
+  }],
+  ["areas with projects as a bare boolean", {
+    username: "test", role: "admin",
+    areas: { ...serverAreas("admin"), projects: true },
   }],
   ["areas missing a write flag", {
     username: "test", role: "admin",
@@ -86,6 +97,25 @@ describe("POST /login requires a complete server areas map", () => {
     expect(auth.user).toBeNull();
     expect(auth.status).not.toBe("authenticated");
   });
+});
+
+/**
+ * W4: the frontend knows three roles, because the server has three
+ * (backend/app/permissions.py). `lead` was never one of them, so a payload
+ * carrying it is treated exactly as any other role the frontend does not know —
+ * no special case, and the server's own areas map still decides everything.
+ */
+it("treats role lead like any other unknown role", async () => {
+  current = { username: "test", role: "lead", areas };
+  render(<AuthProvider><Probe /></AuthProvider>);
+  await waitFor(() => expect(auth.status).toBe("authenticated"));
+  const lead = auth.user?.role;
+  cleanup();
+  current = { username: "test", role: "sorcerer", areas };
+  render(<AuthProvider><Probe /></AuthProvider>);
+  await waitFor(() => expect(auth.status).toBe("authenticated"));
+  expect(lead).toBe(auth.user?.role);
+  expect(["admin", "manager", "viewer"]).toContain(lead);
 });
 
 it("accepts a complete server areas map on login", async () => {

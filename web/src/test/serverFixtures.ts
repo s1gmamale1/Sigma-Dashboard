@@ -16,6 +16,7 @@ const GRANTS: Record<string, Record<string, readonly string[]>> = {
     team: ["read", "write"],
     performance: ["read", "write"],
     people: ["read", "write"],
+    projects: ["read", "write"],
     administration: ["read", "write"],
   },
   manager: {
@@ -23,8 +24,9 @@ const GRANTS: Record<string, Record<string, readonly string[]>> = {
     team: ["read", "write"],
     performance: ["read", "write"],
     people: ["read", "write"],
+    projects: ["read", "write"],
   },
-  viewer: { home: ["read"], team: ["read"], performance: ["read"], people: ["read"] },
+  viewer: { home: ["read"], team: ["read"], performance: ["read"], people: ["read"], projects: ["read"] },
 };
 
 /** `areas_for_role`: a role the server does not know fails closed everywhere. */

@@ -11,6 +11,7 @@ import { useId, useState, type CSSProperties, type FormEvent } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
 import { AUTH_SIGNIN_MESSAGE_ID, useAuth } from "../lib/auth";
+import { PASSWORD_CHANGED_MESSAGE } from "../lib/authMessages";
 import { safeNextPath } from "../lib/redirect";
 
 /* Paper Desk roles, applied inline so the screen is correct on its own. The
@@ -46,6 +47,24 @@ const styles: Record<string, CSSProperties> = {
     fontSize: "var(--fs-micro, 12px)",
     lineHeight: "var(--lh-micro, 16px)",
   },
+  changed: {
+    padding: "var(--sp-3, 12px) var(--sp-4, 16px)",
+    borderRadius: "var(--r-action)",
+    border: "1px solid var(--success, var(--accent))",
+    background: "var(--success-bg, var(--accent-bg, var(--surface)))",
+    color: "var(--success, var(--ink))",
+    fontSize: "var(--fs-support, 13px)",
+  },
+  /* Not an error and not a success: something that may have happened. Attention
+     roles, the same the preview notice uses, rather than the error red. */
+  unverified: {
+    padding: "var(--sp-3, 12px) var(--sp-4, 16px)",
+    borderRadius: "var(--r-action)",
+    border: "1px solid var(--attention)",
+    background: "var(--attention-bg)",
+    color: "var(--attention)",
+    fontSize: "var(--fs-support, 13px)",
+  },
   mocked: {
     display: "grid",
     gap: "var(--sp-2, 8px)",
@@ -72,8 +91,16 @@ export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = 
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const nextPath = safeNextPath(searchParams.get("next"));
-  const { login, loginAsMockedPreview, isMocked, isAuthMutating, loginError, previewReason } =
-    useAuth();
+  const {
+    login,
+    loginAsMockedPreview,
+    isMocked,
+    isAuthMutating,
+    loginError,
+    previewReason,
+    passwordChangedNotice,
+    passwordChangeMessage,
+  } = useAuth();
 
   const usernameId = useId();
   const passwordId = useId();
@@ -126,6 +153,26 @@ export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = 
           <h1 style={styles.title}>Sign in to Sigma</h1>
           <p style={styles.lede}>Use your Sigma platform account.</p>
         </header>
+
+        {/* A completed password change revokes every session for the account,
+            so the visitor arrives here signed out and owed an explanation. The
+            provider holds it, not the router state, so any redirect that lands
+            on this screen carries it. The next sign-in attempt clears it. */}
+        {passwordChangedNotice ? (
+          <div className="status" role="status" style={styles.changed}>
+            {PASSWORD_CHANGED_MESSAGE}
+          </div>
+        ) : null}
+
+        {/* A change whose outcome nobody could vouch for, reconciled against
+            GET /session: the session is gone — which is what a completed change
+            does — so they are here, and owed the "it may have gone through"
+            explanation rather than the confirmed one above. */}
+        {!passwordChangedNotice && passwordChangeMessage ? (
+          <div className="status" role="status" style={styles.unverified}>
+            {passwordChangeMessage}
+          </div>
+        ) : null}
 
         <form style={styles.form} onSubmit={handleSubmit} noValidate>
           <div style={styles.fieldRow}>
@@ -191,9 +238,11 @@ export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = 
             <span>
               {previewReason === "unreachable"
                 ? "The Sigma API is not reachable from this browser, so nothing here is real data."
-                : previewReason === "configured"
-                  ? "Preview mode is configured for this build, so nothing here is real data."
-                  : "This preview could not be checked against the Sigma API, so nothing here is real data."}{" "}
+                : previewReason === "timeout"
+                  ? "The session check timed out before the Sigma API answered, so nothing here is real data."
+                  : previewReason === "configured"
+                    ? "Preview mode is configured for this build, so nothing here is real data."
+                    : "This preview could not be checked against the Sigma API, so nothing here is real data."}{" "}
               Preview mode signs in no one and changes nothing on the server.
             </span>
             {/* Disabled while a real sign-in or sign-out is still in play: it
