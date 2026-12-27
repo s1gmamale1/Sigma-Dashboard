@@ -8,7 +8,6 @@ show contention: there is nothing for a second connection to contend with.
 
 from concurrent.futures import ThreadPoolExecutor
 
-import pytest
 from sqlalchemy import func, select
 
 from backend.app.models import AuditLog, DeliveryProject, DeliveryProjectMember, DeliveryTask

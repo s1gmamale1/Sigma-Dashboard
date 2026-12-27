@@ -21,6 +21,7 @@ from ...models import (
     User,
 )
 from ...permissions import require_area
+from ..ids import BoundedIdRoute
 from ...routes import ok
 from ...schemas import Envelope
 from .concurrency import (
@@ -61,7 +62,7 @@ from .schemas import (
     RepoLinkOut,
 )
 
-router = APIRouter(prefix="/api/v1/platform/projects", tags=["Delivery"])
+router = APIRouter(prefix="/api/v1/platform/projects", tags=["Delivery"], route_class=BoundedIdRoute)
 
 
 def write_envelope(model: type, status_code: int = 200) -> dict:

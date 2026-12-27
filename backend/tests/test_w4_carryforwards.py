@@ -9,7 +9,7 @@ thread), because the in-memory `db_engine` fixture shares a single connection th
 import re
 import threading
 import time
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pytest
@@ -24,7 +24,7 @@ from backend.app.db import Base, get_db, utc_now
 from backend.app.models import Goal, GoalLog, SheetSyncRun, User
 from backend.app.platform import read_routes
 from backend.app.platform.read_routes import business_today
-from backend.app.platform.sessions import CSRF_HEADER, SESSION_COOKIE
+from backend.app.platform.sessions import CSRF_HEADER
 from backend.app.redaction import IMPORT_FAILED
 from backend.app.schemas import ChangePasswordRequest, ViperGoalUpsert
 from backend.tests._pg_helper import requires_pg

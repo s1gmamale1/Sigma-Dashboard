@@ -45,7 +45,31 @@ for artifact in openapi.json typescript/api.d.ts; do
   fi
 done
 
+# Third artifact: the hand-written client. It is not generated, so it cannot "drift" by
+# diff — it drifts by no longer compiling against the generated types. Type-check the
+# *checked-in* client and its `@ts-expect-error` proof against the *freshly generated*
+# api.d.ts, which is the question that matters: does the client still match the code?
+for source in client.ts typecheck.ts tsconfig.json; do
+  if [ ! -f "$checked_in/typescript/$source" ]; then
+    echo "DRIFT: typescript/$source is not checked in"
+    status=1
+  else
+    cp "$checked_in/typescript/$source" "$tmp/typescript/$source"
+  fi
+done
 if [ "$status" = "0" ]; then
-  echo "contracts are in sync (openapi.json, typescript/api.d.ts; $GENERATOR)"
+  if ! "$here/typecheck.sh" "$tmp"; then
+    rc="$?"
+    if [ "$rc" = "2" ]; then
+      echo "npx is required for the client type-check" >&2
+    else
+      echo "DRIFT: typescript/client.ts no longer type-checks against the generated api.d.ts"
+      status=1
+    fi
+  fi
+fi
+
+if [ "$status" = "0" ]; then
+  echo "contracts are in sync (openapi.json, typescript/api.d.ts, typescript/client.ts; $GENERATOR)"
 fi
 exit "$status"

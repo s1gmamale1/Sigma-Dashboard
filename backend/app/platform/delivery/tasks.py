@@ -26,6 +26,7 @@ from ...models import (
     User,
 )
 from ...permissions import require_area
+from ..ids import BoundedIdRoute
 from ...routes import ok
 from ...schemas import Envelope
 from .routes import write_envelope
@@ -73,7 +74,7 @@ from .schemas import (
     UncommittedScope,
 )
 
-router = APIRouter(prefix="/api/v1/platform/projects", tags=["Delivery"])
+router = APIRouter(prefix="/api/v1/platform/projects", tags=["Delivery"], route_class=BoundedIdRoute)
 
 read_user = require_area("projects")
 write_user = require_area("projects", write=True)
@@ -1069,7 +1070,17 @@ def set_baseline(
             .order_by(DeliveryScopeBaseline.sequence.desc())
             .limit(1)
         )
-        if current is not None and json.loads(current.task_ids_json) == task_ids:
+        # "Unchanged" means the committed *scope*, not just its membership: a
+        # re-weighted commitment is a scope change even when the same task ids carry
+        # it. Comparing ids alone kept `scope_delta` at zero after every weight-only
+        # change until the id set happened to move (QA W4, Important). The baseline
+        # records the snapshot weight, so the comparison is (ids, weight) on both
+        # sides — no stored shape changes and no contract field moves.
+        if (
+            current is not None
+            and json.loads(current.task_ids_json) == task_ids
+            and current.committed_weight == weight
+        ):
             raise DeliveryError(
                 409,
                 "BASELINE_UNCHANGED",
@@ -1216,21 +1227,39 @@ def create_repo_link(
 
 
 @router.delete(
-    "/{project_id}/repo-link",
+    "/{project_id}/repo-link/{repo_link_id}",
     summary="Release a project's repository reservation",
     responses=write_envelope(DeletedOut),
 )
 def delete_repo_link(
     request: Request,
     project_id: int,
+    repo_link_id: int,
     user: User = Depends(write_user),
     db: Session = Depends(get_db),
 ):
+    """The link id is part of the path on purpose.
+
+    Resolving the link by project alone let a stale DELETE release a *replacement*
+    reservation: every new link starts at `version=1`, so a client that read link A,
+    lost the race to "delete A, reserve B" and retried its delete with A's version
+    found B sitting at exactly that version and released it (QA W4, Important).
+    Naming the link turns that retry into a lookup miss — the generic 404 — while
+    `If-Match` still guards the link the caller did name.
+    """
+
     def perform(ctx: WriteContext) -> tuple[int, DeletedOut]:
         assert ctx.project is not None
         expected = parse_if_match(request)
+        # Containment on *both* keys. A link id belonging to another project, or to a
+        # link this project has since replaced, is indistinguishable from an id that
+        # never existed. Project authorization already ran in `run_write`, so this 404
+        # is only ever about existence.
         link = ctx.db.scalar(
-            select(DeliveryRepoLink).where(DeliveryRepoLink.project_id == ctx.project.id)
+            select(DeliveryRepoLink).where(
+                DeliveryRepoLink.id == repo_link_id,
+                DeliveryRepoLink.project_id == ctx.project.id,
+            )
         )
         if link is None:
             raise not_found()

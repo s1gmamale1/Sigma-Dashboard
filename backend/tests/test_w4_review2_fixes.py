@@ -4,8 +4,6 @@ Round 1's fixes are pinned by `test_w4_review1_fixes.py`; this file pins round 2
 the same class of bug on the routes the review did not name.
 """
 
-import json
-
 import pytest
 from sqlalchemy import func, select
 
@@ -15,7 +13,6 @@ from backend.app.models import (
     DeliveryProjectMember,
     DeliveryRepoLink,
     DeliveryTask,
-    IdempotencyRecord,
     User,
 )
 from backend.app.platform.delivery import concurrency
@@ -353,7 +350,7 @@ def test_replaying_a_delete_still_works_when_the_object_is_gone(env):
     cases = (
         (f"{PREFIX}/{pid}/members/{member['id']}", member["version"], "del-member"),
         (f"{PREFIX}/{pid}/milestones/{milestone['id']}", milestone["version"], "del-milestone"),
-        (f"{PREFIX}/{pid}/repo-link", link["version"], "del-link"),
+        (f"{PREFIX}/{pid}/repo-link/{link['id']}", link["version"], "del-link"),
     )
     for path, version, key in cases:
         first = client.delete(path, headers=headers(settings, "admin", key=key, if_match=version))

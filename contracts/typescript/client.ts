@@ -9,12 +9,95 @@
  *  3. `Idempotency-Key` generation, required on every create;
  *  4. a typed `error.code`, so callers branch on a code instead of matching messages.
  *
+ * The **route, method, path parameters, request body and response data are all checked
+ * against the generated `api.d.ts`** (W5): `path` is a union of the generated route
+ * templates, `method` is narrowed to the methods that route actually declares, `params`
+ * to that operation's path parameters, `body` to its JSON request body, and the result
+ * to its success envelope's `data`. A typo in a route, a `POST` to a read-only route or
+ * a missing path parameter is a compile error, not a 404 at runtime —
+ * `contracts/typecheck.sh` proves each of those still fails to compile.
+ *
  * No runtime dependency beyond `fetch`.
  */
 
 import type { components, paths } from "./api";
 
 export type ApiPaths = paths;
+
+/** Every route template the server publishes, e.g. `/api/v1/platform/projects/{project_id}`. */
+export type ApiRoute = keyof ApiPaths & string;
+
+type HttpMethod = "get" | "post" | "put" | "patch" | "delete";
+
+/** The methods *this* route declares.
+ *
+ *  `openapi-typescript` writes an undeclared method as `post?: never`, whose type is
+ *  `undefined` — not `never` — so both have to be stripped or every route would accept
+ *  every verb. `[X] extends [never]` rather than `X extends never`, because the naked
+ *  form distributes and collapses to `never` for the declared ones too. */
+export type ApiMethod<P extends ApiRoute> = {
+  [M in HttpMethod]-?: [NonNullable<ApiPaths[P][M & keyof ApiPaths[P]]>] extends [never] ? never : M;
+}[HttpMethod];
+
+type Operation<P extends ApiRoute, M extends ApiMethod<P>> = ApiPaths[P][M & keyof ApiPaths[P]];
+
+/** This operation's path parameters, or `never` when it takes none.
+ *
+ *  The nested `infer` matters: `openapi-typescript` writes the absent case as
+ *  `path?: never`, and a single `extends { parameters: { path?: infer T } }` would
+ *  then infer `unknown` and quietly make every parameter optional. */
+export type ApiPathParams<P extends ApiRoute, M extends ApiMethod<P>> =
+  Operation<P, M> extends { parameters: infer Params }
+    ? Params extends { path?: infer T }
+      ? (undefined extends T ? never : T)
+      : never
+    : never;
+
+/** This operation's JSON request body, or `never` when it takes none. Same shape of
+ *  conditional, for the same `requestBody?: never` reason. */
+export type ApiRequestBody<P extends ApiRoute, M extends ApiMethod<P>> =
+  Operation<P, M> extends { requestBody?: infer RB }
+    ? RB extends { content: { "application/json": infer B } }
+      ? B
+      : never
+    : never;
+
+/** The routes that declare `M`, so a wrapper refuses a route it cannot be used on. */
+export type ApiRoutesWith<M extends HttpMethod> = {
+  [P in ApiRoute]: M extends ApiMethod<P> ? P : never;
+}[ApiRoute];
+
+type SuccessEnvelope<P extends ApiRoute, M extends ApiMethod<P>> =
+  Operation<P, M> extends { responses: infer R }
+    ? R extends { 200: { content: { "application/json": infer E } } }
+      ? E
+      : R extends { 201: { content: { "application/json": infer E } } }
+        ? E
+        : never
+    : never;
+
+/** The unwrapped `data` this route returns on success, straight from the snapshot. */
+export type ApiData<P extends ApiRoute, M extends ApiMethod<P>> =
+  SuccessEnvelope<P, M> extends { data?: infer D } ? NonNullable<D> : never;
+
+/** `params` is required exactly when the route template has placeholders, and `body`
+ *  exactly when the operation declares one — so neither can be forgotten or invented. */
+type ParamsOption<P extends ApiRoute, M extends ApiMethod<P>> =
+  [ApiPathParams<P, M>] extends [never] ? { params?: undefined } : { params: ApiPathParams<P, M> };
+type BodyOption<P extends ApiRoute, M extends ApiMethod<P>> =
+  [ApiRequestBody<P, M>] extends [never] ? { body?: undefined } : { body: ApiRequestBody<P, M> };
+
+/** Substitute `{name}` placeholders; every value is encoded, so an id can never inject
+ *  a path segment. A placeholder with no value is a programming error, not a request. */
+export function buildPath(route: string, params: Record<string, string | number> = {}): string {
+  return route.replace(/\{([^}]+)\}/g, (_match, name: string) => {
+    const value = params[name];
+    if (value === undefined || value === null) {
+      throw new Error(`missing path parameter "${name}" for ${route}`);
+    }
+    return encodeURIComponent(String(value));
+  });
+}
 
 /**
  * Every stable `error.code` a delivery route can emit.
@@ -84,7 +167,9 @@ export function csrfTokenFromCookie(cookieHeader?: string): string | undefined {
   return undefined;
 }
 
-export interface RequestOptions {
+/** Everything that is the same for every route. `params` and `body` are added per
+ *  route by `RequestOptions` below, with the types the snapshot declares for it. */
+export interface CommonOptions {
   /** Overrides the cookie-derived token. Pass the one `POST /auth/login` returned when
    *  the cookie is not readable from this context (SSR, a non-browser runtime). */
   csrfToken?: string;
@@ -92,9 +177,21 @@ export interface RequestOptions {
   ifMatch?: string | number;
   /** Required on creates. Omit and the client generates one. */
   idempotencyKey?: string;
-  body?: unknown;
   signal?: AbortSignal;
 }
+
+export type RequestOptions<P extends ApiRoute, M extends ApiMethod<P>> = CommonOptions &
+  ParamsOption<P, M> &
+  BodyOption<P, M>;
+
+/** `options` is optional only for a route that needs neither params nor a body. */
+type WrapperArgs<P extends ApiRoute, M extends HttpMethod> = M extends ApiMethod<P>
+  ? [ApiPathParams<P, M>] extends [never]
+    ? [ApiRequestBody<P, M>] extends [never]
+      ? [options?: RequestOptions<P, M>]
+      : [options: RequestOptions<P, M>]
+    : [options: RequestOptions<P, M>]
+  : never;
 
 /** A key is only safe to retry with if it is stable across attempts, so it is generated
  *  once per logical request, never per attempt. */
@@ -118,7 +215,20 @@ export class PlatformClient {
     this.csrfToken = token;
   }
 
-  async request<T>(method: string, path: string, options: RequestOptions = {}): Promise<Result<T>> {
+  /** `method` and `path` are checked against the snapshot, and so are `params`, `body`
+   *  and the `data` this resolves to. */
+  async request<P extends ApiRoute, M extends ApiMethod<P>>(
+    method: M,
+    path: P,
+    ...rest: [ApiPathParams<P, M>] extends [never]
+      ? [ApiRequestBody<P, M>] extends [never]
+        ? [options?: RequestOptions<P, M>]
+        : [options: RequestOptions<P, M>]
+      : [options: RequestOptions<P, M>]
+  ): Promise<Result<ApiData<P, M>>> {
+    const options = (rest[0] ?? {}) as RequestOptions<P, M>;
+    const verb = method.toUpperCase();
+    const url = buildPath(path, options.params as Record<string, string | number> | undefined);
     const headers: Record<string, string> = { Accept: "application/json" };
     if (options.body !== undefined) headers["Content-Type"] = "application/json";
     if (options.ifMatch !== undefined) {
@@ -126,29 +236,29 @@ export class PlatformClient {
       const raw = String(options.ifMatch);
       headers["If-Match"] = raw.startsWith('"') ? raw : `"${raw}"`;
     }
-    if (CREATE_METHODS.has(method)) {
+    if (CREATE_METHODS.has(verb)) {
       headers["Idempotency-Key"] = options.idempotencyKey ?? newIdempotencyKey();
     } else if (options.idempotencyKey) {
       // Optional on updates, and resolved *before* `If-Match`: a retry of a request that
       // already succeeded is legitimately holding the pre-write version.
       headers["Idempotency-Key"] = options.idempotencyKey;
     }
-    if (UNSAFE_METHODS.has(method)) {
+    if (UNSAFE_METHODS.has(verb)) {
       // Cookie auth is the default below (`credentials: "include"`), and every unsafe
       // method under a cookie session is rejected with 403 without this header.
       const token = options.csrfToken ?? this.csrfToken ?? csrfTokenFromCookie();
       if (token) headers["X-CSRF-Token"] = token;
     }
 
-    const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
-      method,
+    const response = await this.fetchImpl(`${this.baseUrl}${url}`, {
+      method: verb,
       headers,
       credentials: "include",
       signal: options.signal,
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
     });
 
-    const envelope = (await response.json()) as Envelope<T>;
+    const envelope = (await response.json()) as Envelope<ApiData<P, M>>;
     if (!response.ok || envelope.error) {
       const error = envelope.error ?? { code: "HTTP_ERROR" as const, message: response.statusText, details: {} };
       const retryAfter = response.headers.get("Retry-After");
@@ -161,25 +271,28 @@ export class PlatformClient {
       );
     }
     return {
-      data: envelope.data as T,
+      data: envelope.data as ApiData<P, M>,
       etag: response.headers.get("ETag") ?? undefined,
       replayed: response.headers.get("Idempotency-Replayed") === "true",
     };
   }
 
-  get<T>(path: string, signal?: AbortSignal) {
-    return this.request<T>("GET", path, { signal });
+  /** The four convenience wrappers keep their old shape; only `path` and `options` are
+   *  now tied to the snapshot, so each one refuses a route that does not declare its
+   *  method. */
+  get<P extends ApiRoutesWith<"get">>(path: P, ...rest: WrapperArgs<P, "get">) {
+    return this.request("get" as Extract<"get", ApiMethod<P>>, path, ...(rest as [never]));
   }
 
-  create<T>(path: string, body: unknown, idempotencyKey?: string, csrfToken?: string) {
-    return this.request<T>("POST", path, { body, idempotencyKey, csrfToken });
+  create<P extends ApiRoutesWith<"post">>(path: P, ...rest: WrapperArgs<P, "post">) {
+    return this.request("post" as Extract<"post", ApiMethod<P>>, path, ...(rest as [never]));
   }
 
-  update<T>(path: string, body: unknown, ifMatch: string | number, idempotencyKey?: string, csrfToken?: string) {
-    return this.request<T>("PATCH", path, { body, ifMatch, idempotencyKey, csrfToken });
+  update<P extends ApiRoutesWith<"patch">>(path: P, ...rest: WrapperArgs<P, "patch">) {
+    return this.request("patch" as Extract<"patch", ApiMethod<P>>, path, ...(rest as [never]));
   }
 
-  remove<T>(path: string, ifMatch: string | number, csrfToken?: string) {
-    return this.request<T>("DELETE", path, { ifMatch, csrfToken });
+  remove<P extends ApiRoutesWith<"delete">>(path: P, ...rest: WrapperArgs<P, "delete">) {
+    return this.request("delete" as Extract<"delete", ApiMethod<P>>, path, ...(rest as [never]));
   }
 }

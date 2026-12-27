@@ -16,6 +16,7 @@ from ..models import User
 from ..permissions import areas_for_role, permissions_for
 from ..routes import apply_password_change, ok
 from ..schemas import ChangePasswordRequest, Envelope, LoginRequest
+from .ids import BoundedIdRoute
 from .sessions import (
     CSRF_COOKIE,
     SESSION_COOKIE,
@@ -25,7 +26,7 @@ from .sessions import (
     revoke_session,
 )
 
-router = APIRouter(prefix="/api/v1/platform/auth", tags=["Platform auth"])
+router = APIRouter(prefix="/api/v1/platform/auth", tags=["Platform auth"], route_class=BoundedIdRoute)
 
 # Fixed-cost stand-in hash for logins with an unknown username (timing equalisation).
 _DUMMY_HASH = hash_password("sigma-timing-equaliser")

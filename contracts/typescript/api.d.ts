@@ -937,8 +937,34 @@ export interface paths {
          *     constraints are the reservation; these pre-checks only turn them into usable codes.
          */
         post: operations["create_repo_link_api_v1_platform_projects__project_id__repo_link_post"];
-        /** Release a project's repository reservation */
-        delete: operations["delete_repo_link_api_v1_platform_projects__project_id__repo_link_delete"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/platform/projects/{project_id}/repo-link/{repo_link_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Release a project's repository reservation
+         * @description The link id is part of the path on purpose.
+         *
+         *     Resolving the link by project alone let a stale DELETE release a *replacement*
+         *     reservation: every new link starts at `version=1`, so a client that read link A,
+         *     lost the race to "delete A, reserve B" and retried its delete with A's version
+         *     found B sitting at exactly that version and released it (QA W4, Important).
+         *     Naming the link turns that retry into a lookup miss — the generic 404 — while
+         *     `If-Match` still guards the link the caller did name.
+         */
+        delete: operations["delete_repo_link_api_v1_platform_projects__project_id__repo_link__repo_link_id__delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -5892,12 +5918,13 @@ export interface operations {
             };
         };
     };
-    delete_repo_link_api_v1_platform_projects__project_id__repo_link_delete: {
+    delete_repo_link_api_v1_platform_projects__project_id__repo_link__repo_link_id__delete: {
         parameters: {
             query?: never;
             header?: never;
             path: {
                 project_id: number;
+                repo_link_id: number;
             };
             cookie?: never;
         };

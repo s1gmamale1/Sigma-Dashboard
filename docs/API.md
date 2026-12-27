@@ -193,7 +193,7 @@ that already succeeded replays its stored 200 rather than failing the now-stale 
 | `POST` | `/{project_id}/tasks/{task_id}/uncommit` | admin, PM | IM (task) | `{reason}` | 200 (`committed=false`) | 409 `SCOPE_UNCHANGED`; 409 `CANNOT_UNCOMMIT_ACCEPTED` |
 | `POST` | `/{project_id}/scope/baseline` | admin, PM | Idem **and** IM (project) | `{reason?}` | **201** `{baseline, project}` | 409 `BASELINE_UNCHANGED` |
 | `POST` | `/{project_id}/repo-link` | admin, PM | Idem | `{provider, provider_repo_id, provider_repo_name?}` | **201** | 409 `PROJECT_ALREADY_LINKED`; 409 `REPO_ALREADY_LINKED` |
-| `DELETE` | `/{project_id}/repo-link` | admin, PM | IM (repo link) | — | 200 `{deleted: true}` | — |
+| `DELETE` | `/{project_id}/repo-link/{repo_link_id}` | admin, PM | IM (repo link) | — | 200 `{deleted: true}` | 404 when `repo_link_id` is not this project's current link |
 
 There is **no** task `DELETE`: a task leaves the picture by being uncommitted, which is recorded
 as a scope event, not by vanishing.

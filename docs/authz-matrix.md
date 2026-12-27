@@ -111,3 +111,22 @@ write route never sees a 403.
 The one deliberate asymmetry: `PATCH /tasks/{task_id}` and `POST /tasks/{task_id}/submit`
 gate on **read**, because an assignee with no area write must still be able to update and
 submit their own work. Those two routes then authorize at the object level by assignment.
+
+## Path ids (W5)
+
+Every `{..._id}` in a path is checked for **containment and range**, and both failures are
+the same generic 404 the table uses:
+
+- **Containment.** A child id that is not this project's is a 404, decided *after* the
+  project's own authorization — so the refusal is only ever about existence, never about
+  authority. `DELETE /{project_id}/repo-link/{repo_link_id}` joins this rule in W5: the
+  delete used to resolve the link by project alone, which let a stale retry release a
+  *replacement* reservation, because every new link starts at `version=1`. Naming the link
+  makes a stale id a lookup miss; `If-Match` still guards the link the caller did name.
+- **Range.** Every id column is a 32-bit `Integer` on both engines, so an id outside
+  `[-2**31, 2**31-1]` cannot name a row. It is refused as the generic 404 before any
+  dependency runs (`backend/app/platform/ids.py`), on reads and writes alike — PostgreSQL
+  previously answered 500 on the cast failure, and a 500 is a signal the 404 exists to
+  withhold. A *non-numeric* segment stays FastAPI's 422: that is a malformed request, not
+  a lookup for an object. Legacy `/api/v1` routes outside the `platform` prefix are
+  unchanged.

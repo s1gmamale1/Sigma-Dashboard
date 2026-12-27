@@ -14,11 +14,21 @@ model and `contracts/` all exist and are exercised by tests on SQLite and on Pos
 `projects` area is **Built** in `backend/app/permissions.py` — `read`+`write` for `admin` and
 `manager`, `read` for `viewer` (§4.1) — not Spec-only as the baseline paragraph below records it.
 
-**Still pending: QA sign-off and merge.** Raphael's gate on the folded tip has not run, and `wave4`
-is not merged. Those are *verification* items, not implementation ones: nothing in §2–§9 is waiting
-on code. The one design item still unbuilt is called out where it appears — the SQLite `audit_logs`
-column upgrade for an *existing* file (§2.9), which waits on the coordinator's approval and which no
-test in scope needs.
+**W4 is merged.** Raphael's gate on the folded tip returned **PASS / APPROVE, score 87/100, 0
+Critical** (Raphael's W4 gate verdict, kept with his QA receipts), and `wave4` was
+squash-merged to `main` as **`5af8858` "Wave 4: Delivery core (#14)"**. Nothing in §2–§9 is waiting
+on code. The gate's four Important findings were carried into W5 and are fixed there, on `wave5`.
+
+**The opt-in SQLite `audit_logs` upgrade (§2.9) is Built, not pending.** It is
+`upgrade_sqlite_audit_columns` in `backend/app/db.py:199`, with the CLI
+`python -m backend.app.db upgrade-sqlite <path-to-sqlite-file>` at `backend/app/db.py:297`: it adds
+both delivery columns and `ix_audit_logs_project_created`, is idempotent, preserves existing audit
+rows, and refuses the application's default database, a missing path, a non-SQLite file and a
+directory — covered by fourteen tests in `backend/tests/test_w4_delivery_schema.py:1159-1495`. It is
+deliberately **never** a boot step: `init_db` refuses an un-upgraded existing file instead
+(`backend/app/bootstrap.py:205-215`). **What is still pending is only the operational act** — running
+that command against the real legacy `:8001` database, which needs the coordinator's go-ahead and a
+backup, and which no test in scope needs.
 
 **Baseline status, as written at `0efe330` — the pre-build state, kept for the record:** *"Spec-only.
 Nothing in this document is built. No table, column, migration, route, schema class or contract file
@@ -31,7 +41,8 @@ Labels used below: **Built** = code present and run in this checkout. **Mocked**
 fixture or stand-in. **Spec-only** = designed, not implemented. **The §2–§9 labels are the ones
 written before the build and are left as they were**, so this file still reads as the contract the
 two lanes agreed; read them against the current status above, where everything they call Spec-only
-is now Built except the §2.9 SQLite upgrade.
+is now Built — the §2.9 SQLite upgrade included. The only thing left for it is applying it to the
+real legacy database, which is an operational step, not an implementation one.
 
 ### In scope (W4)
 

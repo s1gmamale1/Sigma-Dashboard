@@ -19,9 +19,10 @@ from ..db import get_db, utc_now
 from ..models import AttendanceRecord, AuthSession, Evaluation, Feedback, Person, Report, User
 from ..permissions import areas_for_role, can_access_area, require_area
 from ..routes import ok
+from .ids import BoundedIdRoute
 from ..schemas import Envelope
 
-router = APIRouter(prefix="/api/v1/platform", tags=["Platform reads"])
+router = APIRouter(prefix="/api/v1/platform", tags=["Platform reads"], route_class=BoundedIdRoute)
 
 _PERSON_FIELDS = ("id", "slug", "display_name", "active", "sort_order", "created_at")
 _USER_FIELDS = (

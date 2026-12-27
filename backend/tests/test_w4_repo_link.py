@@ -68,7 +68,8 @@ def test_delete_then_re_reserve_works_and_both_events_are_audited(env):
     pid = make_project(client, settings, "admin")["id"]
     created = data_of(link(client, settings, pid, "R_node_1", key="r1"), 201)
     deleted = client.delete(
-        f"{PREFIX}/{pid}/repo-link", headers=headers(settings, "admin", if_match=created["version"])
+        f"{PREFIX}/{pid}/repo-link/{created['id']}",
+        headers=headers(settings, "admin", if_match=created["version"]),
     )
     assert envelope(deleted, 200)["data"] == {"deleted": True}
     # Re-pointing a project is DELETE then POST, which leaves a trail of both.
@@ -82,10 +83,14 @@ def test_delete_then_re_reserve_works_and_both_events_are_audited(env):
 def test_deleting_a_link_requires_if_match_and_404s_when_there_is_none(env):
     client, _, settings = env
     pid = make_project(client, settings, "admin")["id"]
-    envelope(client.delete(f"{PREFIX}/{pid}/repo-link", headers=headers(settings, "admin")), 428,
-             code="IF_MATCH_REQUIRED")
     envelope(
-        client.delete(f"{PREFIX}/{pid}/repo-link", headers=headers(settings, "admin", if_match=1)), 404
+        client.delete(f"{PREFIX}/{pid}/repo-link/1", headers=headers(settings, "admin")),
+        428,
+        code="IF_MATCH_REQUIRED",
+    )
+    envelope(
+        client.delete(f"{PREFIX}/{pid}/repo-link/1", headers=headers(settings, "admin", if_match=1)),
+        404,
     )
 
 

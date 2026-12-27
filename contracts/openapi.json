@@ -9331,109 +9331,6 @@
       }
     },
     "/api/v1/platform/projects/{project_id}/repo-link": {
-      "delete": {
-        "operationId": "delete_repo_link_api_v1_platform_projects__project_id__repo_link_delete",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "project_id",
-            "required": true,
-            "schema": {
-              "title": "Project Id",
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Envelope_DeletedOut_"
-                }
-              }
-            },
-            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
-                }
-              }
-            },
-            "description": "Malformed `If-Match` or `Idempotency-Key`."
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
-                }
-              }
-            },
-            "description": "Business conflict on a visible object."
-          },
-          "412": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
-                }
-              }
-            },
-            "description": "`If-Match` is stale; see `details.current_version`."
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
-                    },
-                    {
-                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
-                    }
-                  ],
-                  "title": "Response 422 Delete Repo Link Api V1 Platform Projects  Project Id  Repo Link Delete"
-                }
-              }
-            },
-            "description": "Request validation, or a field this actor may not set."
-          },
-          "428": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
-                }
-              }
-            },
-            "description": "`If-Match` is required on this write."
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
-                }
-              }
-            },
-            "description": "Write-lock contention; retry after `Retry-After`."
-          }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ],
-        "summary": "Release a project's repository reservation",
-        "tags": [
-          "Delivery"
-        ]
-      },
       "post": {
         "description": "One repo to one project, keyed on the provider's immutable id. The two unique\nconstraints are the reservation; these pre-checks only turn them into usable codes.",
         "operationId": "create_repo_link_api_v1_platform_projects__project_id__repo_link_post",
@@ -9544,6 +9441,121 @@
           }
         ],
         "summary": "Reserve a repository for a project",
+        "tags": [
+          "Delivery"
+        ]
+      }
+    },
+    "/api/v1/platform/projects/{project_id}/repo-link/{repo_link_id}": {
+      "delete": {
+        "description": "The link id is part of the path on purpose.\n\nResolving the link by project alone let a stale DELETE release a *replacement*\nreservation: every new link starts at `version=1`, so a client that read link A,\nlost the race to \"delete A, reserve B\" and retried its delete with A's version\nfound B sitting at exactly that version and released it (QA W4, Important).\nNaming the link turns that retry into a lookup miss — the generic 404 — while\n`If-Match` still guards the link the caller did name.",
+        "operationId": "delete_repo_link_api_v1_platform_projects__project_id__repo_link__repo_link_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "repo_link_id",
+            "required": true,
+            "schema": {
+              "title": "Repo Link Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_DeletedOut_"
+                }
+              }
+            },
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 Delete Repo Link Api V1 Platform Projects  Project Id  Repo Link  Repo Link Id  Delete"
+                }
+              }
+            },
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Release a project's repository reservation",
         "tags": [
           "Delivery"
         ]

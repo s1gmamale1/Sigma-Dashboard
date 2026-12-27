@@ -365,12 +365,11 @@ MATRIX = (
     ),
     Action(
         "repo_link.delete",
-        lambda ctx, actor: (
-            _fresh_repo_link(ctx),
-            ctx.client.delete(
-                f"{PREFIX}/{ctx.project['id']}/repo-link", headers=_h(ctx, actor, if_match=1)
-            ),
-        )[1],
+        # The link id is part of the path, so each case deletes the link it just made.
+        lambda ctx, actor: ctx.client.delete(
+            f"{PREFIX}/{ctx.project['id']}/repo-link/{_fresh_repo_link(ctx)['id']}",
+            headers=_h(ctx, actor, if_match=1),
+        ),
         MANAGERIAL,
     ),
     Action(
@@ -417,7 +416,7 @@ MATRIX_ROUTE_COVERAGE = {
     ("POST", PREFIX + "/{project_id}/tasks/{task_id}/uncommit"),
     ("POST", PREFIX + "/{project_id}/scope/baseline"),
     ("POST", PREFIX + "/{project_id}/repo-link"),
-    ("DELETE", PREFIX + "/{project_id}/repo-link"),
+    ("DELETE", PREFIX + "/{project_id}/repo-link/{repo_link_id}"),
     ("GET", PREFIX + "/{project_id}/progress"),
     ("GET", PREFIX + "/{project_id}/activity"),
 }

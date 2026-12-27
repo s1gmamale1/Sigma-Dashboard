@@ -153,7 +153,8 @@ def test_membership_and_repo_link_writes_are_audited(project):
         201,
     )
     client.delete(
-        f"{PREFIX}/{pid}/repo-link", headers=headers(settings, "admin", if_match=created["version"])
+        f"{PREFIX}/{pid}/repo-link/{created['id']}",
+        headers=headers(settings, "admin", if_match=created["version"]),
     )
     db.expire_all()
     for action in (
