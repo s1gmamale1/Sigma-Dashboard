@@ -256,8 +256,9 @@ def test_a_sixteen_bit_grayscale_ramp_keeps_its_tones_distinct() -> None:
 
 
 def test_sixteen_bit_grayscale_transparency_survives_the_rescale() -> None:
-    """`tRNS` on a 16-bit image is a sample value in the *source's* scale, so it
-    has to be rescaled with the pixels or it masks a different tone, or none."""
+    """`tRNS` on a 16-bit image is a sample value in the *source's* scale, so the
+    pixels it masks have to be decided before the pixels are narrowed, or it
+    masks a different tone, or none."""
     values = [value for value, _ in SIXTEEN_BIT_TONES]
     icon = normalize_icon(_gray16_png(values, transparency=32768))
 
@@ -265,6 +266,46 @@ def test_sixteen_bit_grayscale_transparency_survives_the_rescale() -> None:
         assert out.mode == "RGBA"
         alpha = [out.getpixel((x, 0))[3] for x in range(out.width)]
     assert alpha == [255, 255, 0, 255], alpha
+
+
+@pytest.mark.parametrize(
+    ("values", "transparency", "expected_alpha"),
+    [
+        # Neighbours of the key, inside the 257 source tones that share one
+        # 8-bit tone with it. Only the exact sample is transparent.
+        ([32767, 32768, 32769, 32800], 32768, [255, 0, 255, 255]),
+        # The same at the bottom of the range, where a rescaled key of 0 would
+        # have swallowed every tone below 1/257 of full scale.
+        ([0, 1, 2, 300], 0, [0, 255, 255, 255]),
+        # And at the top.
+        ([65535, 65534, 65300, 0], 65535, [0, 255, 255, 255]),
+    ],
+)
+def test_sixteen_bit_transparency_does_not_spread_to_neighbouring_tones(
+    values: list[int], transparency: int, expected_alpha: list[int]
+) -> None:
+    """Rescaling the key itself passed the widely spaced case above and still
+    deleted image content: 257 source tones quantize onto each 8-bit tone, so a
+    rescaled key matched up to 256 *opaque* ones. The alpha band is derived from
+    the original samples instead."""
+    icon = normalize_icon(_gray16_png(values, transparency=transparency))
+
+    with Image.open(io.BytesIO(icon.data)) as out:
+        assert out.mode == "RGBA"
+        alpha = [out.getpixel((x, 0))[3] for x in range(out.width)]
+    assert alpha == expected_alpha, (values, transparency, alpha)
+
+
+def test_sixteen_bit_transparency_keeps_the_tones_of_the_opaque_pixels() -> None:
+    """The alpha band is the only thing the key decides: the grayscale is scaled
+    exactly as it is without one."""
+    values = [value for value, _ in SIXTEEN_BIT_TONES]
+    icon = normalize_icon(_gray16_png(values, transparency=values[2]))
+
+    with Image.open(io.BytesIO(icon.data)) as out:
+        stored = [out.getpixel((x, 0))[0] for x in range(out.width)]
+    for (source, expected), actual in zip(SIXTEEN_BIT_TONES, stored, strict=True):
+        assert abs(actual - expected) <= 1, (source, expected, actual)
 
 
 @pytest.mark.parametrize("mode", ["L", "RGB"])

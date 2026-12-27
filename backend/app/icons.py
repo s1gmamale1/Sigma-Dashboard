@@ -30,7 +30,7 @@ import struct
 import zlib
 from dataclasses import dataclass
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageMath, ImageOps
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -362,16 +362,31 @@ def _narrow_to_eight_bit(image: Image.Image) -> Image.Image:
     would store as a white square. Scaling first is what keeps the tones.
 
     Any `tRNS` transparency is a sample value in the source's own scale, so it
-    is rescaled with the pixels; left alone it would mask a different tone (or
-    none) once the pixels are 8-bit.
+    cannot be carried into the 8-bit image as a key: 257 source tones share each
+    8-bit tone, so a rescaled key makes up to 256 *opaque* tones transparent and
+    deletes visible image content. The transparent pixels are therefore decided
+    here, by exact comparison against the original samples, and leave as an
+    alpha band rather than as a key.
     """
     if image.mode not in WIDE_GRAY_MODES:
         return image
+    transparency = image.info.get("transparency")
     scaled = image.point(_to_eight_bit).convert("L")
-    transparency = scaled.info.get("transparency")
-    if isinstance(transparency, int):
-        scaled.info["transparency"] = int(_to_eight_bit(transparency))
-    return scaled
+    if not isinstance(transparency, int):
+        return scaled
+    # `point` cannot express equality on a wide mode (it is handed one affine
+    # transform, not each pixel), so the mask comes from ImageMath, which needs
+    # the samples in `I`. The comparison yields 1/0, hence the multiply.
+    mask = ImageMath.lambda_eval(
+        lambda args: (args["samples"] != transparency) * 255,
+        samples=image.convert("I"),
+    ).convert("L")
+    narrowed = Image.merge("LA", (scaled, mask))
+    # The alpha band is now the whole truth about transparency. Dropping the key
+    # keeps a stale 16-bit sample value out of `info`, where a later `convert`
+    # or `save` could read it back as an 8-bit one.
+    narrowed.info.pop("transparency", None)
+    return narrowed
 
 
 def _output_mode(image: Image.Image) -> str:
