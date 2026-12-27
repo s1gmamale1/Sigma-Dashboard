@@ -2,7 +2,14 @@
 
 Claims must be committed before starting external work. Workers need distinct IDs
 for each process lifetime. Delivery is at least once: an expired lease can be
-reclaimed, and completion/failure is fenced by owner and lease expiry.
+reclaimed, and completion/failure is fenced by owner and lease expiry. Work that
+can outlive its lease renews it (:func:`renew_lease`) instead of claiming a lease
+sized for its worst case.
+
+Every fence is a conditional UPDATE on the job row, never a read followed by a
+write: the UPDATE matches owner plus unexpired lease and holds the row lock until
+the caller commits, so whatever else that transaction wrote lands only while the
+lease is still this worker's.
 """
 from __future__ import annotations
 
@@ -110,6 +117,28 @@ def _owned(job_id: int, worker_id: str, now: datetime):
         BackgroundJob.id == job_id, BackgroundJob.status == "running",
         BackgroundJob.lease_owner == worker_id, BackgroundJob.lease_expires_at > now,
     )
+
+
+def renew_lease(
+    db: Session, job_id: int, *, worker_id: str, lease_seconds: float = 300,
+    now: datetime | None = None,
+) -> BackgroundJob:
+    """Extend a still-valid lease, for its current owner only.
+
+    One conditional UPDATE under the same ownership predicate the terminal
+    operations use, so a worker whose lease already expired or was taken over
+    cannot resurrect its claim — it is told the lease is gone instead. Long work
+    renews instead of claiming a lease long enough to cover its worst case.
+    """
+    if lease_seconds <= 0:
+        raise ValueError("A positive lease is required")
+    now = now or utc_now()
+    job = _updated(db, update(BackgroundJob).where(_owned(job_id, worker_id, now)).values(
+        lease_expires_at=now + timedelta(seconds=lease_seconds),
+    ))
+    if job is None:
+        raise LeaseLostError(f"Lease lost for job {job_id}")
+    return job
 
 
 def complete_job(

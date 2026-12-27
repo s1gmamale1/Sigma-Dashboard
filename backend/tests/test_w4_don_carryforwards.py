@@ -1,0 +1,596 @@
+"""W4 carry-forwards from the W3 review of the jobs/reconciliation lane.
+
+Five regressions, each failing before its fix:
+
+1. **Expired-lease fencing.** A worker whose lease was taken over mid-fetch used
+   to commit its stale attendance rows and a ``SheetSyncRun`` before being told
+   the lease was gone. Both the success and the failure path are pinned here, on
+   SQLite and — with ``SIGMA_TEST_PG_URL`` set — on PostgreSQL 17.
+2. **Lease renewal.** ``renew_lease`` extends a lease for its current owner only,
+   and the sheet-sync worker renews while a long import runs.
+3. **Lossy reconciliation normalization.** Bytes and text that render the same,
+   and an invalid boolean read through a ``Boolean`` column, used to reconcile
+   clean.
+4. (``ruff --select F401`` on the two touched test files; no test needed.)
+5. **Loop backoff.** Consecutive worker-loop errors back off, bounded, and reset.
+
+Only the Google fetch and the clock are mocked. The importer, the audit writes
+and the queue all run against the real database.
+
+    pytest backend/tests/test_w4_don_carryforwards.py -q
+    SIGMA_TEST_PG_URL=postgresql+psycopg://postgres@127.0.0.1:55432/postgres \
+        pytest backend/tests/test_w4_don_carryforwards.py -q
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import sqlite3
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from time import monotonic, sleep
+
+import pytest
+from sqlalchemy import create_engine, select
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session
+
+from backend.app import attendance_sheet
+from backend.app.attendance_sheet import SheetAttendanceRow
+from backend.app.config import Settings
+from backend.app.db import Base, utc_now
+from backend.app.jobs import sheet_sync
+from backend.app.jobs.queue import (
+    LeaseLostError,
+    claim_next_job,
+    enqueue_job,
+    renew_lease,
+)
+from backend.app.jobs.sheet_sync import enqueue_attendance_import, process_next_sheet_sync_job
+from backend.app.models import AttendanceRecord, BackgroundJob, SheetSyncRun
+from backend.tests._pg_helper import pg_url_from_env
+
+NOW = datetime(2026, 12, 27, tzinfo=timezone.utc)
+SHIFT = date(2026, 6, 1)
+#: Long enough that a hung fetch is the only way a test can wait on the clock,
+#: short enough that nothing hangs the suite if an assertion stops being true.
+WAIT_SECONDS = 10.0
+
+
+def utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def _settle(predicate, *, what: str) -> None:
+    """Wait for another thread to get somewhere, without a fixed sleep."""
+    __tracebackhide__ = True
+    deadline = monotonic() + WAIT_SECONDS
+    while not predicate() and monotonic() < deadline:
+        sleep(0.005)
+    assert predicate(), what
+
+
+@pytest.fixture
+def db(db_engine: Engine) -> Iterator[Session]:
+    with Session(db_engine, expire_on_commit=False) as session:
+        yield session
+
+
+@pytest.fixture
+def settings() -> Settings:
+    return Settings(_env_file=None, sheet_sync_interval_minutes=1, google_credentials_path=None)
+
+
+@pytest.fixture
+def race_engine(db_engine: Engine, tmp_path: Path) -> Iterator[Engine]:
+    """An engine whose sessions really do get separate connections.
+
+    Two workers racing over one job cannot be represented on the default SQLite
+    fixture: ``StaticPool`` hands every session the same in-memory connection, so
+    the "rival" would share the stalled worker's transaction. SQLite therefore
+    runs against a file here. The PostgreSQL fixture engine already pools one
+    connection per session, so it is used as-is.
+    """
+    if db_engine.dialect.name != "sqlite":
+        yield db_engine
+        return
+    engine = create_engine(f"sqlite:///{tmp_path / 'w4-race.db'}", connect_args={"timeout": 10})
+    Base.metadata.create_all(engine)
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+
+
+def _enqueue(engine: Engine) -> int:
+    with Session(engine, expire_on_commit=False) as session:
+        job, created = enqueue_attendance_import(session, run_after=NOW)
+        session.commit()
+        assert created
+        return job.id
+
+
+def _rows(engine: Engine, entity):
+    with Session(engine) as session:
+        return list(session.scalars(select(entity)))
+
+
+# --------------------------------------------------------------------------- #
+# 1. A worker that lost its lease commits nothing
+# --------------------------------------------------------------------------- #
+
+
+def test_taken_over_worker_commits_neither_attendance_nor_run(race_engine, settings, monkeypatch):
+    """The W3 review's repro, exactly.
+
+    Worker A claims a 300s lease and stalls fetching an old ``No Show``. At +301s
+    worker B reclaims the expired lease, imports the newer ``On time`` and
+    completes. A then resumes — and must commit nothing: not the stale
+    ``no_show`` row, not a ``SheetSyncRun``, not a job result. The old code
+    committed the attendance row and the audit row and only *then* discovered the
+    lease was gone, so the dashboard ended up showing the stale status.
+    """
+    job_id = _enqueue(race_engine)
+    stale = [SheetAttendanceRow("alpha", "Alpha", SHIFT, "", "", "No Show")]
+    fresh = [SheetAttendanceRow("alpha", "Alpha", SHIFT, "18:00", "", "On time")]
+    takeover: list[tuple[int, str]] = []
+
+    def stalled_fetch(_):
+        # A's lease expires while this "fetch" is in flight. B does a whole cycle
+        # on its own session before A gets its rows back.
+        monkeypatch.setattr(attendance_sheet, "_fetch_attendance_rows", lambda _: fresh)
+        with Session(race_engine, expire_on_commit=False) as rival:
+            job, run = process_next_sheet_sync_job(
+                rival, settings, worker_id="b", now=NOW + timedelta(seconds=301),
+            )
+            takeover.append((run.id, job.status))
+        return stale
+
+    monkeypatch.setattr(attendance_sheet, "_fetch_attendance_rows", stalled_fetch)
+    with Session(race_engine, expire_on_commit=False) as stalled:
+        with pytest.raises(LeaseLostError):
+            process_next_sheet_sync_job(
+                stalled, settings, worker_id="a", lease_seconds=300, now=NOW,
+            )
+        stalled.rollback()
+
+    winning_run_id, winning_status = takeover[0]
+    assert winning_status == "succeeded"
+
+    record, = _rows(race_engine, AttendanceRecord)
+    assert record.status == "on_time"          # B's import, not A's "No Show"
+    assert record.check_in_at is not None
+    run, = _rows(race_engine, SheetSyncRun)    # A wrote no audit row at all
+    assert run.id == winning_run_id and run.status == "success"
+    with Session(race_engine) as session:
+        job = session.get(BackgroundJob, job_id)
+        assert job.status == "succeeded" and job.result_run_id == winning_run_id
+        assert job.lease_owner is None and job.lease_expires_at is None
+
+
+def test_taken_over_worker_records_no_failed_run(race_engine, settings, monkeypatch):
+    """Same takeover, but A's fetch *fails* after losing the lease.
+
+    A failed run is an audit statement ("this import ran and did not work"), and a
+    worker whose result was discarded did not run an import anybody is waiting on.
+    It must not leave one behind, and it must not reschedule the job it no longer
+    owns — B already succeeded.
+    """
+    job_id = _enqueue(race_engine)
+    takeover: list[str] = []
+
+    def stalled_then_failing_fetch(_):
+        monkeypatch.setattr(attendance_sheet, "_fetch_attendance_rows", lambda _: [])
+        with Session(race_engine, expire_on_commit=False) as rival:
+            job, _run = process_next_sheet_sync_job(
+                rival, settings, worker_id="b", now=NOW + timedelta(seconds=301),
+            )
+            takeover.append(job.status)
+        raise RuntimeError("Synthetic sheet failure after the lease was lost")
+
+    monkeypatch.setattr(attendance_sheet, "_fetch_attendance_rows", stalled_then_failing_fetch)
+    with Session(race_engine, expire_on_commit=False) as stalled:
+        with pytest.raises(LeaseLostError):
+            process_next_sheet_sync_job(
+                stalled, settings, worker_id="a", lease_seconds=300, now=NOW,
+            )
+        stalled.rollback()
+
+    assert takeover == ["succeeded"]
+    run, = _rows(race_engine, SheetSyncRun)
+    assert run.status == "success"  # B's only; no failed run from A
+    with Session(race_engine) as session:
+        job = session.get(BackgroundJob, job_id)
+        assert job.status == "succeeded" and job.attempts == 2
+        assert job.last_error is None
+
+
+def test_direct_import_still_never_raises_and_still_commits(db, settings, monkeypatch):
+    """The fence is opt-in: the endpoint path passes none and is unchanged."""
+    monkeypatch.setattr(attendance_sheet, "_fetch_attendance_rows", lambda _: [
+        SheetAttendanceRow("alpha", "Alpha", SHIFT, "18:00", "", "On time"),
+    ])
+    run = attendance_sheet.import_attendance_sheet(settings, db)
+    assert run.status == "success" and run.id is not None
+
+    def boom(_):
+        raise RuntimeError("Synthetic sheet failure")
+
+    monkeypatch.setattr(attendance_sheet, "_fetch_attendance_rows", boom)
+    failed = attendance_sheet.import_attendance_sheet(settings, db)
+    assert failed.status == "failed" and failed.id is not None
+
+
+# --------------------------------------------------------------------------- #
+# 2. Lease renewal
+# --------------------------------------------------------------------------- #
+
+
+def test_renew_lease_extends_for_the_owner_and_refuses_everyone_else(db):
+    job, _ = enqueue_job(db, job_type="test", run_after=NOW)
+    claim_next_job(db, worker_id="owner", now=NOW, lease_seconds=10)
+    renewed = renew_lease(
+        db, job.id, worker_id="owner", lease_seconds=30, now=NOW + timedelta(seconds=5),
+    )
+    assert utc(renewed.lease_expires_at) == NOW + timedelta(seconds=35)
+    assert renewed.status == "running" and renewed.attempts == 1
+
+    with pytest.raises(LeaseLostError):  # not this worker's lease
+        renew_lease(db, job.id, worker_id="rival", now=NOW + timedelta(seconds=5))
+    with pytest.raises(LeaseLostError):  # already expired: reclaimable, not renewable
+        renew_lease(db, job.id, worker_id="owner", now=NOW + timedelta(seconds=35))
+    with pytest.raises(ValueError):
+        renew_lease(db, job.id, worker_id="owner", lease_seconds=0, now=NOW)
+    assert utc(db.get(BackgroundJob, job.id).lease_expires_at) == NOW + timedelta(seconds=35)
+
+
+def test_renew_lease_refuses_after_a_takeover(db):
+    job, _ = enqueue_job(db, job_type="test", run_after=NOW)
+    claim_next_job(db, worker_id="owner", now=NOW, lease_seconds=10)
+    stolen = claim_next_job(db, worker_id="rival", now=NOW + timedelta(seconds=10))
+    assert stolen.id == job.id and stolen.lease_owner == "rival"
+    with pytest.raises(LeaseLostError):
+        renew_lease(db, job.id, worker_id="owner", now=NOW + timedelta(seconds=11))
+    assert db.get(BackgroundJob, job.id).lease_owner == "rival"
+
+
+def _claim(engine: Engine, worker_id: str, *, lease_seconds: float) -> tuple[int, datetime]:
+    with Session(engine, expire_on_commit=False) as session:
+        job, _ = enqueue_job(session, job_type="test", run_after=utc_now())
+        claimed = claim_next_job(session, worker_id=worker_id, lease_seconds=lease_seconds)
+        session.commit()
+        return claimed.id, utc(claimed.lease_expires_at)
+
+
+def test_lease_heartbeat_renews_on_its_own_session_and_leaves_no_thread(race_engine):
+    job_id, claimed_until = _claim(race_engine, "owner", lease_seconds=300)
+    name = f"sheet-sync-lease-{job_id}"
+    with sheet_sync.lease_heartbeat(
+        race_engine, job_id=job_id, worker_id="owner", lease_seconds=300, interval=0.01,
+    ) as renewals:
+        _settle(lambda: bool(renewals), what="the heartbeat never renewed the lease")
+    assert not any(thread.name == name for thread in threading.enumerate())
+    with Session(race_engine) as session:
+        assert utc(session.get(BackgroundJob, job_id).lease_expires_at) > claimed_until
+    # Stopped with the block: the count cannot grow once the thread has joined.
+    settled = len(renewals)
+    sleep(0.05)
+    assert len(renewals) == settled
+
+
+def test_lease_heartbeat_refuses_a_shared_connection_pool(db_engine, monkeypatch, caplog):
+    """A pool that hands every session the same connection cannot carry a renewal.
+
+    Renewing there would write into the import's own open transaction from
+    another thread. Skipping only risks the job being reclaimed; the default
+    in-memory SQLite fixture is exactly such a pool, which is why this is a guard
+    rather than a comment.
+    """
+    if db_engine.dialect.name != "sqlite":
+        pytest.skip("only the in-memory SQLite fixture pools a single connection")
+    monkeypatch.setattr(sheet_sync.logger, "disabled", False)
+    monkeypatch.setattr(sheet_sync.logger, "propagate", True)
+    with caplog.at_level(logging.WARNING, logger="uvicorn.error"):
+        with sheet_sync.lease_heartbeat(
+            db_engine, job_id=1, worker_id="owner", lease_seconds=300, interval=0.01,
+        ) as renewals:
+            sleep(0.05)
+            assert renewals == []
+    assert not any(thread.name == "sheet-sync-lease-1" for thread in threading.enumerate())
+    assert "needs a pool that is not shared" in caplog.text
+
+
+def test_lease_heartbeat_stops_for_good_once_the_lease_is_lost(race_engine, monkeypatch, caplog):
+    job_id, _ = _claim(race_engine, "owner", lease_seconds=1)
+    with Session(race_engine, expire_on_commit=False) as rival:
+        stolen = claim_next_job(rival, worker_id="rival", now=utc_now() + timedelta(seconds=1))
+        rival.commit()
+        stolen_until = utc(stolen.lease_expires_at)
+
+    name = f"sheet-sync-lease-{job_id}"
+    monkeypatch.setattr(sheet_sync.logger, "disabled", False)
+    monkeypatch.setattr(sheet_sync.logger, "propagate", True)
+    with caplog.at_level(logging.WARNING, logger="uvicorn.error"):
+        with sheet_sync.lease_heartbeat(
+            race_engine, job_id=job_id, worker_id="owner", lease_seconds=300, interval=0.01,
+        ) as renewals:
+            _settle(
+                lambda: not any(thread.name == name for thread in threading.enumerate()),
+                what="the heartbeat kept beating after the lease was taken over",
+            )
+    assert renewals == []
+    assert "is gone; stopping renewal" in caplog.text
+    with Session(race_engine) as session:
+        job = session.get(BackgroundJob, job_id)
+        assert job.lease_owner == "rival" and utc(job.lease_expires_at) == stolen_until
+
+
+def test_import_renews_its_lease_while_the_fetch_runs(race_engine, settings, monkeypatch):
+    """A fetch slower than the lease keeps the job, instead of losing it."""
+    job_id = _enqueue(race_engine)
+    beats: list[list[int]] = []
+    observed: list[datetime] = []
+
+    @contextmanager
+    def heartbeat(**kwargs):
+        with sheet_sync.lease_heartbeat(race_engine, interval=0.01, **kwargs) as renewals:
+            beats.append(renewals)
+            yield renewals
+
+    def slow_fetch(_):
+        _settle(lambda: bool(beats and beats[0]), what="the worker did not renew its lease")
+        with Session(race_engine) as observer:
+            observed.append(utc(observer.get(BackgroundJob, job_id).lease_expires_at))
+        return []
+
+    monkeypatch.setattr(attendance_sheet, "_fetch_attendance_rows", slow_fetch)
+    claimed_until: list[datetime] = []
+    real_claim = sheet_sync.claim_next_job
+
+    def remember_claim(*args, **kwargs):
+        job = real_claim(*args, **kwargs)
+        claimed_until.append(utc(job.lease_expires_at))
+        return job
+
+    monkeypatch.setattr(sheet_sync, "claim_next_job", remember_claim)
+    with Session(race_engine, expire_on_commit=False) as worker:
+        job, run = process_next_sheet_sync_job(
+            worker, settings, worker_id="renewing", lease_seconds=300, heartbeat=heartbeat,
+        )
+    assert run.status == "success" and job.status == "succeeded"
+    assert observed[0] > claimed_until[0]  # the lease really moved, mid-import
+    assert job.id == job_id
+
+
+def test_worker_tick_wires_its_own_renewal(db_engine, settings, monkeypatch):
+    """The production worker renews: on the app engine, for the job it claimed."""
+    captured: dict[str, object] = {}
+
+    @contextmanager
+    def spy(engine, **kwargs):
+        captured.update(kwargs, engine=engine)
+        yield []
+
+    monkeypatch.setattr(sheet_sync, "lease_heartbeat", spy)
+    monkeypatch.setattr(attendance_sheet, "_fetch_attendance_rows", lambda _: [])
+    assert sheet_sync._worker_tick(settings, "renewing-worker") is True
+    with Session(db_engine) as session:
+        job = session.scalar(select(BackgroundJob).order_by(BackgroundJob.id))
+    assert captured == {
+        "engine": db_engine, "job_id": job.id,
+        "worker_id": "renewing-worker", "lease_seconds": 300,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 5. Bounded loop backoff
+# --------------------------------------------------------------------------- #
+
+
+def test_worker_loop_backs_off_on_consecutive_errors_then_resets(settings, monkeypatch):
+    """A DB outage used to be retried every 5 seconds for as long as it lasted."""
+    settings.google_credentials_path = "synthetic-unused-path"
+    outage = RuntimeError("synthetic outage")
+    outcomes = iter([outage] * 6 + [False, outage, False])
+    sleeps: list[float] = []
+
+    def tick(*_):
+        value = next(outcomes)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    async def to_thread(fn, *args):
+        return fn(*args)
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 9:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(sheet_sync, "_worker_tick", tick)
+    monkeypatch.setattr(sheet_sync.asyncio, "to_thread", to_thread)
+    monkeypatch.setattr(sheet_sync.asyncio, "sleep", fake_sleep)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(sheet_sync.run_attendance_sync_worker(settings, worker_id="backoff"))
+    # 5·2ⁿ, capped at 60; a healthy tick resets it, so one blip never compounds.
+    assert sleeps == [5.0, 10.0, 20.0, 40.0, 60.0, 60.0, 5.0, 5.0, 5.0]
+    assert sleeps[-1] == sheet_sync.POLL_SECONDS
+    assert max(sleeps) == sheet_sync.MAX_POLL_BACKOFF_SECONDS
+
+
+# --------------------------------------------------------------------------- #
+# 3. Reconciliation normalization is type-aware
+# --------------------------------------------------------------------------- #
+
+import scripts.reconcile_legacy as rl  # noqa: E402  (after backend.* so sys.path is set)
+
+STAMP = datetime(2026, 6, 15, 16, 0)
+PERSON = dict(
+    id=1, slug="synthetic-person", display_name="Synthetic Person", active=True, sort_order=1,
+)
+
+
+def _insert_person(engine: Engine, *, aware: bool) -> None:
+    stamp = STAMP.replace(tzinfo=timezone.utc) if aware else STAMP
+    table = Base.metadata.tables["people"]
+    with engine.begin() as conn:
+        conn.execute(table.insert(), {**PERSON, "created_at": stamp, "updated_at": stamp})
+
+
+@pytest.fixture
+def reconcile_pair(tmp_path: Path) -> Iterator[tuple[Path, Engine]]:
+    """A snapshot and a target holding the same single ``people`` row.
+
+    Identical by construction, so any failure a test sees is the one it injected.
+    The target is the real PostgreSQL server when ``SIGMA_TEST_PG_URL`` is set —
+    which is where "SQLite stored something PostgreSQL's type system cannot hold"
+    stops being a thought experiment.
+    """
+    from backend.tests._pg_helper import migrate_to_head, throwaway_database
+
+    snapshot_path = tmp_path / "w4-snapshot.db"
+    snapshot = create_engine(f"sqlite:///{snapshot_path}")
+    Base.metadata.create_all(snapshot)
+    _insert_person(snapshot, aware=False)
+    snapshot.dispose()
+
+    if pg_url_from_env() is None:
+        target_path = tmp_path / "w4-target.db"
+        target = create_engine(f"sqlite:///{target_path}")
+        Base.metadata.create_all(target)
+        _insert_person(target, aware=False)
+        try:
+            yield snapshot_path, target
+        finally:
+            target.dispose()
+        return
+
+    with throwaway_database(prefix="sigma_reconcile_test") as url:
+        migrate_to_head(url)
+        target = create_engine(url)
+        try:
+            _insert_person(target, aware=True)
+            yield snapshot_path, target
+        finally:
+            target.dispose()
+
+
+def _update_target(target: Engine, **values) -> None:
+    """Change the target row without letting ``TimestampMixin`` move ``updated_at``.
+
+    ``onupdate=utc_now`` fires on any ORM UPDATE (``backend/app/db.py``), which
+    would make every one of these tests fail on a timestamp instead of on the
+    value under test.
+    """
+    stamp = STAMP.replace(tzinfo=timezone.utc) if target.dialect.name == "postgresql" else STAMP
+    with target.begin() as conn:
+        conn.execute(
+            Base.metadata.tables["people"].update().values(updated_at=stamp, **values)
+        )
+
+
+def _reconcile(snapshot_path: Path, target: Engine):
+    engine = create_engine(rl.sqlite_readonly_url(snapshot_path))
+    try:
+        return rl.reconcile_databases(engine, target, shift_tz="Asia/Riyadh")
+    finally:
+        engine.dispose()
+
+
+def _write_raw(snapshot_path: Path, statement: str, *params) -> None:
+    """Write a value through raw sqlite3, bypassing every SQLAlchemy type."""
+    conn = sqlite3.connect(str(snapshot_path))
+    try:
+        conn.execute(statement, params)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_reconcile_pair_is_clean_before_anything_is_injected(reconcile_pair):
+    snapshot_path, target = reconcile_pair
+    report = _reconcile(snapshot_path, target)
+    assert report.ok, report.errors()
+
+
+def test_stored_bytes_do_not_reconcile_against_their_own_hex_text(reconcile_pair):
+    """``b'ab'`` and the text ``'0x6162'`` both rendered ``0x6162``.
+
+    A text column holding a BLOB is exactly the shape a legacy SQLite file has
+    after someone wrote bytes where text was meant, and it is a real difference
+    from a target holding that hex *as text*. The old renderer erased it.
+    """
+    snapshot_path, target = reconcile_pair
+    _write_raw(snapshot_path, "UPDATE people SET display_name = ?", b"ab")
+    _update_target(target, display_name="0x6162")
+    report = _reconcile(snapshot_path, target)
+    assert report.ok is False
+    assert {"table_checksums", "sampled_rows"} <= report.failed_check_names
+    assert "display_name" in " ".join(report.errors())
+
+
+def test_invalid_boolean_does_not_reconcile_against_true(reconcile_pair):
+    """``active = 2`` read through a ``Boolean`` column became ``True``.
+
+    SQLite does not enforce column types, so a legacy row can hold 2 in a boolean
+    column; SQLAlchemy's Boolean result processor maps every nonzero integer to
+    ``True``, which made it compare equal to PostgreSQL's ``true`` and reconcile
+    clean. The stored value is now read raw and reported as the stray it is.
+    """
+    snapshot_path, target = reconcile_pair
+    _write_raw(snapshot_path, "UPDATE people SET active = 2")
+    report = _reconcile(snapshot_path, target)
+    assert report.ok is False
+    assert {"table_checksums", "sampled_rows", "value_distributions"} <= report.failed_check_names
+    assert rl.NOT_A_BOOLEAN_TAG + "2" in " ".join(report.errors())
+
+
+def test_valid_boolean_spellings_still_agree_across_dialects(reconcile_pair):
+    """The fix must not break the equivalence it was carved out of: SQLite's
+    stored 0/1 and PostgreSQL's false/true are the same two values."""
+    snapshot_path, target = reconcile_pair
+    _write_raw(snapshot_path, "UPDATE people SET active = 0")
+    _update_target(target, active=False)
+    report = _reconcile(snapshot_path, target)
+    assert report.ok, report.errors()
+
+
+@pytest.mark.parametrize(
+    ("stored", "imitated"),
+    [
+        (b"ab", "0x6162"),
+        (1, "1"),
+        (True, "true"),
+        (SHIFT, "2026-06-01"),
+        (None, rl.NULL_TOKEN),
+    ],
+)
+def test_text_never_canonicalizes_as_another_type(stored, imitated):
+    """Every non-text rendering, pinned against the text that spells it."""
+    assert rl.canonical(stored, timezone.utc) != rl.canonical(imitated, timezone.utc)
+    # Round-trippable: the tag is a prefix, so the stored text is still readable,
+    # and a value that already looks tagged is tagged again rather than merged.
+    tagged = rl.canonical(imitated, timezone.utc)
+    assert tagged == rl.TEXT_TAG + imitated
+    assert rl.canonical(tagged, timezone.utc) == rl.TEXT_TAG + tagged
+
+
+def test_ordinary_text_is_still_rendered_as_itself():
+    """The report format depends on it: ids, slugs and statuses stay readable."""
+    for value in ("synthetic-person", "on_time", "Synthetic Person", '{"a": 1}', "2026"):
+        expected = rl.TEXT_TAG + value if value == "2026" else value
+        assert rl.canonical(value, timezone.utc) == expected, value
+    assert rl.canonical(42, timezone.utc) == "42"
+
+
+@pytest.mark.parametrize("value,expected", [
+    (0, "false"), (1, "true"), (False, "false"), (True, "true"),
+    (2, rl.NOT_A_BOOLEAN_TAG + "2"), (-1, rl.NOT_A_BOOLEAN_TAG + "-1"),
+    ("yes", rl.NOT_A_BOOLEAN_TAG + "yes"), (None, rl.NULL_TOKEN),
+])
+def test_boolean_column_rendering(value, expected):
+    assert rl.canonical(value, timezone.utc, boolean=True) == expected
