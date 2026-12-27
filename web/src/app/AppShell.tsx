@@ -41,7 +41,7 @@ export const PRIMARY_NAV_ITEMS: PrimaryNavItem[] = [
   { to: "/team", label: "Team", area: "team", icon: Users },
   { to: "/performance", label: "Performance", area: "performance", icon: ChartNoAxesCombined },
   { to: "/people", label: "People", area: "people", icon: Contact },
-  { to: "/projects", label: "Projects", icon: FolderKanban },
+  { to: "/projects", label: "Projects", area: "projects", icon: FolderKanban },
   { to: "/reviews", label: "Reviews", icon: ClipboardCheck },
 ];
 

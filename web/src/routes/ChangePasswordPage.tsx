@@ -18,10 +18,20 @@ import { useId, useState, type CSSProperties, type FormEvent } from "react";
 import { useAuth } from "../lib/auth";
 import { messageForPasswordChangeError } from "../lib/authMessages";
 
-/** The backend's own bounds for `POST /auth/change-password`. */
+/**
+ * The backend's own bounds for `POST /auth/change-password`.
+ *
+ * `new_password` is hashed with bcrypt, whose input is capped at 72 *bytes* —
+ * not characters. A 40-character accented or emoji password is over the limit
+ * at 80 bytes, so the length that matters here is the UTF-8 encoding's, and a
+ * character count would send a password the server cannot accept.
+ */
 const CURRENT_MAX = 300;
 const NEW_MIN = 6;
-const NEW_MAX = 300;
+const NEW_MAX_BYTES = 72;
+
+const encoder = new TextEncoder();
+const byteLength = (value: string) => encoder.encode(value).length;
 
 /* Mirrors the sign-in screen's Paper Desk roles, applied inline so the screen is
    correct on its own; .record/.field/.action carry the shared geometry. */
@@ -88,8 +98,12 @@ function validate(current: string, next: string, confirm: string): FieldErrors {
   }
   if (next.length < NEW_MIN) {
     errors.next = `Your new password must be at least ${NEW_MIN} characters.`;
-  } else if (next.length > NEW_MAX) {
-    errors.next = `Your new password cannot be longer than ${NEW_MAX} characters.`;
+  } else if (byteLength(next) > NEW_MAX_BYTES) {
+    // Named in bytes *and* explained, because 73 characters and 40 accented
+    // characters both land here and only one of them looks too long.
+    errors.next =
+      `Your new password is too long. The limit is ${NEW_MAX_BYTES} bytes, and this one is ` +
+      `${byteLength(next)} bytes: accented letters and emoji count as more than one byte each.`;
   } else if (next === current) {
     errors.next = "Your new password must be different from your current one.";
   }
@@ -235,7 +249,8 @@ export default function ChangePasswordPage() {
               disabled={pending || signingOut}
             />
             <span id={nextHintId} style={styles.hint}>
-              At least {NEW_MIN} characters.
+              At least {NEW_MIN} characters, and at most {NEW_MAX_BYTES} bytes — accented
+              letters and emoji count as more than one byte each.
             </span>
             {errors.next ? (
               <span id={nextErrorId} style={styles.fieldError}>

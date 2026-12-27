@@ -38,8 +38,10 @@ export const appRoutes: RouteObject[] = [
         element: <AppShell />,
         children: [
           { element: <RequireArea area="home" />, children: [{ index: true, element: <HomePage /> }] },
-          { path: "projects", element: <ProjectsPage /> },
-          { path: "projects/:projectId", element: <ProjectOverviewPage /> },
+          { element: <RequireArea area="projects" />, children: [
+            { path: "projects", element: <ProjectsPage /> },
+            { path: "projects/:projectId", element: <ProjectOverviewPage /> },
+          ] },
           { path: "reviews", element: <ReviewsPage /> },
           { element: <RequireArea area="team" />, children: [{ path: "team", element: <TeamPage /> }] },
           { element: <RequireArea area="performance" />, children: [

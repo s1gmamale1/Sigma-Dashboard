@@ -45,11 +45,9 @@ const marker: Record<string, string> = {
   "/people/71": person.display_name,
 };
 function setUser(role: AuthUser["role"]) {
-  // The server is the sole authority on areas. It has no "lead" role of its own
-  // (backend/app/permissions.py), so this fixture has it answer a lead with
-  // viewer reads rather than inferring anything frontend-side.
-  const areas = serverAreas(role === "lead" ? "viewer" : role);
-  state.user = { id: role, username: role, displayName: `Test ${role}`, role, areas };
+  // The server is the sole authority on areas, and it knows exactly three roles
+  // (backend/app/permissions.py).
+  state.user = { id: role, username: role, displayName: `Test ${role}`, role, areas: serverAreas(role) };
 }
 let payloads: Record<string, unknown>;
 let status: number;
@@ -111,7 +109,7 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 describe("server area navigation and guards", () => {
-  it.each(["admin", "manager", "viewer", "lead"] as const)("gates desktop and mobile navigation for %s", async role => {
+  it.each(["admin", "manager", "viewer"] as const)("gates desktop and mobile navigation for %s", async role => {
     setUser(role); state.user!.areas!.performance.read = false;
     mount("/people");
     const nav = screen.getByRole("navigation", { name: "Primary" });
@@ -127,21 +125,44 @@ describe("server area navigation and guards", () => {
     expect(within(dialog).queryByRole("link", { name: "Performance" })).toBeNull();
     expect(within(dialog).queryByRole("link", { name: "Administration" }) !== null).toBe(role === "admin");
   });
-  it.each(["/", "/team", "/performance", "/performance/71", "/people", "/people/71", "/administration", "/admin"])("denies unauthorized %s without any data request", path => {
+  it.each(["/", "/team", "/performance", "/performance/71", "/people", "/people/71", "/projects", "/projects/demo", "/administration", "/admin"])("denies unauthorized %s without any data request", path => {
     state.user!.areas = Object.fromEntries(Object.keys(state.user!.areas!).map(k => [k, { read: false, write: false }])) as AuthUser["areas"];
     mount(path);
     expect(screen.getByRole("heading", { name: "Page not found" })).toBeInTheDocument();
     expect(document.body.textContent).not.toMatch(/403|forbidden/i);
     expect(fetchMock).not.toHaveBeenCalled();
   });
-  it.each(["manager", "viewer", "lead"] as const)("conceals administration from %s", role => {
+  it.each(["manager", "viewer"] as const)("conceals administration from %s", role => {
     setUser(role); mount("/administration");
     expect(screen.getByRole("heading", { name: "Page not found" })).toBeInTheDocument();
     expect(fetchMock).not.toHaveBeenCalled();
   });
-  it("honors an explicit lead grant", async () => {
-    state.user!.role = "lead"; mount("/administration");
+  it("honors an explicit grant the role alone would not imply", async () => {
+    // The server's map is the only authority: a viewer it grants administration
+    // to gets administration, and no role-shaped guess overrides it.
+    setUser("viewer"); state.user!.areas = serverAreas("admin"); mount("/administration");
     expect(await screen.findByRole("table", { name: "Platform users" })).toBeInTheDocument();
+  });
+  it.each(["admin", "manager", "viewer"] as const)("gates the projects area for %s", async role => {
+    setUser(role); state.user!.areas!.projects.read = false;
+    mount("/projects");
+    expect(screen.getByRole("heading", { name: "Page not found" })).toBeInTheDocument();
+    const nav = screen.getByRole("navigation", { name: "Primary" });
+    expect(within(nav).queryByRole("link", { name: "Projects" })).toBeNull();
+    await userEvent.click(screen.getByLabelText("Open navigation menu"));
+    expect(within(screen.getByRole("dialog")).queryByRole("link", { name: "Projects" })).toBeNull();
+  });
+  it("shows the projects placeholder and its nav item when the server grants the area", () => {
+    setUser("viewer"); mount("/projects");
+    expect(screen.getByRole("navigation", { name: "Primary" })).toBeInTheDocument();
+    expect(within(screen.getByRole("navigation", { name: "Primary" })).getByRole("link", { name: "Projects" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Page not found" })).toBeNull();
+  });
+  it("conceals one project record behind the same area grant", () => {
+    setUser("viewer"); state.user!.areas!.projects.read = false;
+    mount("/projects/demo");
+    expect(screen.getByRole("heading", { name: "Page not found" })).toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
   it.each(["/hq", "/ask-viper", "/goals", "/projects/demo/topics", "/topics"])("holds decision surfaces out: %s", path => {
     mount(path);
@@ -167,6 +188,26 @@ describe("W3 read pages", () => {
     expect(screen.queryByText("Record details are unavailable.")).toBeNull();
     expect(screen.getByText("12")).toBeInTheDocument();
     expect(within(screen.getByRole("region", { name: "Quick links" })).queryByRole("link", { name: "Administration" })).toBeNull();
+    // W4: projects is one of the areas the session reports, so Home links to it
+    // and names the access level the server granted.
+    expect(within(screen.getByRole("region", { name: "Quick links" })).getByRole("link", { name: "Projects" })).toHaveAttribute("href", "/projects");
+    const access = screen.getByRole("region", { name: "Your access" });
+    expect(within(access).getByText("Projects").nextElementSibling?.textContent).toBe("Read only");
+  });
+  it("drops the projects quick link when the session cannot read the area", async () => {
+    setUser("manager"); state.user!.areas!.projects.read = false;
+    payloads["/home"] = { ...(payloads["/home"] as object), role: "manager", areas: state.user!.areas };
+    mount("/");
+    await screen.findByRole("region", { name: "Quick links" });
+    expect(within(screen.getByRole("region", { name: "Quick links" })).queryByRole("link", { name: "Projects" })).toBeNull();
+    expect(within(screen.getByRole("region", { name: "Your access" })).getByText("Projects").nextElementSibling?.textContent).toBe("No access");
+  });
+  it("names write access to projects for a manager", async () => {
+    setUser("manager");
+    payloads["/home"] = { ...(payloads["/home"] as object), role: "manager", areas: state.user!.areas };
+    mount("/");
+    await screen.findByRole("region", { name: "Your access" });
+    expect(within(screen.getByRole("region", { name: "Your access" })).getByText("Projects").nextElementSibling?.textContent).toBe("Read and write");
   });
   it("loads performance totals, filters by period, and opens evaluations and feedback", async () => {
     mount("/performance");

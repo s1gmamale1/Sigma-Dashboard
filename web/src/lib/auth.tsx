@@ -103,7 +103,8 @@ import type { AreaMap, AuthState, AuthUser, ServerSessionKnowledge } from "./typ
 const SESSION_TIMEOUT_MS = 10_000;
 
 const AUTH_BASE = "/api/v1/platform/auth";
-const ROLES: ReadonlyArray<AuthUser["role"]> = ["admin", "manager", "viewer", "lead"];
+/** The server's own three roles (backend/app/permissions.py). There is no `lead`. */
+const ROLES: ReadonlyArray<AuthUser["role"]> = ["admin", "manager", "viewer"];
 /** Gateway statuses that mean "the API is not answering", not "you are signed out". */
 const GATEWAY_STATUSES = new Set([502, 503, 504]);
 

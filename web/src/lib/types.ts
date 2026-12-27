@@ -19,7 +19,7 @@ export interface ApiEnvelope<T> {
   error?: ApiErrorDetail | null;
 }
 
-export type AreaKey = "home" | "team" | "performance" | "people" | "administration";
+export type AreaKey = "home" | "team" | "performance" | "people" | "projects" | "administration";
 export type AreaMap = Record<AreaKey, { read: boolean; write: boolean }>;
 
 export interface AuthUser {
@@ -27,7 +27,8 @@ export interface AuthUser {
   id: string;
   username: string;
   displayName: string;
-  role: "admin" | "manager" | "viewer" | "lead";
+  /** The server's three roles (backend/app/permissions.py). There is no `lead`. */
+  role: "admin" | "manager" | "viewer";
   mustChangePassword?: boolean;
   isMocked?: boolean;
 }

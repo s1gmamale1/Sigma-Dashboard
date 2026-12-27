@@ -2,11 +2,12 @@ import { Link } from "react-router-dom";
 import { useAuth } from "../lib/auth";
 import { AREA_KEYS, canReadArea, getUserAreas } from "../lib/areas";
 import { useW3Query, w3Api, type AttendanceFollowup } from "../lib/w3Api";
+import type { AreaKey } from "../lib/types";
 import { Empty, Metrics, PageHead, QueryState, Records, Section, isRecordId, readableValue, type ValueRenderers } from "../components/w3/primitives";
 import NotFoundPage from "./NotFoundPage";
 
-const links = { home: "/", team: "/team", performance: "/performance", people: "/people", administration: "/administration" };
-const labels = { home: "Home", team: "Team", performance: "Performance", people: "People", administration: "Administration" };
+const links: Record<AreaKey, string> = { home: "/", team: "/team", performance: "/performance", people: "/people", projects: "/projects", administration: "/administration" };
+const labels: Record<AreaKey, string> = { home: "Home", team: "Team", performance: "Performance", people: "People", projects: "Projects", administration: "Administration" };
 /**
  * Every field GET /api/v1/platform/home puts on a `needs_attention` row, in
  * reading order. Keyed off the parsed shape so a renamed backend field fails

@@ -10,7 +10,7 @@
  * provider; only `fetch` is a stand-in.
  */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { RouterProvider, createMemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -233,6 +233,84 @@ describe("a session that must change its password", () => {
     expect(changePosts()).toBe(0);
   });
 
+  /* ----------------------------------------------------------------------
+     Leonardo's contract correction: `new_password` is hashed with bcrypt, so
+     the server's bound is 72 *UTF-8 bytes*, not 72 characters. A password of
+     40 accented characters is 80 bytes and would be refused (or silently
+     truncated) by the server, so the screen has to measure bytes.
+     -------------------------------------------------------------------- */
+
+  it("refuses a multibyte new password over 72 bytes but under 72 characters", async () => {
+    const user = userEvent.setup();
+    signedIn = { ...VIEWER, must_change_password: true };
+    // 40 characters, 80 UTF-8 bytes: a character count would wave this through.
+    const multibyte = "é".repeat(40);
+    expect(multibyte.length).toBe(40);
+    expect(new TextEncoder().encode(multibyte).length).toBe(80);
+    mountApp("/");
+    await waitFor(() => expect(changeScreen()).toBeTruthy());
+
+    await user.type(screen.getByLabelText(/current password/i), "temp-pass");
+    await user.type(screen.getByLabelText(/^new password$/i), multibyte);
+    await user.type(screen.getByLabelText(/confirm new password/i), multibyte);
+    await user.click(screen.getByRole("button", { name: /change password/i }));
+
+    const error = await screen.findByText(/is too long/i);
+    expect(error.textContent).toMatch(/72 bytes/);
+    expect(error.textContent).toMatch(/80 bytes/);
+    expect(screen.getByLabelText(/^new password$/i)).toHaveAttribute("aria-invalid", "true");
+    expect(changePosts()).toBe(0);
+  });
+
+  it("accepts a new password of exactly 72 bytes", async () => {
+    const user = userEvent.setup();
+    signedIn = { ...VIEWER, must_change_password: true };
+    // 70 ASCII bytes + one 2-byte character = 72 bytes, 71 characters.
+    const exact = `${"a".repeat(70)}é`;
+    expect(new TextEncoder().encode(exact).length).toBe(72);
+    mountApp("/");
+    await waitFor(() => expect(changeScreen()).toBeTruthy());
+
+    await user.type(screen.getByLabelText(/current password/i), "temp-pass");
+    await user.type(screen.getByLabelText(/^new password$/i), exact);
+    await user.type(screen.getByLabelText(/confirm new password/i), exact);
+    await user.click(screen.getByRole("button", { name: /change password/i }));
+
+    await waitFor(() => expect(changePosts()).toBe(1));
+    expect(screen.queryByText(/is too long/i)).toBeNull();
+  });
+
+  it("refuses 73 ASCII characters, which are 73 bytes", async () => {
+    const user = userEvent.setup();
+    signedIn = { ...VIEWER, must_change_password: true };
+    const long = "a".repeat(73);
+    mountApp("/");
+    await waitFor(() => expect(changeScreen()).toBeTruthy());
+
+    await user.type(screen.getByLabelText(/current password/i), "temp-pass");
+    await user.type(screen.getByLabelText(/^new password$/i), long);
+    await user.type(screen.getByLabelText(/confirm new password/i), long);
+    await user.click(screen.getByRole("button", { name: /change password/i }));
+
+    expect((await screen.findByText(/is too long/i)).textContent).toMatch(/73 bytes/);
+    expect(changePosts()).toBe(0);
+  });
+
+  it("still allows a current password of 300 characters and refuses 301", async () => {
+    const user = userEvent.setup();
+    signedIn = { ...VIEWER, must_change_password: true };
+    mountApp("/");
+    await waitFor(() => expect(changeScreen()).toBeTruthy());
+
+    await user.type(screen.getByLabelText(/current password/i), "c".repeat(301));
+    await user.type(screen.getByLabelText(/^new password$/i), "newpassword");
+    await user.type(screen.getByLabelText(/confirm new password/i), "newpassword");
+    await user.click(screen.getByRole("button", { name: /change password/i }));
+
+    expect(await screen.findByText(/longer than 300 characters/i)).toBeTruthy();
+    expect(changePosts()).toBe(0);
+  }, 20000);
+
   it("requires the current password", async () => {
     const user = userEvent.setup();
     signedIn = { ...VIEWER, must_change_password: true };
@@ -425,5 +503,68 @@ describe("preview (MOCKED)", () => {
     await waitFor(() => expect(router.state.location.pathname).toBe("/"));
     expect(changeScreen()).toBeNull();
     expect(screen.queryAllByRole("navigation").length).toBeGreaterThan(0);
+  });
+});
+
+/* --------------------------------------------------------------------------
+   W4 regression: the exact stale-tab case from the QA evidence.
+
+   A normal session reads /people and the records land in the cache with the
+   client's 30 s staleTime. The account's password is then reset server-side,
+   the tab is restored from the back/forward cache, and the persisted `pageshow`
+   re-asks GET /session. Inside the staleTime window nothing re-asks for the
+   records, so unless the cache is dropped *before* the new user is published,
+   the old rows render again next to a session that may not read anything.
+   -------------------------------------------------------------------------- */
+describe("a tab restored after the server reset the password", () => {
+  it("never shows the records it read before the reset", async () => {
+    signedIn = { ...VIEWER };
+    w3Responses = {
+      "/people": () => json(200, { data: { items: [MARKER_PERSON], total: 1 }, meta: {}, error: null }),
+    };
+    const { client } = mountApp("/people");
+
+    // The tab as it stood: records an authorized 200 produced.
+    expect(await screen.findByText(MARKER_PERSON.display_name)).toBeTruthy();
+    expect(cachedRecords(client)).toContain(MARKER_PERSON.display_name);
+    const readsBefore = w3Reads();
+
+    // The reset happens while this tab is in the back/forward cache.
+    signedIn = { ...VIEWER, must_change_password: true };
+
+    /* Any *re-render* of the stale rows is a failure, even one later replaced:
+       the observer watches added nodes, so a row that flashes and goes is still
+       caught. Removal of the rows already on screen is not an addition. */
+    let reappeared = false;
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        for (const node of Array.from(record.addedNodes)) {
+          if (node.textContent?.includes(MARKER_PERSON.display_name)) reappeared = true;
+        }
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+
+    let visibleAfterDispatch: boolean | undefined;
+    await act(async () => {
+      const event = new Event("pageshow");
+      Object.defineProperty(event, "persisted", { value: true });
+      window.dispatchEvent(event);
+      // The gate closes inside dispatch, before the revalidation fetch runs.
+      visibleAfterDispatch = screen.queryByText(MARKER_PERSON.display_name) !== null;
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(changeScreen()).toBeTruthy());
+    observer.disconnect();
+
+    expect(visibleAfterDispatch).toBe(false);
+    expect(reappeared).toBe(false);
+    expect(screen.queryByText(MARKER_PERSON.display_name)).toBeNull();
+    expect(cachedRecords(client)).not.toContain(MARKER_PERSON.display_name);
+    // Nothing re-asked for the records on the way: the cache was dropped, not
+    // refreshed, and the change-password screen asks for no W3 read at all.
+    expect(w3Reads()).toBe(readsBefore);
+    expect(screen.queryByRole("navigation")).toBeNull();
   });
 });

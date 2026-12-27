@@ -63,7 +63,16 @@ const ROUTES = [
   { name: "administration", path: "/administration" },
   { name: "admin", path: "/admin" },
   { name: "login", path: "/login" },
+  /* The temp-password screen. Only a session that actually owes the server a
+     new password renders it — its gate sends everybody else away — so the
+     fixture flips `must_change_password` and the case runs under --mock-api
+     only. It is deliberately *not* the app shell: `expectShell: false` and the
+     heading check below are what keep this case honest if the gate regresses. */
+  { name: "change-password", path: "/change-password", mockOnly: true, mustChangePassword: true, expectShell: false },
 ];
+
+/** Routes this run can actually reach: `mockOnly` cases need the fixtures. */
+const routesFor = (mockApi) => ROUTES.filter((route) => !route.mockOnly || mockApi);
 
 /* The two desktop widths the lane checks (1440x900 and 1280x800) plus the
    phone. 1280 is the one that catches a column strip or a two-column record
@@ -312,7 +321,7 @@ async function checkCase({ browser, baseUrl, outDir, route, viewport, theme, men
   const wantsSession = route.path !== "/login";
   record.signedIn = false;
   if (mockApi) {
-    await installMockApi(context, wantsSession);
+    await installMockApi(context, wantsSession, { mustChangePassword: route.mustChangePassword === true });
     record.signedIn = wantsSession;
     record.dataMode = "MOCKED synthetic API fixtures";
   } else if (wantsSession) {
@@ -369,7 +378,20 @@ async function checkCase({ browser, baseUrl, outDir, route, viewport, theme, men
     if (record.finalPath !== expectedPath) {
       record.failures.push(`landed on ${record.finalPath}, expected ${expectedPath}`);
     }
-    if (wantsSession) {
+    if (route.mustChangePassword) {
+      /* The one thing this visitor can act on, and nothing else: the shell may
+         not mount while the obligation stands. */
+      await page.getByRole("heading", { level: 1, name: "Set a new password" }).waitFor();
+      record.changePasswordScreen = true;
+      if ((await page.locator(".frame").count()) > 0) {
+        record.failures.push("app shell (.frame) rendered instead of the change-password screen");
+      }
+      for (const field of ["Current password", "New password", "Confirm new password"]) {
+        if ((await page.getByLabel(field, { exact: true }).count()) === 0) {
+          record.failures.push(`change-password screen is missing the "${field}" field`);
+        }
+      }
+    } else if (wantsSession && route.expectShell !== false) {
       const shell = await page.locator(".frame").count();
       if (shell === 0) record.failures.push("signed-in app shell (.frame) not rendered");
     }
@@ -486,7 +508,7 @@ async function main() {
   try {
     for (const viewport of VIEWPORTS) {
       for (const theme of THEMES) {
-        for (const route of ROUTES) {
+        for (const route of routesFor(args.mockApi)) {
           const record = await checkCase({ browser, baseUrl, outDir, route, viewport, theme, mockApi: args.mockApi });
           cases.push(record);
           process.stdout.write(`${record.ok ? "PASS" : "FAIL"}  ${record.name}\n`);
@@ -559,7 +581,7 @@ async function main() {
     axeVersion: axe.version,
     rule: "color-contrast (WCAG 2 AA)",
     chromeExecutable: CHROME_PATH,
-    routes: ROUTES,
+    routes: routesFor(args.mockApi),
     viewports: VIEWPORTS.map((v) => `${v.width}x${v.height}`),
     themes: THEMES,
     summary,
