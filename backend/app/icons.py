@@ -133,20 +133,95 @@ def _check_header_dimensions(size: tuple[int, int]) -> None:
 #: at 2**31-1; anything above that is a corrupt length field, not a big chunk.
 _MAX_PNG_CHUNK = 0x7FFFFFFF
 
+#: Critical (uppercase-first) chunk types the spec defines. A critical chunk a
+#: decoder does not know must not be decoded at all, so an unknown one is a
+#: rejection rather than something to skip.
+_PNG_CRITICAL = frozenset({b"IHDR", b"PLTE", b"IDAT", b"IEND"})
+
+#: Bit depths the spec allows per colour type. Any other pair is a corrupt IHDR,
+#: whatever Pillow's own plugin makes of it.
+_PNG_BIT_DEPTHS: dict[int, frozenset[int]] = {
+    0: frozenset({1, 2, 4, 8, 16}),  # greyscale
+    2: frozenset({8, 16}),  # truecolour
+    3: frozenset({1, 2, 4, 8}),  # indexed
+    4: frozenset({8, 16}),  # greyscale + alpha
+    6: frozenset({8, 16}),  # truecolour + alpha
+}
+
+#: Channel count per colour type, used to bound the decompressed IDAT stream.
+_PNG_CHANNELS: dict[int, int] = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+
+#: One scanline's filter byte, plus a little slack, over the bound below.
+_PNG_INFLATE_SLACK = 1024
+
+
+def _parse_png_ihdr(payload: bytes) -> tuple[int, int, int, int]:
+    """`(width, height, bit_depth, colour_type)` from a validated IHDR payload.
+
+    Every field is range-checked here, because a decoder handed an IHDR it
+    disagrees with is a decoder running on structure nobody validated.
+    """
+    if len(payload) != 13:
+        raise IconRejected("ICON_INVALID_IMAGE")
+    width, height, depth, colour, compression, filtering, interlace = struct.unpack(
+        ">IIBBBBB", payload
+    )
+    if width < 1 or height < 1 or width > _MAX_PNG_CHUNK or height > _MAX_PNG_CHUNK:
+        raise IconRejected("ICON_INVALID_IMAGE")
+    if depth not in _PNG_BIT_DEPTHS.get(colour, frozenset()):
+        raise IconRejected("ICON_INVALID_IMAGE")
+    # The spec defines exactly one value for each of these three.
+    if compression != 0 or filtering != 0 or interlace not in (0, 1):
+        raise IconRejected("ICON_INVALID_IMAGE")
+    return width, height, depth, colour
+
+
+def _check_png_idat(stream: bytes, width: int, height: int, depth: int, colour: int) -> None:
+    """Inflate the concatenated IDAT payloads far enough to prove they end cleanly.
+
+    Pillow accepts an IDAT stream whose zlib trailer is missing or truncated — it
+    has enough pixels by then and never asks whether the stream finished. The
+    decompression is bounded by the size the *validated* IHDR implies, so a zip
+    bomb inflates to one image's worth of bytes and no further.
+    """
+    row = (width * _PNG_CHANNELS[colour] * depth + 7) // 8 + 1  # +1 filter byte
+    # Interlacing splits the image into seven passes, each carrying its own filter
+    # bytes and row padding, so twice the progressive size covers both layouts.
+    limit = 2 * row * height + _PNG_INFLATE_SLACK
+    decompressor = zlib.decompressobj()
+    pending = stream
+    produced = 0
+    try:
+        while pending and not decompressor.eof:
+            room = limit - produced
+            if room <= 0:  # More pixel data than the validated header can hold.
+                raise IconRejected("ICON_INVALID_IMAGE")
+            produced += len(decompressor.decompress(pending, min(65536, room)))
+            # `max_length` leaves the rest here; feeding `pending` on would drop it.
+            pending = decompressor.unconsumed_tail
+    except zlib.error:
+        raise IconRejected("ICON_INVALID_IMAGE") from None
+    if not decompressor.eof:  # Truncated stream, or a missing adler32 trailer.
+        raise IconRejected("ICON_INVALID_IMAGE")
+
 
 def _validate_png_chunks(raw: bytes) -> None:
     """Walk a PNG's chunk stream and reject corruption before any decoding.
 
-    Pillow is lenient where the contract is not: a wrong IDAT CRC or a stream that
-    simply stops before IEND both decode "successfully" enough that re-encoding
-    produces a valid output image. Rejecting them here is a structural check on
-    attacker-controlled bytes only — lengths, chunk names and CRC32s, no inflate.
+    Pillow is lenient where the contract is not: a wrong IDAT CRC, a stream that
+    stops before IEND, a nonempty IEND, a second IHDR, an IHDR whose fields do not
+    describe any image, an unknown critical chunk, and an IDAT zlib stream with no
+    clean end all decode "successfully" enough that re-encoding produces a valid
+    output image. Everything here reads lengths, chunk names and CRC32s; the only
+    inflate is the bounded IDAT check, and it runs on a header this function has
+    already validated.
 
     Bytes *after* a complete IEND are deliberately tolerated: the re-encode drops
     them, and that behaviour already has its own tests.
     """
     offset = 8  # Past the signature, which `_sniff_format` already matched.
-    seen_ihdr = False
+    header: tuple[int, int, int, int] | None = None
+    idat = bytearray()
     while offset + 8 <= len(raw):
         (length,) = struct.unpack(">I", raw[offset : offset + 4])
         chunk_type = raw[offset + 4 : offset + 8]
@@ -158,11 +233,27 @@ def _validate_png_chunks(raw: bytes) -> None:
         (stored_crc,) = struct.unpack(">I", raw[end : end + 4])
         if zlib.crc32(raw[offset + 4 : end]) & 0xFFFFFFFF != stored_crc:
             raise IconRejected("ICON_INVALID_IMAGE")
-        if not seen_ihdr and chunk_type != b"IHDR":
+        payload = raw[offset + 8 : end]
+        if chunk_type == b"IHDR":
+            if header is not None or offset != 8:  # Duplicate, or not first.
+                raise IconRejected("ICON_INVALID_IMAGE")
+            header = _parse_png_ihdr(payload)
+            # Before any inflate: the pixel bound decides on the header alone.
+            _check_header_dimensions((header[0], header[1]))
+        elif header is None:  # Any chunk ahead of IHDR.
             raise IconRejected("ICON_INVALID_IMAGE")
-        seen_ihdr = True
-        if chunk_type == b"IEND":
+        elif chunk_type == b"IDAT":
+            idat += payload
+        elif chunk_type == b"IEND":
+            if length:  # IEND is defined as empty.
+                raise IconRejected("ICON_INVALID_IMAGE")
+            if not idat:
+                raise IconRejected("ICON_INVALID_IMAGE")
+            _check_png_idat(bytes(idat), *header)
             return
+        elif chunk_type[0:1].isupper() and chunk_type not in _PNG_CRITICAL:
+            # A critical chunk this decoder does not define: refuse rather than skip.
+            raise IconRejected("ICON_INVALID_IMAGE")
         offset = end + 4
     raise IconRejected("ICON_INVALID_IMAGE")  # Ran out of bytes before IEND.
 

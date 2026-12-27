@@ -485,6 +485,128 @@ def test_a_png_whose_iend_is_missing_is_rejected() -> None:
     _rejects(raw[: -len(iend)], "ICON_INVALID_IMAGE")
 
 
+# --------------------------------------------------------------------------- #
+# 2b. PNG chunk semantics (icons review r2, Minor). Pillow accepts every fixture
+# below and the re-encode would launder it into a valid output image, so the
+# chunk walk is the only thing that can refuse them. Each is a real PNG with
+# recomputed CRCs — a stale checksum would be rejected for the wrong reason.
+# --------------------------------------------------------------------------- #
+
+
+def _chunk(chunk_type: bytes, payload: bytes) -> bytes:
+    return (
+        struct.pack(">I", len(payload))
+        + chunk_type
+        + payload
+        + struct.pack(">I", zlib.crc32(chunk_type + payload) & 0xFFFFFFFF)
+    )
+
+
+def _chunks(raw: bytes) -> list[tuple[bytes, bytes]]:
+    """`(type, payload)` for every chunk in `raw`, signature stripped."""
+    out: list[tuple[bytes, bytes]] = []
+    offset = 8
+    while offset + 8 <= len(raw):
+        (length,) = struct.unpack(">I", raw[offset : offset + 4])
+        out.append((raw[offset + 4 : offset + 8], raw[offset + 8 : offset + 8 + length]))
+        offset += 12 + length
+    return out
+
+
+def _rebuild(chunks: list[tuple[bytes, bytes]]) -> bytes:
+    return b"\x89PNG\r\n\x1a\n" + b"".join(_chunk(t, p) for t, p in chunks)
+
+
+def _idat_png(payload: bytes, source: bytes | None = None) -> bytes:
+    """`source`'s IHDR with every IDAT replaced by one carrying `payload`."""
+    chunks = [
+        (t, p) for t, p in _chunks(source or _png((8, 8))) if t != b"IDAT"
+    ]
+    return _rebuild(chunks[:1] + [(b"IDAT", payload)] + chunks[1:])
+
+
+def test_a_png_with_a_nonempty_iend_is_rejected() -> None:
+    chunks = [(t, b"x" if t == b"IEND" else p) for t, p in _chunks(_png((32, 32)))]
+    _rejects(_rebuild(chunks), "ICON_INVALID_IMAGE")
+
+
+def test_a_png_with_a_duplicate_ihdr_is_rejected() -> None:
+    chunks = _chunks(_png((32, 32)))
+    _rejects(_rebuild([chunks[0], chunks[0], *chunks[1:]]), "ICON_INVALID_IMAGE")
+
+
+def test_a_png_whose_ihdr_is_not_the_first_chunk_is_rejected() -> None:
+    chunks = _chunks(_png((32, 32)))
+    _rejects(_rebuild([(b"tEXt", b"k\x00v"), *chunks]), "ICON_INVALID_IMAGE")
+
+
+@pytest.mark.parametrize(
+    ("name", "field", "value"),
+    [
+        ("bit depth 0", 8, 0),
+        ("bit depth 3", 8, 3),
+        ("bit depth 32", 8, 32),
+        ("colour type 1", 9, 1),
+        ("colour type 5", 9, 5),
+        ("compression method", 10, 1),
+        ("filter method", 11, 1),
+        ("interlace method", 12, 2),
+    ],
+)
+def test_a_png_with_invalid_ihdr_fields_is_rejected(name: str, field: int, value: int) -> None:
+    """Thirteen bytes of IHDR describe the image; a decoder that disagrees with
+    any of them is running on structure nobody validated."""
+    chunks = _chunks(_png((32, 32)))
+    payload = bytearray(chunks[0][1])
+    payload[field] = value
+    _rejects(_rebuild([(b"IHDR", bytes(payload)), *chunks[1:]]), "ICON_INVALID_IMAGE")
+
+
+def test_a_png_carrying_an_unknown_critical_chunk_is_rejected() -> None:
+    """A critical chunk a decoder does not define must not be decoded at all."""
+    chunks = _chunks(_png((32, 32)))
+    _rejects(_rebuild([chunks[0], (b"ABCD", b""), *chunks[1:]]), "ICON_INVALID_IMAGE")
+
+
+def test_an_unknown_ancillary_chunk_is_still_accepted() -> None:
+    """The mirror of the case above: lowercase-first means "safe to ignore", and
+    ordinary PNGs carry plenty of them."""
+    chunks = _chunks(_png((32, 32)))
+    icon = normalize_icon(_rebuild([chunks[0], (b"mkBS", b"junk"), *chunks[1:]]))
+    assert (icon.width, icon.height) == (32, 32)
+
+
+def test_a_png_whose_idat_stream_has_no_zlib_trailer_is_rejected() -> None:
+    """Pillow has all the pixels it needs before the adler32 and never asks
+    whether the stream finished, so only `decompressobj.eof` can tell."""
+    raw = _png((64, 64))
+    stream = b"".join(p for t, p in _chunks(raw) if t == b"IDAT")
+    _rejects(_idat_png(stream[:-4], raw), "ICON_INVALID_IMAGE")
+
+
+def test_a_png_whose_idat_inflates_past_its_declared_size_is_rejected() -> None:
+    """The decompression is capped at what the validated IHDR implies, so a
+    stream that keeps producing pixels for an 8x8 image is refused mid-inflate
+    rather than buffered."""
+    bomb = zlib.compress(b"\x00" * (4 * 1024 * 1024), 9)
+    assert len(bomb) < 32 * 1024, "the fixture must stay small — that is the point"
+    _rejects(_idat_png(bomb), "ICON_INVALID_IMAGE")
+
+
+@pytest.mark.parametrize("mode", ["L", "LA", "P", "RGB", "RGBA"])
+def test_every_legitimate_png_colour_type_is_still_accepted(mode: str) -> None:
+    """The bit-depth/colour-type table has to admit real encoders' output."""
+    icon = normalize_icon(_encode(_image((32, 32), "RGBA").convert(mode), "PNG"))
+    assert (icon.width, icon.height) == (32, 32)
+
+
+def test_bytes_after_a_valid_iend_are_still_tolerated() -> None:
+    """Unchanged behaviour: the re-encode drops them, and that is covered
+    elsewhere — this pins that the stricter walk did not start refusing them."""
+    icon = normalize_icon(_png((32, 32)) + CANARY)
+    assert CANARY not in icon.data
+
+
 def test_an_oversized_webp_header_never_reaches_image_open(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

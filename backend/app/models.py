@@ -505,6 +505,16 @@ class DeliveryTask(TimestampMixin, Base):
         Index("ix_delivery_tasks_assignee_status", "assignee_user_id", "status"),
         # The review queue.
         Index("ix_delivery_tasks_project_status", "project_id", "status"),
+        # The cross-project reviews queue, ordered oldest-waiting-first. Partial:
+        # `in_review` is a small slice of a large table, so the index stays small
+        # and only a submit or an accept pays to maintain it.
+        Index(
+            "ix_delivery_tasks_review_queue",
+            "submitted_at",
+            "id",
+            sqlite_where=text("status = 'in_review'"),
+            postgresql_where=text("status = 'in_review'"),
+        ),
         SQLITE_AUTOINCREMENT,
     )
 
