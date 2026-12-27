@@ -6,7 +6,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from .. import db as app_db
@@ -14,11 +14,30 @@ from ..attendance_sheet import import_attendance_sheet
 from ..config import Settings
 from ..db import utc_now
 from ..models import BackgroundJob, SheetSyncRun
+from ..redaction import redact_credentials
 from .queue import claim_next_job, complete_job, enqueue_job, fail_job
 
 JOB_TYPE_ATTENDANCE_IMPORT = "attendance_sheet_import"
 PERIODIC_DEDUP_KEY = "periodic-attendance-import"
+# Fixed signed bigint, shared by every scheduler and periodic completion transaction.
+PERIODIC_LOCK_KEY = 0x5349474D4153594E
 logger = logging.getLogger("uvicorn.error")
+
+
+def _lock_periodic(db: Session) -> None:
+    """Serialize terminal history + enqueue with completion until commit/rollback."""
+    dialect = db.get_bind().dialect.name
+    if dialect == "postgresql":
+        db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": PERIODIC_LOCK_KEY})
+    elif dialect == "sqlite":
+        connection = db.connection()
+        # Session autobegin does not imply sqlite3 has begun a real transaction.
+        if not connection.connection.driver_connection.in_transaction:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+        else:
+            # Upgrade a deferred transaction without discarding caller work.
+            # This also safely retains an existing write lock; no rows change.
+            connection.exec_driver_sql("UPDATE background_jobs SET id = id WHERE 0")
 
 
 def enqueue_attendance_import(
@@ -46,10 +65,11 @@ def process_next_sheet_sync_job(
     if job is None:
         return None
     job_id = job.id
+    periodic = job.dedup_key == PERIODIC_DEDUP_KEY
     # Terminal retries form a new periodic job. Keep the previous series' 8x
     # delay until a success, instead of resetting a persistent outage to 1x.
     previous_failed = False
-    if job.dedup_key == PERIODIC_DEDUP_KEY:
+    if periodic:
         previous = db.scalar(select(BackgroundJob.status).where(
             BackgroundJob.job_type == JOB_TYPE_ATTENDANCE_IMPORT,
             BackgroundJob.dedup_key == PERIODIC_DEDUP_KEY,
@@ -66,11 +86,15 @@ def process_next_sheet_sync_job(
             sync_type="attendance_import", status="failed", started_at=started,
             finished_at=now or utc_now(), error_message="Attendance import raised unexpectedly",
         )
+    if run.status != "success" and run.error_message:
+        run.error_message = redact_credentials(run.error_message)
     # The importer can return an unpersisted failure if its best-effort audit
     # write failed. Retry that write; if the DB is still down, the lease recovers.
     if run.id is None:
         db.add(run)
         db.commit()
+    if periodic:
+        _lock_periodic(db)
     finished = now or utc_now()
     if run.status == "success":
         job = complete_job(db, job_id, worker_id=worker_id, result_run_id=run.id, now=finished)
@@ -86,6 +110,15 @@ def process_next_sheet_sync_job(
 
 
 def _enqueue_periodic(db: Session, settings: Settings, now: datetime) -> None:
+    _lock_periodic(db)
+    active = db.scalar(select(BackgroundJob.id).where(
+        BackgroundJob.job_type == JOB_TYPE_ATTENDANCE_IMPORT,
+        BackgroundJob.dedup_key == PERIODIC_DEDUP_KEY,
+        BackgroundJob.status.in_(("pending", "running")),
+    ).limit(1))
+    if active is not None:
+        db.commit()  # Release the transaction lock on the no-op path too.
+        return
     # Terminal history preserves the cadence through restarts and across workers.
     latest = db.scalar(select(BackgroundJob).where(
         BackgroundJob.job_type == JOB_TYPE_ATTENDANCE_IMPORT,

@@ -1244,11 +1244,16 @@ def reconcile_databases(
 
         for table in domain_tables():
             if table.name in PG_ONLY_TABLES and not (include_auth_sessions and table.name == "auth_sessions"):
-                report.skipped[table.name] = (
-                    "pg only by design: an ADR 0003 platform table, newer than the legacy"
-                    " app, so a legacy snapshot cannot have it. Pass"
-                    " --include-auth-sessions to demand it on both sides."
-                )
+                if table.name == "auth_sessions":
+                    report.skipped[table.name] = (
+                        "pg only by design: an ADR 0003 platform table, newer than the legacy"
+                        " app, so a legacy snapshot cannot have it. Pass"
+                        " --include-auth-sessions to demand it on both sides."
+                    )
+                else:
+                    report.skipped[table.name] = (
+                        "pg only runtime table, newer than the legacy app; unconditionally skipped."
+                    )
                 continue
             absent = [
                 side.label

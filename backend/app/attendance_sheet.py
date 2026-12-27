@@ -35,6 +35,7 @@ from .google_sheets import (
     resolve_spreadsheet_id,
 )
 from .models import AttendanceRecord, SheetSyncRun
+from .redaction import redact_credentials
 from .services import (
     calculate_attendance_status,
     get_active_policy,
@@ -270,6 +271,7 @@ def _record_failed_run(db: Session, started: datetime, message: str) -> SheetSyn
     if even this commit fails (e.g. SQLite write contention with an unrelated writer), roll
     back and return an unpersisted failed run rather than raise — the import contract is
     'never raises', so neither the auto-sync loop nor the endpoint can blow up on a failure."""
+    message = redact_credentials(message)
     try:
         db.rollback()  # drop any partial/aborted transaction from a failed apply or commit
         with _import_lock:

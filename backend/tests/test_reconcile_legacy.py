@@ -534,6 +534,10 @@ def test_clean_match_passes_every_check_category(pair: Pair) -> None:
     assert len(report.tables) == 15
     assert set(report.skipped) == {"auth_sessions", "background_jobs"}
     assert "pg only" in report.skipped["auth_sessions"]
+    assert "--include-auth-sessions" in report.skipped["auth_sessions"]
+    assert "--include-auth-sessions" not in report.skipped["background_jobs"]
+    assert "runtime" in report.skipped["background_jobs"]
+    assert "unconditionally skipped" in report.skipped["background_jobs"]
     assert "attendance_records" in report.tables
     assert report.warnings() == []
 

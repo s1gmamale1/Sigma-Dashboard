@@ -3,17 +3,18 @@
 Only Google I/O is mocked; importer, audit persistence and queue use the real DB.
 """
 import asyncio
+import logging
 import json
 import importlib.util
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
-from threading import Barrier
+from threading import Barrier, Event
 
 import pytest
 from fastapi.testclient import TestClient
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from sqlalchemy import create_engine, delete, inspect, select
+from sqlalchemy import create_engine, delete, event, inspect, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -24,6 +25,7 @@ from backend.app.jobs import sheet_sync
 from backend.app.jobs.queue import LeaseLostError, claim_next_job, complete_job, enqueue_job, fail_job
 from backend.app.jobs.sheet_sync import enqueue_attendance_import, process_next_sheet_sync_job
 from backend.app.models import AttendanceRecord, BackgroundJob, Person, SheetSyncRun
+from backend.app.redaction import redact_credentials
 from backend.tests.conftest import assert_envelope, user_headers
 
 NOW = datetime(2026, 12, 27, tzinfo=timezone.utc)
@@ -532,3 +534,203 @@ def test_import_result_cannot_overwrite_taken_over_lease(db, db_engine, settings
     db.refresh(job)
     assert job.status == "running" and job.lease_owner == "rival" and job.result_run_id is None
     assert len(list(db.scalars(select(SheetSyncRun)))) == 1
+
+
+@pytest.mark.parametrize("failed,delay", [(False, 60), (True, 480)])
+def test_periodic_scheduler_serializes_with_completion(db_engine, tmp_path, settings, monkeypatch, failed, delay):
+    # Separate physical connections are essential: StaticPool cannot model this race.
+    engine = db_engine
+    if engine.dialect.name == "sqlite":
+        engine = create_engine(f"sqlite:///{tmp_path / 'periodic.db'}", connect_args={"timeout": 10})
+        Base.metadata.create_all(engine)
+    completing, release_completion = Event(), Event()
+    scheduling, scheduled = Event(), Event()
+    operation = sheet_sync.fail_job if failed else sheet_sync.complete_job
+
+    def pause_completion(*args, **kwargs):
+        completing.set()
+        assert release_completion.wait(10)
+        return operation(*args, **kwargs)
+
+    def observe_schedule(conn, cursor, statement, parameters, context, executemany):
+        if context.execution_options.get("race_scheduler"):
+            scheduling.set()
+
+    def fetch(_):
+        if failed:
+            raise RuntimeError("Synthetic outage")
+        return []
+
+    monkeypatch.setattr(attendance_sheet, "_fetch_attendance_rows", fetch)
+    monkeypatch.setattr(sheet_sync, "fail_job" if failed else "complete_job", pause_completion)
+    event.listen(engine, "before_cursor_execute", observe_schedule)
+
+    def complete():
+        with Session(engine, expire_on_commit=False) as session:
+            process_next_sheet_sync_job(session, settings, worker_id="racing", now=NOW)
+
+    def schedule():
+        with Session(engine) as session:
+            session.connection(execution_options={"race_scheduler": True})
+            try:
+                sheet_sync._enqueue_periodic(session, settings, NOW)
+            finally:
+                scheduled.set()
+
+    try:
+        with Session(engine) as session:
+            job, _ = enqueue_attendance_import(session, run_after=NOW)
+            job.max_attempts = 1  # Failure is terminal, so the next series needs 8x cadence.
+            session.commit()
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            completion = executor.submit(complete)
+            try:
+                assert completing.wait(10)
+                scheduler = executor.submit(schedule)
+                assert scheduling.wait(10)
+                # A scheduler must wait for the in-flight completion transaction.
+                assert not scheduled.wait(0.3)
+            finally:
+                release_completion.set()
+            completion.result(timeout=10)
+            scheduler.result(timeout=10)
+        with Session(engine) as session:
+            terminal = session.scalar(select(BackgroundJob).where(BackgroundJob.status.in_(("succeeded", "failed"))))
+            pending = session.scalar(select(BackgroundJob).where(BackgroundJob.status == "pending"))
+            assert pending is not None
+            assert utc(pending.run_after) >= utc(terminal.finished_at) + timedelta(seconds=delay)
+    finally:
+        event.remove(engine, "before_cursor_execute", observe_schedule)
+        if engine is not db_engine:
+            engine.dispose()
+
+
+@pytest.mark.parametrize("transaction", ["autobegin", "deferred", "write"])
+def test_periodic_schedule_preserves_existing_transaction(db, settings, transaction):
+    if transaction == "deferred" and db.get_bind().dialect.name == "sqlite":
+        db.connection().exec_driver_sql("BEGIN")
+    else:
+        db.scalar(select(BackgroundJob.id))  # SQLAlchemy autobegin, not necessarily a SQLite BEGIN.
+    unrelated = BackgroundJob(job_type="unrelated", run_after=NOW)
+    db.add(unrelated)
+    if transaction == "write":
+        db.flush()
+    sheet_sync._enqueue_periodic(db, settings, NOW)
+    assert db.get(BackgroundJob, unrelated.id) is not None
+    assert len(list(db.scalars(select(BackgroundJob)))) == 2
+
+
+def test_worker_redacts_credentials_when_failed_audit_cannot_persist(db, settings, monkeypatch, caplog):
+    # All credential canaries below are synthetic, never runtime credentials.
+    secrets = ["SyntheticPass123", "synthetic-bearer-999", "synthetic-query-999"]
+    message = ("postgresql://admin:" + secrets[0] + "@db.invalid/sigma?token=" + secrets[2]
+               + " Authorization: Bearer " + secrets[1])
+
+    def fetch(_):
+        raise RuntimeError(message)
+
+    commit = db.commit
+    failed_audit = False
+
+    def transient_audit_failure():
+        nonlocal failed_audit
+        if not failed_audit and any(isinstance(row, SheetSyncRun) for row in db.new):
+            failed_audit = True
+            raise RuntimeError("Synthetic audit write failure")
+        return commit()
+
+    enqueue_attendance_import(db, run_after=NOW)
+    db.commit()
+    monkeypatch.setattr(attendance_sheet, "_fetch_attendance_rows", fetch)
+    monkeypatch.setattr(db, "commit", transient_audit_failure)
+    monkeypatch.setattr(attendance_sheet.logger, "disabled", False)
+    monkeypatch.setattr(attendance_sheet.logger, "propagate", True)
+    with caplog.at_level(logging.WARNING, logger="uvicorn.error"):
+        job, run = process_next_sheet_sync_job(db, settings, worker_id="redaction", now=NOW)
+    assert failed_audit and run.id is not None and job.status == "pending"
+    assert any("could not persist failed SheetSyncRun" in record.getMessage() for record in caplog.records)
+    for secret in secrets:
+        assert secret not in caplog.text
+        assert all(secret not in str(record.__dict__) for record in caplog.records)
+        assert secret not in job.last_error
+        assert secret not in run.error_message
+
+
+@pytest.mark.parametrize("message,secret", [
+    ("https://name:synthetic-url@host.invalid/path", "synthetic-url"),
+    ("password=synthetic-password", "synthetic-password"),
+    ("passwd='synthetic passwd'", "synthetic passwd"),
+    ('"secret": "synthetic secret"', "synthetic secret"),
+    ("?token=synthetic-token&other=ok", "synthetic-token"),
+    ("API_KEY=synthetic-key", "synthetic-key"),
+    ("Authorization: Bearer synthetic-bearer", "synthetic-bearer"),
+    ("Authorization: Basic c3ludGhldGlj", "c3ludGhldGlj"),
+])
+def test_worker_redacts_error_at_boundary(db, settings, monkeypatch, message, secret):
+    # Simulate an importer returning an unsanitized failure, independently of audit logging.
+    monkeypatch.setattr(sheet_sync, "import_attendance_sheet", lambda *_: SheetSyncRun(
+        sync_type="attendance_import", status="failed", started_at=NOW,
+        finished_at=NOW, error_message=message,
+    ))
+    enqueue_attendance_import(db, run_after=NOW)
+    db.commit()
+    job, _ = process_next_sheet_sync_job(db, settings, worker_id="boundary", now=NOW)
+    assert secret not in job.last_error
+    assert "[redacted]" in job.last_error
+    assert redact_credentials(job.last_error) == job.last_error
+
+
+def test_periodic_history_cannot_go_stale_before_enqueue(db_engine, tmp_path, settings, monkeypatch):
+    engine = db_engine
+    if engine.dialect.name == "sqlite":
+        engine = create_engine(f"sqlite:///{tmp_path / 'history.db'}", connect_args={"timeout": 10})
+        Base.metadata.create_all(engine)
+    fetching, release_fetch = Event(), Event()
+    enqueue = sheet_sync.enqueue_attendance_import
+
+    def fetch(_):
+        fetching.set()
+        assert release_fetch.wait(10)
+        return []
+
+    def complete():
+        with Session(engine, expire_on_commit=False) as session:
+            process_next_sheet_sync_job(session, settings, worker_id="history-race", now=NOW)
+
+    try:
+        with Session(engine) as session:
+            session.add(BackgroundJob(
+                job_type=sheet_sync.JOB_TYPE_ATTENDANCE_IMPORT, dedup_key=sheet_sync.PERIODIC_DEDUP_KEY,
+                status="succeeded", finished_at=NOW - timedelta(days=1), run_after=NOW - timedelta(days=1),
+            ))
+            session.commit()
+            enqueue(session, run_after=NOW)
+            session.commit()
+        monkeypatch.setattr(attendance_sheet, "_fetch_attendance_rows", fetch)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            completion = executor.submit(complete)
+
+            def finish_between_history_and_enqueue(*args, **kwargs):
+                # Regression: the old scheduler reads yesterday's history, then
+                # another worker commits completion before the deduped insert.
+                release_fetch.set()
+                completion.result(timeout=10)
+                return enqueue(*args, **kwargs)
+
+            monkeypatch.setattr(sheet_sync, "enqueue_attendance_import", finish_between_history_and_enqueue)
+            try:
+                assert fetching.wait(10)
+                with Session(engine) as session:
+                    sheet_sync._enqueue_periodic(session, settings, NOW)
+            finally:
+                release_fetch.set()
+            completion.result(timeout=10)
+        with Session(engine) as session:
+            # With an active job the fixed scheduler returns early. Its next
+            # tick must use the newly committed completion, never old history.
+            sheet_sync._enqueue_periodic(session, settings, NOW)
+            pending = session.scalar(select(BackgroundJob).where(BackgroundJob.status == "pending"))
+            assert utc(pending.run_after) >= NOW + timedelta(seconds=60)
+    finally:
+        if engine is not db_engine:
+            engine.dispose()
