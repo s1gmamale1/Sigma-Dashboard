@@ -130,3 +130,29 @@ the same generic 404 the table uses:
   withhold. A *non-numeric* segment stays FastAPI's 422: that is a malformed request, not
   a lookup for an object. Legacy `/api/v1` routes outside the `platform` prefix are
   unchanged.
+
+## The Reviews queue (W5)
+
+`GET /api/v1/platform/reviews` is the one **cross-project** delivery read, so it has no
+`{project_id}` to authorize against and does not appear as a column-wise row above. Its
+rule, instead:
+
+- The area gate is the same `require_area("projects")` read gate; a denied area is the
+  same generic 404.
+- Per row, the queue applies **acceptance authority**: only `admin` or `manager` authority
+  on the owning project may accept (see `task.accept` in the matrix), so the queue returns
+  only tasks in projects where this actor resolves to `admin` or `manager`. Every other
+  caller — a `viewer`, and a PM with no `kind='manager'` row — gets
+  `{"items": [], "total": 0}`, the same way `project.list` expresses "you cannot tell it
+  exists" as an empty list rather than a 404. A queue that listed work the caller cannot
+  act on would be a disclosure channel.
+- `project_id` narrows the queue but never confirms existence: a project this actor has no
+  manager authority on returns the same **empty list** as a `project_id` that does not
+  exist. There is no 404 on this route for an object reason, only for a denied area.
+- The authority predicate is expressed in **SQL**, as a join against the caller's
+  membership and their live `users.role` — the only place a delivery authorization rule
+  exists twice, because a cross-project filter cannot be a Python function. It is pinned by
+  `test_the_queue_sql_equals_project_authority` in `backend/tests/test_w5_read_models.py`,
+  which asserts the set of project ids the SQL admits equals the set for which
+  `project_authority` resolves to `admin` or `manager` — including the stale-row case,
+  where a `viewer` holding `kind='manager'` resolves to `member` and sees nothing.

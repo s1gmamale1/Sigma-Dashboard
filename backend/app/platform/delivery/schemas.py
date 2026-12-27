@@ -8,7 +8,7 @@ not a concurrency token, and is never serialized or accepted (§2.1).
 from datetime import date, datetime
 from typing import Any, ClassVar, Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from ...schemas import DeliveryErrorCode, StrictModel, UserRole
 
@@ -96,6 +96,130 @@ class NullRejectingPatch(StrictModel):
 # --------------------------------------------------------------------------- #
 
 
+class Ratio(StrictModel):
+    """Two integers, never a float and never a percentage. The client formats it."""
+
+    numerator: int
+    denominator: int
+
+
+# --------------------------------------------------------------------------- #
+# Capabilities (plan §6.1) — authority computed server-side.
+#
+# **Explicit required properties, not `dict[str, ActionState]`.** A string-keyed dict
+# types the *values* but leaves arbitrary keys valid, so removing or renaming
+# `project.create` would not be a compile error in `web/` (r5 minor 2). One model per
+# object, with every key a required field, is what makes a dropped key fail the generated
+# types. The dotted names stay the wire format: each field carries the dotted alias and
+# FastAPI serializes by alias, so the JSON is unchanged from the plan's examples.
+# --------------------------------------------------------------------------- #
+
+
+class ActionState(StrictModel):
+    """One capability.
+
+    - `authorized` — may this actor perform this action on this object: role, area,
+      project authority, assignment. **Never** depends on the object's status.
+    - `eligible` — would it succeed against this object's **current state**. `null` means
+      "not decidable at read time", because the outcome depends on the request body a
+      read does not have; the write's own error is the answer and the UI must not pretend
+      otherwise.
+    - `reason` — when `eligible` is `false`, the exact stable `error.code` the write would
+      return. **An unauthorized action never carries a reason**: `authorized: false`
+      always comes with `reason: null`, so "you are not a manager here" and "this is not
+      actionable" are not distinguishable beyond what `my_authority` already says.
+    """
+
+    authorized: bool
+    eligible: bool | None = None
+    reason: DeliveryErrorCode | None = None
+
+
+def _capability(alias: str) -> Any:
+    """A required capability field published under its dotted wire name."""
+    return Field(alias=alias, serialization_alias=alias)
+
+
+class CapabilityModel(StrictModel):
+    """Aliased by the dotted key, but still constructible by field name in Python."""
+
+    model_config = ConfigDict(extra="forbid", from_attributes=True, populate_by_name=True)
+
+
+class PortfolioActions(CapabilityModel):
+    """The collection's own capability. It lives in a **typed `data` field, never
+    `meta`**: `Envelope.meta` is an unrestricted `dict[str, Any]` that generates as
+    `[key: string]: unknown`, so a capability placed there would get no field-level
+    typing and no drift protection."""
+
+    project_create: ActionState = _capability("project.create")
+
+
+class ProjectActions(CapabilityModel):
+    """Everything on this object is authorization-only: each outcome turns on a value in
+    the request body (a slug or title collision, the requested `status`, `user_id`,
+    `kind`, weight, assignee, or the committed task-id set a baseline compares)."""
+
+    project_update: ActionState = _capability("project.update")
+    member_add: ActionState = _capability("member.add")
+    milestone_create: ActionState = _capability("milestone.create")
+    task_create: ActionState = _capability("task.create")
+    scope_baseline_set: ActionState = _capability("scope.baseline_set")
+    repo_link_create: ActionState = _capability("repo_link.create")
+
+
+class MilestoneActions(CapabilityModel):
+    milestone_update: ActionState = _capability("milestone.update")
+    milestone_delete: ActionState = _capability("milestone.delete")
+
+
+class MemberActions(CapabilityModel):
+    member_update: ActionState = _capability("member.update")
+    member_delete: ActionState = _capability("member.delete")
+
+
+class TaskActions(CapabilityModel):
+    task_update: ActionState = _capability("task.update")
+    task_submit: ActionState = _capability("task.submit")
+    task_accept: ActionState = _capability("task.accept")
+    task_reopen: ActionState = _capability("task.reopen")
+    task_commit: ActionState = _capability("task.commit")
+    task_uncommit: ActionState = _capability("task.uncommit")
+
+
+class RepoLinkActions(CapabilityModel):
+    repo_link_delete: ActionState = _capability("repo_link.delete")
+
+
+class UserRef(StrictModel):
+    """A person named on a read, from `users.username` / `users.display_name` only.
+
+    Never a password, a session or an account flag: the W5 reads inherit the existing
+    allowlist discipline rather than widening it.
+    """
+
+    user_id: int
+    username: str
+    display_name: str
+
+
+class ManagerRef(UserRef):
+    """A project manager, addressable without a second call.
+
+    `member_version` is here because `PATCH`/`DELETE` on a member take `If-Match`
+    against the **membership's** version, not the project's — `member_id` alone would
+    still force a `GET /members` before any change (plan §3.2).
+    """
+
+    member_id: int
+    member_version: int
+
+
+class MilestoneRef(StrictModel):
+    id: int
+    title: str
+
+
 class ProjectOut(StrictModel):
     id: int
     slug: str
@@ -125,17 +249,61 @@ class RepoLinkOut(StrictModel):
     created_at: datetime
 
 
+class RepoLinkDetail(RepoLinkOut):
+    """The repo link as the project detail read returns it.
+
+    `repo_link.delete` is published **on the link**, not on the project, because the
+    delete names the link in its path: `DELETE /{project_id}/repo-link/{repo_link_id}`.
+    """
+
+    allowed_actions: RepoLinkActions
+
+
+class ProjectProgress(StrictModel):
+    """The portfolio's per-project progress, derived exactly as `/progress` derives it.
+
+    Screens key completion on `complete`, **never** on the ratio: 60000/60001 rounds to
+    100.00 % and is not complete, and zero committed units is "nothing committed", not
+    "everything accepted".
+    """
+
+    ratio: Ratio
+    complete: bool
+
+
 class ProjectDetail(ProjectOut):
     """A single project read: the row plus what the caller may do with it."""
 
     my_authority: ProjectAuthority
-    repo_link: RepoLinkOut | None = None
+    repo_link: RepoLinkDetail | None = None
     counts: ProjectCounts
+    #: `delivery_projects.created_by_user_id` → `users` (plan §3.2).
+    created_by: UserRef | None = None
+    #: `kind='manager'` rows whose account tier still carries manager authority.
+    managers: list[ManagerRef] = Field(default_factory=list)
+    allowed_actions: ProjectActions
+
+
+class ProjectSummary(ProjectOut):
+    """A portfolio item: the row plus the four batched rollups of plan §3.1."""
+
+    my_authority: ProjectAuthority
+    counts: ProjectCounts
+    progress: ProjectProgress
+    created_by: UserRef | None = None
+    managers: list[ManagerRef] = Field(default_factory=list)
+    allowed_actions: ProjectActions
 
 
 class ProjectList(StrictModel):
-    items: list[ProjectOut]
+    items: list[ProjectSummary]
     total: int
+    #: **Required**, so every return path builds it — explicitly including the empty-list
+    #: early return for a caller whose visible set is empty. That path is the one a
+    #: Project Manager with no assignments takes, and it is exactly the caller who most
+    #: needs to be told they may create a project: an absent map there would hide the
+    #: "New project" control from the only person who can use it.
+    allowed_actions: PortfolioActions
 
 
 class MemberOut(StrictModel):
@@ -150,8 +318,15 @@ class MemberOut(StrictModel):
     created_at: datetime
 
 
+class MemberListItem(MemberOut):
+    """A membership as the members list reads it. The writes keep returning the plain
+    `MemberOut`, so no write response owes a capability map."""
+
+    allowed_actions: MemberActions
+
+
 class MemberList(StrictModel):
-    items: list[MemberOut]
+    items: list[MemberListItem]
     total: int
 
 
@@ -168,8 +343,30 @@ class MilestoneOut(StrictModel):
     updated_at: datetime
 
 
+class MilestoneRollup(StrictModel):
+    """The same numbers `/progress` derives per milestone, over the committed set.
+
+    A milestone with no committed task reports zeros and `complete: false`, matching the
+    empty-scope rule.
+    """
+
+    committed_weight: int
+    accepted_weight: int
+    committed_task_count: int
+    accepted_task_count: int
+    complete: bool
+
+
+class MilestoneListItem(MilestoneOut):
+    """A milestone as the Milestones tab reads it, so the tab need not call `/progress`
+    and re-match ids client-side."""
+
+    rollup: MilestoneRollup
+    allowed_actions: MilestoneActions
+
+
 class MilestoneList(StrictModel):
-    items: list[MilestoneOut]
+    items: list[MilestoneListItem]
     total: int
 
 
@@ -269,9 +466,30 @@ class TaskOut(StrictModel):
     updated_at: datetime
 
 
+class TaskRefs(TaskOut):
+    """A task with its four id columns resolved, via the §3.0 batch lookups."""
+
+    assignee: UserRef | None = None
+    submitted_by: UserRef | None = None
+    accepted_by: UserRef | None = None
+    milestone: MilestoneRef | None = None
+    allowed_actions: TaskActions
+    #: The statuses this actor may move this task to **from its current status**. `[]`
+    #: for an `in_review` or `accepted` task: neither has an outgoing `PATCH` edge.
+    allowed_status_targets: list[TaskStatus] = Field(default_factory=list)
+    #: The fields this actor may edit on **this** task now — authority's list, minus
+    #: `weight` once committed and `status` when no target is reachable.
+    editable_fields: list[str] = Field(default_factory=list)
+
+
 class TaskList(StrictModel):
-    items: list[TaskOut]
+    items: list[TaskRefs]
     total: int
+
+
+#: The three orderings the board may ask for. `id` stays the default so no W4 caller
+#: changes behaviour (plan §3.5).
+TaskOrder = Literal["id", "board", "review_age"]
 
 
 class TaskCreate(StrictModel):
@@ -341,9 +559,33 @@ class ScopeEventOut(StrictModel):
     created_at: datetime
 
 
+class ScopeEventItem(ScopeEventOut):
+    """A scope event with its actor named — `delivery_scope_events.actor_user_id` →
+    `users`, hydrated by the single batched lookup. `task_title` is already on the row
+    (the snapshot column that keeps a `SET NULL` row readable)."""
+
+    actor: UserRef | None = None
+
+
 class ActivityList(StrictModel):
-    items: list[ScopeEventOut]
+    items: list[ScopeEventItem]
     total: int
+
+
+class TaskDetail(TaskRefs):
+    """Task detail: the hydrated row plus its own scope-change and reopen story.
+
+    `history` is `delivery_scope_events` filtered to `task_id = :task_id`, newest first.
+    **Baseline events are excluded by construction**: `baseline_set` rows are written
+    with `task_id = NULL` because a baseline is a project-level event. Task detail gets
+    its baseline context from `GET /{project_id}/progress` and
+    `GET /{project_id}/activity?kind=baseline_set`, not from this list — widening the
+    filter would pull unbounded project-wide rows into one task's list and could not use
+    `ix_delivery_scope_events_task`.
+    """
+
+    history: list[ScopeEventItem] = Field(default_factory=list)
+    history_total: int = 0
 
 
 class BaselineOut(StrictModel):
@@ -372,18 +614,13 @@ class RepoLinkCreate(StrictModel):
     _id_not_blank = field_validator("provider_repo_id")(_blank_to_error)
 
 
-class Ratio(StrictModel):
-    """Two integers, never a float and never a percentage. The client formats it."""
-
-    numerator: int
-    denominator: int
-
-
 class ProgressBaseline(StrictModel):
     sequence: int
     committed_weight: int
     committed_task_count: int
     created_at: datetime
+    #: `delivery_scope_baselines.created_by_user_id`, hydrated (plan §3.3).
+    created_by: UserRef | None = None
 
 
 class ScopeDelta(StrictModel):
@@ -403,6 +640,9 @@ class ReopenedTask(StrictModel):
     task_id: int
     count: int
     last_at: datetime
+    #: `delivery_scope_events.task_title` — the snapshot column that exists precisely so
+    #: a `SET NULL` row stays readable. Without it the reopen panel shows bare task ids.
+    task_title: str | None = None
 
 
 class Reopens(StrictModel):
@@ -424,6 +664,22 @@ class MilestoneProgress(StrictModel):
     complete: bool
 
 
+class StatusBreakdown(StrictModel):
+    """One row of `by_status`. Always present for every status, including zeros."""
+
+    status: TaskStatus
+    task_count: int
+    #: Every task's weight at this status, committed or not.
+    weight: int
+    #: Only the committed ones — the slice that moves the ratio's denominator.
+    committed_weight: int
+
+
+class AcceptedTrendPoint(StrictModel):
+    week_start: date
+    accepted_weight: int
+
+
 class ProgressOut(StrictModel):
     """Derived at read time. Nothing stored, nothing cached, nothing settable."""
 
@@ -441,3 +697,83 @@ class ProgressOut(StrictModel):
     reopens: Reopens
     uncommitted: UncommittedScope
     milestones: list[MilestoneProgress]
+    #: One entry per status in `DELIVERY_TASK_STATUSES` order, always all four, derived
+    #: from the same single task scan — no extra query.
+    by_status: list[StatusBreakdown] = Field(default_factory=list)
+    #: Weekly **cumulative** committed weight of tasks *currently* accepted, bucketed by
+    #: `accepted_at` (ISO week, Monday, UTC). At most the last 12 weeks ending with the
+    #: current week, and never starting before the week of `delivery_projects.created_at`.
+    #: The last point equals `ratio.numerator`.
+    #:
+    #: **A reopen removes that task from the whole series**, not just from the week it was
+    #: reopened in: `reopen` clears `accepted_at`, so the task has no bucket at all and
+    #: every cumulative point drops by its weight. The series answers "what is accepted
+    #: now, and when was it accepted", never "what was accepted as of that week".
+    accepted_trend: list[AcceptedTrendPoint] = Field(default_factory=list)
+
+
+# --------------------------------------------------------------------------- #
+# The Reviews queue (plan §4) — the one cross-project read.
+# --------------------------------------------------------------------------- #
+
+
+class ProjectRef(StrictModel):
+    """The owning project of a queue row, from the page query's own join."""
+
+    id: int
+    slug: str
+    name: str
+
+
+class ReviewItem(StrictModel):
+    task: TaskRefs
+    project: ProjectRef
+    #: `delivery_tasks.submitted_at` — the same column, named for the screen. No new
+    #: source: a task is only in this queue because it was submitted.
+    waiting_since: datetime
+
+
+class AgeBucket(StrictModel):
+    """Lower bound inclusive, upper bound exclusive; the last `max_seconds` is `null`."""
+
+    key: Literal["under_1d", "1d_to_3d", "3d_to_7d", "over_7d"]
+    min_seconds: int
+    max_seconds: int | None
+    count: int
+
+
+class ReviewSummary(StrictModel):
+    """Aggregates over **the same filtered, authorized set as `total`** — independent of
+    `limit` and `offset`, so paging never changes a number on the screen.
+
+    Computed as SQL aggregates, never by loading the set into Python, and against **one**
+    request-time `now` so every bucket and the median agree with each other.
+    """
+
+    total_weight: int
+    project_count: int
+    self_submitted_count: int
+    #: Rows whose task has been reopened at least once (`reopen_count > 0`).
+    reopened_count: int
+    #: `null` when the set is empty. With an even count it is the mean of the two middle
+    #: values, rounded down.
+    median_wait_seconds: int | None
+    oldest_submitted_at: datetime | None
+    age_buckets: list[AgeBucket]
+
+
+class SubmitterRef(UserRef):
+    count: int
+
+
+class ReviewList(StrictModel):
+    items: list[ReviewItem]
+    total: int
+    summary: ReviewSummary
+    #: The submitters present in the authorized set under the `project_id` and
+    #: `assignee_user_id` filters but **ignoring `submitted_by_user_id`** — otherwise the
+    #: control that sets that filter could only ever offer the value already chosen.
+    #: Ordered by `count` descending then `user_id`, capped at 50.
+    submitters: list[SubmitterRef] = Field(default_factory=list)
+    #: The uncapped distinct submitter count, so a capped list is visibly capped.
+    submitters_total: int = 0

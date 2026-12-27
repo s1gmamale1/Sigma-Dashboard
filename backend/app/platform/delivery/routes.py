@@ -8,7 +8,7 @@ bounded retry and the commit — a handler body here only decides and mutates.
 from typing import Union
 
 from fastapi import APIRouter, Depends, Query, Request, Response
-from sqlalchemy import func, select
+from sqlalchemy import and_, case, func, select
 from sqlalchemy.orm import Session
 
 from ...db import get_db
@@ -40,25 +40,41 @@ from .concurrency import (
     versioned_update,
     visible_project_ids,
 )
+from . import authority as authz
 from .errors import DeliveryError
+from .hydrate import user_refs
 from .schemas import (
     ValidationErrorEnvelope,
+    ActionState,
     DeletedOut,
     DeliveryErrorEnvelope,
+    ManagerRef,
+    MemberActions,
     MemberCreate,
     MemberList,
+    MemberListItem,
     MemberOut,
     MemberPatch,
+    MilestoneActions,
     MilestoneCreate,
     MilestoneList,
+    MilestoneListItem,
     MilestoneOut,
     MilestonePatch,
+    MilestoneRollup,
+    PortfolioActions,
+    ProjectActions,
     ProjectCounts,
     ProjectCreate,
     ProjectDetail,
     ProjectList,
     ProjectOut,
     ProjectPatch,
+    ProjectProgress,
+    ProjectSummary,
+    Ratio,
+    RepoLinkActions,
+    RepoLinkDetail,
     RepoLinkOut,
 )
 
@@ -136,6 +152,262 @@ def _milestone_out(milestone: DeliveryMilestone) -> MilestoneOut:
 
 
 # --------------------------------------------------------------------------- #
+# Batched rollups for the W5 read models (plan §3.1, §3.4).
+#
+# Everything below is keyed on the **ids present in one page** and issued once per
+# request. 50 projects x 6 aggregates would be 300 statements written per item;
+# `my_authority` is the easiest of them to miss, because `project_authority` runs one
+# membership query per project for every non-admin caller.
+# --------------------------------------------------------------------------- #
+
+
+def _manager_refs(db: Session, project_ids: list[int]) -> dict[int, list[ManagerRef]]:
+    """`kind='manager'` rows joined to `users`, filtered to the account tiers that still
+    carry manager authority — so the list matches what `project_authority` would resolve
+    for those people rather than listing a stale row's holder as a manager."""
+    rows = db.execute(
+        select(
+            DeliveryProjectMember.project_id,
+            DeliveryProjectMember.id,
+            DeliveryProjectMember.version,
+            User.id,
+            User.username,
+            User.display_name,
+        )
+        .join(User, User.id == DeliveryProjectMember.user_id)
+        .where(
+            DeliveryProjectMember.project_id.in_(project_ids),
+            DeliveryProjectMember.kind == "manager",
+            User.role.in_(("admin", "manager")),
+        )
+        .order_by(DeliveryProjectMember.project_id, DeliveryProjectMember.id)
+    ).all()
+    found: dict[int, list[ManagerRef]] = {}
+    for project_id, member_id, member_version, uid, username, display_name in rows:
+        found.setdefault(project_id, []).append(
+            ManagerRef(
+                user_id=uid,
+                username=username,
+                display_name=display_name,
+                member_id=member_id,
+                member_version=member_version,
+            )
+        )
+    return found
+
+
+def _caller_membership_kinds(db: Session, user: User, project_ids: list[int]) -> dict[int, str]:
+    """`{project_id: kind}` for the caller, over this page only.
+
+    This single map is the input to `my_authority` for every item on the page. The
+    manager-name lookup cannot stand in for it: that lookup returns `kind='manager'`
+    rows, and the caller's own membership is very often `kind='member'`, which it would
+    never see. Skipped entirely for a Global Admin, whose authority is `admin` on every
+    project without a membership row.
+    """
+    if user.role == "admin":
+        return {}
+    rows = db.execute(
+        select(DeliveryProjectMember.project_id, DeliveryProjectMember.kind).where(
+            DeliveryProjectMember.user_id == user.id,
+            DeliveryProjectMember.project_id.in_(project_ids),
+        )
+    ).all()
+    return {project_id: kind for project_id, kind in rows}
+
+
+def _authority_from_kind(user: User, kind: str | None) -> str:
+    """`project_authority`'s rule (`concurrency.py:243-265`) against a batched `kind`."""
+    if user.role == "admin":
+        return "admin"
+    if kind is None:
+        return "none"
+    if kind == "manager" and user.role in ("admin", "manager"):
+        return "manager"
+    return "member"
+
+
+def _task_rollups(db: Session, project_ids: list[int]) -> dict[int, dict[str, int]]:
+    """One pass over `delivery_tasks` yields `tasks`, `committed_tasks`, committed weight,
+    accepted weight and accepted count per project.
+
+    `CASE WHEN` rather than `FILTER`: SQLite has no `FILTER` clause on aggregates in the
+    versions this app supports.
+    """
+    committed = DeliveryTask.committed.is_(True)
+    accepted = and_(committed, DeliveryTask.status == "accepted")
+    rows = db.execute(
+        select(
+            DeliveryTask.project_id,
+            func.count(),
+            func.sum(case((committed, 1), else_=0)),
+            func.sum(case((committed, DeliveryTask.weight), else_=0)),
+            func.sum(case((accepted, 1), else_=0)),
+            func.sum(case((accepted, DeliveryTask.weight), else_=0)),
+        )
+        .where(DeliveryTask.project_id.in_(project_ids))
+        .group_by(DeliveryTask.project_id)
+    ).all()
+    return {
+        row[0]: {
+            "tasks": row[1] or 0,
+            "committed_tasks": row[2] or 0,
+            "committed_weight": row[3] or 0,
+            "accepted_tasks": row[4] or 0,
+            "accepted_weight": row[5] or 0,
+        }
+        for row in rows
+    }
+
+
+def _grouped_count(db: Session, model, column, project_ids: list[int]) -> dict[int, int]:
+    rows = db.execute(
+        select(column, func.count()).where(column.in_(project_ids)).group_by(column)
+    ).all()
+    return {row[0]: row[1] or 0 for row in rows}
+
+
+#: A milestone with no committed task. Not "complete": the empty-scope rule again.
+_EMPTY_ROLLUP = MilestoneRollup(
+    committed_weight=0,
+    accepted_weight=0,
+    committed_task_count=0,
+    accepted_task_count=0,
+    complete=False,
+)
+
+
+def _milestone_rollups(
+    db: Session, project_id: int
+) -> tuple[dict[int, MilestoneRollup], dict[int, int]]:
+    """Per-milestone rollup **and** total task count, in one grouped query.
+
+    The rollup's weights and counts are over the *committed* set, exactly as
+    `read_progress` derives them; the total count beside them is what `milestone.delete`
+    needs, because `MILESTONE_NOT_EMPTY` is about **all** tasks, not committed ones. So
+    the committed filter moved out of the `WHERE` and into `CASE WHEN` — one query still,
+    and `FILTER` is unavailable on SQLite.
+    """
+    committed = DeliveryTask.committed.is_(True)
+    accepted = and_(committed, DeliveryTask.status == "accepted")
+    rows = db.execute(
+        select(
+            DeliveryTask.milestone_id,
+            func.count(),
+            func.sum(case((committed, DeliveryTask.weight), else_=0)),
+            func.sum(case((committed, 1), else_=0)),
+            func.sum(case((accepted, DeliveryTask.weight), else_=0)),
+            func.sum(case((accepted, 1), else_=0)),
+        )
+        .where(
+            DeliveryTask.project_id == project_id,
+            DeliveryTask.milestone_id.is_not(None),
+        )
+        .group_by(DeliveryTask.milestone_id)
+    ).all()
+    found: dict[int, MilestoneRollup] = {}
+    task_counts: dict[int, int] = {}
+    for milestone_id, total, committed_weight, committed_count, accepted_weight, accepted_count in rows:
+        committed_weight = committed_weight or 0
+        accepted_weight = accepted_weight or 0
+        committed_count = committed_count or 0
+        accepted_count = accepted_count or 0
+        task_counts[milestone_id] = total or 0
+        found[milestone_id] = MilestoneRollup(
+            committed_weight=committed_weight,
+            accepted_weight=accepted_weight,
+            committed_task_count=committed_count,
+            accepted_task_count=accepted_count,
+            complete=(
+                committed_count > 0
+                and accepted_count == committed_count
+                and accepted_weight == committed_weight
+            ),
+        )
+    return found, task_counts
+
+
+def _assigned_task_counts(
+    db: Session, project_id: int, user_ids: list[int]
+) -> dict[int, int]:
+    """`member.delete`'s `MEMBER_HAS_TASKS` fact, for the whole members list in one query
+    over `ix_delivery_tasks_assignee_status`."""
+    rows = db.execute(
+        select(DeliveryTask.assignee_user_id, func.count())
+        .where(
+            DeliveryTask.project_id == project_id,
+            DeliveryTask.assignee_user_id.in_(sorted(set(user_ids))),
+        )
+        .group_by(DeliveryTask.assignee_user_id)
+    ).all()
+    return {row[0]: row[1] or 0 for row in rows}
+
+
+def _project_progress(rollup: dict[str, int]) -> ProjectProgress:
+    """`complete` with the same guard `read_progress` uses: zero committed units is
+    **not** complete, and the ratio is never divided."""
+    committed_tasks = rollup["committed_tasks"]
+    return ProjectProgress(
+        ratio=Ratio(numerator=rollup["accepted_weight"], denominator=rollup["committed_weight"]),
+        complete=(
+            committed_tasks > 0
+            and rollup["accepted_tasks"] == committed_tasks
+            and rollup["accepted_weight"] == rollup["committed_weight"]
+        ),
+    )
+
+
+
+# --------------------------------------------------------------------------- #
+# Capabilities (plan §6). `authorized` comes from `authority.authorize_*`, `eligible`
+# from `authority.eligible_*`, and the two are combined **only** into a response.
+# --------------------------------------------------------------------------- #
+
+
+def portfolio_actions(user: User) -> PortfolioActions:
+    return PortfolioActions(project_create=authz.auth_only(authz.authorize_project_create(authz.actor_of(user))))
+
+
+def project_actions(user: User, authority: str) -> ProjectActions:
+    allowed = authz.authorize_project_write(authz.actor_of(user), authority)
+    return ProjectActions(
+        project_update=authz.auth_only(allowed),
+        member_add=authz.auth_only(allowed),
+        milestone_create=authz.auth_only(allowed),
+        task_create=authz.auth_only(allowed),
+        scope_baseline_set=authz.auth_only(allowed),
+        repo_link_create=authz.auth_only(allowed),
+    )
+
+
+def milestone_actions(user: User, authority: str, task_count: int) -> MilestoneActions:
+    allowed = authz.authorize_project_write(authz.actor_of(user), authority)
+    return MilestoneActions(
+        milestone_update=authz.auth_only(allowed),
+        milestone_delete=authz.full(allowed, authz.eligible_milestone_delete(task_count)),
+    )
+
+
+def member_actions(
+    user: User, authority: str, kind: str, manager_count: int, assigned_task_count: int
+) -> MemberActions:
+    allowed = authz.authorize_project_write(authz.actor_of(user), authority)
+    return MemberActions(
+        member_update=authz.auth_only(allowed),
+        member_delete=authz.full(
+            allowed, authz.eligible_member_delete(kind, manager_count, assigned_task_count)
+        ),
+    )
+
+
+def repo_link_actions(user: User, authority: str) -> RepoLinkActions:
+    """`eligible` is existence, and the row is loaded by the detail read that carries
+    this — so an authorized caller is always eligible."""
+    allowed = authz.authorize_project_write(authz.actor_of(user), authority)
+    return RepoLinkActions(repo_link_delete=authz.full(allowed, None))
+
+
+# --------------------------------------------------------------------------- #
 # Reads (§5.2)
 # --------------------------------------------------------------------------- #
 
@@ -157,7 +429,12 @@ def list_projects(
     visible = visible_project_ids(db, user)
     if visible is not None:
         if not visible:
-            return ok(ProjectList(items=[], total=0))
+            # The empty-list early return still builds `allowed_actions`: this is the
+            # path a Project Manager with no assignments takes, and exactly the caller
+            # who most needs to be told they may create one.
+            return ok(
+                ProjectList(items=[], total=0, allowed_actions=portfolio_actions(user))
+            )
         conditions.append(DeliveryProject.id.in_(visible))
     if status is not None:
         conditions.append(DeliveryProject.status == status)
@@ -169,7 +446,36 @@ def list_projects(
         .limit(limit)
         .offset(offset)
     ).all()
-    return ok(ProjectList(items=[_project_out(row) for row in rows], total=total))
+    if not rows:
+        return ok(ProjectList(items=[], total=total, allowed_actions=portfolio_actions(user)))
+
+    page_ids = [row.id for row in rows]
+    kinds = _caller_membership_kinds(db, user, page_ids)
+    member_counts = _grouped_count(db, DeliveryProjectMember, DeliveryProjectMember.project_id, page_ids)
+    rollups = _task_rollups(db, page_ids)
+    milestone_counts = _grouped_count(db, DeliveryMilestone, DeliveryMilestone.project_id, page_ids)
+    managers = _manager_refs(db, page_ids)
+    creators = user_refs(db, (row.created_by_user_id for row in rows))
+
+    empty = {"tasks": 0, "committed_tasks": 0, "committed_weight": 0, "accepted_tasks": 0, "accepted_weight": 0}
+    items = [
+        ProjectSummary(
+            **_project_out(row).model_dump(),
+            my_authority=_authority_from_kind(user, kinds.get(row.id)),
+            counts=ProjectCounts(
+                milestones=milestone_counts.get(row.id, 0),
+                tasks=rollups.get(row.id, empty)["tasks"],
+                committed_tasks=rollups.get(row.id, empty)["committed_tasks"],
+                members=member_counts.get(row.id, 0),
+            ),
+            progress=_project_progress(rollups.get(row.id, empty)),
+            created_by=creators.get(row.created_by_user_id),
+            managers=managers.get(row.id, []),
+            allowed_actions=project_actions(user, _authority_from_kind(user, kinds.get(row.id))),
+        )
+        for row in rows
+    ]
+    return ok(ProjectList(items=items, total=total, allowed_actions=portfolio_actions(user)))
 
 
 @router.get("/{project_id}", response_model=Envelope[ProjectDetail], summary="Read one delivery project")
@@ -184,7 +490,12 @@ def read_project(
     detail = ProjectDetail(
         **_project_out(project).model_dump(),
         my_authority=authority,
-        repo_link=RepoLinkOut.model_validate(link) if link is not None else None,
+        repo_link=None
+        if link is None
+        else RepoLinkDetail(
+            **RepoLinkOut.model_validate(link).model_dump(),
+            allowed_actions=repo_link_actions(user, authority),
+        ),
         counts=ProjectCounts(
             milestones=_count(db, DeliveryMilestone, DeliveryMilestone.project_id == project.id),
             tasks=_count(db, DeliveryTask, DeliveryTask.project_id == project.id),
@@ -193,6 +504,9 @@ def read_project(
             ),
             members=_count(db, DeliveryProjectMember, DeliveryProjectMember.project_id == project.id),
         ),
+        created_by=user_refs(db, [project.created_by_user_id]).get(project.created_by_user_id),
+        managers=_manager_refs(db, [project.id]).get(project.id, []),
+        allowed_actions=project_actions(user, authority),
     )
     response.headers[ETAG_HEADER] = etag(project.version)
     return ok(detail)
@@ -204,14 +518,27 @@ def list_members(
     user: User = Depends(read_user),
     db: Session = Depends(get_db),
 ) -> Envelope:
-    project, _ = require_readable_project(db, user, project_id)
+    project, authority = require_readable_project(db, user, project_id)
     rows = db.execute(
         select(DeliveryProjectMember, User)
         .join(User, User.id == DeliveryProjectMember.user_id)
         .where(DeliveryProjectMember.project_id == project.id)
         .order_by(DeliveryProjectMember.id)
     ).all()
-    items = [_member_out(member, member_user) for member, member_user in rows]
+    # `member.delete`'s two refusals, batched: the manager floor is one count for the
+    # whole project, and the assigned-task counts are one grouped query for the whole
+    # list — the write re-counts the same things under its lock.
+    manager_count = count_project_managers(db, project.id)
+    assigned = _assigned_task_counts(db, project.id, [member.user_id for member, _ in rows])
+    items = [
+        MemberListItem(
+            **_member_out(member, member_user).model_dump(),
+            allowed_actions=member_actions(
+                user, authority, member.kind, manager_count, assigned.get(member.user_id, 0)
+            ),
+        )
+        for member, member_user in rows
+    ]
     return ok(MemberList(items=items, total=len(items)))
 
 
@@ -221,13 +548,25 @@ def list_milestones(
     user: User = Depends(read_user),
     db: Session = Depends(get_db),
 ) -> Envelope:
-    project, _ = require_readable_project(db, user, project_id)
+    """Unpaginated: a project's milestone count is bounded by human planning and the
+    index returns it in one scan. Each item carries the committed-set rollup, computed in
+    one grouped query, so the tab does not have to call `/progress` and re-match ids."""
+    project, authority = require_readable_project(db, user, project_id)
     rows = db.scalars(
         select(DeliveryMilestone)
         .where(DeliveryMilestone.project_id == project.id)
         .order_by(DeliveryMilestone.sort_order, DeliveryMilestone.id)
     ).all()
-    return ok(MilestoneList(items=[_milestone_out(row) for row in rows], total=len(rows)))
+    rollups, task_counts = _milestone_rollups(db, project.id)
+    items = [
+        MilestoneListItem(
+            **_milestone_out(row).model_dump(),
+            rollup=rollups.get(row.id, _EMPTY_ROLLUP),
+            allowed_actions=milestone_actions(user, authority, task_counts.get(row.id, 0)),
+        )
+        for row in rows
+    ]
+    return ok(MilestoneList(items=items, total=len(items)))
 
 
 # --------------------------------------------------------------------------- #

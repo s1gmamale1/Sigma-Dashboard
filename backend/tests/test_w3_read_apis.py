@@ -161,8 +161,13 @@ def test_seeded_people_performance_and_home(seeded, role, auth):
         "users_total": 3 if role == "admin" else None,
     }
     pending = db.scalar(select(AttendanceRecord).where(AttendanceRecord.chase_state == "needs_chase"))
+    # W5 §5 adds `person_slug` and `person_display_name` to every followup item: Home
+    # was showing `Person #3` and a raw record id. Both columns are already readable by
+    # every role that can reach `/home` (see test_w5_read_models.py).
     assert home["needs_attention"] == [{"type": "attendance_followup", "attendance_id": pending.id,
-                                       "person_id": first_id, "shift_date": pending.shift_date.isoformat(),
+                                       "person_id": first_id, "person_slug": "alpha",
+                                       "person_display_name": "Alpha",
+                                       "shift_date": pending.shift_date.isoformat(),
                                        "chase_state": "needs_chase"}]
     people = get(client, "/people", headers)
     assert people["total"] == 2
