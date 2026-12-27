@@ -192,11 +192,13 @@ export default function ChangePasswordPage() {
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    // The one refusal of a second send. The submit button stays in the tab
-    // order while the POST is out (`aria-disabled`, not `disabled`, because
-    // disabling the focused element blurs it), so it can still be pressed and
-    // Enter can still activate the form — exactly as Retry is handled in
-    // `components/w3/primitives.tsx`.
+    // The one refusal of a second send. Nothing in this form takes the real
+    // `disabled` attribute while the POST is out, because disabling the focused
+    // element blurs it — and the element the visitor pressed is the submit
+    // button on a click but one of the *fields* on Enter. Both stay focusable
+    // (`aria-disabled` on the button, `readOnly` on the fields), so a second
+    // press and a second Enter both arrive here, which is where they are
+    // refused — exactly as Retry is handled in `components/w3/primitives.tsx`.
     if (pending || signingOut) return;
     setSubmitted(true);
     const found = validate(current, next, confirm);
@@ -228,9 +230,9 @@ export default function ChangePasswordPage() {
         setPending(false);
         return;
       }
-      // Commit the message and re-enable the fields *before* moving focus, for
-      // the same reason the validation path does: the target has to exist, and
-      // an input is not focusable while it is disabled.
+      // Commit the message and let the fields be edited again *before* moving
+      // focus, for the same reason the validation path does: the target has to
+      // exist, and a field the visitor is sent to must accept the correction.
       flushSync(() => {
         setServerMessage(messageForPasswordChangeError(error));
         setPending(false);
@@ -347,7 +349,7 @@ export default function ChangePasswordPage() {
               }}
               aria-invalid={errors.current ? true : undefined}
               aria-describedby={describedBy(errors.current, currentErrorId)}
-              disabled={pending || signingOut}
+              readOnly={pending || signingOut}
             />
             {errors.current ? (
               <span id={currentErrorId} style={styles.fieldError}>
@@ -376,7 +378,7 @@ export default function ChangePasswordPage() {
               }}
               aria-invalid={errors.next ? true : undefined}
               aria-describedby={describedBy(errors.next, nextErrorId, nextHintId)}
-              disabled={pending || signingOut}
+              readOnly={pending || signingOut}
             />
             <span id={nextHintId} style={styles.hint}>
               At least {NEW_MIN} characters, and at most {NEW_MAX_BYTES} bytes — accented
@@ -409,7 +411,7 @@ export default function ChangePasswordPage() {
               }}
               aria-invalid={errors.confirm ? true : undefined}
               aria-describedby={describedBy(errors.confirm, confirmErrorId)}
-              disabled={pending || signingOut}
+              readOnly={pending || signingOut}
             />
             {errors.confirm ? (
               <span id={confirmErrorId} style={styles.fieldError}>

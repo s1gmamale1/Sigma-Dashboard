@@ -22,6 +22,7 @@
  */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { RouterProvider, createMemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -511,6 +512,61 @@ describe("the change-password submit control while the POST is pending", () => {
 
     expect(changePosts()).toBe(1);
     expect(document.activeElement).toBe(submit);
+  });
+
+  /**
+   * The other way this form is submitted: Enter from one of the password
+   * fields. The pressed control is then the *field*, not the button, so making
+   * the button `aria-disabled` saves nothing — the real `disabled` attribute on
+   * the three inputs blurs whichever one the visitor was typing in, and the
+   * keyboard ends on `<body>` for the whole deadline again.
+   *
+   * jsdom does not implement implicit submission, so Enter is spelled out the
+   * way the browser performs it: the key event on the field, then `submit` on
+   * the field's own form. Focus is not moved by either.
+   *
+   * jsdom also does not blur an element when it is disabled, so the
+   * `activeElement` assertions below pass either way here — the attribute
+   * assertions are what hold the fix in this suite, and the real blur is
+   * checked in headless Chrome (`w5-carry/focus-check/`).
+   */
+  it("keeps the keyboard in the form when Enter is pressed from a field", async () => {
+    changePasswordResponse = hangs;
+    await reachChangeScreen();
+
+    fillValidForm();
+    const field = screen.getByLabelText(/confirm new password/i);
+    field.focus();
+    fireEvent.keyDown(field, { key: "Enter" });
+    fireEvent.submit(field.closest("form")!);
+    await waitFor(() => expect(changePosts()).toBe(1));
+
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement).toBe(field);
+    expect(field).not.toHaveAttribute("disabled");
+    // Still in the tab order and still announced, just not editable.
+    expect(field).toHaveAttribute("readonly");
+    expect(screen.getByLabelText(/current password/i)).toHaveAttribute("readonly");
+    expect(screen.getByLabelText(/^new password$/i)).toHaveAttribute("readonly");
+    expect(screen.getByRole("button", { name: /sign out/i })).not.toBeDisabled();
+  });
+
+  it("does not let the fields be edited while the POST is pending", async () => {
+    changePasswordResponse = hangs;
+    await reachChangeScreen();
+
+    fillValidForm("temp-pass", "newpassword");
+    const field = screen.getByLabelText(/^new password$/i) as HTMLInputElement;
+    field.focus();
+    fireEvent.keyDown(field, { key: "Enter" });
+    fireEvent.submit(field.closest("form")!);
+    await waitFor(() => expect(changePosts()).toBe(1));
+
+    // Typing is what a person does; `user-event` honours `readonly` where
+    // `fireEvent.change` writes straight past it.
+    await userEvent.type(field, "typed-while-pending");
+    expect(field.value).toBe("newpassword");
+    expect(changePosts()).toBe(1);
   });
 });
 
