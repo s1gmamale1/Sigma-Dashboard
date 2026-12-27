@@ -31,6 +31,7 @@ from ...schemas import Envelope
 from .routes import write_envelope
 from .concurrency import (
     ETAG_HEADER,
+    require_current_version,
     project_authority_only,
     WriteContext,
     audit,
@@ -556,6 +557,7 @@ def patch_task(
         # The same authorization the replay gate applied, re-run under the locks.
         task = authorize(ctx)
         expected = parse_if_match(request)
+        require_current_version(task, expected)
         fields = payload.model_dump(exclude_unset=True)
         manager_authority = ctx.authority in ("admin", "manager")
 
@@ -679,6 +681,7 @@ def submit_task(
         assert ctx.project is not None
         task = authorize(ctx)
         expected = parse_if_match(request)
+        require_current_version(task, expected)
         updated = versioned_update(
             ctx.db,
             DeliveryTask,
@@ -761,6 +764,7 @@ def accept_task(
         assert ctx.project is not None
         expected = parse_if_match(request)
         task = _require_task(ctx, task_id)
+        require_current_version(task, expected)
         updated = versioned_update(
             ctx.db,
             DeliveryTask,
@@ -843,6 +847,7 @@ def reopen_task(
         assert ctx.project is not None
         expected = parse_if_match(request)
         task = _require_task(ctx, task_id)
+        require_current_version(task, expected)
         before_status = task.status
         updated = versioned_update(
             ctx.db,
@@ -929,6 +934,7 @@ def _commit_toggle(
         assert ctx.project is not None
         expected = parse_if_match(request)
         task = _require_task(ctx, task_id)
+        require_current_version(task, expected)
         if not committed and task.committed and task.status == "accepted":
             raise DeliveryError(
                 409,
@@ -1054,6 +1060,8 @@ def set_baseline(
     def perform(ctx: WriteContext) -> tuple[int, BaselineCreated]:
         assert ctx.project is not None
         expected = parse_if_match(request)
+        # The baseline's `If-Match` is on the *project* row, which this call bumps.
+        require_current_version(ctx.project, expected)
         weight, count, task_ids = _committed_aggregate(ctx.db, ctx.project.id)
         current = ctx.db.scalar(
             select(DeliveryScopeBaseline)
@@ -1226,6 +1234,7 @@ def delete_repo_link(
         )
         if link is None:
             raise not_found()
+        require_current_version(link, expected)
         detail = {"provider": link.provider, "provider_repo_id": link.provider_repo_id}
         link_id = link.id
         removed = versioned_delete(

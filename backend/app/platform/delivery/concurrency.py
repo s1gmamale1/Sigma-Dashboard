@@ -468,6 +468,23 @@ def versioned_delete(
     return True
 
 
+def require_current_version(row: Any, expected_version: int) -> None:
+    """**412 before any business check**, once the row is loaded and authorized.
+
+    The conditional `UPDATE ... WHERE version = ?` is still the only thing that makes
+    the write race-proof, and it classifies 412 for itself. But a handler that
+    validates business state *before* issuing that update answers the business
+    refusal first: repeating `todo -> in_progress` with the original `If-Match`
+    returned 409 `INVALID_TRANSITION` — a conflict about state the caller had already
+    moved past — instead of the 412 that tells it to re-read. A stale validator is not
+    a state conflict, so staleness is reported first, right after authorization and
+    the idempotency replay.
+    """
+    current = getattr(row, "version", None)
+    if isinstance(current, int) and current != expected_version:
+        raise version_conflict(current)
+
+
 def version_conflict(current_version: int) -> DeliveryError:
     return DeliveryError(
         412,
@@ -951,6 +968,7 @@ __all__ = [
     "not_found",
     "parse_if_match",
     "project_authority",
+    "require_current_version",
     "require_readable_project",
     "run_write",
     "version_conflict",

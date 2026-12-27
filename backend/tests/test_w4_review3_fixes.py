@@ -54,9 +54,25 @@ def assigned(env):
 # --------------------------------------------------------------------------- #
 
 
-def test_the_integrity_rollback_replay_still_checks_task_authorization(assigned, monkeypatch):
-    """The review's probe: force the receipt collision, unassign the task, and the
-    rollback path must refuse instead of replaying 200."""
+def test_the_integrity_error_rollback_replay_refuses_an_unassigned_actor(assigned, monkeypatch):
+    """The r3-1 probe, reaching the exit it is about (r4-2 rewrote this test).
+
+    The previous version unassigned the task during the *early* receipt lookup, so
+    authorization refused the next attempt before any collision — the assertion passed
+    through `HTTPException` and the `IntegrityError` branch was never entered. This
+    version forces the collision first and only then changes assignment:
+
+      1. both pre-conflict receipt lookups miss, as they do when the winner commits
+         late, so the handler re-applies the effect;
+      2. inserting the receipt collides on `uq_platform_idempotency_user_key` and the
+         transaction rolls back — observed directly, not inferred;
+      3. *after* that rollback the task is unassigned, so the rollback path's
+         authorization is the thing that decides;
+      4. the response is the generic 404 and carries no replay header.
+    """
+    from sqlalchemy.exc import IntegrityError
+    from sqlalchemy.orm import Session
+
     client, db, settings, pid, task = assigned
     first = data_of(
         client.patch(
@@ -68,32 +84,113 @@ def test_the_integrity_rollback_replay_still_checks_task_authorization(assigned,
     )
     assert first["description"] == "Mine"
 
-    # Reach the IntegrityError exit: both pre-conflict lookups miss (as they do when
-    # the winner commits late), the handler re-applies and collides on the receipt's
-    # own unique index — and by then the actor is no longer the assignee.
-    real_receipt = concurrency._read_receipt
-    calls = {"n": 0}
+    integrity_errors: list[IntegrityError] = []
+    real_commit = Session.commit
 
-    def miss_until_rollback(session, actor_id, key, fingerprint):
-        calls["n"] += 1
-        if calls["n"] <= 2:
-            session.execute(
+    def commit_watching_for_the_collision(self, *args, **kwargs):
+        try:
+            return real_commit(self, *args, **kwargs)
+        except IntegrityError as exc:
+            integrity_errors.append(exc)
+            raise
+
+    # Step 1: the early and post-lock lookups miss. Assignment is untouched here, so
+    # the attempt runs all the way to the receipt insert.
+    real_receipt = concurrency._read_receipt
+    lookups = {"n": 0}
+
+    def miss_before_the_collision(session, actor_id, key, fingerprint):
+        lookups["n"] += 1
+        if integrity_errors:
+            return real_receipt(session, actor_id, key, fingerprint)
+        return None
+
+    # Step 3: the first authorization *after* the rollback sees an unassigned task.
+    real_authorize = concurrency.authorize_attempt
+    unassigned_after_rollback = {"done": False}
+
+    def unassign_once_rolled_back(db_, actor_id, **kwargs):
+        if integrity_errors and not unassigned_after_rollback["done"]:
+            db_.execute(
                 DeliveryTask.__table__.update()
                 .where(DeliveryTask.id == task["id"])
                 .values(assignee_user_id=None)
             )
-            session.commit()
-            return None
-        return real_receipt(session, actor_id, key, fingerprint)
+            db_.commit()
+            unassigned_after_rollback["done"] = True
+        return real_authorize(db_, actor_id, **kwargs)
 
-    monkeypatch.setattr(concurrency, "_read_receipt", miss_until_rollback)
+    monkeypatch.setattr(Session, "commit", commit_watching_for_the_collision)
+    monkeypatch.setattr(concurrency, "_read_receipt", miss_before_the_collision)
+    monkeypatch.setattr(concurrency, "authorize_attempt", unassign_once_rolled_back)
+    # The retry carries the *current* version: a stale one is now answered with 412
+    # before any effect (r4-1), which would stop short of the collision this test is
+    # about. The fingerprint is over method, route, path params and body — not
+    # `If-Match` — so the stored receipt still matches.
     response = client.patch(
         f"{PREFIX}/{pid}/tasks/{task['id']}",
         json={"description": "Mine"},
-        headers=headers(settings, "viewer", key="tp1", if_match=task["version"]),
+        headers=headers(settings, "viewer", key="tp1", if_match=first["version"]),
     )
+    monkeypatch.undo()
+
+    # Step 2, asserted rather than assumed: the IntegrityError path really was taken.
+    assert integrity_errors, "the receipt insert never collided — wrong path again"
+    assert "uq_platform_idempotency_user_key" in str(
+        getattr(integrity_errors[0], "orig", integrity_errors[0])
+    ) or "platform_idempotency_keys" in str(getattr(integrity_errors[0], "orig", integrity_errors[0]))
+    assert unassigned_after_rollback["done"], "assignment was never changed after the rollback"
+    # Step 4.
     envelope(response, 404)
     assert "Idempotency-Replayed" not in response.headers
+
+
+def test_the_integrity_error_rollback_replays_for_an_actor_who_is_still_authorized(assigned, monkeypatch):
+    """The other half: reaching that exit with authorization intact *does* replay, so
+    the test above is proving the authorization and not merely the collision."""
+    from sqlalchemy.exc import IntegrityError
+    from sqlalchemy.orm import Session
+
+    client, db, settings, pid, task = assigned
+    first = data_of(
+        client.patch(
+            f"{PREFIX}/{pid}/tasks/{task['id']}",
+            json={"description": "Mine"},
+            headers=headers(settings, "viewer", key="tp1", if_match=task["version"]),
+        ),
+        200,
+    )
+
+    integrity_errors: list[IntegrityError] = []
+    real_commit = Session.commit
+
+    def commit_spy(self, *args, **kwargs):
+        try:
+            return real_commit(self, *args, **kwargs)
+        except IntegrityError as exc:
+            integrity_errors.append(exc)
+            raise
+
+    real_receipt = concurrency._read_receipt
+
+    def miss_before_the_collision(session, actor_id, key, fingerprint):
+        if integrity_errors:
+            return real_receipt(session, actor_id, key, fingerprint)
+        return None
+
+    monkeypatch.setattr(Session, "commit", commit_spy)
+    monkeypatch.setattr(concurrency, "_read_receipt", miss_before_the_collision)
+    response = client.patch(
+        f"{PREFIX}/{pid}/tasks/{task['id']}",
+        json={"description": "Mine"},
+        headers=headers(settings, "viewer", key="tp1", if_match=first["version"]),
+    )
+    monkeypatch.undo()
+
+    assert integrity_errors, "the receipt insert never collided — wrong path"
+    assert response.status_code == 200, response.text
+    assert response.headers["Idempotency-Replayed"] == "true"
+    assert response.json()["data"] == first
 
 
 def test_every_receipt_return_goes_through_the_one_authorized_function():
@@ -364,3 +461,120 @@ def test_the_snapshot_does_not_disable_sheet_sync_for_later_tests():
         os.environ.pop("SIGMA_SHEET_SYNC_ENABLED", None)
         os.environ.update(before)
         get_settings.cache_clear()
+
+
+# --------------------------------------------------------------------------- #
+# r4-1 — business validation preceded stale-version detection.
+# --------------------------------------------------------------------------- #
+
+
+def test_a_repeated_status_patch_with_the_original_if_match_is_412(assigned):
+    """The review's case: `todo -> in_progress` sent twice with the first `If-Match`.
+
+    The second request is *stale*, not an invalid transition — the caller simply has
+    not re-read. Answering 409 `INVALID_TRANSITION` told it to look at state it had
+    already moved past; 412 tells it the one thing that is actually true.
+    """
+    client, db, settings, pid, task = assigned
+    # The fixture already moved the task `todo -> in_progress` at version 1.
+    assert task["status"] == "in_progress" and task["version"] == 2
+    repeat = client.patch(
+        f"{PREFIX}/{pid}/tasks/{task['id']}",
+        json={"status": "in_progress"},
+        headers=headers(settings, "admin", if_match=1),
+    )
+    body = envelope(repeat, 412, code="VERSION_CONFLICT")
+    assert body["error"]["details"] == {"current_version": 2}
+    # Nothing moved, and the fresh request is still the state conflict it should be.
+    db.expire_all()
+    assert db.get(DeliveryTask, task["id"]).version == 2
+    fresh = client.patch(
+        f"{PREFIX}/{pid}/tasks/{task['id']}",
+        json={"status": "in_progress"},
+        headers=headers(settings, "admin", if_match=2),
+    )
+    envelope(fresh, 409, code="INVALID_TRANSITION")
+
+
+def test_a_stale_if_match_beats_every_business_refusal(env):
+    """Every `If-Match` write reports staleness first, whatever else is also wrong."""
+    client, db, settings = env
+    project = make_project(client, settings, "admin")
+    pid = project["id"]
+    add_member(client, settings, pid, user_id(db, "viewer"), key="mx1")
+    milestone = data_of(
+        client.post(
+            f"{PREFIX}/{pid}/milestones", json={"title": "Taken"}, headers=headers(settings, "admin", key="ms1")
+        ),
+        201,
+    )
+    other = data_of(
+        client.post(
+            f"{PREFIX}/{pid}/milestones", json={"title": "Other"}, headers=headers(settings, "admin", key="ms2")
+        ),
+        201,
+    )
+    task = make_task(client, settings, pid, milestone_id=milestone["id"], key="tx1")
+    committed = data_of(
+        client.post(
+            f"{PREFIX}/{pid}/tasks/{task['id']}/commit",
+            json={},
+            headers=headers(settings, "admin", if_match=task["version"]),
+        ),
+        200,
+    )
+
+    stale = 1  # every row below is past version 1 by now, except where noted
+    members = data_of(client.get(f"{PREFIX}/{pid}/members", headers=headers(settings, "admin")), 200)
+    creator = next(item for item in members["items"] if item["kind"] == "manager")
+
+    # Each of these would otherwise answer with its business conflict first.
+    cases = [
+        # A committed task's weight is immutable — but the validator is stale.
+        ("PATCH", f"{PREFIX}/{pid}/tasks/{task['id']}", {"weight": 9}, stale),
+        # Already committed — `SCOPE_UNCHANGED` — but stale.
+        ("POST", f"{PREFIX}/{pid}/tasks/{task['id']}/commit", {}, stale),
+        # A non-empty milestone cannot be deleted — but stale.
+        ("DELETE", f"{PREFIX}/{pid}/milestones/{milestone['id']}", None, 99),
+        # That title is taken — but stale.
+        ("PATCH", f"{PREFIX}/{pid}/milestones/{other['id']}", {"title": "Taken"}, 99),
+        # The project's only manager cannot be demoted — but stale.
+        ("PATCH", f"{PREFIX}/{pid}/members/{creator['id']}", {"kind": "member"}, 99),
+    ]
+    for method, path, body, version in cases:
+        response = client.request(
+            method,
+            path,
+            json=body if body is not None else None,
+            headers=headers(settings, "admin", if_match=version),
+        )
+        envelope(response, 412, code="VERSION_CONFLICT")
+
+    # And with the right version each one still gives its business refusal.
+    envelope(
+        client.patch(
+            f"{PREFIX}/{pid}/tasks/{task['id']}",
+            json={"weight": 9},
+            headers=headers(settings, "admin", if_match=committed["version"]),
+        ),
+        409,
+        code="WEIGHT_IMMUTABLE",
+    )
+    envelope(
+        client.delete(
+            f"{PREFIX}/{pid}/milestones/{milestone['id']}",
+            headers=headers(settings, "admin", if_match=milestone["version"]),
+        ),
+        409,
+        code="MILESTONE_NOT_EMPTY",
+    )
+
+
+def test_every_if_match_write_checks_the_version_before_business_state():
+    """Structural: a new `If-Match` write must not forget the ordering."""
+    from pathlib import Path as _Path
+
+    delivery = _Path(__file__).resolve().parents[1] / "app" / "platform" / "delivery"
+    for name in ("routes.py", "tasks.py"):
+        text = (delivery / name).read_text()
+        assert text.count("parse_if_match(request)") == text.count("require_current_version("), name

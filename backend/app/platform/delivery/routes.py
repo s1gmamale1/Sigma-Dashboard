@@ -25,6 +25,7 @@ from ...routes import ok
 from ...schemas import Envelope
 from .concurrency import (
     ETAG_HEADER,
+    require_current_version,
     project_authority_only,
     WriteContext,
     audit,
@@ -317,6 +318,7 @@ def patch_project(
         expected = parse_if_match(request)
         project = ctx.project
         assert project is not None
+        require_current_version(project, expected)
         fields = payload.model_dump(exclude_unset=True)
         values: dict = {key: fields[key] for key in ("name", "description") if key in fields}
         if "status" in fields and fields["status"] is not None:
@@ -479,6 +481,7 @@ def patch_member(
         assert ctx.project is not None
         expected = parse_if_match(request)
         member, target = _load_member(ctx, member_id)
+        require_current_version(member, expected)
         if payload.kind == "manager" and not _eligible_for_manager(target):
             raise DeliveryError(
                 422,
@@ -555,6 +558,7 @@ def delete_member(
         assert ctx.project is not None
         expected = parse_if_match(request)
         member, target = _load_member(ctx, member_id)
+        require_current_version(member, expected)
         if member.kind == "manager" and count_project_managers(ctx.db, ctx.project.id) <= 1:
             raise DeliveryError(
                 409, "LAST_MANAGER", "A project must keep at least one manager.", {"managers": 1}
@@ -690,6 +694,7 @@ def patch_milestone(
         milestone = ctx.db.get(DeliveryMilestone, milestone_id, populate_existing=True)
         if milestone is None or milestone.project_id != ctx.project.id:
             raise not_found()
+        require_current_version(milestone, expected)
         values = payload.model_dump(exclude_unset=True)
         if "title" in values and values["title"] is not None and _milestone_title_taken(
             ctx.db, ctx.project.id, values["title"], exclude_id=milestone.id
@@ -752,6 +757,7 @@ def delete_milestone(
         milestone = ctx.db.get(DeliveryMilestone, milestone_id, populate_existing=True)
         if milestone is None or milestone.project_id != ctx.project.id:
             raise not_found()
+        require_current_version(milestone, expected)
         held = _count(ctx.db, DeliveryTask, DeliveryTask.milestone_id == milestone.id)
         if held:
             raise DeliveryError(
