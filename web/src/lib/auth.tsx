@@ -604,11 +604,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   /** The mount check is reserved once per provider lifetime, effect replay or not. */
   const mountCheckStartedRef = useRef(false);
   /**
-   * Is this tab at the front? A mount happens in the tab the visitor is looking
-   * at, and it has just asked the server, so it starts there. A ref rather than
-   * an effect-local, so an effect replay cannot forget that the tab is away.
+   * Is this tab at the front? Usually yes: a mount happens in the tab the
+   * visitor is looking at, and it has just asked the server. But a tab the
+   * browser restored into the background, or one opened behind the page in
+   * front, mounts **hidden** — and nobody has yet looked at what it rendered.
+   * Starting such a tab at the front makes its first activation find nothing to
+   * do, leaving an authenticated shell on screen over a session no one checked
+   * since the load. A ref rather than an effect-local, so an effect replay
+   * cannot forget either fact.
    */
-  const atFrontRef = useRef(true);
+  const atFrontRef = useRef(typeof document === "undefined" || document.visibilityState !== "hidden");
   /** Numbers each login/logout, so feedback can tell older from newer. */
   const mutationSeqRef = useRef(0);
   /** An uncertain login awaiting the session check that may vindicate it. */

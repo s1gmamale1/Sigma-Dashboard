@@ -374,6 +374,34 @@ describe("dates", () => {
     expect(formatTimestamp("2026-12-20T20:26:47.620615+03:00")).toMatch(/\b20\b/);
   });
 
+  it("reads an offset-free instant as UTC, not as the reader's clock", () => {
+    // The SQLite path serializes without an offset. 01:30 UTC on the 28th is
+    // 17:30 on the 27th in Los Angeles; read as local it would stay 1:30 AM on
+    // the 28th — the wrong time and the wrong day.
+    const shown = formatTimestamp("2026-12-28T01:30:00.123456");
+    expect(shown).toMatch(/5:30/);
+    expect(shown).toMatch(/\b27\b/);
+    expect(shown).not.toMatch(/\b28\b/);
+    // A space instead of the `T`, and a seconds-only form, are the same instant.
+    expect(formatTimestamp("2026-12-28 01:30:00")).toBe(shown);
+    expect(formatTimestamp("2026-12-28T01:30")).toBe(formatTimestamp("2026-12-28 01:30"));
+  });
+
+  it("leaves a timestamp that carries its own zone exactly as the server meant it", () => {
+    const naive = formatTimestamp("2026-12-28T01:30:00");
+    expect(formatTimestamp("2026-12-28T01:30:00Z")).toBe(naive);
+    expect(formatTimestamp("2026-12-28T01:30:00+00:00")).toBe(naive);
+    // +03:00 is three hours ahead of that same wall clock, so it reads earlier.
+    expect(formatTimestamp("2026-12-28T01:30:00+03:00")).toMatch(/2:30/);
+    expect(formatTimestamp("2026-12-28T01:30:00-08:00")).toMatch(/1:30/);
+  });
+
+  it("hands back an offset-free value that is not a real instant", () => {
+    // `Date.UTC` would roll both of these forward rather than refuse them.
+    expect(formatTimestamp("2026-02-31T10:00:00")).toBe("2026-02-31T10:00:00");
+    expect(formatTimestamp("2026-12-28T25:00:00")).toBe("2026-12-28T25:00:00");
+  });
+
   it("hands back anything it cannot parse, and an em dash for nothing", () => {
     expect(formatTimestamp("not a date")).toBe("not a date");
     expect(formatDate("2026-02-31")).toBe("2026-02-31");
@@ -507,6 +535,39 @@ describe("returning to the front", () => {
     await focusTab();
     await waitFor(() => expect(callsTo("/auth/session")).toBe(sessions + 1));
     expect(callsTo("/auth/session")).toBe(sessions + 1);
+  });
+
+  it("revalidates on the first activation of a tab that mounted hidden", async () => {
+    // A tab the browser restored into the background, or one opened with
+    // ctrl-click: the bundle loads and the mount asks the server, but nobody has
+    // looked at the tab yet, so its first activation is a return to the front.
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    const { router, queryClient } = renderAt("/people");
+    await screen.findByText(/Synthetic Marker Person/);
+    const sessions = callsTo("/auth/session");
+
+    signedIn = null;
+    await showTab();
+    await waitFor(() => expect(callsTo("/auth/session")).toBe(sessions + 1));
+    await focusTab();
+    // One revalidation, as for any other return: the pair still coalesces.
+    expect(callsTo("/auth/session")).toBe(sessions + 1);
+    await waitFor(() => expect(router.state.location.pathname).toBe("/login"));
+    expect(screen.queryByText(/Synthetic Marker Person/)).toBeNull();
+    expect(cachedRecords(queryClient)).not.toContain("Synthetic Marker Person");
+  });
+
+  it("asks nothing of a tab that mounted hidden until it is activated", async () => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    renderAt("/people");
+    await screen.findByText(/Synthetic Marker Person/);
+    const sessions = callsTo("/auth/session");
+    const reads = callsTo("/people");
+    // The window blurring while the tab is already away is not an activation.
+    await act(async () => { window.dispatchEvent(new Event("blur")); });
+    expect(callsTo("/auth/session")).toBe(sessions);
+    expect(callsTo("/people")).toBe(reads);
+    await showTab();
   });
 
   it("asks nothing when the tab never left the front", async () => {
