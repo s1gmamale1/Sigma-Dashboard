@@ -72,6 +72,8 @@ ALEMBIC_INI = str(REPO_ROOT / "backend" / "alembic.ini")
 #: The revision this wave adds, and the one it revises.
 W4_REVISION = "0003_delivery_core"
 W3_REVISION = "0002_background_jobs"
+#: W5's revision, which now sits at the head on top of W4's.
+W5_REVISION = "0004_project_icons"
 
 #: The eight tables `0003_delivery_core` creates, parents before children —
 #: which is also the order `upgrade()` creates them in.
@@ -1069,13 +1071,19 @@ def test_pg_migration_matches_the_models(migration_url: URL) -> None:
 
 @requires_pg
 def test_pg_revision_chain_places_0003_after_0002(migration_url: URL) -> None:
-    """`0003_delivery_core` revises `0002_background_jobs` and is the only head,
-    so `init_db`'s Alembic guard has exactly one revision to expect."""
+    """`0003_delivery_core` revises `0002_background_jobs`, and the chain stays
+    linear, so `init_db`'s Alembic guard has exactly one revision to expect.
+
+    W5's `0004_project_icons` revises `0003_delivery_core` and is now the head;
+    this test owns the 0002→0003 link, and `W5_REVISION` is pinned here so a
+    second head (a branch) still fails loudly from the W4 side.
+    """
     from alembic.script import ScriptDirectory
 
     scripts = ScriptDirectory.from_config(Config(ALEMBIC_INI))
-    assert scripts.get_heads() == [W4_REVISION]
+    assert scripts.get_heads() == [W5_REVISION]
     assert scripts.get_revision(W4_REVISION).down_revision == W3_REVISION
+    assert scripts.get_revision(W5_REVISION).down_revision == W4_REVISION
 
 
 # --------------------------------------------------------------------------- #

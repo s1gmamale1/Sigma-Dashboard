@@ -1,6 +1,7 @@
 from datetime import date, datetime
 
 from sqlalchemy import BigInteger, Boolean, CheckConstraint, Date, DateTime, ForeignKey, ForeignKeyConstraint, Index, Integer, String, Text, UniqueConstraint, text
+from sqlalchemy import LargeBinary  # W5 project icons; its own line to keep the append isolated
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base, TimestampMixin, utc_now
@@ -693,4 +694,75 @@ class IdempotencyRecord(Base):
     response_body_json: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, nullable=False
+    )
+
+
+# --------------------------------------------------------------------------- #
+# W5 project icons. Kept beside the model below rather than with the W4
+# vocabularies at the top of the file so the whole feature is one append.
+# --------------------------------------------------------------------------- #
+
+#: The pipeline re-encodes every accepted upload, so exactly one type is storable.
+DELIVERY_ICON_CONTENT_TYPES = ("image/png",)
+
+#: Both stored sides are bounded by the pipeline's fit box.
+DELIVERY_ICON_MAX_SIDE = 256
+
+
+class DeliveryProjectIcon(TimestampMixin, Base):
+    """W5: one project icon, stored inline as a re-encoded PNG.
+
+    One row per project (`uq_delivery_project_icon_project`), so an upload is an
+    insert-or-replace rather than an append; `version` counts the replacements so
+    a client can tell a new icon from a cached one. `data` is the output of
+    `backend.app.icons.normalize_icon` only — never a caller's bytes.
+
+    `sqlite_autoincrement` keeps ids monotonic on SQLite: a deleted icon's id is
+    never handed to the next project's icon, which matters because the bytes are
+    cacheable and an id is the obvious cache key.
+    """
+
+    __tablename__ = "delivery_project_icons"
+    __table_args__ = (
+        # One icon per project. Also indexes the FK.
+        UniqueConstraint("project_id", name="uq_delivery_project_icon_project"),
+        CheckConstraint(sql_in("content_type", DELIVERY_ICON_CONTENT_TYPES), name="ck_delivery_project_icon_content_type"),
+        CheckConstraint(
+            f"width >= 1 AND width <= {DELIVERY_ICON_MAX_SIDE}",
+            name="ck_delivery_project_icon_width",
+        ),
+        CheckConstraint(
+            f"height >= 1 AND height <= {DELIVERY_ICON_MAX_SIDE}",
+            name="ck_delivery_project_icon_height",
+        ),
+        CheckConstraint("byte_size > 0", name="ck_delivery_project_icon_byte_size"),
+        CheckConstraint("version >= 1", name="ck_delivery_project_icon_version"),
+        CheckConstraint("length(sha256) = 64", name="ck_delivery_project_icon_sha256_length"),
+        # "Which icons did this user upload", and the only FK here without a
+        # leading-column index of its own.
+        Index("ix_delivery_project_icons_uploaded_by", "uploaded_by_user_id"),
+        {"sqlite_autoincrement": True},
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("delivery_projects.id", ondelete="CASCADE"), nullable=False
+    )
+    #: Always `image/png`: the pipeline re-encodes every accepted input.
+    content_type: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="image/png", server_default="image/png"
+    )
+    #: BYTEA on PostgreSQL, BLOB on SQLite.
+    data: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    #: Hex SHA-256 of `data`, i.e. of the re-encoded PNG, not of the upload.
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    width: Mapped[int] = mapped_column(Integer, nullable=False)
+    height: Mapped[int] = mapped_column(Integer, nullable=False)
+    byte_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    #: 1 on first upload, +1 per replacement.
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    #: RESTRICT, not CASCADE: deleting an account must not silently drop a
+    #: project's icon. `delete_user` reassigns or refuses, as it does elsewhere.
+    uploaded_by_user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
     )
