@@ -11,6 +11,7 @@ import { useId, useState, type CSSProperties, type FormEvent } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
 import { AUTH_SIGNIN_MESSAGE_ID, useAuth } from "../lib/auth";
+import { PASSWORD_CHANGED_MESSAGE } from "../lib/authMessages";
 import { safeNextPath } from "../lib/redirect";
 
 /* Paper Desk roles, applied inline so the screen is correct on its own. The
@@ -46,6 +47,14 @@ const styles: Record<string, CSSProperties> = {
     fontSize: "var(--fs-micro, 12px)",
     lineHeight: "var(--lh-micro, 16px)",
   },
+  changed: {
+    padding: "var(--sp-3, 12px) var(--sp-4, 16px)",
+    borderRadius: "var(--r-action)",
+    border: "1px solid var(--success, var(--accent))",
+    background: "var(--success-bg, var(--accent-bg, var(--surface)))",
+    color: "var(--success, var(--ink))",
+    fontSize: "var(--fs-support, 13px)",
+  },
   mocked: {
     display: "grid",
     gap: "var(--sp-2, 8px)",
@@ -72,8 +81,15 @@ export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = 
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const nextPath = safeNextPath(searchParams.get("next"));
-  const { login, loginAsMockedPreview, isMocked, isAuthMutating, loginError, previewReason } =
-    useAuth();
+  const {
+    login,
+    loginAsMockedPreview,
+    isMocked,
+    isAuthMutating,
+    loginError,
+    previewReason,
+    passwordChangedNotice,
+  } = useAuth();
 
   const usernameId = useId();
   const passwordId = useId();
@@ -126,6 +142,16 @@ export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = 
           <h1 style={styles.title}>Sign in to Sigma</h1>
           <p style={styles.lede}>Use your Sigma platform account.</p>
         </header>
+
+        {/* A completed password change revokes every session for the account,
+            so the visitor arrives here signed out and owed an explanation. The
+            provider holds it, not the router state, so any redirect that lands
+            on this screen carries it. The next sign-in attempt clears it. */}
+        {passwordChangedNotice ? (
+          <div className="status" role="status" style={styles.changed}>
+            {PASSWORD_CHANGED_MESSAGE}
+          </div>
+        ) : null}
 
         <form style={styles.form} onSubmit={handleSubmit} noValidate>
           <div style={styles.fieldRow}>

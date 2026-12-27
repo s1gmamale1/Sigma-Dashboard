@@ -30,6 +30,27 @@ export const LOGOUT_FAILED_MESSAGE = "Could not sign out right now. Please try a
 export const LOGIN_RECOVERED_MESSAGE =
   "The sign-in response could not be verified. An active session was confirmed.";
 
+/** Shown on the sign-in screen after a completed change: every session for the
+ * account was revoked server-side, so signing in again is the next step. */
+export const PASSWORD_CHANGED_MESSAGE =
+  "Your password was changed. Sign in again with your new password.";
+
+/** Copy for a change-password failure. Only the status is read — server text is
+ * matched at most, never shown, so nothing internal reaches the screen. */
+export const PASSWORD_CHANGE_MESSAGES = {
+  wrongCurrent: "That current password is not correct.",
+  rejected: "That new password was not accepted. Use between 6 and 300 characters.",
+  generic: "Could not change your password right now. Please try again.",
+} as const;
+
+export function messageForPasswordChangeError(error: unknown): string {
+  if (!(error instanceof ApiError)) return PASSWORD_CHANGE_MESSAGES.generic;
+  if (error.status === 400) return PASSWORD_CHANGE_MESSAGES.wrongCurrent;
+  if (error.status === 422) return PASSWORD_CHANGE_MESSAGES.rejected;
+  if (error.status === 429) return MESSAGES.rateLimited;
+  return PASSWORD_CHANGE_MESSAGES.generic;
+}
+
 /** Settled, but with no answer about the session cookie either way. */
 export const SESSION_UNVERIFIED_MESSAGE =
   "Your server session could not be verified. A session may still be active.";

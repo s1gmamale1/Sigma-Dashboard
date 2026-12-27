@@ -184,6 +184,33 @@ export interface AuthContextValue extends AuthState {
   loginError: unknown;
   /** Dismiss that failure; the next attempt and a success clear it too. */
   clearLoginError(): void;
+  /**
+   * This visitor owes the server a new password: either the session payload says
+   * `must_change_password`, or a W3 read came back 403 with
+   * `X-Sigma-Auth-State: password-change-required`. Never true for a preview
+   * (MOCKED) viewer, which authenticates nobody and owes nothing.
+   *
+   * While it is true the app shell may not be rendered at all — not one W3 read
+   * may be asked for — so the router sends the visitor to /change-password.
+   */
+  passwordChangeRequired: boolean;
+  /**
+   * Record that obligation from a refusal the server answered, without asking
+   * `GET /session` again: the header is the answer, and a recheck here would
+   * close the gate, remount the page and re-ask the read that was refused.
+   * Idempotent, so repeated refusals cannot cycle.
+   */
+  requirePasswordChange(): void;
+  /**
+   * `POST /auth/change-password`. On success the backend revokes *every*
+   * session for the account and clears the cookies, so this clears the query
+   * cache and the local session state too and leaves the visitor signed out
+   * with `passwordChangedNotice` raised. Rejects with the `ApiError` so the
+   * screen can show what the server said about the input.
+   */
+  changePassword(currentPassword: string, newPassword: string): Promise<void>;
+  /** A change completed: the sign-in screen tells them to sign in again. */
+  passwordChangedNotice: boolean;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -509,6 +536,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [isAuthMutating, setIsAuthMutating] = useState(false);
   const [loginFeedback, setLoginFeedback] = useState<LoginFeedback | null>(null);
   const [logoutFeedback, setLogoutFeedback] = useState<LogoutFeedback | null>(null);
+  /**
+   * A password-change obligation learned from a *refusal* rather than from the
+   * session payload — the 403 carrying `X-Sigma-Auth-State`. Kept beside the
+   * payload's own `mustChangePassword` instead of written into the user, so the
+   * next answer the server gives still owns what the session is.
+   */
+  const [refusedForPasswordChange, setRefusedForPasswordChange] = useState(false);
+  const [passwordChangedNotice, setPasswordChangedNotice] = useState(false);
 
   /** Is a fresh server answer still owed to somebody? */
   const sessionAnswerOwed = useCallback(
@@ -534,6 +569,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         // Clear before publishing signed-out state, even when logout rejected or
         // a session revalidation discovered expiry while the shell was unmounted.
         queryClient?.clear();
+      }
+      if (resolved.user && !resolved.user.isMocked) {
+        if (resolved.user.mustChangePassword) {
+          // Clear *before* publishing this user. An older tab restored from the
+          // back/forward cache still holds the records it read before the reset,
+          // and inside the client's staleTime window nothing re-asks the server
+          // for them — so the 403 the backend would now give is never seen and
+          // the stale records render again (QA evidence §1a/§1b). Dropping them
+          // here is what makes the obligation enforceable in the UI at once.
+          queryClient?.clear();
+        } else {
+          // The server says this account owes nothing, which retires a refusal
+          // recorded from a 403 header: the change went through.
+          setRefusedForPasswordChange(false);
+        }
       }
       knowledgeRef.current = resolved;
       setKnowledge(resolved);
@@ -842,6 +892,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // A fresh attempt supersedes whatever the previous ones had to say; a
       // sign-out failure is a different channel and is left standing.
       clearLoginFeedbackThrough(id - 1);
+      // They are acting on the "sign in again" notice, so it has been read.
+      setPasswordChangedNotice(false);
       return enqueue(async () => {
         loginRecoveryRef.current = null;
         const forced = mockAuthForced();
@@ -1021,6 +1073,72 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     writeKnowledge,
   ]);
 
+  /**
+   * A refusal told us this account owes a new password. No `GET /session` is
+   * asked for: the server already answered, and a recheck would close the gate,
+   * remount the page behind it and re-ask the very read that was refused — the
+   * recheck loop the W3 401 path had to be bounded against. Setting the same
+   * value again is a no-op, so repeated refusals cannot cycle either.
+   */
+  const requirePasswordChange = useCallback(() => {
+    setRefusedForPasswordChange(true);
+  }, []);
+
+  const changePassword = useCallback(
+    (currentPassword: string, newPassword: string): Promise<void> =>
+      // Queued like every other auth call, so it cannot interleave with a
+      // session check — but deliberately *not* counted as a pending mutation:
+      // the derived gate would unmount the form mid-submit, and the form owns
+      // its own pending state (and its own fields, which are the password).
+      enqueue(async () => {
+        const forced = mockAuthForced();
+        try {
+          const { data } = await apiFetch<{ password_changed?: boolean } | null>(
+            `${AUTH_BASE}/change-password`,
+            {
+              method: "POST",
+              // apiFetch attaches X-CSRF-Token from the cookie, then the
+              // in-memory login token. The passwords are arguments and nothing
+              // keeps them: no storage, no provider state, no log.
+              body: JSON.stringify({
+                current_password: currentPassword,
+                new_password: newPassword,
+              }),
+            },
+          );
+          // A 2xx that does not confirm is not a change — same rule as logout.
+          if (data?.password_changed !== true) {
+            throw new ApiError("The password change was not confirmed.", {
+              status: 200,
+              code: "malformed_change_password_response",
+            });
+          }
+        } catch (error) {
+          if (error instanceof ApiError && error.status === 401) {
+            // Normal session handling: a mutation's 401 is not an answer about
+            // the cookie, so hold nothing and let GET /session have the word.
+            applyUncertain(undefined, false);
+            void askForSessionCheck();
+          }
+          throw error;
+        }
+        // Confirmed. The backend revoked every session for this account and
+        // cleared the cookies, so this browser is signed out: the memory token
+        // is dead, and `writeKnowledge` clears the query cache as it publishes
+        // the confirmed absence.
+        setCsrfToken(null);
+        setRefusedForPasswordChange(false);
+        setPasswordChangedNotice(true);
+        writeKnowledge({
+          user: null,
+          serverSession: "confirmed-absent",
+          previewOffered: forced,
+          apiUnreachable: false,
+        });
+      }),
+    [applyUncertain, askForSessionCheck, enqueue, writeKnowledge],
+  );
+
   const loginAsMockedPreview = useCallback(
     (username = "preview"): boolean => {
       const forced = mockAuthForced();
@@ -1097,6 +1215,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       clearLogoutError,
       loginError: loginFeedback?.kind === "failure" ? loginFeedback.error : null,
       clearLoginError,
+      // A preview viewer owes nothing: it authenticates nobody, reads nothing
+      // real and can change no password.
+      passwordChangeRequired:
+        !isPreview &&
+        knowledge.user !== null &&
+        (knowledge.user.mustChangePassword === true || refusedForPasswordChange),
+      requirePasswordChange,
+      changePassword,
+      passwordChangedNotice,
     };
   }, [
     knowledge,
@@ -1110,6 +1237,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     clearLogoutError,
     loginFeedback,
     clearLoginError,
+    refusedForPasswordChange,
+    requirePasswordChange,
+    changePassword,
+    passwordChangedNotice,
   ]);
 
   return (

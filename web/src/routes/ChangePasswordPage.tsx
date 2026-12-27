@@ -1,0 +1,302 @@
+/**
+ * Temp-password screen: the one thing a visitor who owes the server a new
+ * password can act on.
+ *
+ * It sits *outside* the app shell, on the same "Paper Desk" record card as the
+ * sign-in screen, because the shell may not be rendered at all while the
+ * obligation stands — every W3 read behind it is refused with the same generic
+ * 403 a denied area gets, which is exactly the dead end the QA follow-up found
+ * (sigma-w3-gate/fe-followup §1b: "Page not found" on every page, and never a
+ * word about the password).
+ *
+ * The three passwords live in component state and nowhere else: no storage, no
+ * provider state, no query cache, no URL. They are arguments to one POST and go
+ * away with the component.
+ */
+import { useId, useState, type CSSProperties, type FormEvent } from "react";
+
+import { useAuth } from "../lib/auth";
+import { messageForPasswordChangeError } from "../lib/authMessages";
+
+/** The backend's own bounds for `POST /auth/change-password`. */
+const CURRENT_MAX = 300;
+const NEW_MIN = 6;
+const NEW_MAX = 300;
+
+/* Mirrors the sign-in screen's Paper Desk roles, applied inline so the screen is
+   correct on its own; .record/.field/.action carry the shared geometry. */
+const styles: Record<string, CSSProperties> = {
+  page: {
+    minBlockSize: "100dvh",
+    display: "grid",
+    placeItems: "center",
+    padding: "var(--sp-5, 20px)",
+    background: "var(--canvas)",
+    color: "var(--ink)",
+  },
+  card: {
+    inlineSize: "min(420px, 100%)",
+    display: "grid",
+    gap: "var(--sp-4, 16px)",
+    borderRadius: "var(--r-record)",
+    background: "var(--surface)",
+  },
+  title: {
+    margin: 0,
+    fontSize: "var(--fs-page-title, 28px)",
+    lineHeight: "var(--lh-page-title, 36px)",
+  },
+  lede: { margin: 0, color: "var(--secondary)", fontSize: "var(--fs-support, 13px)" },
+  form: { display: "grid", gap: "var(--sp-4, 16px)" },
+  fieldRow: { display: "grid", gap: "var(--sp-1, 4px)" },
+  label: { fontSize: "var(--fs-support, 13px)", fontWeight: 600 },
+  input: { borderRadius: "var(--r-field)" },
+  hint: { color: "var(--secondary)", fontSize: "var(--fs-micro, 12px)" },
+  fieldError: { color: "var(--error)", fontSize: "var(--fs-micro, 12px)" },
+  submit: { inlineSize: "100%", borderRadius: "var(--r-action)" },
+  alert: {
+    padding: "var(--sp-3, 12px) var(--sp-4, 16px)",
+    borderRadius: "var(--r-action)",
+    border: "1px solid var(--error)",
+    background: "var(--error-bg)",
+    color: "var(--error)",
+    fontSize: "var(--fs-support, 13px)",
+  },
+  note: {
+    margin: 0,
+    paddingBlockStart: "var(--sp-4, 16px)",
+    borderBlockStart: "1px solid var(--divider)",
+    color: "var(--secondary)",
+    fontSize: "var(--fs-micro, 12px)",
+    lineHeight: "var(--lh-micro, 16px)",
+  },
+};
+
+interface FieldErrors {
+  current?: string;
+  next?: string;
+  confirm?: string;
+}
+
+/** Validation the server would answer 400/422 for, answered here first so the
+ * temporary password is not sent on a trip that cannot succeed. */
+function validate(current: string, next: string, confirm: string): FieldErrors {
+  const errors: FieldErrors = {};
+  if (current.length === 0) errors.current = "Enter your current password.";
+  else if (current.length > CURRENT_MAX) {
+    errors.current = `Your current password cannot be longer than ${CURRENT_MAX} characters.`;
+  }
+  if (next.length < NEW_MIN) {
+    errors.next = `Your new password must be at least ${NEW_MIN} characters.`;
+  } else if (next.length > NEW_MAX) {
+    errors.next = `Your new password cannot be longer than ${NEW_MAX} characters.`;
+  } else if (next === current) {
+    errors.next = "Your new password must be different from your current one.";
+  }
+  if (confirm !== next) errors.confirm = "The new passwords do not match.";
+  return errors;
+}
+
+export default function ChangePasswordPage() {
+  const { user, changePassword, logout } = useAuth();
+
+  const currentId = useId();
+  const nextId = useId();
+  const confirmId = useId();
+  const serverMessageId = useId();
+  const nextHintId = useId();
+
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [confirm, setConfirm] = useState("");
+  /** Inline errors, raised on submit and re-derived as the fields are edited. */
+  const [errors, setErrors] = useState<FieldErrors>({});
+  const [submitted, setSubmitted] = useState(false);
+  /** What the server said, mapped to copy here — its own text is never shown. */
+  const [serverMessage, setServerMessage] = useState<string | null>(null);
+  const [pending, setPending] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+
+  /** Re-check after the first submit, so a corrected field clears as it is typed. */
+  function revalidate(nextCurrent: string, nextNew: string, nextConfirm: string) {
+    if (submitted) setErrors(validate(nextCurrent, nextNew, nextConfirm));
+  }
+
+  const describedBy = (fieldError: string | undefined, errorId: string, extra?: string) =>
+    [fieldError ? errorId : null, extra ?? null].filter(Boolean).join(" ") || undefined;
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (pending || signingOut) return;
+    setSubmitted(true);
+    const found = validate(current, next, confirm);
+    setErrors(found);
+    if (Object.keys(found).length > 0) {
+      setServerMessage(null);
+      return;
+    }
+
+    setPending(true);
+    setServerMessage(null);
+    try {
+      await changePassword(current, next);
+      // Success unmounts this screen: every session for the account is revoked,
+      // so the provider publishes a confirmed absence and the gate outside sends
+      // the visitor to /login with the "sign in again" notice. Nothing is
+      // navigated from here, and the fields go away with the component.
+    } catch (error) {
+      setServerMessage(messageForPasswordChangeError(error));
+      setPending(false);
+    }
+  }
+
+  async function handleSignOut() {
+    if (pending || signingOut) return;
+    setSigningOut(true);
+    try {
+      await logout();
+    } catch {
+      // The provider retains "could not sign out" and the shared banner above
+      // both gates renders it; reconciliation decides where the visitor lands.
+      setSigningOut(false);
+    }
+  }
+
+  const currentErrorId = `${currentId}-error`;
+  const nextErrorId = `${nextId}-error`;
+  const confirmErrorId = `${confirmId}-error`;
+
+  return (
+    <main style={styles.page}>
+      <div className="record" style={styles.card}>
+        <header style={{ display: "grid", gap: "var(--sp-1, 4px)" }}>
+          <h1 style={styles.title}>Set a new password</h1>
+          <p style={styles.lede}>
+            {user ? `Signed in as ${user.displayName}. ` : ""}
+            Your account is using a temporary password, so Sigma is not available until you
+            choose a new one.
+          </p>
+        </header>
+
+        {serverMessage ? (
+          <div className="status status--error" role="alert" id={serverMessageId} style={styles.alert}>
+            {serverMessage}
+          </div>
+        ) : null}
+
+        <form style={styles.form} onSubmit={handleSubmit} noValidate>
+          <div style={styles.fieldRow}>
+            <label htmlFor={currentId} style={styles.label}>
+              Current password
+            </label>
+            <input
+              id={currentId}
+              className="field"
+              style={styles.input}
+              name="current_password"
+              type="password"
+              autoComplete="current-password"
+              required
+              value={current}
+              onChange={(event) => {
+                setCurrent(event.target.value);
+                revalidate(event.target.value, next, confirm);
+              }}
+              aria-invalid={errors.current ? true : undefined}
+              aria-describedby={describedBy(errors.current, currentErrorId)}
+              disabled={pending || signingOut}
+            />
+            {errors.current ? (
+              <span id={currentErrorId} style={styles.fieldError}>
+                {errors.current}
+              </span>
+            ) : null}
+          </div>
+
+          <div style={styles.fieldRow}>
+            <label htmlFor={nextId} style={styles.label}>
+              New password
+            </label>
+            <input
+              id={nextId}
+              className="field"
+              style={styles.input}
+              name="new_password"
+              type="password"
+              autoComplete="new-password"
+              required
+              value={next}
+              onChange={(event) => {
+                setNext(event.target.value);
+                revalidate(current, event.target.value, confirm);
+              }}
+              aria-invalid={errors.next ? true : undefined}
+              aria-describedby={describedBy(errors.next, nextErrorId, nextHintId)}
+              disabled={pending || signingOut}
+            />
+            <span id={nextHintId} style={styles.hint}>
+              At least {NEW_MIN} characters.
+            </span>
+            {errors.next ? (
+              <span id={nextErrorId} style={styles.fieldError}>
+                {errors.next}
+              </span>
+            ) : null}
+          </div>
+
+          <div style={styles.fieldRow}>
+            <label htmlFor={confirmId} style={styles.label}>
+              Confirm new password
+            </label>
+            <input
+              id={confirmId}
+              className="field"
+              style={styles.input}
+              name="confirm_new_password"
+              type="password"
+              autoComplete="new-password"
+              required
+              value={confirm}
+              onChange={(event) => {
+                setConfirm(event.target.value);
+                revalidate(current, next, event.target.value);
+              }}
+              aria-invalid={errors.confirm ? true : undefined}
+              aria-describedby={describedBy(errors.confirm, confirmErrorId)}
+              disabled={pending || signingOut}
+            />
+            {errors.confirm ? (
+              <span id={confirmErrorId} style={styles.fieldError}>
+                {errors.confirm}
+              </span>
+            ) : null}
+          </div>
+
+          <button
+            type="submit"
+            className="action"
+            style={styles.submit}
+            disabled={pending || signingOut}
+            aria-busy={pending}
+          >
+            {pending ? "Changing password…" : "Change password"}
+          </button>
+        </form>
+
+        <button
+          type="button"
+          className="action action--quiet"
+          onClick={() => void handleSignOut()}
+          disabled={pending || signingOut}
+        >
+          {signingOut ? "Signing out…" : "Sign out"}
+        </button>
+
+        <p style={styles.note}>
+          Changing your password signs you out everywhere: Sigma ends every session on
+          your account, so you will sign in again with the new one.
+        </p>
+      </div>
+    </main>
+  );
+}

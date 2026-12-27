@@ -1,5 +1,5 @@
 import { hashKey, notifyManager, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { apiFetch, ApiError } from "./api";
+import { apiFetch, ApiError, isPasswordChangeRequired } from "./api";
 import { useAuth } from "./auth";
 import { canReadArea, parseAreas } from "./areas";
 import type { AreaKey, AreaMap } from "./types";
@@ -314,7 +314,7 @@ function releaseSessionRecheck(client: QueryClient, visitor: unknown, self: stri
 }
 
 export function useW3Query<T>(area: AreaKey, key: readonly unknown[], fetcher: (signal: AbortSignal) => Promise<T>, enabled = true) {
-  const { user, status, isMocked, refreshSession } = useAuth();
+  const { user, status, isMocked, refreshSession, requirePasswordChange } = useAuth();
   const client = useQueryClient();
   const preview = isMocked || user?.isMocked === true;
   const live = status === "authenticated" && !!user && !preview && canReadArea(user, area) && enabled;
@@ -337,6 +337,20 @@ export function useW3Query<T>(area: AreaKey, key: readonly unknown[], fetcher: (
         // `conceal` writes is what replaces them. The returned value only
         // matters when nothing cancelled this fetch; the cache write is the
         // record either way.
+        // Checked before the denial branch, because this *is* a 403: the
+        // `X-Sigma-Auth-State` header — read off the status line, with the body
+        // never awaited — is the one thing that tells the two apart. This
+        // refusal is about the account, not the area, so every cached W3 record
+        // goes (the obligation outlives any one area), and the visitor is moved
+        // to the change-password screen instead of being shown the generic
+        // concealment, which is the one thing they cannot act on.
+        if (isPasswordChangeRequired(error)) {
+          conceal(client, SESSION_SCOPE, SESSION_CONCEALED);
+          // No session recheck, so there is no loop: the route change unmounts
+          // this page, and nothing re-asks the read that was refused.
+          requirePasswordChange();
+          return SESSION_CONCEALED;
+        }
         if (isDenial(error)) {
           conceal(client, scope);
           return CONCEALED;

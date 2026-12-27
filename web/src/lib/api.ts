@@ -14,6 +14,14 @@ import type { ApiEnvelope, ApiMeta } from "./types";
 export const CSRF_COOKIE_NAME = "sigma_csrf";
 /** Header the backend expects on every state-changing request. */
 export const CSRF_HEADER_NAME = "X-CSRF-Token";
+/**
+ * Response header the backend puts on a refusal that is about the *account* and
+ * not the area: today the one value below, set on the 403 raised while a
+ * password change is pending. It travels on the status line's headers, so the
+ * app can act on it without reading — or waiting for — the body.
+ */
+export const AUTH_STATE_HEADER_NAME = "X-Sigma-Auth-State";
+export const PASSWORD_CHANGE_REQUIRED_STATE = "password-change-required";
 
 const UNSAFE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
@@ -24,6 +32,8 @@ export class ApiError extends Error {
   readonly details?: Record<string, unknown>;
   /** Raw FastAPI `detail` string, when the response used that shape. */
   readonly rawDetail?: string;
+  /** `X-Sigma-Auth-State` as it arrived, when the response carried one. */
+  readonly authState?: string;
 
   constructor(
     message: string,
@@ -33,6 +43,7 @@ export class ApiError extends Error {
       requestId?: string;
       details?: Record<string, unknown>;
       rawDetail?: string;
+      authState?: string;
     },
   ) {
     super(message);
@@ -42,7 +53,22 @@ export class ApiError extends Error {
     this.requestId = init.requestId;
     this.details = init.details;
     this.rawDetail = init.rawDetail;
+    this.authState = init.authState;
   }
+}
+
+/**
+ * The refusal that means "this account owes a password change", recognised from
+ * the status line and its headers alone — never from the body, which a W3 read
+ * refusal does not wait for. Other 403s are area concealment and keep their
+ * existing treatment.
+ */
+export function isPasswordChangeRequired(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    error.status === 403 &&
+    error.authState?.trim().toLowerCase() === PASSWORD_CHANGE_REQUIRED_STATE
+  );
 }
 
 /* -------------------------------------------------------------------------- */
@@ -148,7 +174,12 @@ function malformedResponse(status: number, detail: string, requestId?: string): 
  * `{ error: { code, message, details } }`, `{ error: "text" }`, FastAPI's
  * `{ detail: "text" }` or `{ detail: [...] }`, or no body at all.
  */
-function parseError(status: number, payload: unknown, requestId?: string): ApiError {
+function parseError(
+  status: number,
+  payload: unknown,
+  requestId?: string,
+  authState?: string,
+): ApiError {
   let code = codeForStatus(status);
   let message = "";
   let details: Record<string, unknown> | undefined;
@@ -183,7 +214,13 @@ function parseError(status: number, payload: unknown, requestId?: string): ApiEr
 
   if (!message) message = `Request failed with status ${status}.`;
 
-  return new ApiError(message, { status, code, requestId, details, rawDetail });
+  return new ApiError(message, { status, code, requestId, details, rawDetail, authState });
+}
+
+/** Read `X-Sigma-Auth-State`, tolerating transports (and test doubles) with no
+ * usable headers object. */
+function readAuthState(response: Response): string | undefined {
+  return asString(response.headers?.get?.(AUTH_STATE_HEADER_NAME.toLowerCase()));
 }
 
 /* -------------------------------------------------------------------------- */
@@ -325,6 +362,9 @@ export async function apiFetch<T>(
       response.status,
       null,
       asString(response.headers?.get?.("x-request-id")),
+      // The one thing a refusal says that the status cannot: *why* the account,
+      // rather than the area, was refused. It is on the headers already.
+      readAuthState(response),
     );
   }
 
@@ -348,7 +388,7 @@ export async function apiFetch<T>(
 
   if (!response.ok) {
     // Error bodies stay forgiving: any shape (or none) still yields an ApiError.
-    throw parseError(response.status, payload, requestId);
+    throw parseError(response.status, payload, requestId, readAuthState(response));
   }
 
   // Success is the strict path. Swallowing a parse failure here would turn an
