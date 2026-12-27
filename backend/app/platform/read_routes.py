@@ -1,16 +1,20 @@
 """Unconditional W3 core reads over existing DB models, guarded by platform areas.
 
-Date windows use UTC calendar dates, including today and the previous days - 1
-dates (never future dates). Person detail activity is all-time. Report is the
+Date windows end on *today in the configured business timezone* (`settings.timezone`,
+Asia/Tashkent) and cover today and the previous days - 1 dates (never future dates).
+A UTC "today" would cut the window at 05:00 local and drop a shift day's rows for the
+first five hours of every local day. Person detail activity is all-time. Report is the
 existing daily-report model. No seeds, mock rows, or feature flags are used here.
 """
 
-from datetime import timedelta
+from datetime import date, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from ..config import Settings, get_settings
 from ..db import get_db, utc_now
 from ..models import AttendanceRecord, AuthSession, Evaluation, Feedback, Person, Report, User
 from ..permissions import areas_for_role, can_access_area, require_area
@@ -31,6 +35,19 @@ _EVALUATION_FIELDS = (
 _FEEDBACK_FIELDS = (
     "id", "person_id", "feedback_date", "note", "source", "grade_adjustment", "created_at",
 )
+
+
+def business_today(settings: Settings) -> date:
+    """Today's calendar date in the configured business timezone.
+
+    An unknown `SIGMA_TIMEZONE` falls back to UTC rather than 500-ing a read: the window
+    is then one shift-day wide in the wrong zone, which is still a usable dashboard.
+    """
+    try:
+        tz = ZoneInfo(settings.timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        return utc_now().date()
+    return utc_now().astimezone(tz).date()
 
 
 def _fields(row, names: tuple[str, ...]) -> dict:
@@ -62,8 +79,12 @@ def _performance_summary(person: Person, evaluation_count: int, latest_rating: i
 
 
 @router.get("/home", response_model=Envelope)
-def home(user: User = Depends(require_area("home")), db: Session = Depends(get_db)) -> Envelope:
-    today = utc_now().date()
+def home(
+    user: User = Depends(require_area("home")),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> Envelope:
+    today = business_today(settings)
     followups = db.scalars(
         select(AttendanceRecord).where(AttendanceRecord.chase_state == "needs_chase")
         .order_by(AttendanceRecord.shift_date, AttendanceRecord.id)
@@ -93,8 +114,9 @@ def performance(
     days: int = Query(default=30, ge=1, le=365),
     _: User = Depends(require_area("performance")),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> Envelope:
-    today = utc_now().date()
+    today = business_today(settings)
     since = today - timedelta(days=days - 1)
     people_query = select(Person).order_by(Person.sort_order, Person.id)
     if person_id is not None:

@@ -14,8 +14,8 @@ from ..config import Settings, get_settings
 from ..db import get_db
 from ..models import User
 from ..permissions import areas_for_role, permissions_for
-from ..routes import ok
-from ..schemas import Envelope, LoginRequest
+from ..routes import apply_password_change, ok
+from ..schemas import ChangePasswordRequest, Envelope, LoginRequest
 from .sessions import (
     CSRF_COOKIE,
     SESSION_COOKIE,
@@ -112,6 +112,56 @@ def session_login(
     _set_cookie(response, SESSION_COOKIE, raw_session, settings, httponly=True)
     _set_cookie(response, CSRF_COOKIE, raw_csrf, settings, httponly=False)
     return ok({**user_payload, "csrf_token": raw_csrf})
+
+
+@router.post("/change-password", response_model=Envelope)
+def session_change_password(
+    payload: ChangePasswordRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    user: User = Depends(get_current_user),
+) -> Envelope:
+    """Rotate your own password from the cookie session (temp-password screen included).
+
+    Depends on `get_current_user`, not `require_view`: this is the one write that must stay
+    reachable while `must_change_password` is set, which is exactly the state a temp
+    password puts an account in. The cookie session plus `X-CSRF-Token` is the only way in
+    (CSRF is enforced inside `get_current_user`); a bearer-authenticated caller is refused
+    here and uses the legacy `/api/v1/auth/change-password`, so this route can never be
+    driven by a token that the password write is about to invalidate anyway. Shares
+    `apply_password_change` with that legacy route, so the two cannot drift. On success
+    every session is revoked — this one included — so the cookies are cleared and the
+    caller signs in again.
+    """
+    if not getattr(request.state, "session_cookie_auth", False):
+        # Set by `_user_from_session_cookie` only, and only after CSRF passed.
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Session cookie required",
+        )
+    client_key = request.client.host if request.client else "unknown"
+    # Failed attempts spend the same per-client budget as failed logins, so this gate cannot
+    # be used to grind a current password. A success costs nothing (release refunds it).
+    rate_token = ratelimit.reserve(client_key)
+    if rate_token is None:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many attempts — try again in a minute",
+        )
+    try:
+        try:
+            apply_password_change(db, user, payload)
+        except HTTPException as exc:
+            if exc.status_code in (status.HTTP_400_BAD_REQUEST, status.HTTP_401_UNAUTHORIZED):
+                ratelimit.fail(client_key, rate_token)  # a wrong current password, or a lost race
+            raise
+    finally:
+        # Idempotent per token: the refund on success, a no-op after fail(). Its real job is
+        # the unexpected exception — an unsettled reservation parks every later attempt.
+        ratelimit.release(client_key, rate_token)
+    _clear_cookies(response, settings)
+    return ok({"password_changed": True})
 
 
 @router.get("/session", response_model=Envelope)
