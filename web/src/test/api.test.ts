@@ -576,3 +576,142 @@ describe("apiFetch review regressions", () => {
     expect(sentHeaders["X-CSRF-Token"]).toBe("fresh-csrf-token");
   });
 });
+
+/**
+ * Codex Sigma Check: a 401, 403 or 404 is a complete answer by the time the
+ * status line arrives, but the body behind it can stall — a hung proxy, a
+ * half-closed connection — and `await response.json()` made the refusal wait on
+ * a body that may never come. Callers that act on the status alone opt in; every
+ * other caller still parses the error body for its code, message and detail.
+ */
+describe("apiFetch eagerErrorStatuses", () => {
+  const EAGER = [401, 403, 404] as const;
+
+  /** Headers arrived, the body never will. */
+  function stalledResponse(status: number, headers: Record<string, string> = {}) {
+    const cancel = vi.fn(async () => undefined);
+    const response = {
+      ok: status >= 200 && status < 300,
+      status,
+      headers: new Headers(headers),
+      body: { cancel },
+      json: () => new Promise<never>(() => {}),
+      text: () => new Promise<never>(() => {}),
+    } as unknown as Response;
+    return { response, cancel };
+  }
+
+  /** Give the transport every microtask it could want, then look. */
+  async function settle(promise: Promise<unknown>) {
+    let outcome: "pending" | "resolved" | "rejected" = "pending";
+    let value: unknown;
+    promise.then(
+      (v) => {
+        outcome = "resolved";
+        value = v;
+      },
+      (e) => {
+        outcome = "rejected";
+        value = e;
+      },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    return { outcome, value };
+  }
+
+  it.each(EAGER)("rejects on %i without waiting for the body", async (status) => {
+    const { response } = stalledResponse(status, { "x-request-id": "req-stalled" });
+    fetchMock.mockResolvedValue(response);
+
+    const { outcome, value } = await settle(
+      apiFetch("/api/v1/platform/home", { eagerErrorStatuses: EAGER }),
+    );
+
+    expect(outcome).toBe("rejected");
+    expect(value).toBeInstanceOf(ApiError);
+    expect((value as ApiError).status).toBe(status);
+    expect((value as ApiError).requestId).toBe("req-stalled");
+  });
+
+  it.each([
+    [401, "unauthenticated"],
+    [403, "forbidden"],
+    [404, "not_found"],
+  ] as const)("codes a stalled %i as %s from the status alone", async (status, code) => {
+    fetchMock.mockResolvedValue(stalledResponse(status).response);
+    const error = await apiFetch("/api/v1/platform/home", {
+      eagerErrorStatuses: EAGER,
+    }).catch((caught) => caught);
+    expect(error.code).toBe(code);
+  });
+
+  it.each(EAGER)("releases the unread %i body instead of leaking it", async (status) => {
+    const { response, cancel } = stalledResponse(status);
+    fetchMock.mockResolvedValue(response);
+
+    await apiFetch("/api/v1/platform/home", { eagerErrorStatuses: EAGER }).catch(() => undefined);
+
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("never reads an eager status body, even one that would parse", async () => {
+    const json = vi.fn(async () => ({
+      data: null,
+      meta: {},
+      error: { code: "csrf_missing", message: "CSRF token missing." },
+    }));
+    fetchMock.mockResolvedValue({
+      ok: false,
+      status: 403,
+      headers: new Headers(),
+      json,
+    } as unknown as Response);
+
+    const error = await apiFetch("/api/v1/platform/home", {
+      eagerErrorStatuses: EAGER,
+    }).catch((caught) => caught);
+
+    expect(json).not.toHaveBeenCalled();
+    expect(error.status).toBe(403);
+    expect(error.code).toBe("forbidden");
+  });
+
+  it("leaves statuses outside the list waiting on their body", async () => {
+    fetchMock.mockResolvedValue(stalledResponse(500).response);
+    const pending = apiFetch("/api/v1/platform/home", { eagerErrorStatuses: EAGER });
+    const { outcome } = await settle(pending.catch(() => undefined));
+    expect(outcome).toBe("pending");
+  });
+
+  it("does not disturb a 2xx", async () => {
+    await expect(
+      apiFetch("/api/v1/platform/home", { eagerErrorStatuses: EAGER }),
+    ).resolves.toEqual({ data: { ok: true }, meta: {} });
+    expect(lastInit()).not.toHaveProperty("eagerErrorStatuses");
+  });
+
+  it.each(EAGER)("still parses a %i error body for every other caller", async (status) => {
+    fetchMock.mockResolvedValue(
+      jsonResponse(status, {
+        data: null,
+        meta: null,
+        error: { code: "csrf_missing", message: "CSRF token missing." },
+      }),
+    );
+
+    // No opt-in: login, session, logout and Team keep the parsed code and message.
+    const error = await apiFetch("/api/v1/platform/auth/session").catch((caught) => caught);
+
+    expect(error.status).toBe(status);
+    expect(error.code).toBe("csrf_missing");
+    expect(error.message).toBe("CSRF token missing.");
+  });
+
+  it("still parses a FastAPI detail on a 401 for every other caller", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(401, { detail: "Not authenticated" }));
+    const error = await apiFetch("/api/v1/platform/auth/session").catch((caught) => caught);
+    expect(error.code).toBe("unauthenticated");
+    expect(error.rawDetail).toBe("Not authenticated");
+    expect(error.message).toBe("Not authenticated");
+  });
+});

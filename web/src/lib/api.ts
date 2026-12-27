@@ -218,6 +218,36 @@ function hasHeader(headers: Record<string, string>, name: string): boolean {
 export interface ApiFetchOptions extends RequestInit {
   /** Skip the CSRF header on a write (used only for endpoints that forbid it). */
   skipCsrf?: boolean;
+  /**
+   * Statuses to act on the moment the status line is known, without reading the
+   * response body at all.
+   *
+   * Opt-in, and used only by the W3 read transport, which acts on 401, 403 and
+   * 404 by status alone: a 403 or 404 buries that area's cached records, a 401
+   * buries the whole namespace and asks for one session recheck, and none of
+   * those decisions needs anything the body could add. The body behind a refusal
+   * can stall — a hung proxy, a half-closed connection — and awaiting it left
+   * the refused records on screen for as long as it took to never arrive.
+   *
+   * Every other caller (login, session, logout, Team) reads error bodies for
+   * their `code`, `message` and FastAPI `detail`, so the default is to parse.
+   */
+  eagerErrorStatuses?: readonly number[];
+}
+
+/**
+ * Let go of a body this call will never read, so the response does not hold its
+ * connection open behind a status we already acted on. Never awaited and never
+ * allowed to throw: the status is the answer, and a transport that cannot be
+ * cancelled (already locked, already consumed, or not a real stream in a test)
+ * may not take it away.
+ */
+function releaseBody(response: Response): void {
+  try {
+    void Promise.resolve(response.body?.cancel?.()).catch(() => {});
+  } catch {
+    /* Nothing to release. */
+  }
 }
 
 /** Abort both headers and body waits, including transports that ignore the signal. */
@@ -240,7 +270,13 @@ export async function apiFetch<T>(
   path: string,
   options: ApiFetchOptions = {},
 ): Promise<{ data: T; meta: ApiMeta }> {
-  const { skipCsrf = false, headers: headersInit, method, ...rest } = options;
+  const {
+    skipCsrf = false,
+    eagerErrorStatuses,
+    headers: headersInit,
+    method,
+    ...rest
+  } = options;
 
   const verb = (method ?? "GET").toUpperCase();
   const headers = toHeaderRecord(headersInit);
@@ -277,6 +313,18 @@ export async function apiFetch<T>(
     throw new ApiError(
       "Could not reach the Sigma API.",
       { status: 0, code: "network_error", rawDetail: cause instanceof Error ? cause.message : undefined },
+    );
+  }
+
+  // Before the body: a status the caller opted to act on is already the whole
+  // answer, and reading further could only delay it. The body nobody will read
+  // is released rather than left pending behind the error we are about to throw.
+  if (!response.ok && eagerErrorStatuses?.includes(response.status)) {
+    releaseBody(response);
+    throw parseError(
+      response.status,
+      null,
+      asString(response.headers?.get?.("x-request-id")),
     );
   }
 

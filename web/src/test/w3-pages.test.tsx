@@ -55,9 +55,27 @@ let status: number;
  * siblings keep answering 200. Keyed by path, so the two performance list
  * filters (`?days=`) share one entry. */
 let statusFor: Record<string, number>;
+/**
+ * Statuses answered with headers and nothing else: `json()` never settles, the
+ * way a hung proxy or a half-closed connection leaves a refusal. `bodiesHeld`
+ * counts the stalled bodies nothing has released yet, so a read that acts on the
+ * status is also shown not to leak the body it skipped.
+ */
+let stalledStatuses: Set<number>;
+let bodiesHeld: number;
+function stalledResponse(code: number): Response {
+  bodiesHeld += 1;
+  return {
+    ok: false, status: code, headers: new Headers({ "Content-Type": "application/json" }),
+    body: { cancel: async () => { bodiesHeld -= 1; } },
+    json: () => new Promise<never>(() => {}),
+    text: () => new Promise<never>(() => {}),
+  } as unknown as Response;
+}
 const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
   const path = new URL(String(input), "http://test").pathname.replace("/api/v1/platform", "");
   const code = statusFor[path] ?? status;
+  if (stalledStatuses.has(code)) return stalledResponse(code);
   const error = code === 401
     ? { code: "unauthenticated", message: "Not authenticated" }
     : { code: "not_found", message: "Not found" };
@@ -76,7 +94,7 @@ beforeEach(() => {
   // Reset, not just clear: a test that makes the reconciliation do something
   // (close the gate, unmount the page) may not leave that behind for the next.
   state.refreshSession.mockReset(); state.refreshSession.mockImplementation(async () => null);
-  status = 200; statusFor = {}; setUser("admin");
+  status = 200; statusFor = {}; stalledStatuses = new Set(); bodiesHeld = 0; setUser("admin");
   payloads = {
     "/home": { role: "admin", areas: state.user!.areas, summary: { active_people: 12, pending_attendance_followups: 2, recent_reports_7d: 8, users_total: 15 }, needs_attention: [attention] },
     "/performance": { items: [{ person_id: 71, slug: person.slug, display_name: person.display_name, active: true, evaluation_count: 4, latest_rating: 4.5, feedback_count: 6 }], totals: { people_count: 1, evaluation_count: 4, feedback_count: 6 } },
@@ -500,5 +518,67 @@ describe("session expiry after a successful load", () => {
     await act(async () => { await client.invalidateQueries(); });
     await waitFor(() => expect(screen.queryByText(platformUser.display_name)).toBeNull());
     expect(state.refreshSession).toHaveBeenCalledTimes(2);
+  });
+});
+
+/**
+ * Codex Sigma Check: a 401, 403 or 404 is a complete answer by the time the
+ * status line lands, so the records it refuses may not stay on screen for as
+ * long as the body behind it takes to arrive — which, for a hung proxy or a
+ * half-closed connection, is never. The burial, the generic not-found page and
+ * the bounded session recheck all run off the status alone, and the body nobody
+ * read is released rather than left holding the response open.
+ */
+describe("a refusal whose body never arrives", () => {
+  const cases = Object.keys(marker).flatMap(path => [403, 404].map(code => [path, code] as const));
+  it.each(cases)("conceals cached %s records when a refetch answers a bodiless %i", async (path, code) => {
+    const { client } = mount(path);
+    expect(await screen.findByText(marker[path])).toBeInTheDocument();
+    status = code; stalledStatuses = new Set([code]);
+    await act(async () => { await client.invalidateQueries(); });
+    expect(await screen.findByRole("heading", { name: "Page not found" })).toBeInTheDocument();
+    expect(screen.queryByText(marker[path])).toBeNull();
+    expect(screen.queryByRole("table")).toBeNull();
+    expect(document.body.textContent).not.toMatch(/Synthetic|403|forbidden|unavailable/i);
+    expect(bodiesHeld).toBe(0);
+  });
+  it.each(Object.keys(marker))("buries cached %s records and reconciles on a bodiless 401", async path => {
+    const { client } = mount(path);
+    expect(await screen.findByText(marker[path])).toBeInTheDocument();
+    status = 401; stalledStatuses = new Set([401]);
+    await act(async () => { await client.invalidateQueries(); });
+    await waitFor(() => expect(screen.queryByText(marker[path])).toBeNull());
+    expect(screen.queryByRole("table")).toBeNull();
+    expect(document.body.textContent).not.toMatch(/Synthetic|401|403|forbidden/i);
+    expect(state.refreshSession).toHaveBeenCalledTimes(1);
+    expect(bodiesHeld).toBe(0);
+  });
+  it("keeps the records a bodiless 403 buried when a 503 follows", async () => {
+    // The burial written off the status line is the same burial: a later answer
+    // moves the page to the unavailable state without digging the records up.
+    const { client } = mount("/administration");
+    expect(await screen.findByText(platformUser.display_name)).toBeInTheDocument();
+    status = 403; stalledStatuses = new Set([403]);
+    await act(async () => { await client.invalidateQueries(); });
+    expect(await screen.findByRole("heading", { name: "Page not found" })).toBeInTheDocument();
+    status = 503; stalledStatuses = new Set();
+    await act(async () => { await client.invalidateQueries(); });
+    expect((await screen.findAllByText("Data is unavailable. Try again later.")).length).toBeGreaterThan(0);
+    expect(screen.queryByText(platformUser.display_name)).toBeNull();
+    expect(screen.queryByRole("table")).toBeNull();
+  });
+  it("buries the records a bodiless 401 refused across every area", async () => {
+    // A 401 is session-wide: the burial a stalled body would have delayed still
+    // reaches the keys the refused read does not belong to.
+    const { client } = mount("/administration");
+    expect(await screen.findByText(platformUser.display_name)).toBeInTheDocument();
+    await act(async () => { await client.refetchQueries({ type: "active" }); });
+    statusFor = { "/administration/users": 401 }; stalledStatuses = new Set([401]);
+    await act(async () => { await client.refetchQueries({ type: "active" }); });
+    await waitFor(() => expect(screen.queryByText(platformUser.display_name)).toBeNull());
+    // The overview answered 200 beside the refusal; its records go too.
+    expect(screen.queryByText("15")).toBeNull();
+    expect(state.refreshSession).toHaveBeenCalledTimes(1);
+    expect(bodiesHeld).toBe(0);
   });
 });

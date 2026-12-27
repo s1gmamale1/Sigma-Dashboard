@@ -148,8 +148,21 @@ function peopleDetail(value: unknown): PersonProfile {
     activity_counts: counts(r.activity_counts, ["evaluations", "feedback", "reports", "attendance"]) as PersonActivity,
   };
 }
+/**
+ * The statuses a W3 read acts on from the status line alone, without waiting for
+ * — or reading — the body behind it. A 403 or 404 refuses the area and a 401
+ * ends the session; `useW3Query` buries the cached records on each of them and
+ * reads nothing from the error but its status, so a body that stalls (a hung
+ * proxy, a half-closed connection) would only hold the refused records on screen
+ * for as long as it took to arrive. Nothing else in the app opts in: the auth and
+ * Team callers read their error bodies.
+ */
+const EAGER_REFUSAL_STATUSES = [401, 403, 404] as const;
 async function read<T>(path: string, parser: Parser<T>, signal?: AbortSignal): Promise<T> {
-  const { data } = await apiFetch<unknown>(`/api/v1/platform${path}`, { signal });
+  const { data } = await apiFetch<unknown>(`/api/v1/platform${path}`, {
+    signal,
+    eagerErrorStatuses: EAGER_REFUSAL_STATUSES,
+  });
   return parser(data);
 }
 export const w3Api = {
