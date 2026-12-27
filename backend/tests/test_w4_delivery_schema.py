@@ -1467,7 +1467,9 @@ def test_sqlite_upgrade_holds_a_write_lock_for_every_statement(
     monkeypatch.setattr(app_db, "text", spy_text)
     app_db.upgrade_sqlite_audit_columns(target)
 
-    assert outcomes == ["database is locked", "database is locked"]
+    # Every statement, however many the command grows to (W5 added the
+    # AUTOINCREMENT inspection), sees a locked database.
+    assert outcomes and set(outcomes) == {"database is locked"}
     monkeypatch.undo()
     assert write_from_another_connection() == "wrote"
     # Only the row the released lock allowed in; nothing leaked from the attempts.

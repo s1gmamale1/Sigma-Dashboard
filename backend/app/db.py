@@ -156,7 +156,12 @@ def _open_exactly(target: Path) -> Engine:
     uri = f"file:{quote(str(target))}?mode=rw"
 
     def connect() -> sqlite3.Connection:
-        return sqlite3.connect(uri, uri=True, isolation_level=None)
+        connection = sqlite3.connect(uri, uri=True, isolation_level=None)
+        # Explicit, and set before any transaction because the pragma is a no-op
+        # inside one: the W5 rebuild drops a renamed copy of a referenced table,
+        # which FK enforcement would turn into a cascade.
+        connection.execute("PRAGMA foreign_keys = OFF")
+        return connection
 
     engine = create_engine("sqlite://", creator=connect, poolclass=NullPool)
 
@@ -183,21 +188,146 @@ def missing_audit_delivery_columns(target: Engine | Connection) -> tuple[str, ..
     return tuple(name for name in AUDIT_DELIVERY_COLUMNS if name not in present)
 
 
-def _audit_logs_table():
-    """``audit_logs`` off ``Base.metadata``, so the DDL below carries the model's
-    own column types, FK targets and index definition rather than a second copy
-    of them.
+def autoincrement_tables() -> tuple[str, ...]:
+    """The tables whose models declare ``sqlite_autoincrement``, in DDL order.
 
-    Imported here and not at module scope: ``models`` imports *this* module, so
-    a top-level import would be a cycle.
+    Read off the models rather than listed again here, so adding the flag to a
+    new table is enough to bring it under the check and the rebuild below.
+    """
+    _register_models()
+    return tuple(
+        table.name
+        for table in Base.metadata.sorted_tables
+        if table.dialect_kwargs.get("sqlite_autoincrement")
+    )
+
+
+def sqlite_tables_missing_autoincrement(target: Engine | Connection) -> tuple[str, ...]:
+    """Which :func:`autoincrement_tables` exist in this SQLite database without
+    ``AUTOINCREMENT``, in DDL order.
+
+    Empty for a table that does not exist yet — ``create_all`` builds it with the
+    keyword — so a non-empty result means a pre-W5 file whose deleted ids are
+    still being handed back out.
+
+    SQLite-only: it reads ``sqlite_master``. The caller is responsible for the
+    dialect check; on PostgreSQL there is nothing to ask, because a sequence
+    never reuses a value.
+    """
+    wanted = autoincrement_tables()
+    if not wanted:  # pragma: no cover — only if the flag is removed everywhere
+        return ()
+    connection = target.connect() if isinstance(target, Engine) else target
+    try:
+        existing = {
+            name: sql or ""
+            for name, sql in connection.execute(
+                text("SELECT name, sql FROM sqlite_master WHERE type = 'table'")
+            )
+        }
+    finally:
+        if isinstance(target, Engine):
+            connection.close()
+    return tuple(
+        name for name in wanted if name in existing and "AUTOINCREMENT" not in existing[name].upper()
+    )
+
+
+def _register_models() -> None:
+    """Import ``models`` for its side effect of registering the tables.
+
+    Imported in a function and not at module scope: ``models`` imports *this*
+    module, so a top-level import would be a cycle.
     """
     from . import models  # noqa: F401 — the import is what registers the tables
 
+
+def _rebuild_with_autoincrement(conn: Connection, name: str) -> None:
+    """Rebuild one table so its integer primary key is ``AUTOINCREMENT``.
+
+    ``AUTOINCREMENT`` is part of a table's ``CREATE TABLE``, so there is no
+    ``ALTER`` for it: the table is renamed aside, recreated from
+    ``Base.metadata`` (same columns, same named constraints, same indexes) and
+    its rows copied back with their ids. The caller holds one
+    ``BEGIN IMMEDIATE`` over every table, so a failure anywhere leaves the file
+    exactly as it was found.
+
+    Two details that would otherwise lose data:
+
+    * ``PRAGMA legacy_alter_table`` is on for the rename. Modern SQLite rewrites
+      *other* tables' ``REFERENCES`` clauses to follow a renamed table, which
+      would silently re-point the whole delivery graph at ``..._w5_old``.
+    * the old table's explicitly created indexes are dropped before the recreate,
+      because they follow the rename and would collide by name.
+
+    Copying rows with their ids is also what seeds ``sqlite_sequence``; the
+    caller re-checks it rather than trusting that.
+    """
+    table = Base.metadata.tables[name]
+    old = f"{name}_w5_old"
+    conn.exec_driver_sql("PRAGMA legacy_alter_table = ON")
+    try:
+        conn.execute(text(f'ALTER TABLE "{name}" RENAME TO "{old}"'))
+    finally:
+        conn.exec_driver_sql("PRAGMA legacy_alter_table = OFF")
+    for (index_name,) in conn.execute(
+        text(
+            "SELECT name FROM sqlite_master WHERE type = 'index'"
+            " AND tbl_name = :old AND sql IS NOT NULL"
+        ),
+        {"old": old},
+    ).all():
+        conn.execute(text(f'DROP INDEX "{index_name}"'))
+    table.create(conn)
+    carried = [
+        column.name
+        for column in table.columns
+        if column.name in {row[1] for row in conn.exec_driver_sql(f'PRAGMA table_info("{old}")')}
+    ]
+    columns = ", ".join(f'"{column}"' for column in carried)
+    conn.execute(text(f'INSERT INTO "{name}" ({columns}) SELECT {columns} FROM "{old}"'))
+    conn.execute(text(f'DROP TABLE "{old}"'))
+    _seed_sqlite_sequence(conn, name)
+
+
+def _seed_sqlite_sequence(conn: Connection, name: str) -> None:
+    """Make the next generated id exceed every id the table already holds.
+
+    Copying the rows above already raises ``sqlite_sequence`` to the maximum
+    rowid inserted, so this is a check rather than a fix — but it is the one
+    thing that makes "no id is ever reused" true of the rebuilt file, so it is
+    asserted here rather than assumed.
+    """
+    highest = conn.execute(text(f'SELECT MAX(id) FROM "{name}"')).scalar()
+    if highest is None:
+        return
+    current = conn.execute(
+        text("SELECT seq FROM sqlite_sequence WHERE name = :name"), {"name": name}
+    ).scalar()
+    if current is None:
+        conn.execute(
+            text("INSERT INTO sqlite_sequence (name, seq) VALUES (:name, :seq)"),
+            {"name": name, "seq": highest},
+        )
+    elif current < highest:
+        conn.execute(
+            text("UPDATE sqlite_sequence SET seq = :seq WHERE name = :name"),
+            {"name": name, "seq": highest},
+        )
+
+
+def _audit_logs_table():
+    """``audit_logs`` off ``Base.metadata``, so the DDL below carries the model's
+    own column types, FK targets and index definition rather than a second copy
+    of them."""
+    _register_models()
     return Base.metadata.tables["audit_logs"]
 
 
 def upgrade_sqlite_audit_columns(path: str | Path) -> tuple[str, ...]:
-    """Add the two W4 ``audit_logs`` columns and their index to one SQLite file.
+    """Bring one SQLite file up to the current schema: the two W4 ``audit_logs``
+    columns and their index, then the W5 ``AUTOINCREMENT`` rebuild of every
+    delivery table that predates it (:func:`sqlite_tables_missing_autoincrement`).
 
     Returns what it changed, in the order it changed it; an empty tuple means
     the file was already up to date. Idempotent, so re-running it is a no-op
@@ -207,8 +337,8 @@ def upgrade_sqlite_audit_columns(path: str | Path) -> tuple[str, ...]:
     is transactional, and :func:`_open_exactly` is what makes the transaction
     real — so the file is either fully upgraded or untouched, inspection
     included. Existing rows are preserved: nullable ``ADD COLUMN`` with no
-    default rewrites nothing, and the table is never rebuilt (a rebuild is what
-    would put the rows at risk).
+    default rewrites nothing, and the W5 rebuilds copy every row back with its
+    own id and are row-counted before the transaction is allowed to commit.
 
     Refusals, all before any connection is opened so no file is ever created or
     clobbered by the attempt:
@@ -277,6 +407,16 @@ def upgrade_sqlite_audit_columns(path: str | Path) -> tuple[str, ...]:
             if AUDIT_DELIVERY_INDEX not in existing:
                 conn.execute(CreateIndex(index))
                 applied.append(f"created index {AUDIT_DELIVERY_INDEX}")
+            for name in sqlite_tables_missing_autoincrement(conn):
+                rows = conn.execute(text(f'SELECT COUNT(*) FROM "{name}"')).scalar()
+                _rebuild_with_autoincrement(conn, name)
+                carried = conn.execute(text(f'SELECT COUNT(*) FROM "{name}"')).scalar()
+                if carried != rows:  # pragma: no cover — the rollback below is the point
+                    raise SqliteUpgradeError(
+                        f"{target}: rebuilding {name} with AUTOINCREMENT would have carried"
+                        f" {carried} of {rows} rows. Nothing has been written."
+                    )
+                applied.append(f"rebuilt {name} with AUTOINCREMENT ({rows} rows)")
     finally:
         target_engine.dispose()
     return tuple(applied)
@@ -289,6 +429,19 @@ SQLITE_NOT_UPGRADED = (
     " W4: it is missing {columns}. Refusing to start, and nothing has been"
     " written. Alembic does not manage SQLite here and this app will not"
     " upgrade an existing SQLite file on boot, so back the file up and run"
+    " `python -m backend.app.db upgrade-sqlite <path-to-that-file>` against it"
+    " explicitly."
+)
+
+
+#: What `init_db()` says when it refuses a SQLite file whose delivery tables
+#: predate W5. Same command, same ruling as above: an existing file is never
+#: rebuilt on boot.
+SQLITE_NOT_AUTOINCREMENT = (
+    "the SQLite database at this target has delivery tables that predate W5:"
+    " {tables} were created without AUTOINCREMENT, so a deleted row's id is"
+    " handed to the next insert and a stale If-Match hits the replacement."
+    " Refusing to start, and nothing has been written. Back the file up and run"
     " `python -m backend.app.db upgrade-sqlite <path-to-that-file>` against it"
     " explicitly."
 )
@@ -308,7 +461,8 @@ def main(argv: list[str] | None = None) -> int:
             "usage: python -m backend.app.db upgrade-sqlite <path-to-sqlite-file>\n"
             "\n"
             "Adds the W4 audit_logs delivery columns and their index to an"
-            " existing SQLite database.\n"
+            " existing SQLite database, and rebuilds the W5 delivery tables with"
+            " AUTOINCREMENT so no id is reused.\n"
             "Refuses the application's default database, a missing path and a"
             " non-SQLite file. Idempotent.",
             file=sys.stderr,

@@ -34,6 +34,14 @@ DELIVERY_REPO_PROVIDERS = ("github",)
 DELIVERY_TASK_MAX_WEIGHT = 1000
 
 
+#: W5: never reuse an integer primary key on SQLite. Without AUTOINCREMENT a
+#: deleted row's id is handed to the next insert, so a stale `If-Match` lands on
+#: the replacement row (Raphael, sigma-w4-gate §4). Carried by every delivery
+#: table with an integer PK; SQLite-only DDL, so the PostgreSQL schema (where
+#: sequences never reuse) is unchanged and needs no migration.
+SQLITE_AUTOINCREMENT = {"sqlite_autoincrement": True}
+
+
 def sql_in(column: str, values: tuple[str, ...]) -> str:
     """``column in ('a', 'b')`` — a valid SQL IN list at any arity.
 
@@ -357,6 +365,7 @@ class DeliveryProject(TimestampMixin, Base):
             name="ck_delivery_project_archived_at",
         ),
         Index("ix_delivery_projects_status", "status"),
+        SQLITE_AUTOINCREMENT,
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -399,6 +408,7 @@ class DeliveryProjectMember(TimestampMixin, Base):
         CheckConstraint("version >= 1", name="ck_delivery_member_version"),
         # Drives "projects I can see"; leading `user_id` indexes that FK.
         Index("ix_delivery_members_user_project", "user_id", "project_id"),
+        SQLITE_AUTOINCREMENT,
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -427,6 +437,7 @@ class DeliveryMilestone(TimestampMixin, Base):
         CheckConstraint(sql_in("status", DELIVERY_MILESTONE_STATUSES), name="ck_delivery_milestone_status"),
         CheckConstraint("version >= 1", name="ck_delivery_milestone_version"),
         Index("ix_delivery_milestones_project_order", "project_id", "sort_order", "id"),
+        SQLITE_AUTOINCREMENT,
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -493,6 +504,7 @@ class DeliveryTask(TimestampMixin, Base):
         Index("ix_delivery_tasks_assignee_status", "assignee_user_id", "status"),
         # The review queue.
         Index("ix_delivery_tasks_project_status", "project_id", "status"),
+        SQLITE_AUTOINCREMENT,
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -541,6 +553,7 @@ class DeliveryScopeBaseline(Base):
         CheckConstraint("committed_weight >= 0", name="ck_delivery_baseline_committed_weight"),
         CheckConstraint("committed_task_count >= 0", name="ck_delivery_baseline_task_count"),
         Index("ix_delivery_baselines_project_sequence", "project_id", "sequence"),
+        SQLITE_AUTOINCREMENT,
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -582,6 +595,7 @@ class DeliveryScopeEvent(Base):
         # indexes that FK too.
         Index("ix_delivery_scope_events_project_created", "project_id", "created_at", "id"),
         Index("ix_delivery_scope_events_task", "task_id"),
+        SQLITE_AUTOINCREMENT,
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -624,6 +638,7 @@ class DeliveryRepoLink(TimestampMixin, Base):
         CheckConstraint(sql_in("provider", DELIVERY_REPO_PROVIDERS), name="ck_delivery_repo_link_provider"),
         CheckConstraint("version >= 1", name="ck_delivery_repo_link_version"),
         CheckConstraint("length(trim(provider_repo_id)) > 0", name="ck_delivery_repo_link_id_nonblank"),
+        SQLITE_AUTOINCREMENT,
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -661,6 +676,7 @@ class IdempotencyRecord(Base):
         ),
         # For a later reaper job. W4 does not reap; retention is deferred.
         Index("ix_platform_idempotency_created_at", "created_at"),
+        SQLITE_AUTOINCREMENT,
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
