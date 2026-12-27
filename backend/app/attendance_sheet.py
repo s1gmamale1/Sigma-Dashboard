@@ -308,7 +308,8 @@ def _record_failed_run(
 
     A ``fence`` that refuses is the one exception, and is re-raised: a worker that
     lost its lease must not leave a failed run behind either, or the audit trail
-    gains a failure for an attempt whose result was discarded."""
+    gains a failure for an attempt whose result was discarded. That exception is
+    for *fenced* callers only — see :func:`import_attendance_sheet`."""
     message = controlled_failure(message)
     try:
         db.rollback()  # drop any partial/aborted transaction from a failed apply or commit
@@ -316,10 +317,10 @@ def _record_failed_run(
             run = _new_run("failed", started, message)
             _commit_fenced(db, run, fence)
             return run
-    except LeaseLostError:
-        db.rollback()
-        raise
-    except Exception:  # noqa: BLE001 — last resort; must not propagate
+    except Exception as exc:  # last resort; only a fenced refusal propagates
+        if fence is not None and isinstance(exc, LeaseLostError):
+            db.rollback()
+            raise
         try:
             db.rollback()
         except Exception:  # noqa: BLE001
@@ -341,7 +342,11 @@ def import_attendance_sheet(
     ``fence`` is optional and the direct (non-queued) path passes none, so its
     contract is exactly the above. A queued caller passes one to tie this import
     to its job lease: see :func:`_commit_fenced`. A fence that refuses is the only
-    thing this function propagates, and it propagates with nothing committed.
+    thing this function propagates, and it propagates with nothing committed —
+    and only for a call that *passed* a fence. An unfenced call has no lease to
+    lose, so a :class:`LeaseLostError` reaching it came from somewhere else (it
+    is a ``ValueError``, and anything in the fetch or apply may raise one) and is
+    recorded as a failed run like every other failure. Never raises means never.
     """
     started = utc_now()
     try:
@@ -357,10 +362,12 @@ def import_attendance_sheet(
             )
             _commit_fenced(db, run, fence)
             return run
-    except LeaseLostError:  # Before the catch-all: not a failure to record, a result to discard.
-        db.rollback()
-        raise
-    except Exception as exc:  # noqa: BLE001 — any fetch/apply/commit failure is recorded, never raised
+    except Exception as exc:  # any fetch/apply/commit failure is recorded, never raised
+        if fence is not None and isinstance(exc, LeaseLostError):
+            # Not a failure to record, a result to discard: the rows this worker
+            # computed are stale and another worker already imported newer ones.
+            db.rollback()
+            raise
         try:
             message = failure_message(exc)
         except Exception:  # noqa: BLE001 — classification must not break the never-raises contract

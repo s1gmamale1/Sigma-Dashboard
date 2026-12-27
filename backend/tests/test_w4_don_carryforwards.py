@@ -64,6 +64,7 @@ from backend.app.jobs.queue import (
 )
 from backend.app.jobs.sheet_sync import enqueue_attendance_import, process_next_sheet_sync_job
 from backend.app.models import AttendanceRecord, BackgroundJob, SheetSyncRun
+from backend.app.redaction import IMPORT_FAILED
 from backend.tests._pg_helper import engine_for, pg_url_from_env
 
 NOW = datetime(2026, 12, 27, tzinfo=timezone.utc)
@@ -265,6 +266,51 @@ def test_direct_import_still_never_raises_and_still_commits(db, settings, monkey
     monkeypatch.setattr(attendance_sheet, "_fetch_attendance_rows", boom)
     failed = attendance_sheet.import_attendance_sheet(settings, db)
     assert failed.status == "failed" and failed.id is not None
+
+
+def test_direct_import_records_a_lease_error_instead_of_raising(db, settings, monkeypatch):
+    """"Never raises" has to hold for *every* exception on the unfenced path.
+
+    ``LeaseLostError`` used to be re-raised whether or not the call had passed a
+    fence, so an endpoint import whose fetch or apply raised one — it is a plain
+    ``ValueError`` subclass — broke the contract the endpoint relies on. With no
+    fence there is no lease to lose, so such an error is simply a failure, and is
+    recorded as one with a controlled message.
+    """
+    def lose_the_lease(_):
+        raise LeaseLostError("Lease lost for job 1")
+
+    monkeypatch.setattr(attendance_sheet, "_fetch_attendance_rows", lose_the_lease)
+    run = attendance_sheet.import_attendance_sheet(settings, db)
+    assert run.status == "failed" and run.id is not None
+    assert run.error_message == IMPORT_FAILED  # no raw exception text
+
+    # A fenced caller still gets the refusal, and still commits nothing.
+    def fence(_session, _run):
+        raise LeaseLostError("Lease lost for job 1")
+
+    monkeypatch.setattr(attendance_sheet, "_fetch_attendance_rows", lambda _: [])
+    with pytest.raises(LeaseLostError):
+        attendance_sheet.import_attendance_sheet(settings, db, fence=fence)
+    db.rollback()
+    assert len(_rows(db.get_bind(), SheetSyncRun)) == 1  # only the recorded failure
+
+
+def test_failed_run_recorder_keeps_the_contract_without_a_fence(db, settings, monkeypatch):
+    """The same distinction in the last-resort recorder.
+
+    If the fenced commit of the *failed* run refuses, a fenced caller must hear
+    about it; an unfenced one must still get a failed run back rather than an
+    exception, exactly as it does for a database error there.
+    """
+    def refuse(*_args, **_kwargs):
+        raise LeaseLostError("Lease lost for job 1")
+
+    monkeypatch.setattr(attendance_sheet, "_commit_fenced", refuse)
+    run = attendance_sheet._record_failed_run(db, NOW, IMPORT_FAILED)
+    assert run.status == "failed" and run.id is None  # unpersisted, but returned
+    with pytest.raises(LeaseLostError):
+        attendance_sheet._record_failed_run(db, NOW, IMPORT_FAILED, fence=lambda *_: None)
 
 
 # --------------------------------------------------------------------------- #
@@ -552,15 +598,106 @@ def test_heartbeat_stops_even_while_every_renewal_is_blocked(race_engine, monkey
         assert utc(session.get(BackgroundJob, job_id).lease_expires_at) == claimed_until
 
 
-def test_renewal_connection_waits_are_bounded(race_engine):
-    """The bound is a setting on the connection, so read it back off the server."""
+def _timeouts(connection):
+    """Read the renewal's waiting bounds back off the server."""
+    if connection.dialect.name == "postgresql":
+        return (
+            connection.exec_driver_sql("SHOW lock_timeout").scalar(),
+            connection.exec_driver_sql("SHOW statement_timeout").scalar(),
+        )
+    return connection.exec_driver_sql("PRAGMA busy_timeout").scalar()
+
+
+def test_renewal_connection_is_bounded_and_never_reused(race_engine):
+    """The bound is a real setting, and it must not escape onto anyone else.
+
+    Both forms of it outlive the transaction that applies them: PostgreSQL
+    commits a plain ``SET``, and SQLite's ``busy_timeout`` belongs to the
+    connection. So a heartbeat connection returned to the pool hands the next
+    borrower — an unrelated request — the renewal's timeout; the SQLite probe in
+    the review watched 5,000 ms become 125 ms on the following checkout. The
+    heartbeat's connection is therefore detached and discarded, never recycled.
+    """
+    job_id, _ = _claim(race_engine, "owner", lease_seconds=300)
     with race_engine.connect() as connection:
-        sheet_sync._bound_renewal_waits(connection, 0.25)
-        if connection.dialect.name == "postgresql":
-            assert connection.exec_driver_sql("SHOW lock_timeout").scalar() == "250ms"
-            assert connection.exec_driver_sql("SHOW statement_timeout").scalar() == "250ms"
-        else:
-            assert connection.exec_driver_sql("PRAGMA busy_timeout").scalar() == 250
+        baseline = _timeouts(connection)  # a connection that *does* go back to the pool
+
+    heartbeat = sheet_sync._heartbeat_connection(race_engine, 0.25)
+    try:
+        bound = _timeouts(heartbeat)
+    finally:
+        sheet_sync._discard(heartbeat)
+    expected = ("250ms", "250ms") if race_engine.dialect.name == "postgresql" else 250
+    assert bound == expected and bound != baseline
+
+    # And through the production path, which is where the leak was found.
+    with sheet_sync.lease_heartbeat(
+        race_engine, job_id=job_id, worker_id="owner", lease_seconds=300,
+        interval=0.01, op_timeout=0.25,
+    ) as renewals:
+        _settle(lambda: bool(renewals), what="the heartbeat never renewed the lease")
+    with race_engine.connect() as connection:
+        assert _timeouts(connection) == baseline, "the renewal's timeout leaked into the pool"
+
+
+def test_abandoned_heartbeat_releases_its_connection_when_it_finally_stops(
+    race_engine, monkeypatch, caplog,
+):
+    """Exhausting the joins must not abandon the connection, only defer it.
+
+    This is the driver-ignores-everything case: the block sets the stop event,
+    joins three times, cancels in between, and the renewal is still running. It
+    must not close the connection then — the thread may still write on it — so
+    ownership is handed to the thread, which closes it on its way out. Before the
+    fix nobody closed it: the thread had no cleanup at all, so the connection
+    stayed checked out for the life of the process and repeated failures could
+    exhaust the pool.
+    """
+    job_id, claimed_until = _claim(race_engine, "owner", lease_seconds=300)
+    name = f"sheet-sync-lease-{job_id}"
+    in_flight = threading.Event()
+    release = threading.Event()
+    real_renew = sheet_sync.renew_lease
+    real_connection = sheet_sync._heartbeat_connection
+    opened: list = []
+
+    def spy(engine, op_timeout):
+        connection = real_connection(engine, op_timeout)
+        opened.append(connection)
+        return connection
+
+    def stuck_renew(session, *args, **kwargs):
+        job = real_renew(session, *args, **kwargs)
+        in_flight.set()
+        release.wait(WAIT_SECONDS)  # outlasts every join the block will attempt
+        return job
+
+    monkeypatch.setattr(sheet_sync, "_heartbeat_connection", spy)
+    monkeypatch.setattr(sheet_sync, "renew_lease", stuck_renew)
+    monkeypatch.setattr(sheet_sync.logger, "disabled", False)
+    monkeypatch.setattr(sheet_sync.logger, "propagate", True)
+    with caplog.at_level(logging.ERROR, logger="uvicorn.error"):
+        with sheet_sync.lease_heartbeat(
+            race_engine, job_id=job_id, worker_id="owner", lease_seconds=600,
+            interval=0.01, op_timeout=0.1, join_seconds=0.02,
+        ) as renewals:
+            assert in_flight.wait(WAIT_SECONDS), "the heartbeat never started a renewal"
+        connection, = opened
+        # Still running, and still holding a connection this block must not touch.
+        assert any(thread.name == name for thread in threading.enumerate())
+        assert not connection.closed
+        assert "did not stop" in caplog.text  # incomplete shutdown is surfaced
+
+        release.set()
+        _settle(
+            lambda: not any(thread.name == name for thread in threading.enumerate()),
+            what="the released renewal never finished",
+        )
+        _settle(lambda: connection.closed, what="the abandoned thread never closed its connection")
+
+    assert renewals == []  # the renewal it was in the middle of was discarded
+    with Session(race_engine) as session:
+        assert utc(session.get(BackgroundJob, job_id).lease_expires_at) == claimed_until
 
 
 def test_worker_tick_wires_its_own_renewal(db_engine, settings, monkeypatch):

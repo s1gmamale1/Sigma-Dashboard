@@ -87,6 +87,12 @@ def _bound_renewal_waits(connection: Connection, seconds: float) -> None:
     handler, so a ``BEGIN IMMEDIATE`` waiting on another writer runs to its
     ``busy_timeout`` and nothing else can shorten it. Hence the timeout is set
     before the thread starts rather than relied on at shutdown.
+
+    Both settings outlive the transaction that applies them — the ``SET``\\ s are
+    committed below, and SQLite's ``busy_timeout`` is a property of the
+    connection itself — so this must only ever run on a connection that will not
+    be handed to another borrower: see :func:`_heartbeat_connection`, which pairs
+    every such connection with :func:`_discard`.
     """
     milliseconds = max(1, int(seconds * 1000))
     dialect = connection.dialect.name
@@ -98,6 +104,40 @@ def _bound_renewal_waits(connection: Connection, seconds: float) -> None:
     # Commit rather than rollback: on PostgreSQL these settings are transactional,
     # and SQLAlchemy has already opened a transaction around them.
     connection.commit()
+
+
+def _discard(connection: Connection) -> None:
+    """Close the heartbeat's connection instead of returning it to the pool.
+
+    The bounds :func:`_bound_renewal_waits` applies are connection settings that
+    survive the transaction that set them, so a heartbeat connection handed back
+    to the pool gives the next borrower — an unrelated request — the renewal's
+    statement timeout, or SQLite's much shorter busy timeout. ``detach`` makes
+    ``close`` close the driver connection rather than recycle it, and frees the
+    pool slot for a clean one, so no setting can escape.
+
+    Detaching only here, rather than at checkout, is deliberate: a detached
+    ``Connection`` reports ``driver_connection`` as ``None``, and the queue's
+    SQLite path reads it to tell whether a transaction is already open.
+    """
+    try:
+        connection.detach()
+    except Exception:  # noqa: BLE001 — already invalidated: nothing to hand back.
+        logger.warning("attendance sheet lease renewal connection could not be detached")
+    connection.close()
+
+
+def _heartbeat_connection(engine: Engine, op_timeout: float) -> Connection:
+    """Check out a connection with bounded waits, or hand it back unused."""
+    connection = engine.connect()
+    try:
+        _bound_renewal_waits(connection, op_timeout)
+    except Exception:
+        # Possibly half-bounded (PostgreSQL sets two), so discard it rather than
+        # pool it: the point of this helper is that no such setting travels.
+        _discard(connection)
+        raise
+    return connection
 
 
 def _cancel_inflight(connection: Connection, timeout: float) -> None:
@@ -156,6 +196,13 @@ def lease_heartbeat(
     the next worker's reclaim. It also stops for good the moment the lease is
     gone — a worker that was taken over must never re-extend its claim.
 
+    Should all of that still fail — a driver that honours neither its timeout nor
+    a cancel — the block reports it and leaves the connection to the thread.
+    Closing it here while that thread may still write on it is the one outcome
+    worse than waiting, so both sides hand it off instead: whichever finishes
+    with the connection last closes it (``_release``), so the cleanup happens
+    even when shutdown does not complete, and never happens early.
+
     Yields one entry per committed renewal, which is what makes a thread whose
     whole job is a side effect observable without waiting out a real lease.
     """
@@ -170,37 +217,56 @@ def lease_heartbeat(
         return
     connection: Connection | None = None
     try:
-        connection = engine.connect()
-        _bound_renewal_waits(connection, op_timeout)
+        connection = _heartbeat_connection(engine, op_timeout)
     except Exception:  # noqa: BLE001 — an unbounded renewal is worse than none.
-        if connection is not None:
-            connection.close()
         logger.warning("attendance sheet lease renewal has no bounded connection; skipped")
+    if connection is None:
         yield renewals
         return
     stop = threading.Event()
     period = interval if interval is not None else max(1.0, lease_seconds / 3.0)
+    # Two users of one connection: this block (which cancels in-flight statements
+    # on it) and the beat thread (which runs them). Each releases its share once
+    # it is finished with the connection; the second release closes it. Under the
+    # lock, so neither a double close nor — the actual bug — a connection nobody
+    # closes is reachable, whichever order the two finish in.
+    handoff = threading.Lock()
+    users = 2
+
+    def _release() -> None:
+        nonlocal users
+        with handoff:
+            users -= 1
+            last = users == 0
+        if last:
+            _discard(connection)
 
     def beat() -> None:
-        # The connection is never closed here: this block closes it, and only
-        # once this thread is confirmed gone. Returning it to the pool from a
-        # thread the join might still see as alive would hand a connection that
-        # is still in use to an unrelated session.
-        while not stop.wait(period):
-            try:
-                with Session(bind=connection) as session:
-                    renew_lease(session, job_id, worker_id=worker_id, lease_seconds=lease_seconds)
-                    if stop.is_set():
-                        session.rollback()
-                        return
-                    session.commit()
-            except LeaseLostError:
-                logger.warning("attendance sheet lease for job %s is gone; stopping renewal", job_id)
-                return
-            except Exception:  # A blip must not end the import; the next beat retries.
-                logger.warning("attendance sheet lease renewal failed for job %s", job_id)
-                continue
-            renewals.append(job_id)
+        try:
+            while not stop.wait(period):
+                try:
+                    with Session(bind=connection) as session:
+                        renew_lease(
+                            session, job_id, worker_id=worker_id, lease_seconds=lease_seconds,
+                        )
+                        if stop.is_set():
+                            session.rollback()
+                            return
+                        session.commit()
+                except LeaseLostError:
+                    logger.warning(
+                        "attendance sheet lease for job %s is gone; stopping renewal", job_id,
+                    )
+                    return
+                except Exception:  # A blip must not end the import; the next beat retries.
+                    logger.warning("attendance sheet lease renewal failed for job %s", job_id)
+                    continue
+                renewals.append(job_id)
+        finally:
+            # Unconditional: this thread may be the last to finish with the
+            # connection (when the block below gave up waiting for it), and then
+            # nothing else is left to close it.
+            _release()
 
     thread = threading.Thread(target=beat, name=f"sheet-sync-lease-{job_id}", daemon=True)
     thread.start()
@@ -211,13 +277,19 @@ def lease_heartbeat(
         for _ in range(RENEWAL_STOP_ATTEMPTS):
             thread.join(timeout=join_seconds)
             if not thread.is_alive():
-                connection.close()
                 break
+            # Safe while this block still holds its share: the thread's own
+            # release cannot close the connection out from under this call.
             _cancel_inflight(connection, op_timeout)
-        else:  # pragma: no cover - a driver that ignores both its timeout and cancel
-            # Deliberately left open: a connection a live thread may still write
-            # on must not go back to the pool for an unrelated session to reuse.
-            logger.error("attendance sheet lease renewal for job %s did not stop", job_id)
+        if thread.is_alive():
+            # A driver that ignored both its timeout and a cancel. Say so — the
+            # import's result is still correct, but a renewal is still running
+            # and its lease may move again before it stops.
+            logger.error(
+                "attendance sheet lease renewal for job %s did not stop; "
+                "its connection is closed when it does", job_id,
+            )
+        _release()
 
 
 def _lease_heartbeat(**kwargs: object):
