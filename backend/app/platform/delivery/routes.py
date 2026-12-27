@@ -57,6 +57,23 @@ from .schemas import (
 
 router = APIRouter(prefix="/api/v1/platform/projects", tags=["Delivery"])
 
+
+def write_envelope(model: type, status_code: int = 200) -> dict:
+    """OpenAPI `responses` for a write that returns `{data: <model>, meta, error}`.
+
+    Writes cannot use `response_model`: `run_write` hands back a pre-built
+    `JSONResponse`, because the stored idempotency receipt must be the exact body that
+    was returned, so the body exists before the commit and FastAPI never re-validates
+    it. Declaring the schema here documents the contract without changing one byte of
+    the response or any header.
+    """
+    return {
+        status_code: {
+            "model": Envelope[model],
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`.",
+        }
+    }
+
 #: Reads gate on the area's read authority; writes on its write authority. The one
 #: deliberate asymmetry (a `viewer` updating their own task) belongs to stage 2.
 read_user = require_area("projects")
@@ -188,7 +205,12 @@ def list_milestones(
 # --------------------------------------------------------------------------- #
 
 
-@router.post("", status_code=201, summary="Create a delivery project")
+@router.post(
+    "",
+    status_code=201,
+    summary="Create a delivery project",
+    responses=write_envelope(ProjectOut, 201),
+)
 def create_project(
     request: Request,
     payload: ProjectCreate,
@@ -243,13 +265,16 @@ def create_project(
         actor=user,
         perform=perform,
         project_id=None,
-        require_authority=(),
         idempotency="required",
         body=payload,
     )
 
 
-@router.patch("/{project_id}", summary="Update or archive a delivery project")
+@router.patch(
+    "/{project_id}",
+    summary="Update or archive a delivery project",
+    responses=write_envelope(ProjectOut),
+)
 def patch_project(
     request: Request,
     project_id: int,
@@ -335,7 +360,12 @@ def _member_user_id_for_lock(db: Session, project_id: int, member_id: int) -> li
     return [] if user_id is None else [int(user_id)]
 
 
-@router.post("/{project_id}/members", status_code=201, summary="Add a project member")
+@router.post(
+    "/{project_id}/members",
+    status_code=201,
+    summary="Add a project member",
+    responses=write_envelope(MemberOut, 201),
+)
 def add_member(
     request: Request,
     project_id: int,
@@ -395,7 +425,11 @@ def add_member(
     )
 
 
-@router.patch("/{project_id}/members/{member_id}", summary="Change a member's project role")
+@router.patch(
+    "/{project_id}/members/{member_id}",
+    summary="Change a member's project role",
+    responses=write_envelope(MemberOut),
+)
 def patch_member(
     request: Request,
     project_id: int,
@@ -465,7 +499,11 @@ def patch_member(
     )
 
 
-@router.delete("/{project_id}/members/{member_id}", summary="Remove a project member")
+@router.delete(
+    "/{project_id}/members/{member_id}",
+    summary="Remove a project member",
+    responses=write_envelope(DeletedOut),
+)
 def delete_member(
     request: Request,
     project_id: int,
@@ -536,7 +574,12 @@ def _milestone_title_taken(db: Session, project_id: int, title: str, *, exclude_
     return db.scalar(select(DeliveryMilestone.id).where(*conditions)) is not None
 
 
-@router.post("/{project_id}/milestones", status_code=201, summary="Create a milestone")
+@router.post(
+    "/{project_id}/milestones",
+    status_code=201,
+    summary="Create a milestone",
+    responses=write_envelope(MilestoneOut, 201),
+)
 def create_milestone(
     request: Request,
     project_id: int,
@@ -582,7 +625,11 @@ def create_milestone(
     )
 
 
-@router.patch("/{project_id}/milestones/{milestone_id}", summary="Update a milestone")
+@router.patch(
+    "/{project_id}/milestones/{milestone_id}",
+    summary="Update a milestone",
+    responses=write_envelope(MilestoneOut),
+)
 def patch_milestone(
     request: Request,
     project_id: int,
@@ -638,7 +685,11 @@ def patch_milestone(
     )
 
 
-@router.delete("/{project_id}/milestones/{milestone_id}", summary="Delete an empty milestone")
+@router.delete(
+    "/{project_id}/milestones/{milestone_id}",
+    summary="Delete an empty milestone",
+    responses=write_envelope(DeletedOut),
+)
 def delete_milestone(
     request: Request,
     project_id: int,

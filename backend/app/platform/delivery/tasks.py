@@ -28,6 +28,7 @@ from ...models import (
 from ...permissions import require_area
 from ...routes import ok
 from ...schemas import Envelope
+from .routes import write_envelope
 from .concurrency import (
     ETAG_HEADER,
     WriteContext,
@@ -432,7 +433,12 @@ def read_progress(
 # --------------------------------------------------------------------------- #
 
 
-@router.post("/{project_id}/tasks", status_code=201, summary="Create a task")
+@router.post(
+    "/{project_id}/tasks",
+    status_code=201,
+    summary="Create a task",
+    responses=write_envelope(TaskOut, 201),
+)
 def create_task(
     request: Request,
     project_id: int,
@@ -481,7 +487,11 @@ def create_task(
     )
 
 
-@router.patch("/{project_id}/tasks/{task_id}", summary="Update a task")
+@router.patch(
+    "/{project_id}/tasks/{task_id}",
+    summary="Update a task",
+    responses=write_envelope(TaskOut),
+)
 def patch_task(
     request: Request,
     project_id: int,
@@ -605,15 +615,21 @@ def patch_task(
         perform=perform,
         project_id=project_id,
         # Authority is decided inside `perform`, by field: this is the one route where
-        # member authority is a legitimate writer.
+        # member authority is a legitimate writer. `run_write` still refuses authority
+        # `none`, and the area is re-checked for *read* — an assignee has no write.
         require_authority=(),
+        area_write=False,
         user_ids=[payload.assignee_user_id] if payload.assignee_user_id else [],
         idempotency="optional",
         body=payload,
     )
 
 
-@router.post("/{project_id}/tasks/{task_id}/submit", summary="Submit a task for review")
+@router.post(
+    "/{project_id}/tasks/{task_id}/submit",
+    summary="Submit a task for review",
+    responses=write_envelope(TaskOut),
+)
 def submit_task(
     request: Request,
     project_id: int,
@@ -681,12 +697,19 @@ def submit_task(
         perform=perform,
         project_id=project_id,
         require_authority=(),
+        # Gates on the area's *read* authority: a `viewer` assignee must be able to
+        # submit their own work (§4.1's one deliberate asymmetry).
+        area_write=False,
         idempotency="optional",
         body=payload,
     )
 
 
-@router.post("/{project_id}/tasks/{task_id}/accept", summary="Accept a submitted task")
+@router.post(
+    "/{project_id}/tasks/{task_id}/accept",
+    summary="Accept a submitted task",
+    responses=write_envelope(TaskOut),
+)
 def accept_task(
     request: Request,
     project_id: int,
@@ -768,7 +791,11 @@ def accept_task(
     )
 
 
-@router.post("/{project_id}/tasks/{task_id}/reopen", summary="Reopen a submitted or accepted task")
+@router.post(
+    "/{project_id}/tasks/{task_id}/reopen",
+    summary="Reopen a submitted or accepted task",
+    responses=write_envelope(TaskOut),
+)
 def reopen_task(
     request: Request,
     project_id: int,
@@ -929,7 +956,11 @@ def _commit_toggle(
     )
 
 
-@router.post("/{project_id}/tasks/{task_id}/commit", summary="Put a task into committed scope")
+@router.post(
+    "/{project_id}/tasks/{task_id}/commit",
+    summary="Put a task into committed scope",
+    responses=write_envelope(TaskOut),
+)
 def commit_task(
     request: Request,
     project_id: int,
@@ -941,7 +972,11 @@ def commit_task(
     return _commit_toggle(request, db, user, project_id, task_id, payload, committed=True)
 
 
-@router.post("/{project_id}/tasks/{task_id}/uncommit", summary="Take a task out of committed scope")
+@router.post(
+    "/{project_id}/tasks/{task_id}/uncommit",
+    summary="Take a task out of committed scope",
+    responses=write_envelope(TaskOut),
+)
 def uncommit_task(
     request: Request,
     project_id: int,
@@ -958,7 +993,12 @@ def uncommit_task(
 # --------------------------------------------------------------------------- #
 
 
-@router.post("/{project_id}/scope/baseline", status_code=201, summary="Snapshot the committed scope")
+@router.post(
+    "/{project_id}/scope/baseline",
+    status_code=201,
+    summary="Snapshot the committed scope",
+    responses=write_envelope(BaselineCreated, 201),
+)
 def set_baseline(
     request: Request,
     project_id: int,
@@ -1050,7 +1090,12 @@ def set_baseline(
 # --------------------------------------------------------------------------- #
 
 
-@router.post("/{project_id}/repo-link", status_code=201, summary="Reserve a repository for a project")
+@router.post(
+    "/{project_id}/repo-link",
+    status_code=201,
+    summary="Reserve a repository for a project",
+    responses=write_envelope(RepoLinkOut, 201),
+)
 def create_repo_link(
     request: Request,
     project_id: int,
@@ -1115,7 +1160,11 @@ def create_repo_link(
     )
 
 
-@router.delete("/{project_id}/repo-link", summary="Release a project's repository reservation")
+@router.delete(
+    "/{project_id}/repo-link",
+    summary="Release a project's repository reservation",
+    responses=write_envelope(DeletedOut),
+)
 def delete_repo_link(
     request: Request,
     project_id: int,

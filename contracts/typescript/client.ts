@@ -90,7 +90,25 @@ export interface Result<T> {
   replayed: boolean;
 }
 
+/** The platform session sets a readable (non-HttpOnly) CSRF cookie beside the HttpOnly
+ *  session cookie, and login also returns the token in its body. Unsafe methods must
+ *  echo it back in `X-CSRF-Token` or the backend answers 403. */
+export const CSRF_COOKIE = "sigma_csrf";
+const UNSAFE_METHODS = new Set(["POST", "PATCH", "PUT", "DELETE"]);
+
+export function csrfTokenFromCookie(cookieHeader?: string): string | undefined {
+  const source = cookieHeader ?? (typeof document === "undefined" ? "" : document.cookie);
+  for (const part of source.split(";")) {
+    const [name, ...value] = part.trim().split("=");
+    if (name === CSRF_COOKIE && value.length) return decodeURIComponent(value.join("="));
+  }
+  return undefined;
+}
+
 export interface RequestOptions {
+  /** Overrides the cookie-derived token. Pass the one `POST /auth/login` returned when
+   *  the cookie is not readable from this context (SSR, a non-browser runtime). */
+  csrfToken?: string;
   /** The version this write is conditioned on — the `ETag` from the read. */
   ifMatch?: string | number;
   /** Required on creates. Omit and the client generates one. */
@@ -112,7 +130,14 @@ export class PlatformClient {
   constructor(
     private readonly baseUrl = "",
     private readonly fetchImpl: typeof fetch = fetch,
+    /** Session CSRF token, when the cookie cannot be read from this context. */
+    private csrfToken?: string,
   ) {}
+
+  /** Remember the token `POST /api/v1/platform/auth/login` returned. */
+  setCsrfToken(token: string | undefined): void {
+    this.csrfToken = token;
+  }
 
   async request<T>(method: string, path: string, options: RequestOptions = {}): Promise<Result<T>> {
     const headers: Record<string, string> = { Accept: "application/json" };
@@ -128,6 +153,12 @@ export class PlatformClient {
       // Optional on updates, and resolved *before* `If-Match`: a retry of a request that
       // already succeeded is legitimately holding the pre-write version.
       headers["Idempotency-Key"] = options.idempotencyKey;
+    }
+    if (UNSAFE_METHODS.has(method)) {
+      // Cookie auth is the default below (`credentials: "include"`), and every unsafe
+      // method under a cookie session is rejected with 403 without this header.
+      const token = options.csrfToken ?? this.csrfToken ?? csrfTokenFromCookie();
+      if (token) headers["X-CSRF-Token"] = token;
     }
 
     const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
@@ -161,15 +192,15 @@ export class PlatformClient {
     return this.request<T>("GET", path, { signal });
   }
 
-  create<T>(path: string, body: unknown, idempotencyKey?: string) {
-    return this.request<T>("POST", path, { body, idempotencyKey });
+  create<T>(path: string, body: unknown, idempotencyKey?: string, csrfToken?: string) {
+    return this.request<T>("POST", path, { body, idempotencyKey, csrfToken });
   }
 
-  update<T>(path: string, body: unknown, ifMatch: string | number, idempotencyKey?: string) {
-    return this.request<T>("PATCH", path, { body, ifMatch, idempotencyKey });
+  update<T>(path: string, body: unknown, ifMatch: string | number, idempotencyKey?: string, csrfToken?: string) {
+    return this.request<T>("PATCH", path, { body, ifMatch, idempotencyKey, csrfToken });
   }
 
-  remove<T>(path: string, ifMatch: string | number) {
-    return this.request<T>("DELETE", path, { ifMatch });
+  remove<T>(path: string, ifMatch: string | number, csrfToken?: string) {
+    return this.request<T>("DELETE", path, { ifMatch, csrfToken });
   }
 }

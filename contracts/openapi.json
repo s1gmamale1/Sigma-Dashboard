@@ -231,6 +231,81 @@
         "title": "AttendanceOut",
         "type": "object"
       },
+      "BaselineCreated": {
+        "additionalProperties": false,
+        "properties": {
+          "baseline": {
+            "$ref": "#/components/schemas/BaselineOut"
+          },
+          "project": {
+            "$ref": "#/components/schemas/ProjectOut"
+          }
+        },
+        "required": [
+          "baseline",
+          "project"
+        ],
+        "title": "BaselineCreated",
+        "type": "object"
+      },
+      "BaselineOut": {
+        "additionalProperties": false,
+        "properties": {
+          "committed_task_count": {
+            "title": "Committed Task Count",
+            "type": "integer"
+          },
+          "committed_weight": {
+            "title": "Committed Weight",
+            "type": "integer"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "created_by_user_id": {
+            "title": "Created By User Id",
+            "type": "integer"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "integer"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "sequence": {
+            "title": "Sequence",
+            "type": "integer"
+          },
+          "task_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Task Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "project_id",
+          "sequence",
+          "committed_weight",
+          "committed_task_count",
+          "task_ids",
+          "reason",
+          "created_by_user_id",
+          "created_at"
+        ],
+        "title": "BaselineOut",
+        "type": "object"
+      },
       "Blocker": {
         "properties": {
           "entity_id": {
@@ -427,6 +502,20 @@
         "title": "DashboardOverview",
         "type": "object"
       },
+      "DeletedOut": {
+        "additionalProperties": false,
+        "properties": {
+          "deleted": {
+            "title": "Deleted",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "deleted"
+        ],
+        "title": "DeletedOut",
+        "type": "object"
+      },
       "Envelope": {
         "additionalProperties": false,
         "description": "Standard response envelope used by every endpoint.\n\nOn success, `data` holds the typed payload and `error` is `null`. On failure,\n`data` is `null` and `error` carries a machine-readable `code` plus a `message`.\n`meta` carries optional pagination/context (e.g. `week_start`, `week_end`).",
@@ -523,6 +612,38 @@
         "title": "Envelope[AttendanceOut]",
         "type": "object"
       },
+      "Envelope_BaselineCreated_": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BaselineCreated"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorBody"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "meta": {
+            "additionalProperties": true,
+            "title": "Meta",
+            "type": "object"
+          }
+        },
+        "title": "Envelope[BaselineCreated]",
+        "type": "object"
+      },
       "Envelope_DashboardOverview_": {
         "additionalProperties": false,
         "properties": {
@@ -553,6 +674,38 @@
           }
         },
         "title": "Envelope[DashboardOverview]",
+        "type": "object"
+      },
+      "Envelope_DeletedOut_": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeletedOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorBody"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "meta": {
+            "additionalProperties": true,
+            "title": "Meta",
+            "type": "object"
+          }
+        },
+        "title": "Envelope[DeletedOut]",
         "type": "object"
       },
       "Envelope_EvaluationOut_": {
@@ -843,6 +996,38 @@
         "title": "Envelope[MemberList]",
         "type": "object"
       },
+      "Envelope_MemberOut_": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MemberOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorBody"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "meta": {
+            "additionalProperties": true,
+            "title": "Meta",
+            "type": "object"
+          }
+        },
+        "title": "Envelope[MemberOut]",
+        "type": "object"
+      },
       "Envelope_MilestoneList_": {
         "additionalProperties": false,
         "properties": {
@@ -873,6 +1058,38 @@
           }
         },
         "title": "Envelope[MilestoneList]",
+        "type": "object"
+      },
+      "Envelope_MilestoneOut_": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MilestoneOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorBody"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "meta": {
+            "additionalProperties": true,
+            "title": "Meta",
+            "type": "object"
+          }
+        },
+        "title": "Envelope[MilestoneOut]",
         "type": "object"
       },
       "Envelope_Overview_": {
@@ -1065,6 +1282,70 @@
           }
         },
         "title": "Envelope[ProjectList]",
+        "type": "object"
+      },
+      "Envelope_ProjectOut_": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorBody"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "meta": {
+            "additionalProperties": true,
+            "title": "Meta",
+            "type": "object"
+          }
+        },
+        "title": "Envelope[ProjectOut]",
+        "type": "object"
+      },
+      "Envelope_RepoLinkOut_": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RepoLinkOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorBody"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "meta": {
+            "additionalProperties": true,
+            "title": "Meta",
+            "type": "object"
+          }
+        },
+        "title": "Envelope[RepoLinkOut]",
         "type": "object"
       },
       "Envelope_SheetSyncResult_": {
@@ -7748,10 +8029,12 @@
           "201": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_ProjectOut_"
+                }
               }
             },
-            "description": "Successful Response"
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
           "422": {
             "content": {
@@ -7848,10 +8131,12 @@
           "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_ProjectOut_"
+                }
               }
             },
-            "description": "Successful Response"
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
           "422": {
             "content": {
@@ -8036,10 +8321,12 @@
           "201": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_MemberOut_"
+                }
               }
             },
-            "description": "Successful Response"
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
           "422": {
             "content": {
@@ -8090,10 +8377,12 @@
           "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_DeletedOut_"
+                }
               }
             },
-            "description": "Successful Response"
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
           "422": {
             "content": {
@@ -8152,10 +8441,12 @@
           "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_MemberOut_"
+                }
               }
             },
-            "description": "Successful Response"
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
           "422": {
             "content": {
@@ -8252,10 +8543,12 @@
           "201": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_MilestoneOut_"
+                }
               }
             },
-            "description": "Successful Response"
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
           "422": {
             "content": {
@@ -8306,10 +8599,12 @@
           "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_DeletedOut_"
+                }
               }
             },
-            "description": "Successful Response"
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
           "422": {
             "content": {
@@ -8368,10 +8663,12 @@
           "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_MilestoneOut_"
+                }
               }
             },
-            "description": "Successful Response"
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
           "422": {
             "content": {
@@ -8460,10 +8757,12 @@
           "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_DeletedOut_"
+                }
               }
             },
-            "description": "Successful Response"
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
           "422": {
             "content": {
@@ -8514,10 +8813,12 @@
           "201": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_RepoLinkOut_"
+                }
               }
             },
-            "description": "Successful Response"
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
           "422": {
             "content": {
@@ -8570,10 +8871,12 @@
           "201": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_BaselineCreated_"
+                }
               }
             },
-            "description": "Successful Response"
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
           "422": {
             "content": {
@@ -8758,10 +9061,12 @@
           "201": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_TaskOut_"
+                }
               }
             },
-            "description": "Successful Response"
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
           "422": {
             "content": {
@@ -8876,10 +9181,12 @@
           "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_TaskOut_"
+                }
               }
             },
-            "description": "Successful Response"
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
           "422": {
             "content": {
@@ -8941,10 +9248,12 @@
           "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_TaskOut_"
+                }
               }
             },
-            "description": "Successful Response"
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
           "422": {
             "content": {
@@ -9005,10 +9314,12 @@
           "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_TaskOut_"
+                }
               }
             },
-            "description": "Successful Response"
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
           "422": {
             "content": {
@@ -9069,10 +9380,12 @@
           "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_TaskOut_"
+                }
               }
             },
-            "description": "Successful Response"
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
           "422": {
             "content": {
@@ -9134,10 +9447,12 @@
           "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_TaskOut_"
+                }
               }
             },
-            "description": "Successful Response"
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
           "422": {
             "content": {
@@ -9198,10 +9513,12 @@
           "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_TaskOut_"
+                }
               }
             },
-            "description": "Successful Response"
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
           "422": {
             "content": {

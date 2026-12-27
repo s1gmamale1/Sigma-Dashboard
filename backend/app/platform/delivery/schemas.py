@@ -6,9 +6,9 @@ not a concurrency token, and is never serialized or accepted (§2.1).
 """
 
 from datetime import date, datetime
-from typing import Literal
+from typing import ClassVar, Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from ...schemas import StrictModel, UserRole
 
@@ -25,6 +25,31 @@ def _blank_to_error(value: str) -> str:
     if not value.strip():
         raise ValueError("must not be blank")
     return value.strip()
+
+
+class NullRejectingPatch(StrictModel):
+    """A PATCH body where `None` means *omitted*, never "set this column to null".
+
+    Every optional PATCH field has to be `T | None` so it can default to "not sent",
+    which also makes an explicit JSON `null` validate — and that null would then reach
+    a NOT NULL column as a bind parameter and surface as a 500. Fields listed in
+    `NON_NULLABLE` are refused with a 422 when they are *sent* as null; a field that
+    is genuinely nullable in the schema (`due_date`, `milestone_id`,
+    `assignee_user_id`) is left out of the list, because clearing it is a real edit.
+    """
+
+    NON_NULLABLE: ClassVar[tuple[str, ...]] = ()
+
+    @model_validator(mode="after")
+    def _reject_explicit_nulls(self):
+        offending = sorted(
+            name
+            for name in self.model_fields_set
+            if name in self.NON_NULLABLE and getattr(self, name) is None
+        )
+        if offending:
+            raise ValueError(f"these fields must not be null: {', '.join(offending)}")
+        return self
 
 
 # --------------------------------------------------------------------------- #
@@ -126,8 +151,10 @@ class ProjectCreate(StrictModel):
     _name_not_blank = field_validator("name")(_blank_to_error)
 
 
-class ProjectPatch(StrictModel):
+class ProjectPatch(NullRejectingPatch):
     """Every field optional; an empty body is a no-op update that still bumps `version`."""
+
+    NON_NULLABLE: ClassVar[tuple[str, ...]] = ("name", "description", "status")
 
     name: str | None = Field(default=None, min_length=1, max_length=180)
     description: str | None = Field(default=None, max_length=20000)
@@ -154,7 +181,10 @@ class MilestoneCreate(StrictModel):
     _title_not_blank = field_validator("title")(_blank_to_error)
 
 
-class MilestonePatch(StrictModel):
+class MilestonePatch(NullRejectingPatch):
+    #: `due_date` is genuinely nullable: sending null clears the date.
+    NON_NULLABLE: ClassVar[tuple[str, ...]] = ("title", "description", "sort_order", "status")
+
     title: str | None = Field(default=None, min_length=1, max_length=180)
     description: str | None = Field(default=None, max_length=20000)
     due_date: date | None = None
@@ -217,12 +247,15 @@ class TaskCreate(StrictModel):
     _title_not_blank = field_validator("title")(_blank_to_error)
 
 
-class TaskPatch(StrictModel):
+class TaskPatch(NullRejectingPatch):
     """One route, two field sets: object authority decides which (§4.3).
 
     `title`, `weight`, `milestone_id` and `assignee_user_id` are manager-only; a
     member-authority assignee may send `description` and `status` and nothing else.
     """
+
+    #: `milestone_id` and `assignee_user_id` stay nullable: null unassigns.
+    NON_NULLABLE: ClassVar[tuple[str, ...]] = ("title", "description", "weight", "status")
 
     title: str | None = Field(default=None, min_length=1, max_length=240)
     description: str | None = Field(default=None, max_length=20000)

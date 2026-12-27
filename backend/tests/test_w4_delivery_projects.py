@@ -619,8 +619,15 @@ def test_writes_to_a_missing_project_are_a_generic_404(env):
 
 
 def test_the_project_write_lock_is_the_first_statement_and_preserves_updated_at(env, monkeypatch):
-    """The lock bumps `write_seq` and nothing else a client can see, and it is taken
-    before the handler reads anything — otherwise a pre-lock read decides the write."""
+    """The lock bumps `write_seq` and nothing else a client can see, and the authority
+    that *decides* the write is resolved after it — a pre-lock read must never decide.
+
+    A keyed request now resolves authority once before the lock as well: that read is
+    the replay gate (a stored receipt must not be handed to an actor who has since lost
+    access), and `_attempt_write` rolls back before taking the lock, so the snapshot it
+    saw cannot survive into the decision. The order is therefore replay gate → lock →
+    the authority resolution that counts.
+    """
     client, db, settings = env
     project, _ = make_project(client, settings, "admin")
     db.expire_all()
@@ -630,9 +637,9 @@ def test_the_project_write_lock_is_the_first_statement_and_preserves_updated_at(
     order: list[str] = []
     real_lock = concurrency.lock_project
 
-    def tracking_lock(session, project_id):
+    def tracking_lock(session, project_id, *, missing_ok=False):
         order.append("lock")
-        return real_lock(session, project_id)
+        return real_lock(session, project_id, missing_ok=missing_ok)
 
     real_perform_marker = concurrency.project_authority
 
@@ -648,7 +655,10 @@ def test_the_project_write_lock_is_the_first_statement_and_preserves_updated_at(
         headers=headers(settings, "admin", key="ms1"),
     )
     envelope(response, 201)
-    assert order[0] == "lock", order
+    # Exactly one authority resolution before the lock (the replay gate) and one after
+    # it (the decision). Anything else would mean a pre-lock read reached the handler.
+    assert order == ["authority", "lock", "authority"], order
+    assert order[-1] == "authority" and order.index("lock") == 1, order
     db.expire_all()
     after = db.get(DeliveryProject, project["id"])
     assert after.write_seq == seq + 1

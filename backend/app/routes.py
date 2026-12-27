@@ -4,6 +4,7 @@ from datetime import date, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from . import ratelimit
@@ -26,7 +27,11 @@ from .permissions import permissions_for
 # Safe at module scope: the delivery cleanup/concurrency modules import only models,
 # db and schemas — never `routes` — so this does not close a cycle.
 from .platform.delivery import cleanup as delivery_cleanup
-from .platform.delivery.concurrency import lock_project, lock_users
+from .platform.delivery.concurrency import (
+    is_write_contention,
+    lock_project,
+    lock_users,
+)
 from .platform.delivery.errors import DeliveryError
 from .platform.sessions import claim_login, revoke_user_sessions
 from .models import (
@@ -1204,26 +1209,40 @@ def delete_user(
     cannot be deleted, because who submitted or accepted what must not be erasable.
     The success contract and response shape are unchanged.
     """
+    admin_id = admin.id  # read before the first rollback expires the instance
     for attempt in range(1, _DELETE_USER_ATTEMPTS + 1):
         try:
-            return _delete_user_locked(db, admin, user_id)
+            return _delete_user_locked(db, admin_id, admin.username, user_id)
         except delivery_cleanup.MembershipSetChanged:
             # A membership appeared on a project outside the locked set. A set
             # enumerated before the locks is only safe if a change is detected, so
             # this is a retry from the top, not a warning.
             db.rollback()
             if attempt == _DELETE_USER_ATTEMPTS:
-                raise DeliveryError(
-                    503,
-                    "WRITE_CONFLICT_RETRY",
-                    "This account is busy with concurrent delivery writes; retry this request.",
-                    {"attempts": _DELETE_USER_ATTEMPTS},
-                    headers={"Retry-After": "1"},
-                ) from None
+                raise _delete_user_contention() from None
+        except OperationalError as exc:
+            # Lock contention is not a conflict with the request: SQLITE_BUSY and
+            # PostgreSQL deadlock/serialization failures retry the whole transaction
+            # under the same bounded policy as every delivery write (§3.6).
+            db.rollback()
+            if not is_write_contention(exc):
+                raise
+            if attempt == _DELETE_USER_ATTEMPTS:
+                raise _delete_user_contention() from exc
         except (HTTPException, DeliveryError):
             db.rollback()
             raise
     raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _delete_user_contention() -> DeliveryError:
+    return DeliveryError(
+        503,
+        "WRITE_CONFLICT_RETRY",
+        "This account is busy with concurrent delivery writes; retry this request.",
+        {"attempts": _DELETE_USER_ATTEMPTS},
+        headers={"Retry-After": "1"},
+    )
 
 
 #: `delete_user` retries the whole transaction when the locked project set turns out
@@ -1231,20 +1250,31 @@ def delete_user(
 _DELETE_USER_ATTEMPTS = 3
 
 
-def _delete_user_locked(db: Session, admin: User, user_id: int) -> Envelope:
+def _delete_user_locked(db: Session, admin_id: int, admin_username: str, user_id: int) -> Envelope:
     """One attempt, acquiring in the shared lock order of §3.0.1.
 
     `users` (ascending id) → `delivery_projects` (ascending id) → child delivery rows
     → `auth_sessions`. The pre-W4 code took the `users` row first for exactly this
     reason — to mirror `change_password` — and W4 only extends the same discipline to
     the projects this account is a member of.
+
+    **Nothing is read before the lock.** Every id this function needs is a parameter,
+    captured by the caller before the rollback, so that the `users` lock really is the
+    first statement of the transaction: on SQLite a read first would make the lock a
+    *lock upgrade* (SQLITE_BUSY rather than a queue) and would leave an obsolete
+    snapshot behind the membership enumeration below.
+
+    The target row is taken **`FOR UPDATE`**, not `FOR SHARE`: unlike a delivery write,
+    this path takes exclusive ownership of the row it is about to remove. Both rows go
+    in ascending `id` when the admin's own row is locked too.
     """
-    # End the read transaction auth opened: on SQLite the first *write* must be the
-    # lock acquisition, not an upgrade of a snapshot that is already stale.
+    # End the read transaction auth opened, then write *immediately*.
     db.rollback()
-    # Enumerated before the locks, so it is advisory only; re-enumerated below.
+    lock_users(db, sorted({admin_id, user_id}), mode="update")
+    # Enumerated under the lock. On SQLite the no-op write above already holds the
+    # engine-wide write lock, so this cannot race; on PostgreSQL `FOR UPDATE` on the
+    # user does not block a membership insert, which is what the re-check below is for.
     locked_projects = delivery_cleanup.membership_project_ids(db, user_id)
-    lock_users(db, sorted({admin.id, user_id}))
     for project_id in locked_projects:
         if not lock_project(db, project_id, missing_ok=True):
             raise delivery_cleanup.MembershipSetChanged()
@@ -1253,7 +1283,7 @@ def _delete_user_locked(db: Session, admin: User, user_id: int) -> Envelope:
     user = db.get(User, user_id, populate_existing=True)
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="user not found")
-    if user.id == admin.id:
+    if user.id == admin_id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="You cannot delete your own account")
     if user.role == "admin" and user.active and _active_admin_count(db) <= 1:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot delete the last active admin")
@@ -1283,6 +1313,6 @@ def _delete_user_locked(db: Session, admin: User, user_id: int) -> Envelope:
     # and a reused user id would otherwise let an old cookie resolve to a new account.
     db.execute(delete(AuthSession).where(AuthSession.user_id == user.id))
     db.delete(user)
-    _audit(db, admin.username, "delete_user", f"user:{user.username}", cleaned)
+    _audit(db, admin_username, "delete_user", f"user:{user.username}", cleaned)
     db.commit()
     return ok(UserDeleted(id=user_id))

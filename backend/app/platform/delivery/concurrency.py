@@ -21,11 +21,13 @@ from typing import Any
 from fastapi import HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from ...db import utc_now
+from ...permissions import can_access_area
 from ...models import AuditLog, DeliveryProject, DeliveryProjectMember, IdempotencyRecord, User
 from ...schemas import Envelope
 from .errors import DeliveryError
@@ -34,6 +36,13 @@ from .errors import DeliveryError
 MAX_WRITE_ATTEMPTS = 3
 #: `Idempotency-Key` column is String(200); a longer key is a protocol error, not a hash input.
 MAX_IDEMPOTENCY_KEY_LENGTH = 200
+#: `version` columns are 32-bit Integers on both engines; beyond this an `If-Match`
+#: cannot name a row that exists, and the value must not reach a driver bind.
+MAX_VERSION = 2**31 - 1
+MAX_VERSION_DIGITS = len(str(MAX_VERSION))
+
+#: The single platform area every delivery route gates on (§4.1).
+DELIVERY_AREA = "projects"
 
 ETAG_HEADER = "ETag"
 IF_MATCH_HEADER = "If-Match"
@@ -42,15 +51,73 @@ IDEMPOTENCY_REPLAYED_HEADER = "Idempotency-Replayed"
 
 # A declared constraint firing is a *bug* — a missing service-layer check (§3.5) —
 # but it must fail safely as the matching conflict rather than as a 500.
-_INTEGRITY_CONFLICTS: tuple[tuple[str, int, str, str], ...] = (
-    ("uq_delivery_project_slug", 409, "SLUG_TAKEN", "That project slug is already taken."),
-    ("uq_delivery_member_project_user", 409, "ALREADY_MEMBER", "That user is already a member of this project."),
+# Every delivery UNIQUE a concurrent write can lose a race on is mapped. The service
+# layer pre-checks all of them (§3.5), so reaching one means two writers passed the
+# same pre-check — the losing insert must still be the matching 409, never a 500.
+#
+# **Both engines name the violation differently.** PostgreSQL quotes the constraint
+# name ("uq_delivery_repo_link_provider_repo"); SQLite names the *columns*
+# ("UNIQUE constraint failed: delivery_repo_links.provider, ..."). Matching only the
+# constraint name would mean the mapping silently does nothing on SQLite, so each
+# entry carries the fragments for both. Multi-column entries come first: a
+# single-column fragment can be a substring of a wider message.
+_INTEGRITY_CONFLICTS: tuple[tuple[tuple[str, ...], int, str, str], ...] = (
     (
-        "uq_delivery_milestone_project_title",
+        (
+            "uq_delivery_member_project_user",
+            "delivery_project_members.project_id, delivery_project_members.user_id",
+        ),
+        409,
+        "ALREADY_MEMBER",
+        "That user is already a member of this project.",
+    ),
+    (
+        (
+            "uq_delivery_milestone_project_title",
+            "delivery_milestones.project_id, delivery_milestones.title",
+        ),
         409,
         "MILESTONE_TITLE_TAKEN",
         "That milestone title is already used in this project.",
     ),
+    (
+        # The project lock serializes writes *within* a project, so two projects
+        # reserving the same repo are not serialized by it at all: this mapping is
+        # the only thing standing between that race and a 500.
+        (
+            "uq_delivery_repo_link_provider_repo",
+            "delivery_repo_links.provider, delivery_repo_links.provider_repo_id",
+        ),
+        409,
+        "REPO_ALREADY_LINKED",
+        "That repository is already reserved by another project.",
+    ),
+    (
+        (
+            "uq_delivery_baseline_project_sequence",
+            "delivery_scope_baselines.project_id, delivery_scope_baselines.sequence",
+        ),
+        409,
+        "BASELINE_UNCHANGED",
+        "Another baseline for this project committed first; re-read and retry.",
+    ),
+    (
+        ("uq_delivery_project_slug", "delivery_projects.slug"),
+        409,
+        "SLUG_TAKEN",
+        "That project slug is already taken.",
+    ),
+    (
+        ("uq_delivery_repo_link_project", "delivery_repo_links.project_id"),
+        409,
+        "PROJECT_ALREADY_LINKED",
+        "This project already has a repository link.",
+    ),
+)
+
+#: UNIQUEs above, by name, so a test can assert the mapping covers the schema.
+MAPPED_UNIQUE_CONSTRAINTS = frozenset(
+    fragment for fragments, *_ in _INTEGRITY_CONFLICTS for fragment in fragments
 )
 
 # PostgreSQL deadlock / serialization failure. SQLite reports contention through
@@ -88,6 +155,16 @@ def parse_if_match(request: Request) -> int:
         raise DeliveryError(
             400, "IF_MATCH_INVALID", "If-Match must be a quoted integer version, not a wildcard or a list."
         )
+    # `version` is a 32-bit Integer column. An arbitrarily long digit string would
+    # otherwise reach the driver as a bind parameter and fail there as a 500; it can
+    # never match any row, so it is a malformed validator, not a stale one.
+    if len(candidate) > MAX_VERSION_DIGITS or int(candidate) > MAX_VERSION:
+        raise DeliveryError(
+            400,
+            "IF_MATCH_INVALID",
+            "If-Match carries a version that cannot exist.",
+            {"max_version": MAX_VERSION},
+        )
     return int(candidate)
 
 
@@ -120,18 +197,33 @@ def route_template(request: Request) -> str:
     return path if isinstance(path, str) else request.url.path
 
 
+def _canonical_body(body: Any) -> Any:
+    """A pydantic body as *what the client sent*, not as the model's filled-in shape."""
+    if body is None:
+        return None
+    if isinstance(body, BaseModel):
+        return body.model_dump(mode="json", exclude_unset=True)
+    return jsonable_encoder(body)
+
+
 def request_fingerprint(request: Request, body: Any) -> str:
     """SHA-256 over canonicalized (method, route template, path params, sorted body).
 
     Sorted keys and separators without spaces make "the same body" mean the same
     thing regardless of how the client serialized it; the route template and path
     params keep one key from replaying across two different objects.
+
+    **Field presence is part of the body.** A `PATCH` model fills every unsent field
+    with `None`, so dumping the whole model makes `{"description": "x"}` and
+    `{"description": "x", "assignee_user_id": null}` hash identically — and the second
+    request would replay the first instead of being refused as a changed body.
+    `exclude_unset=True` keeps "omitted" and "explicitly null" distinct.
     """
     payload = {
         "method": request.method.upper(),
         "route": route_template(request),
         "path_params": {str(k): str(v) for k, v in sorted(request.scope.get("path_params", {}).items())},
-        "body": jsonable_encoder(body) if body is not None else None,
+        "body": _canonical_body(body),
     }
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -230,12 +322,20 @@ def _is_postgres(db: Session) -> bool:
     return bind.dialect.name == "postgresql"
 
 
-def lock_users(db: Session, user_ids: Sequence[int]) -> None:
+def lock_users(db: Session, user_ids: Sequence[int], *, mode: str = "share") -> None:
     """Position 1 of the lock order: the actor's row and every referenced row.
 
-    PostgreSQL takes `FOR KEY SHARE`, not `FOR UPDATE`: delivery needs the account
-    to keep existing with its current role for the duration, not exclusive
-    ownership of it, so two concurrent writes by the same actor still proceed.
+    PostgreSQL takes **`FOR SHARE`**, not `FOR UPDATE`: delivery needs the account to
+    keep existing *with its current role and active flag* for the duration, not
+    exclusive ownership of it. `FOR SHARE` blocks a concurrent role change, an
+    `active` flip and a delete, while still letting two concurrent delivery writes by
+    the same actor proceed — which `FOR UPDATE` would needlessly serialize.
+    (`with_for_update(key_share=True)` is *not* the same thing: SQLAlchemy compiles it
+    to `FOR NO KEY UPDATE`, an exclusive mode that serializes same-actor writes and
+    does not express "the row may be read but not changed".)
+
+    `mode="update"` takes `FOR UPDATE` instead, for `delete_user`: that path really
+    does take exclusive ownership of the row it is about to remove.
 
     SQLite has no row locks, so position 1 is satisfied by making a **no-op write
     the first statement of the transaction** — it takes the engine-wide write lock
@@ -246,9 +346,15 @@ def lock_users(db: Session, user_ids: Sequence[int]) -> None:
     if not ids:
         return
     if _is_postgres(db):
-        db.execute(
-            select(User.id).where(User.id.in_(ids)).order_by(User.id).with_for_update(key_share=True)
-        ).all()
+        statement = select(User.id).where(User.id.in_(ids)).order_by(User.id)
+        # Ascending `id` is the lock order (§3.0.1); `ORDER BY` inside the locking
+        # SELECT is what actually makes the server take them in that order.
+        statement = (
+            statement.with_for_update()
+            if mode == "update"
+            else statement.with_for_update(read=True)
+        )
+        db.execute(statement).all()
         return
     db.execute(
         update(User)
@@ -386,15 +492,29 @@ Perform = Callable[[WriteContext], tuple[int, Any]]
 
 def _integrity_error_to_delivery(exc: IntegrityError) -> DeliveryError | None:
     text_blob = str(getattr(exc, "orig", exc))
-    for fragment, status_code, code, message in _INTEGRITY_CONFLICTS:
-        if fragment in text_blob:
+    for fragments, status_code, code, message in _INTEGRITY_CONFLICTS:
+        if any(fragment in text_blob for fragment in fragments):
             return DeliveryError(status_code, code, message)
     return None
 
 
-def _is_contention(exc: OperationalError) -> bool:
-    sqlstate = getattr(getattr(exc, "orig", None), "pgcode", None)
-    if sqlstate in _PG_CONTENTION_SQLSTATES:
+def sqlstate_of(exc: BaseException) -> str | None:
+    """The driver's SQLSTATE, under either driver's attribute name.
+
+    psycopg 3 exposes it as `sqlstate`; `pgcode` is psycopg2's spelling and is what
+    SQLAlchemy's own `Error.pgcode` shim used to carry. Reading only one of them
+    silently drops every deadlock and serialization retry on the other driver.
+    """
+    orig = getattr(exc, "orig", exc)
+    for attribute in ("sqlstate", "pgcode"):
+        value = getattr(orig, attribute, None)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def is_write_contention(exc: OperationalError) -> bool:
+    if sqlstate_of(exc) in _PG_CONTENTION_SQLSTATES:
         return True
     blob = str(getattr(exc, "orig", exc)).lower()
     return any(fragment in blob for fragment in _SQLITE_CONTENTION_TEXT)
@@ -447,6 +567,49 @@ def _lookup_replay(db: Session, user_id: int, key: str, fingerprint: str) -> JSO
     return _json_response(record.response_status, body, headers)
 
 
+def authorize_attempt(
+    db: Session,
+    actor_id: int,
+    *,
+    project_id: int | None,
+    require_authority: Sequence[str],
+    area_write: bool,
+) -> tuple[User, DeliveryProject | None, str]:
+    """The route's authorization, resolved from live rows. Generic 404 on any refusal.
+
+    Called **after the locks on a write attempt, and again before any stored receipt
+    is returned** — a replay must not be a hole in authorization. A demoted manager
+    retrying yesterday's create would otherwise get its 201 back, receipt and all.
+
+    What it re-checks: the account still exists and is active, its *live* `role` still
+    satisfies the route's area requirement, and its object authority on this project
+    still satisfies the route's. What it deliberately does **not** check: version or
+    state preconditions — those belong to the effect, and a replay has no effect.
+    """
+    actor = db.get(User, actor_id, populate_existing=True)
+    if actor is None or not actor.active:
+        raise not_found()
+    # The area gate ran as a dependency, before the locks; the role it read may already
+    # be stale. This is the one that counts, including for project creation.
+    if not can_access_area(actor.role, DELIVERY_AREA, write=area_write):
+        raise not_found()
+
+    if project_id is None:
+        # Project creation has no project row to resolve authority against (§3.0.3);
+        # the account tier *is* the authority, and `viewer` was refused by the area.
+        return actor, None, "admin" if actor.role == "admin" else "manager"
+
+    project = db.get(DeliveryProject, project_id, populate_existing=True)
+    if project is None:
+        raise not_found()
+    authority = project_authority(db, actor, project)
+    # An empty `require_authority` means the route decides the field set by authority
+    # (the one such route is `PATCH task`), but "not a member at all" is still a 404.
+    if authority == "none" or (require_authority and authority not in require_authority):
+        raise not_found()
+    return actor, project, authority
+
+
 def run_write(
     *,
     request: Request,
@@ -458,12 +621,15 @@ def run_write(
     user_ids: Sequence[int] = (),
     idempotency: str = "none",
     body: Any = None,
+    area_write: bool = True,
 ) -> JSONResponse:
     """Run one delivery write as a bounded-retry, lock-ordered transaction.
 
     `idempotency` is `"required"` (creates), `"optional"` (updates) or `"none"`.
     `require_authority` is checked **after** the locks against refreshed objects;
-    pass `()` to authorize inside `perform` (the one route that decides by field).
+    pass `()` for the one route that decides its field set by authority.
+    `area_write=False` for the two routes that gate on the area's *read* authority
+    because an assignee must be able to touch their own task (§4.1).
     """
     actor_id = actor.id
     referenced_ids = [int(user_id) for user_id in user_ids]
@@ -471,7 +637,16 @@ def run_write(
     fingerprint = request_fingerprint(request, body) if key is not None else ""
 
     if key is not None:
-        # Cheap early exit for the common retry: no lock, no effect, no audit row.
+        # Cheap early exit for the common retry: no lock, no effect, no audit row —
+        # but authorization is re-resolved first, because a receipt is a response and
+        # an unauthorized actor must not receive one.
+        authorize_attempt(
+            db,
+            actor_id,
+            project_id=project_id,
+            require_authority=tuple(require_authority),
+            area_write=area_write,
+        )
         replay = _lookup_replay(db, actor_id, key, fingerprint)
         if replay is not None:
             return replay
@@ -486,6 +661,7 @@ def run_write(
                 referenced_ids=referenced_ids,
                 project_id=project_id,
                 require_authority=tuple(require_authority),
+                area_write=area_write,
                 perform=perform,
                 key=key,
                 fingerprint=fingerprint,
@@ -501,6 +677,14 @@ def run_write(
             # `uq_delivery_member_project_user` first, and a retry of a request that
             # already succeeded must never surface as a spurious 409 (§3.2).
             if key is not None:
+                # Same rule on the rollback path: authorize, then replay.
+                authorize_attempt(
+                    db,
+                    actor_id,
+                    project_id=project_id,
+                    require_authority=tuple(require_authority),
+                    area_write=area_write,
+                )
                 replay = _lookup_replay(db, actor_id, key, fingerprint)
                 if replay is not None:
                     return replay
@@ -520,7 +704,7 @@ def run_write(
             raise
         except OperationalError as exc:
             db.rollback()
-            if not _is_contention(exc):
+            if not is_write_contention(exc):
                 raise
             # Contention is not a conflict: nothing is wrong with the request, so it
             # is never 409/412. A retry is a *fresh* transaction from the top — the
@@ -552,6 +736,7 @@ def _attempt_write(
     referenced_ids: Sequence[int],
     project_id: int | None,
     require_authority: tuple[str, ...],
+    area_write: bool,
     perform: Perform,
     key: str | None,
     fingerprint: str,
@@ -571,29 +756,25 @@ def _attempt_write(
     # so a pre-lock read would silently survive into the post-lock decision. Expire
     # everything — including the actor, whose `role` and `active` the decision needs.
     db.expire_all()
-    actor = db.get(User, actor_id, populate_existing=True)
-    if actor is None or not actor.active:
-        raise not_found()
-
-    project = None
-    authority = "admin" if actor.role == "admin" else "manager"
-    if project_id is not None:
-        project = db.get(DeliveryProject, project_id, populate_existing=True)
-        if project is None:
-            raise not_found()
-        authority = project_authority(db, actor, project)
+    # Authorization re-resolved while holding the locks, against refreshed rows —
+    # role, `active` and membership may all have moved since the area dependency ran.
+    actor, project, authority = authorize_attempt(
+        db,
+        actor_id,
+        project_id=project_id,
+        require_authority=require_authority,
+        area_write=area_write,
+    )
 
     if key is not None:
         # The first lookup may have missed a duplicate still in flight; by the time
         # the lock reaches us that duplicate has committed, so this is the lookup
         # that actually makes concurrent duplicates replay rather than double-apply.
+        # It runs *after* authorization, for the same reason the early one does.
         replay = _lookup_replay(db, actor.id, key, fingerprint)
         if replay is not None:
             db.rollback()
             return replay
-
-    if require_authority and authority not in require_authority:
-        raise not_found()
 
     now = utc_now()
     status_code, data = perform(WriteContext(db=db, actor=actor, project=project, authority=authority, now=now))
@@ -638,13 +819,19 @@ def count_project_managers(db: Session, project_id: int) -> int:
 
 
 __all__ = [
+    "DELIVERY_AREA",
     "ETAG_HEADER",
+    "MAPPED_UNIQUE_CONSTRAINTS",
+    "MAX_VERSION",
+    "authorize_attempt",
+    "sqlstate_of",
     "IDEMPOTENCY_REPLAYED_HEADER",
     "MAX_WRITE_ATTEMPTS",
     "WriteContext",
     "audit",
     "count_project_managers",
     "etag",
+    "is_write_contention",
     "lock_project",
     "lock_users",
     "not_found",

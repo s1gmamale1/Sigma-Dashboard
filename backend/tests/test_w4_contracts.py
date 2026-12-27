@@ -67,6 +67,31 @@ def test_every_delivery_route_is_in_the_snapshot(snapshot):
     }
 
 
+def test_no_delivery_write_has_an_empty_success_schema(snapshot):
+    """Snapshot equality alone proves nothing about *write* responses if every write
+    documents `{}`. Each one must publish the envelope it actually returns."""
+    empty = []
+    for path, operations in snapshot["paths"].items():
+        if "/platform/projects" not in path:
+            continue
+        for method, operation in operations.items():
+            if method.upper() not in ("POST", "PATCH", "DELETE"):
+                continue
+            for code, response in operation.get("responses", {}).items():
+                if not code.startswith("2"):
+                    continue
+                schema = response.get("content", {}).get("application/json", {}).get("schema")
+                if not schema:
+                    empty.append((method.upper(), path, code))
+    assert empty == [], empty
+
+
+def test_the_generated_client_carries_the_csrf_header():
+    """Cookie-authenticated writes are 403 without it (`backend/app/auth.py`)."""
+    client = (CONTRACTS / "typescript" / "client.ts").read_text()
+    assert "X-CSRF-Token" in client and "UNSAFE_METHODS" in client
+
+
 def test_the_internal_write_lock_is_not_in_the_published_contract():
     """`write_seq` is a lock, not a concurrency token (§2.1): never in a response,
     never accepted in a request, never in OpenAPI."""

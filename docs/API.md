@@ -142,7 +142,7 @@ Manager who is not assigned to a project cannot tell it exists.
 
 | Header | Direction | Rule |
 |---|---|---|
-| `If-Match: "<version>"` | request | Required on every write to an existing row. Missing → **428** `IF_MATCH_REQUIRED`. `*`, a weak validator (`W/"1"`), a list or a non-integer → **400** `IF_MATCH_INVALID` — an exact version is required; "any existing version" is not accepted. Stale → **412** `VERSION_CONFLICT` with `error.details.current_version`. |
+| `If-Match: "<version>"` | request | Required on every write to an existing row. Missing → **428** `IF_MATCH_REQUIRED`. `*`, a weak validator (`W/"1"`), a list, a non-integer, or an integer past `2147483647` (the `version` column's range, reported as `error.details.max_version`) → **400** `IF_MATCH_INVALID` — an exact, representable version is required; "any existing version" is not accepted. Stale → **412** `VERSION_CONFLICT` with `error.details.current_version`. |
 | `ETag: "<version>"` | response | On every single-object read and every successful write. Always the quoted integer `version`. |
 | `Idempotency-Key` | request | Required on every create: missing or blank → **400** `IDEMPOTENCY_KEY_REQUIRED`, longer than 200 characters → **400** `IDEMPOTENCY_KEY_INVALID` (with `error.details.max_length`). Optional on updates. Same key + a different body → **409** `IDEMPOTENCY_KEY_REUSED`. Keys are scoped per account, so one user's key can never replay another's. |
 | `Idempotency-Replayed: true` | response | Present only when the server replayed a stored response instead of acting again. The body is byte-for-byte the original. |
@@ -207,6 +207,13 @@ it, and it is recorded. `PATCH` may drive only `todo ↔ in_progress`; `in_revie
 are reachable only through submit/accept/reopen, which record *who* did it.
 
 A reopen clears `submitted_by_user_id`, so the next submitter is the one barred from accepting.
+**An omitted PATCH field and an explicit `null` are different requests.** Omitting a field leaves it
+alone; sending `null` for a field the schema declares NOT NULL (`name`, `description`, `status`,
+`title`, `weight`, `sort_order`) is **422** `VALIDATION_ERROR`. The genuinely nullable fields —
+`due_date`, `milestone_id`, `assignee_user_id` — do accept an explicit `null`, because clearing them
+is a real edit. The distinction is also part of the `Idempotency-Key` fingerprint, so replaying a key
+with an added `"assignee_user_id": null` is **409** `IDEMPOTENCY_KEY_REUSED`, not a replay.
+
 A member-authority assignee may `PATCH` only `description` and `status ∈ {todo, in_progress}`;
 sending `title`, `weight`, `milestone_id` or `assignee_user_id` is **422** `FIELD_NOT_PERMITTED`
 with the offending field names in `error.details.fields` — never a silent drop.

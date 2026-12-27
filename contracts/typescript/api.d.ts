@@ -1526,6 +1526,35 @@ export interface components {
              */
             status: "on_time" | "late" | "late_15" | "no_show" | "absent" | "off_day";
         };
+        /** BaselineCreated */
+        BaselineCreated: {
+            baseline: components["schemas"]["BaselineOut"];
+            project: components["schemas"]["ProjectOut"];
+        };
+        /** BaselineOut */
+        BaselineOut: {
+            /** Committed Task Count */
+            committed_task_count: number;
+            /** Committed Weight */
+            committed_weight: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Created By User Id */
+            created_by_user_id: number;
+            /** Id */
+            id: number;
+            /** Project Id */
+            project_id: number;
+            /** Reason */
+            reason: string;
+            /** Sequence */
+            sequence: number;
+            /** Task Ids */
+            task_ids: number[];
+        };
         /** Blocker */
         Blocker: {
             /** Entity Id */
@@ -1590,6 +1619,11 @@ export interface components {
             /** Weekly Summary */
             weekly_summary: components["schemas"]["WeeklySummaryRow"][];
         };
+        /** DeletedOut */
+        DeletedOut: {
+            /** Deleted */
+            deleted: boolean;
+        };
         /**
          * Envelope
          * @description Standard response envelope used by every endpoint.
@@ -1625,9 +1659,27 @@ export interface components {
                 [key: string]: unknown;
             };
         };
+        /** Envelope[BaselineCreated] */
+        Envelope_BaselineCreated_: {
+            data?: components["schemas"]["BaselineCreated"] | null;
+            error?: components["schemas"]["ErrorBody"] | null;
+            /** Meta */
+            meta?: {
+                [key: string]: unknown;
+            };
+        };
         /** Envelope[DashboardOverview] */
         Envelope_DashboardOverview_: {
             data?: components["schemas"]["DashboardOverview"] | null;
+            error?: components["schemas"]["ErrorBody"] | null;
+            /** Meta */
+            meta?: {
+                [key: string]: unknown;
+            };
+        };
+        /** Envelope[DeletedOut] */
+        Envelope_DeletedOut_: {
+            data?: components["schemas"]["DeletedOut"] | null;
             error?: components["schemas"]["ErrorBody"] | null;
             /** Meta */
             meta?: {
@@ -1715,9 +1767,27 @@ export interface components {
                 [key: string]: unknown;
             };
         };
+        /** Envelope[MemberOut] */
+        Envelope_MemberOut_: {
+            data?: components["schemas"]["MemberOut"] | null;
+            error?: components["schemas"]["ErrorBody"] | null;
+            /** Meta */
+            meta?: {
+                [key: string]: unknown;
+            };
+        };
         /** Envelope[MilestoneList] */
         Envelope_MilestoneList_: {
             data?: components["schemas"]["MilestoneList"] | null;
+            error?: components["schemas"]["ErrorBody"] | null;
+            /** Meta */
+            meta?: {
+                [key: string]: unknown;
+            };
+        };
+        /** Envelope[MilestoneOut] */
+        Envelope_MilestoneOut_: {
+            data?: components["schemas"]["MilestoneOut"] | null;
             error?: components["schemas"]["ErrorBody"] | null;
             /** Meta */
             meta?: {
@@ -1772,6 +1842,24 @@ export interface components {
         /** Envelope[ProjectList] */
         Envelope_ProjectList_: {
             data?: components["schemas"]["ProjectList"] | null;
+            error?: components["schemas"]["ErrorBody"] | null;
+            /** Meta */
+            meta?: {
+                [key: string]: unknown;
+            };
+        };
+        /** Envelope[ProjectOut] */
+        Envelope_ProjectOut_: {
+            data?: components["schemas"]["ProjectOut"] | null;
+            error?: components["schemas"]["ErrorBody"] | null;
+            /** Meta */
+            meta?: {
+                [key: string]: unknown;
+            };
+        };
+        /** Envelope[RepoLinkOut] */
+        Envelope_RepoLinkOut_: {
+            data?: components["schemas"]["RepoLinkOut"] | null;
             error?: components["schemas"]["ErrorBody"] | null;
             /** Meta */
             meta?: {
@@ -3375,15 +3463,20 @@ export type SchemaActivityList = components['schemas']['ActivityList'];
 export type SchemaAttendanceCell = components['schemas']['AttendanceCell'];
 export type SchemaAttendanceHistoryRow = components['schemas']['AttendanceHistoryRow'];
 export type SchemaAttendanceOut = components['schemas']['AttendanceOut'];
+export type SchemaBaselineCreated = components['schemas']['BaselineCreated'];
+export type SchemaBaselineOut = components['schemas']['BaselineOut'];
 export type SchemaBlocker = components['schemas']['Blocker'];
 export type SchemaChangePasswordRequest = components['schemas']['ChangePasswordRequest'];
 export type SchemaChasePatchRequest = components['schemas']['ChasePatchRequest'];
 export type SchemaChatRequest = components['schemas']['ChatRequest'];
 export type SchemaDashboardOverview = components['schemas']['DashboardOverview'];
+export type SchemaDeletedOut = components['schemas']['DeletedOut'];
 export type SchemaEnvelope = components['schemas']['Envelope'];
 export type SchemaEnvelopeActivityList = components['schemas']['Envelope_ActivityList_'];
 export type SchemaEnvelopeAttendanceOut = components['schemas']['Envelope_AttendanceOut_'];
+export type SchemaEnvelopeBaselineCreated = components['schemas']['Envelope_BaselineCreated_'];
 export type SchemaEnvelopeDashboardOverview = components['schemas']['Envelope_DashboardOverview_'];
+export type SchemaEnvelopeDeletedOut = components['schemas']['Envelope_DeletedOut_'];
 export type SchemaEnvelopeEvaluationOut = components['schemas']['Envelope_EvaluationOut_'];
 export type SchemaEnvelopeFeedbackOut = components['schemas']['Envelope_FeedbackOut_'];
 export type SchemaEnvelopeGoalOut = components['schemas']['Envelope_GoalOut_'];
@@ -3393,13 +3486,17 @@ export type SchemaEnvelopeIdResult = components['schemas']['Envelope_IdResult_']
 export type SchemaEnvelopeLoginResponse = components['schemas']['Envelope_LoginResponse_'];
 export type SchemaEnvelopeMeOut = components['schemas']['Envelope_MeOut_'];
 export type SchemaEnvelopeMemberList = components['schemas']['Envelope_MemberList_'];
+export type SchemaEnvelopeMemberOut = components['schemas']['Envelope_MemberOut_'];
 export type SchemaEnvelopeMilestoneList = components['schemas']['Envelope_MilestoneList_'];
+export type SchemaEnvelopeMilestoneOut = components['schemas']['Envelope_MilestoneOut_'];
 export type SchemaEnvelopeOverview = components['schemas']['Envelope_Overview_'];
 export type SchemaEnvelopeProgressOut = components['schemas']['Envelope_ProgressOut_'];
 export type SchemaEnvelopeProjectConditionOut = components['schemas']['Envelope_ProjectConditionOut_'];
 export type SchemaEnvelopeProjectDeleted = components['schemas']['Envelope_ProjectDeleted_'];
 export type SchemaEnvelopeProjectDetail = components['schemas']['Envelope_ProjectDetail_'];
 export type SchemaEnvelopeProjectList = components['schemas']['Envelope_ProjectList_'];
+export type SchemaEnvelopeProjectOut = components['schemas']['Envelope_ProjectOut_'];
+export type SchemaEnvelopeRepoLinkOut = components['schemas']['Envelope_RepoLinkOut_'];
 export type SchemaEnvelopeSheetSyncResult = components['schemas']['Envelope_SheetSyncResult_'];
 export type SchemaEnvelopeTaskList = components['schemas']['Envelope_TaskList_'];
 export type SchemaEnvelopeTaskOut = components['schemas']['Envelope_TaskOut_'];
@@ -4866,13 +4963,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Successful Response */
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
             201: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["Envelope_ProjectOut_"];
                 };
             };
             /** @description Validation Error */
@@ -4932,13 +5029,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Successful Response */
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["Envelope_ProjectOut_"];
                 };
             };
             /** @description Validation Error */
@@ -5033,13 +5130,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Successful Response */
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
             201: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["Envelope_MemberOut_"];
                 };
             };
             /** @description Validation Error */
@@ -5065,13 +5162,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Successful Response */
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["Envelope_DeletedOut_"];
                 };
             };
             /** @description Validation Error */
@@ -5101,13 +5198,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Successful Response */
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["Envelope_MemberOut_"];
                 };
             };
             /** @description Validation Error */
@@ -5167,13 +5264,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Successful Response */
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
             201: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["Envelope_MilestoneOut_"];
                 };
             };
             /** @description Validation Error */
@@ -5199,13 +5296,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Successful Response */
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["Envelope_DeletedOut_"];
                 };
             };
             /** @description Validation Error */
@@ -5235,13 +5332,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Successful Response */
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["Envelope_MilestoneOut_"];
                 };
             };
             /** @description Validation Error */
@@ -5301,13 +5398,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Successful Response */
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
             201: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["Envelope_RepoLinkOut_"];
                 };
             };
             /** @description Validation Error */
@@ -5332,13 +5429,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Successful Response */
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["Envelope_DeletedOut_"];
                 };
             };
             /** @description Validation Error */
@@ -5367,13 +5464,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Successful Response */
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
             201: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["Envelope_BaselineCreated_"];
                 };
             };
             /** @description Validation Error */
@@ -5440,13 +5537,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Successful Response */
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
             201: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["Envelope_TaskOut_"];
                 };
             };
             /** @description Validation Error */
@@ -5508,13 +5605,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Successful Response */
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["Envelope_TaskOut_"];
                 };
             };
             /** @description Validation Error */
@@ -5544,13 +5641,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Successful Response */
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["Envelope_TaskOut_"];
                 };
             };
             /** @description Validation Error */
@@ -5580,13 +5677,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Successful Response */
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["Envelope_TaskOut_"];
                 };
             };
             /** @description Validation Error */
@@ -5616,13 +5713,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Successful Response */
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["Envelope_TaskOut_"];
                 };
             };
             /** @description Validation Error */
@@ -5652,13 +5749,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Successful Response */
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["Envelope_TaskOut_"];
                 };
             };
             /** @description Validation Error */
@@ -5688,13 +5785,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Successful Response */
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["Envelope_TaskOut_"];
                 };
             };
             /** @description Validation Error */

@@ -538,10 +538,19 @@ Consequences, spelled out:
 - **Every delivery write locks the actor's `users` row — and any referenced user's row — before the
   project lock.** "Referenced" means the assignee, the member being added/changed/removed, or any
   other user id in the request body. Several users means ascending `id`, always.
-- **On PG17 the `users` lock is `FOR KEY SHARE`**, not `FOR UPDATE`: delivery only needs the account
-  to keep existing with its current role for the duration, not exclusive ownership of it. `FOR KEY
-  SHARE` blocks deletion and key changes while still letting two concurrent delivery writes by the
-  same actor proceed, which `FOR UPDATE` would needlessly serialize.
+- **On PG17 the `users` lock is `FOR SHARE`**, not `FOR UPDATE` and not `FOR KEY SHARE`: delivery
+  needs the account to keep existing *with its current `role` and `active` flag* for the duration,
+  not exclusive ownership of it. `FOR SHARE` blocks a concurrent role change, an `active` flip and a
+  delete, while still letting two concurrent delivery writes by the same actor proceed — which `FOR
+  UPDATE` would needlessly serialize. `FOR KEY SHARE` was the first draft and is **wrong twice
+  over**: it only blocks changes to *key* columns, so a role change would slip past it, and
+  SQLAlchemy's `with_for_update(key_share=True)` compiles to `FOR NO KEY UPDATE` — an exclusive mode
+  that serializes same-actor writes and does not mean "may be read, must not be changed" at all.
+  The lock is therefore `with_for_update(read=True)`, with `ORDER BY id` inside the locking SELECT
+  so the server really takes the rows in the stated order.
+- **`delete_user` is the one path that takes `FOR UPDATE`** on the `users` rows (ascending `id` when
+  the acting admin's own row is locked too): unlike a delivery write it takes exclusive ownership of
+  the row it is about to remove, and the repo's existing lock-order test asserts that exact clause.
 - **On SQLite there are no row locks**, so position 1 is instead satisfied by making **the first
   statement of the transaction a no-op write**, which acquires the engine-wide write lock up front
   rather than at first flush. That no-op write preserves `updated_at` by self-assignment, exactly as
@@ -649,6 +658,20 @@ replay (if the key matches) → 409 (if the key is reused with a different body)
 On PG17 the loser's `INSERT` blocks on the unique index until the winner commits, then raises. On
 SQLite the loser's write transaction fails outright. Both land in step 4. `ON CONFLICT` is
 deliberately not used: it would need per-engine SQL and would hide whether a row was written.
+
+**A replay is a response, so it is authorized like one.** Before *any* stored receipt is returned —
+the early lookup, the post-lock lookup and the rollback re-check alike — the actor's current
+authorization for that route and object is re-resolved from live rows: the account still exists and
+is active, its live `role` still satisfies the route's area requirement, and its object authority on
+this project still satisfies the route's. A demoted manager retrying yesterday's create would
+otherwise get its `201` back, receipt and all. What a replay deliberately does **not** re-run is
+version and state preconditions: those belong to the effect, and a replay has no effect.
+
+**The fingerprint preserves which fields were sent.** A `PATCH` model fills every unsent field with
+`None`, so hashing the whole model makes `{"description": "x"}` and
+`{"description": "x", "assignee_user_id": null}` identical — and the second request would replay the
+first instead of being refused as a changed body. Canonicalization uses `exclude_unset=True`, which
+keeps "omitted" and "explicitly null" distinct.
 
 Because the stored body must be the final body, handlers build the response dict *before* commit.
 `get_db` must therefore hand the handler a session it does not auto-commit mid-request — asserted
