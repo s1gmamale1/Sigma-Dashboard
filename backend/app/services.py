@@ -170,8 +170,13 @@ def upsert_goal(db: Session, payload: ViperGoalUpsert) -> Goal:
     goal.last_update_at = payload.last_update_at
     goal.next_nudge_at = payload.next_nudge_at
     db.flush()
-    if payload.progress_log:
-        db.add(GoalLog(goal_id=goal.id, body=payload.progress_log))
+    # A resend is the same normalized body on the same goal, even if another
+    # update arrived in between. Compare old rows without rewriting history.
+    progress_log = " ".join((payload.progress_log or "").split())
+    if progress_log:
+        existing_bodies = db.scalars(select(GoalLog.body).where(GoalLog.goal_id == goal.id))
+        if not any(" ".join(body.split()) == progress_log for body in existing_bodies):
+            db.add(GoalLog(goal_id=goal.id, body=progress_log))
     db.flush()
     return goal
 
