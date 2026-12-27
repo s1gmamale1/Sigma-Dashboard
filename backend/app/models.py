@@ -1,6 +1,6 @@
 from datetime import date, datetime
 
-from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, Date, DateTime, ForeignKey, ForeignKeyConstraint, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base, TimestampMixin, utc_now
@@ -11,6 +11,40 @@ CHASE_STATES = ("none", "needs_chase", "chased", "resolved")
 GOAL_STATUSES = ("active", "overdue", "done", "paused")
 SYNC_STATUSES = ("success", "failed")
 USER_ROLES = ("admin", "manager", "viewer")
+
+# --------------------------------------------------------------------------- #
+# W4 delivery vocabularies. Module-level tuples beside USER_ROLES above, so the
+# Python-side vocabulary and the database CHECK cannot drift: every one of them
+# is rendered into its CheckConstraint by `sql_in` below.
+# --------------------------------------------------------------------------- #
+DELIVERY_PROJECT_STATUSES = ("active", "archived")
+DELIVERY_MEMBER_KINDS = ("manager", "member")
+DELIVERY_MILESTONE_STATUSES = ("open", "closed")
+DELIVERY_TASK_STATUSES = ("todo", "in_progress", "in_review", "accepted")
+DELIVERY_SCOPE_EVENT_KINDS = (
+    "baseline_set", "task_committed", "task_uncommitted", "weight_changed", "task_removed", "reopened",
+)
+#: W4 reserves the repo link only; the GitHub connection itself is W7.
+DELIVERY_REPO_PROVIDERS = ("github",)
+
+#: Upper bound on a single leaf task's weight. Lower bound is the `> 0` in the
+#: same CHECK. The cap is what keeps a project's committed-weight aggregate
+#: (`delivery_scope_baselines.committed_weight`, a BigInteger) out of reach of
+#: overflow no matter how many tasks a project carries.
+DELIVERY_TASK_MAX_WEIGHT = 1000
+
+
+def sql_in(column: str, values: tuple[str, ...]) -> str:
+    """``column in ('a', 'b')`` — a valid SQL IN list at any arity.
+
+    The ``f"status in {TUPLE}"`` shorthand the legacy tables above use renders a
+    one-element tuple as ``('github',)``, whose trailing comma is a syntax error
+    on PostgreSQL and SQLite alike, so every delivery vocabulary is rendered
+    through this instead. The output is byte-identical to the tuple repr for
+    two-or-more-element vocabularies.
+    """
+    rendered = ", ".join("'" + value.replace("'", "''") + "'" for value in values)
+    return f"{column} in ({rendered})"
 
 
 class User(TimestampMixin, Base):
@@ -228,7 +262,22 @@ class SheetSyncRun(TimestampMixin, Base):
 
 
 class AuditLog(Base):
+    """Append-only audit trail. W4 extends it rather than replacing it: `actor`
+    keeps carrying the username string exactly as before, and the two nullable
+    columns below add a numeric actor and a project scope so "every audit event
+    for this project" is an indexed query. Both are nullable with no default, so
+    every pre-W4 row stays valid."""
+
     __tablename__ = "audit_logs"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["actor_user_id"], ["users.id"], ondelete="SET NULL", name="fk_audit_logs_actor_user_id",
+        ),
+        ForeignKeyConstraint(
+            ["project_id"], ["delivery_projects.id"], ondelete="SET NULL", name="fk_audit_logs_project_id",
+        ),
+        Index("ix_audit_logs_project_created", "project_id", "created_at", "id"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     actor: Mapped[str] = mapped_column(String(80), nullable=False)
@@ -236,6 +285,10 @@ class AuditLog(Base):
     resource: Mapped[str] = mapped_column(String(120), nullable=False)
     detail_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # Deleting the account or the project leaves the audit row in place with the
+    # reference nulled: the trail outlives both (`actor` still names the user).
+    actor_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    project_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
 class BackgroundJob(TimestampMixin, Base):
@@ -267,3 +320,361 @@ class BackgroundJob(TimestampMixin, Base):
     result_run_id: Mapped[int | None] = mapped_column(ForeignKey("sheet_sync_runs.id", ondelete="SET NULL"), nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+# --------------------------------------------------------------------------- #
+# W4 delivery core.
+#
+# Two facts shape every FK below (see the schema contract, §2.0):
+#
+# (a) Users are hard-deleted — `DELETE /api/v1/users/{user_id}` really removes
+#     the row — so delivery cannot assume accounts are only ever deactivated.
+#     Historical person references therefore carry ON DELETE RESTRICT: who
+#     accepted what must not be erasable or silently re-pointed.
+# (b) SQLite does not enforce foreign keys in this app, so every constraint
+#     here is documentation plus a PostgreSQL backstop. The service layer is the
+#     primary guard and the only one that behaves identically on both engines.
+#     UNIQUE, NOT NULL and CHECK *are* enforced on both.
+# --------------------------------------------------------------------------- #
+
+
+class DeliveryProject(TimestampMixin, Base):
+    """A delivery project. The `delivery_` prefix is deliberate: W4 does not
+    touch the legacy `project_topics` / `project_conditions` / `project_logs`
+    family, and the prefix is what keeps the two from being confused."""
+
+    __tablename__ = "delivery_projects"
+    __table_args__ = (
+        UniqueConstraint("slug", name="uq_delivery_project_slug"),
+        CheckConstraint(sql_in("status", DELIVERY_PROJECT_STATUSES), name="ck_delivery_project_status"),
+        CheckConstraint("version >= 1", name="ck_delivery_project_version"),
+        CheckConstraint("write_seq >= 0", name="ck_delivery_project_write_seq"),
+        # `(status = 'archived') = (archived_at IS NOT NULL)`, written out
+        # longhand because SQLite has no boolean equality over NULL-able tests.
+        CheckConstraint(
+            "(status <> 'archived' AND archived_at IS NULL)"
+            " OR (status = 'archived' AND archived_at IS NOT NULL)",
+            name="ck_delivery_project_archived_at",
+        ),
+        Index("ix_delivery_projects_status", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    #: Stable URL key. `uq_delivery_project_slug` is a unique *index* on both
+    #: engines, which is also what makes slug lookups indexed.
+    slug: Mapped[str] = mapped_column(String(80), nullable=False)
+    name: Mapped[str] = mapped_column(String(180), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="active", server_default="active"
+    )
+    created_by_user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: Client-visible optimistic-concurrency token, carried in `ETag`/`If-Match`.
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    #: Internal project write lock. Bumped by *every* write anywhere in the
+    #: project, so it is never serialized in a response, never accepted in a
+    #: request and never in OpenAPI — exposing it would make every client's
+    #: `If-Match` stale constantly. It is a lock, not a concurrency token.
+    write_seq: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+
+
+class DeliveryProjectMember(TimestampMixin, Base):
+    """One membership row per person per project. Membership is an assignment on
+    a project, never an account role: it never changes `users.role`.
+
+    "Only admin/manager accounts may hold manager" spans two tables, so no CHECK
+    can express it; authorization resolves manager authority against the live
+    `users` row instead, which makes a stale `kind='manager'` a data-hygiene
+    issue rather than a security hole."""
+
+    __tablename__ = "delivery_project_members"
+    __table_args__ = (
+        # Also what makes "add member" idempotent at the DB level, independent of
+        # the idempotency store. Leading `project_id` indexes the FK as well.
+        UniqueConstraint("project_id", "user_id", name="uq_delivery_member_project_user"),
+        CheckConstraint(sql_in("kind", DELIVERY_MEMBER_KINDS), name="ck_delivery_member_kind"),
+        CheckConstraint("version >= 1", name="ck_delivery_member_version"),
+        # Drives "projects I can see"; leading `user_id` indexes that FK.
+        Index("ix_delivery_members_user_project", "user_id", "project_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("delivery_projects.id", ondelete="CASCADE"), nullable=False
+    )
+    #: CASCADE is the PostgreSQL backstop only; `delete_user` deletes these rows
+    #: explicitly so a reused SQLite id inherits no membership.
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    kind: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="member", server_default="member"
+    )
+    added_by_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+
+
+class DeliveryMilestone(TimestampMixin, Base):
+    __tablename__ = "delivery_milestones"
+    __table_args__ = (
+        UniqueConstraint("project_id", "title", name="uq_delivery_milestone_project_title"),
+        # Exists *only* so `delivery_tasks` can carry a composite FK: both
+        # engines require a unique index on the referenced column pair.
+        UniqueConstraint("id", "project_id", name="uq_delivery_milestone_id_project"),
+        CheckConstraint(sql_in("status", DELIVERY_MILESTONE_STATUSES), name="ck_delivery_milestone_status"),
+        CheckConstraint("version >= 1", name="ck_delivery_milestone_version"),
+        Index("ix_delivery_milestones_project_order", "project_id", "sort_order", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("delivery_projects.id", ondelete="CASCADE"), nullable=False
+    )
+    title: Mapped[str] = mapped_column(String(180), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="open", server_default="open"
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+
+
+class DeliveryTask(TimestampMixin, Base):
+    """A leaf task. Every row is a leaf by construction in W4 — there is no
+    nesting — so the fixed leaf weights in the progress aggregate need no tree
+    walk. If nesting is ever added, weight must stay on leaves only."""
+
+    __tablename__ = "delivery_tasks"
+    __table_args__ = (
+        # Milestone containment as a database invariant on PostgreSQL: a task's
+        # milestone must belong to the task's project, and a non-empty milestone
+        # cannot be deleted. Enforces nothing on SQLite, so the service layer
+        # checks containment and emptiness itself on both engines.
+        ForeignKeyConstraint(
+            ["milestone_id", "project_id"],
+            ["delivery_milestones.id", "delivery_milestones.project_id"],
+            ondelete="RESTRICT",
+            name="fk_delivery_task_milestone",
+        ),
+        CheckConstraint(sql_in("status", DELIVERY_TASK_STATUSES), name="ck_delivery_task_status"),
+        CheckConstraint(
+            f"weight > 0 AND weight <= {DELIVERY_TASK_MAX_WEIGHT}", name="ck_delivery_task_weight"
+        ),
+        CheckConstraint("version >= 1", name="ck_delivery_task_version"),
+        CheckConstraint("reopen_count >= 0", name="ck_delivery_task_reopen_count"),
+        # A reviewable task always names its submitter.
+        CheckConstraint(
+            "status not in ('in_review', 'accepted')"
+            " or (submitted_by_user_id is not null and submitted_at is not null)",
+            name="ck_delivery_task_submitted_fields",
+        ),
+        # Acceptance fields exist iff accepted; reopen clears them.
+        CheckConstraint(
+            "(status <> 'accepted' and accepted_by_user_id is null and accepted_at is null)"
+            " or (status = 'accepted' and accepted_by_user_id is not null and accepted_at is not null)",
+            name="ck_delivery_task_accepted_fields",
+        ),
+        # DB backstop for "the submitter cannot accept": no code path, present or
+        # future, can persist a self-accepted row. Written without
+        # `IS DISTINCT FROM`, which SQLite lacks.
+        CheckConstraint(
+            "accepted_by_user_id is null or submitted_by_user_id is null"
+            " or accepted_by_user_id <> submitted_by_user_id",
+            name="ck_delivery_task_no_self_accept",
+        ),
+        # Serves the whole progress aggregate from one index.
+        Index("ix_delivery_tasks_project_committed_status", "project_id", "committed", "status"),
+        Index("ix_delivery_tasks_project_milestone", "project_id", "milestone_id"),
+        # "My work" and the object-level assignment check.
+        Index("ix_delivery_tasks_assignee_status", "assignee_user_id", "status"),
+        # The review queue.
+        Index("ix_delivery_tasks_project_status", "project_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("delivery_projects.id", ondelete="CASCADE"), nullable=False
+    )
+    milestone_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    title: Mapped[str] = mapped_column(String(240), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    #: Fixed once committed: a committed task's weight cannot move without a
+    #: scope event, because the progress denominator is built from it.
+    weight: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    committed: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    assignee_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
+    )
+    status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="todo", server_default="todo"
+    )
+    submitted_by_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
+    )
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    accepted_by_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
+    )
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: Denormalized counter; the history of record is `delivery_scope_events`.
+    reopen_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+
+
+class DeliveryScopeBaseline(Base):
+    """Append-only: what the project committed to, at each re-baseline. Rows are
+    never rewritten, so "what did we originally commit to" survives every
+    re-baseline. The current baseline is MAX(sequence) for the project."""
+
+    __tablename__ = "delivery_scope_baselines"
+    __table_args__ = (
+        # Also the concurrency guard on re-baselining: two concurrent baseline
+        # writes collide here rather than in a lock.
+        UniqueConstraint("project_id", "sequence", name="uq_delivery_baseline_project_sequence"),
+        CheckConstraint("sequence >= 1", name="ck_delivery_baseline_sequence"),
+        CheckConstraint("committed_weight >= 0", name="ck_delivery_baseline_committed_weight"),
+        CheckConstraint("committed_task_count >= 0", name="ck_delivery_baseline_committed_task_count"),
+        Index("ix_delivery_baselines_project_sequence", "project_id", "sequence"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("delivery_projects.id", ondelete="CASCADE"), nullable=False
+    )
+    #: 1 = the original baseline.
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    #: BigInteger: a project's committed weight is a sum over tasks, and enough
+    #: individually valid Integer weights overflow an Integer total.
+    committed_weight: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    committed_task_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    #: JSON array of committed task ids at snapshot time.
+    task_ids_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]", server_default="[]")
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    created_by_user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    # No `updated_at` and no `version`: rows never change.
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+
+
+class DeliveryScopeEvent(Base):
+    """Append-only scope-change *and* reopen history in one table: both answer
+    "why does the denominator or the numerator differ from the baseline", and
+    splitting them would make the activity read two queries.
+
+    Every row is written in the same transaction as the effect it describes."""
+
+    __tablename__ = "delivery_scope_events"
+    __table_args__ = (
+        CheckConstraint(sql_in("kind", DELIVERY_SCOPE_EVENT_KINDS), name="ck_delivery_scope_event_kind"),
+        CheckConstraint(
+            "committed_weight_after >= 0", name="ck_delivery_scope_event_committed_weight_after"
+        ),
+        # The activity feed and the progress counters; leading `project_id`
+        # indexes that FK too.
+        Index("ix_delivery_scope_events_project_created", "project_id", "created_at", "id"),
+        Index("ix_delivery_scope_events_task", "task_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("delivery_projects.id", ondelete="CASCADE"), nullable=False
+    )
+    #: SET NULL, not CASCADE: the history outlives a deleted uncommitted task.
+    task_id: Mapped[int | None] = mapped_column(
+        ForeignKey("delivery_tasks.id", ondelete="SET NULL"), nullable=True
+    )
+    #: Snapshot, so a SET NULL row is still readable.
+    task_title: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    actor_user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    from_weight: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    to_weight: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    from_status: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    to_status: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    #: Running denominator, so history reads without replaying every event.
+    #: BigInteger for the same reason as the baseline aggregate.
+    committed_weight_after: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    #: Required non-empty by the API for `reopened` and `task_uncommitted`.
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+
+
+class DeliveryRepoLink(TimestampMixin, Base):
+    """One repo reserved to one project, keyed on the provider's immutable id.
+    The pair of unique constraints *is* the reservation — no application-side
+    "check then insert" race. W4 reserves only; the connection is W7."""
+
+    __tablename__ = "delivery_repo_links"
+    __table_args__ = (
+        UniqueConstraint("project_id", name="uq_delivery_repo_link_project"),
+        UniqueConstraint("provider", "provider_repo_id", name="uq_delivery_repo_link_provider_repo"),
+        CheckConstraint(sql_in("provider", DELIVERY_REPO_PROVIDERS), name="ck_delivery_repo_link_provider"),
+        CheckConstraint("version >= 1", name="ck_delivery_repo_link_version"),
+        CheckConstraint("length(trim(provider_repo_id)) > 0", name="ck_delivery_repo_link_id_nonblank"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("delivery_projects.id", ondelete="CASCADE"), nullable=False
+    )
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    #: The provider's immutable id, stored as text — GitHub node ids are strings,
+    #: not ints. Immutable: re-pointing a project is DELETE then POST.
+    provider_repo_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    #: Display only, may go stale, never a key.
+    provider_repo_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    reserved_by_user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+
+
+class IdempotencyRecord(Base):
+    """Append-only `Idempotency-Key` store for every `/api/v1/platform` write,
+    not just delivery — hence `platform_` rather than `delivery_`.
+
+    The stored body is the exact `{data, meta, error}` envelope that was
+    returned, inserted in the same transaction as the effect it receipts."""
+
+    __tablename__ = "platform_idempotency_keys"
+    __table_args__ = (
+        # Keys are scoped per account, so one user's key choice can never collide
+        # with or replay another's.
+        UniqueConstraint("user_id", "key", name="uq_platform_idempotency_user_key"),
+        CheckConstraint("length(trim(key)) > 0", name="ck_platform_idempotency_key_nonblank"),
+        CheckConstraint(
+            "response_status >= 100 and response_status <= 599",
+            name="ck_platform_idempotency_response_status",
+        ),
+        # For a later reaper job. W4 does not reap; retention is deferred.
+        Index("ix_platform_idempotency_created_at", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    #: CASCADE is the PostgreSQL backstop only; `delete_user` deletes these rows
+    #: explicitly so a reused SQLite id cannot replay a stranger's key.
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    key: Mapped[str] = mapped_column(String(200), nullable=False)
+    method: Mapped[str] = mapped_column(String(8), nullable=False)
+    #: The matched route *template*, e.g. `/api/v1/platform/projects/{project_id}/tasks`.
+    route: Mapped[str] = mapped_column(String(200), nullable=False)
+    #: SHA-256 hex over canonicalized (method, route template, path params, sorted JSON body).
+    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    response_status: Mapped[int] = mapped_column(Integer, nullable=False)
+    response_body_json: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )

@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from .auth import hash_password
 from .config import Settings, get_settings
-from .db import Base, engine, utc_now
+from .db import SQLITE_NOT_UPGRADED, Base, engine, missing_audit_delivery_columns, utc_now
 from .models import AttendancePolicy, AuditLog, ProjectTopic, User
 
 SEEDED_TOPICS = ("3", "5639", "9", "5631", "3569")
@@ -204,6 +204,16 @@ def require_alembic_applied(target: Engine) -> None:
 
 def init_db() -> None:
     if engine.dialect.name == "sqlite":
+        # W4 added two columns to `audit_logs`, and `create_all` below cannot
+        # add a column to a table that already exists. An existing SQLite file
+        # is never upgraded automatically on boot (Jorvis' ruling), so refuse
+        # here — before the two rebuilds and before create_all, so a refused
+        # boot writes nothing at all — and name the opt-in command instead. A
+        # fresh or in-memory database has no `audit_logs` table yet and starts
+        # normally: create_all builds it complete.
+        stale = missing_audit_delivery_columns(engine)
+        if stale:
+            raise RuntimeError(SQLITE_NOT_UPGRADED.format(columns=", ".join(stale)))
         # The legacy :8001 deployment's SQLite file has no migration history —
         # its schema is still owned by create_all plus the two rebuilds above.
         migrate_off_day(engine)
