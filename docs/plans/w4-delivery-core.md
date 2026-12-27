@@ -419,13 +419,25 @@ is PostgreSQL-only; refusing to migrate it" (`backend/migrations/env.py:244-249`
   adds a column to a table that already exists, which is exactly why the two legacy rebuilds
   (`migrate_off_day`, `migrate_report_rating`) sit beside it.
 
-**Pending Jorvis's approval:** an explicit W4 SQLite upgrade that adds the two `audit_logs` columns
-to an existing file, in the same style as those two legacy rebuilds. **Donatello owns the upgrade
-function itself, in `backend/app/db.py`.** The call site — wiring it into `init_db()` in
-`backend/app/bootstrap.py` — touches legacy startup, so it is **not** taken as agreed here and
-waits on Jorvis. Until that approval lands, an existing SQLite file is missing the two columns and
-delivery audit writes against it would fail; no production SQLite file is in scope for W4 either
-way, and `:8001` stays untouched regardless.
+**Jorvis's ruling, built:** an existing SQLite file is **never** upgraded automatically on boot. The
+two halves are:
+
+- **An explicit opt-in command**, `python -m backend.app.db upgrade-sqlite <path>`
+  (`upgrade_sqlite_audit_columns` in `backend/app/db.py`) — the only thing that writes the change. It
+  has to be typed, at a file the operator names, and it **refuses the app's default `dashboard.db`,
+  however it is spelled**, along with a path that is not an existing regular file and a file that is
+  not a SQLite database by its own header. All three refusals land before any connection is opened,
+  so a refused run never creates or clobbers a file. It adds both nullable columns (with their named
+  `SET NULL` FKs as column-level `REFERENCES`, the only form `ALTER TABLE ADD COLUMN` accepts, so
+  existing rows are preserved and the table is never rebuilt) plus the index, inside one
+  `BEGIN IMMEDIATE` transaction, and is idempotent.
+- **A boot check that refuses to start**, in `init_db()` (`backend/app/bootstrap.py`): on SQLite it
+  tests `audit_logs` for the two columns *before* the two legacy rebuilds and before `create_all`, so
+  a refused boot has **written nothing at all**, and raises with the message naming the command
+  above. A fresh or in-memory database has no `audit_logs` table yet and starts normally —
+  `create_all` builds it complete.
+
+No production SQLite file is in W4 scope either way, and `:8001` stays untouched regardless.
 
 **Nothing else is added.** The remaining needs fit existing fields:
 
@@ -442,6 +454,32 @@ Required audits — the brief calls for auditing every acceptance and every scop
 commit, uncommit, weight change, baseline set, membership change and repo-link create/delete —
 each written in the **same transaction** as its effect. A test asserts the transaction boundary by
 forcing a post-effect failure and proving neither the effect nor the audit row survives.
+
+### 2.10 Final constraint names (as built, per §10 item 7)
+
+Every name §2.1–§2.9 gives is kept verbatim. These are the twelve §2 left implicit, as `0003` and
+`models.py` actually name them. The table part follows the **singular** form each table's named
+siblings already use, so a table's constraints read as one family.
+
+| Name | Table | Expression / target |
+|---|---|---|
+| `ck_delivery_project_write_seq` | `delivery_projects` | `write_seq >= 0` |
+| `ck_delivery_member_kind` | `delivery_project_members` | `kind in ('manager', 'member')` |
+| `ck_delivery_member_version` | `delivery_project_members` | `version >= 1` |
+| `ck_delivery_baseline_sequence` | `delivery_scope_baselines` | `sequence >= 1` |
+| `ck_delivery_baseline_committed_weight` | `delivery_scope_baselines` | `committed_weight >= 0` |
+| `ck_delivery_baseline_task_count` | `delivery_scope_baselines` | `committed_task_count >= 0` |
+| `ck_delivery_scope_event_committed_weight_after` | `delivery_scope_events` | `committed_weight_after >= 0` |
+| `ck_delivery_repo_link_provider` | `delivery_repo_links` | `provider in ('github')` |
+| `ck_delivery_repo_link_version` | `delivery_repo_links` | `version >= 1` |
+| `ck_platform_idempotency_response_status` | `platform_idempotency_keys` | `response_status between 100 and 599` |
+| `fk_audit_logs_actor_user_id` | `audit_logs` | `actor_user_id` → `users.id`, `ON DELETE SET NULL` |
+| `fk_audit_logs_project_id` | `audit_logs` | `project_id` → `delivery_projects.id`, `ON DELETE SET NULL` |
+
+Every other foreign key in the eight new tables keeps the server's generated name: they are only ever
+dropped by `DROP TABLE`, so the downgrade never has to name them. No index or UNIQUE constraint was
+added beyond the names §2 already gives — each bare "indexed" note there is served by the leading
+column(s) of a named constraint or index.
 
 ---
 
@@ -1113,7 +1151,7 @@ lanes build against in this wave.
 
 | Owner | Files | Must agree on |
 |---|---|---|
-| **Donatello** | `backend/app/models.py`, `backend/migrations/versions/0003_delivery_core.py`, his tests | §2 verbatim: table names, class names, column types, nullability, defaults, FK on-delete, UNIQUE, CHECK, index names |
+| **Donatello** | `backend/app/models.py`, `backend/migrations/versions/0003_delivery_core.py`, `backend/app/db.py`, `backend/app/bootstrap.py`, `scripts/reconcile_legacy.py`, his tests | §2 verbatim: table names, class names, column types, nullability, defaults, FK on-delete, UNIQUE, CHECK, index names |
 | **Leonardo** | `backend/app/platform/delivery/**`, `permissions.py`, `main.py`, `schemas.py`, `routes.py`, `auth.py`, `contracts/**`, `docs/authz-matrix.md`, `docs/API.md`, his tests | §3–§8 |
 | **Michelangelo** | `web/**`, `design/mockups/**` | §4.1 (`projects` area arrives in `areas_for_role`), §8.1 (temp-password contract) |
 | **Raphael** | QA on the folded `wave4` tip | everything, on PG17 **and** SQLite |
@@ -1121,8 +1159,8 @@ lanes build against in this wave.
 **§2 is agreed between Leonardo and Donatello** (schema review, 2026-12-27), so the delivery build is
 unblocked. Either lane amends §2 here, in the same commit as the code. The §8 carry-forwards never
 depended on the schema and may proceed independently — they touch existing tables and existing
-routes only. The one remaining approval is the `bootstrap.py` call site in §2.9, which blocks nothing
-else in the wave.
+routes only. No approval is outstanding: the `bootstrap.py` call site in §2.9 is settled and built as
+an opt-in command plus a refuse-to-start boot check.
 
 ### 9.2 Tests
 
@@ -1148,9 +1186,12 @@ schema is tested through `create_all`, which is how SQLite actually gets it
 - **PG17 only:** the composite milestone FK rejects a cross-project `milestone_id`, and
   `ON DELETE CASCADE` / `RESTRICT` behave as specified. The SQLite equivalents are service-layer
   tests (`test_w4_service_layer_fk.py`), not schema tests, because SQLite enforces none of it.
-- **Pending Jorvis's approval (§2.9):** the existing-SQLite-file upgrade path — an existing
-  `audit_logs` table gains both columns, with an existing row preserved. The repo's SQLite-refusal
-  test for Alembic is updated to match whatever entry point is approved.
+- **The existing-SQLite-file upgrade path (§2.9):** the opt-in `upgrade-sqlite` command gains both
+  columns and the index on an existing `audit_logs` table with its rows preserved, is idempotent, and
+  refuses the default database, a missing path and a non-SQLite file without writing anything; and
+  `init_db()` refuses to start on a stale file, before the rebuilds and `create_all`, while a fresh
+  file still starts. The repo's SQLite-refusal test for Alembic stays as it is — the command is a
+  separate entry point and does not go through Alembic.
 
 Use the **Built** `requires_pg` gate (`backend/tests/_pg_helper.py`): a silent SQLite fallback shows
 up as skips, so a PG run must skip 0.
@@ -1265,8 +1306,10 @@ agreed; nothing in it is open.
    (§2.9). The draft's "pure `ADD COLUMN` on PG17 and on SQLite" claim was wrong on the SQLite half
    and is corrected. The real SQLite gap is an **existing** file, whose `audit_logs` table
    `create_all` will never alter: that needs an explicit upgrade, which Donatello owns in
-   `backend/app/db.py`, with the `bootstrap.py` call site **pending Jorvis's approval** because it
-   touches legacy startup. Note that `render_as_batch=True` (`backend/migrations/env.py:315`) guides
+   `backend/app/db.py`. Jorvis ruled on the `bootstrap.py` call site and it is built (§2.9): the
+   upgrade is the opt-in `python -m backend.app.db upgrade-sqlite <path>` command, which refuses the
+   default database, and `init_db()` refuses to start on a stale SQLite `audit_logs` without writing
+   anything. Note that `render_as_batch=True` (`backend/migrations/env.py:315`) guides
    *generated* migrations only — it does not wrap handwritten operations and does not bypass the
    URL refusal.
 9. **PG fixtures need no hand-maintained list — confirmed.** The disposable database is migrated to
@@ -1289,7 +1332,9 @@ agreed; nothing in it is open.
 ### Still open
 
 - **Nothing in the schema contract.** §2 is agreed between Leonardo and Donatello.
-- **One approval, outside the schema:** wiring the existing-SQLite-file audit-column upgrade into
-  `init_db()` in `backend/app/bootstrap.py` is **pending Jorvis**, since it changes legacy startup.
-  The upgrade function itself is Donatello's and does not wait on that. No production SQLite file is
-  in W4 scope either way, and `:8001` stays untouched.
+- **Nothing outside the schema either.** The one approval that was open — wiring the
+  existing-SQLite-file audit-column upgrade into `init_db()` in `backend/app/bootstrap.py` — is
+  ruled and built (§2.9): an explicit opt-in `python -m backend.app.db upgrade-sqlite <path>` that
+  refuses the default database, and a boot check that refuses to start on a stale SQLite
+  `audit_logs` without writing anything. No production SQLite file is in W4 scope either way, and
+  `:8001` stays untouched.

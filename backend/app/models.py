@@ -539,7 +539,7 @@ class DeliveryScopeBaseline(Base):
         UniqueConstraint("project_id", "sequence", name="uq_delivery_baseline_project_sequence"),
         CheckConstraint("sequence >= 1", name="ck_delivery_baseline_sequence"),
         CheckConstraint("committed_weight >= 0", name="ck_delivery_baseline_committed_weight"),
-        CheckConstraint("committed_task_count >= 0", name="ck_delivery_baseline_committed_task_count"),
+        CheckConstraint("committed_task_count >= 0", name="ck_delivery_baseline_task_count"),
         Index("ix_delivery_baselines_project_sequence", "project_id", "sequence"),
     )
 

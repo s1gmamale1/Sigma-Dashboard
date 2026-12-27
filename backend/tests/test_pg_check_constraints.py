@@ -519,7 +519,7 @@ CASES: tuple[Case, ...] = (
         invalid=(-1, -100),
     ),
     Case(
-        "delivery_scope_baselines", "ck_delivery_baseline_committed_task_count",
+        "delivery_scope_baselines", "ck_delivery_baseline_task_count",
         "committed_task_count", _delivery_baseline,
         valid=(0, 1, 5000),
         invalid=(-1, -100),

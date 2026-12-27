@@ -297,7 +297,36 @@ ALWAYS_EXCLUDED = ("alembic_version",)
 #: so its absence from a snapshot is expected, not a discrepancy. Skipped unless
 #: `--include-auth-sessions` is passed; when included it is reconciled like any
 #: other table, which means a snapshot without it fails loudly and on purpose.
-PG_ONLY_TABLES = ("auth_sessions", "background_jobs")
+PG_ONLY_TABLES = (
+    "auth_sessions",
+    "background_jobs",
+    "delivery_projects",
+    "delivery_project_members",
+    "delivery_milestones",
+    "delivery_tasks",
+    "delivery_scope_baselines",
+    "delivery_scope_events",
+    "delivery_repo_links",
+    "platform_idempotency_keys",
+)
+
+#: Columns the current models have but a legacy snapshot cannot: W4 (`0003`)
+#: added these two nullable columns to the pre-existing `audit_logs`. Every
+#: comparison projects the table down to its original six columns, so a snapshot
+#: taken before W4 is reconciled on exactly the fields it has. The two foreign
+#: keys those columns carry are checked on the target side only — see
+#: :func:`_check_foreign_keys` — because the snapshot has neither the column nor
+#: `delivery_projects` to join against.
+TARGET_ONLY_COLUMNS: dict[str, tuple[str, ...]] = {
+    "audit_logs": ("actor_user_id", "project_id"),
+}
+
+
+def reconciled_columns(table: Table) -> list[Any]:
+    """The columns compared on both sides: every model column the legacy
+    snapshot can also hold (see :data:`TARGET_ONLY_COLUMNS`)."""
+    skip = TARGET_ONLY_COLUMNS.get(table.name, ())
+    return [col for col in table.columns if col.name not in skip]
 
 #: Shift boundary from `attendance_policy` defaults (`models.py:70-71`):
 #: 18:00 local start, 03:00 local end the next calendar day.
@@ -827,7 +856,7 @@ def _row_index(table: Table, side: Side) -> tuple[dict[str, tuple[Any, ...]], di
     a checksum that can name *which* rows differ instead of only that they do.
     """
     pk_cols = _pk_columns(table)
-    columns = list(table.columns)
+    columns = reconciled_columns(table)
     pk_positions = _pk_positions(columns, pk_cols)
     raw: dict[str, tuple[Any, ...]] = {}
     hashes: dict[str, str] = {}
@@ -917,9 +946,14 @@ def _check_foreign_keys(table: Table, left: Side, right: Side) -> CheckResult:
     Legacy SQLite runs with ``PRAGMA foreign_keys`` off by default, so it can and
     does hold orphans the PostgreSQL schema would refuse — finding them here,
     read-only, is cheaper than finding them mid-migration.
+
+    A constraint on a :data:`TARGET_ONLY_COLUMNS` column is checked on the target
+    side alone: the snapshot has neither the referencing column nor the
+    referenced table, so there is nothing there to be dangling.
     """
     errors: list[str] = []
     info: dict[str, Any] = {}
+    target_only = TARGET_ONLY_COLUMNS.get(table.name, ())
     for constraint in sorted(table.foreign_key_constraints, key=lambda c: str(c.column_keys)):
         child_cols = [table.c[name] for name in constraint.column_keys]
         parent_cols = [element.column for element in constraint.elements]
@@ -936,7 +970,8 @@ def _check_foreign_keys(table: Table, left: Side, right: Side) -> CheckResult:
             .limit(_MAX_LISTED + 1)
         )
         label = f"{'+'.join(constraint.column_keys)} -> {parent.name}"
-        for side in (left, right):
+        sides = (right,) if any(c in target_only for c in constraint.column_keys) else (left, right)
+        for side in sides:
             rows = side.conn.execute(stmt).all()
             info[f"{side.label}:{label}"] = len(rows)
             if rows:
@@ -956,7 +991,7 @@ def _check_foreign_keys(table: Table, left: Side, right: Side) -> CheckResult:
 def _check_null_counts(table: Table, left: Side, right: Side) -> CheckResult:
     """NULLs per column, counted by the database rather than by this process, so
     it is an independent witness to the checksum pass."""
-    columns = list(table.columns)
+    columns = reconciled_columns(table)
     stmt = select(func.count(), *[func.count(col) for col in columns])
 
     per_side: dict[str, dict[str, int]] = {}
@@ -1026,7 +1061,7 @@ def _fetch_rows(
     """Canonical field values for the named rows, keyed by canonical PK."""
     if not raw_pks:
         return {}
-    columns = list(table.columns)
+    columns = reconciled_columns(table)
     pk_cols = _pk_columns(table)
     pk_positions = _pk_positions(columns, pk_cols)
     stmt = select(*columns).where(_pk_in_clause(table, raw_pks)).order_by(*pk_cols)

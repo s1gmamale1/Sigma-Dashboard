@@ -199,7 +199,7 @@ def upgrade() -> None:
         sa.CheckConstraint("sequence >= 1", name="ck_delivery_baseline_sequence"),
         sa.CheckConstraint("committed_weight >= 0", name="ck_delivery_baseline_committed_weight"),
         sa.CheckConstraint(
-            "committed_task_count >= 0", name="ck_delivery_baseline_committed_task_count"
+            "committed_task_count >= 0", name="ck_delivery_baseline_task_count"
         ),
         sa.ForeignKeyConstraint(["project_id"], ["delivery_projects.id"], ondelete="CASCADE"),
         sa.ForeignKeyConstraint(["created_by_user_id"], ["users.id"], ondelete="RESTRICT"),

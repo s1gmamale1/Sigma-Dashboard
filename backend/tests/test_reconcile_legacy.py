@@ -283,6 +283,23 @@ def _sqlite_engine(path: Path) -> Engine:
     return create_engine(f"sqlite+pysqlite:///{path}")
 
 
+#: `audit_logs` as it stood before `0003_delivery_core`: the six original
+#: columns, no delivery foreign keys, no `ix_audit_logs_project_created`.
+#: SQLite refuses `DROP COLUMN` for a column a table constraint names, so the
+#: snapshot's copy is dropped and rebuilt from this instead of altered.
+PRE_W4_AUDIT_LOGS_DDL = """
+CREATE TABLE audit_logs (
+    id INTEGER NOT NULL,
+    actor VARCHAR(80) NOT NULL,
+    action VARCHAR(120) NOT NULL,
+    resource VARCHAR(120) NOT NULL,
+    detail_json TEXT NOT NULL,
+    created_at DATETIME NOT NULL,
+    PRIMARY KEY (id)
+)
+"""
+
+
 # --------------------------------------------------------------------------- #
 # Fixture pair: a "snapshot" (naive local) and a PostgreSQL stand-in (UTC)
 # --------------------------------------------------------------------------- #
@@ -353,11 +370,16 @@ def pair(tmp_path: Path) -> Iterator[Pair]:
 
     Base.metadata.create_all(snapshot)
     Base.metadata.create_all(target)
-    # The legacy app predates ADR 0003 sessions, so a real snapshot has no
-    # `auth_sessions` table at all. Drop it to exercise the PG-only skip path.
+    # A real snapshot predates every table in `PG_ONLY_TABLES` — ADR 0003
+    # sessions, background jobs and the eight W4 delivery tables — and its
+    # `audit_logs` still has only the six columns it had before 0003 added
+    # `actor_user_id` and `project_id`. Make the snapshot genuinely pre-W4 so
+    # both the PG-only skip path and the legacy-column projection are exercised.
     with snapshot.begin() as conn:
-        conn.exec_driver_sql("DROP TABLE auth_sessions")
-        conn.exec_driver_sql("DROP TABLE background_jobs")
+        for name in reversed(rl.PG_ONLY_TABLES):  # children before parents
+            conn.exec_driver_sql(f"DROP TABLE {name}")
+        conn.exec_driver_sql("DROP TABLE audit_logs")
+        conn.exec_driver_sql(PRE_W4_AUDIT_LOGS_DDL)
 
     _populate(snapshot, utc=False)
     _populate(target, utc=True)
@@ -530,9 +552,13 @@ def test_clean_match_passes_every_check_category(pair: Pair) -> None:
     assert set(rl.CHECK_NAMES) == {c.check for c in report.checks}
     for name in rl.CHECK_NAMES:
         assert [c for c in report.checks if c.check == name], f"no {name} results"
-    # 15 domain tables; auth_sessions is skipped as PG-only, not failed.
+    # 15 domain tables; the PG-only ones are skipped with a reason, not failed —
+    # including the eight W4 delivery tables a pre-W4 snapshot cannot have.
     assert len(report.tables) == 15
-    assert set(report.skipped) == {"auth_sessions", "background_jobs"}
+    assert set(report.skipped) == set(rl.PG_ONLY_TABLES)
+    assert len(rl.PG_ONLY_TABLES) == 10
+    for name in rl.PG_ONLY_TABLES:
+        assert "pg only" in report.skipped[name]
     assert "pg only" in report.skipped["auth_sessions"]
     assert "--include-auth-sessions" in report.skipped["auth_sessions"]
     assert "--include-auth-sessions" not in report.skipped["background_jobs"]

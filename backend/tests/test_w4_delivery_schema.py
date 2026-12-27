@@ -37,7 +37,9 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
 import pytest
@@ -372,7 +374,7 @@ CHECK_CASES: tuple[CheckCase, ...] = (
         ),
     ),
     CheckCase(
-        "ck_delivery_baseline_committed_task_count", "delivery_scope_baselines",
+        "ck_delivery_baseline_task_count", "delivery_scope_baselines",
         lambda w: models.DeliveryScopeBaseline(
             project_id=w.other_project, sequence=2, committed_weight=0,
             committed_task_count=-1, created_by_user_id=w.user_a,
@@ -908,9 +910,7 @@ def test_pg_upgrade_downgrade_upgrade_preserves_an_existing_audit_row(
 
     engine = create_engine(migration_url)
     try:
-        assert _audit_columns(engine) == {
-            "id", "actor", "action", "resource", "detail_json", "created_at"
-        }
+        assert _audit_columns(engine) == set(AUDIT_LEGACY_COLUMNS)
         with engine.begin() as conn:
             conn.execute(
                 text(
@@ -928,7 +928,16 @@ def test_pg_upgrade_downgrade_upgrade_preserves_an_existing_audit_row(
                 )
             )
         original = _audit_rows(engine)
-        assert original == [("system", "bootstrap", "database", '{"seeded": true}')]
+        assert original == [
+            (
+                1,
+                "system",
+                "bootstrap",
+                "database",
+                '{"seeded": true}',
+                datetime(2026, 1, 1, tzinfo=timezone.utc),
+            )
+        ]
 
         # Forward: the row survives and picks up two NULLs.
         alembic_command.upgrade(config, "head")
@@ -944,9 +953,7 @@ def test_pg_upgrade_downgrade_upgrade_preserves_an_existing_audit_row(
         # Back: the two columns and the index go, the row stays, the delivery
         # tables are gone and `audit_logs` itself is not rebuilt.
         alembic_command.downgrade(config, W3_REVISION)
-        assert _audit_columns(engine) == {
-            "id", "actor", "action", "resource", "detail_json", "created_at"
-        }
+        assert _audit_columns(engine) == set(AUDIT_LEGACY_COLUMNS)
         assert set(DELIVERY_TABLES) & set(inspect(engine).get_table_names()) == set()
         assert "ix_audit_logs_project_created" not in {
             ix["name"] for ix in inspect(engine).get_indexes("audit_logs")
@@ -962,10 +969,16 @@ def test_pg_upgrade_downgrade_upgrade_preserves_an_existing_audit_row(
         engine.dispose()
 
 
-def _audit_rows(engine: Engine) -> list[tuple[str, str, str, str]]:
+#: Every column `audit_logs` had before 0003. The preservation test compares all
+#: six, `id` and `created_at` included: a rebuild that re-keys the table or
+#: re-stamps the row would leave the other four looking untouched.
+AUDIT_LEGACY_COLUMNS = ("id", "actor", "action", "resource", "detail_json", "created_at")
+
+
+def _audit_rows(engine: Engine) -> list[tuple[Any, ...]]:
     with engine.connect() as conn:
         return conn.execute(
-            text("SELECT actor, action, resource, detail_json FROM audit_logs ORDER BY id")
+            text(f"SELECT {', '.join(AUDIT_LEGACY_COLUMNS)} FROM audit_logs ORDER BY id")
         ).all()
 
 
