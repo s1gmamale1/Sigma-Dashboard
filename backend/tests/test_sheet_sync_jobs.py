@@ -1,0 +1,534 @@
+"""Queue behavior on db_engine (SQLite or the migrated PostgreSQL fixture).
+
+Only Google I/O is mocked; importer, audit persistence and queue use the real DB.
+"""
+import asyncio
+import json
+import importlib.util
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta, timezone
+from threading import Barrier
+
+import pytest
+from fastapi.testclient import TestClient
+from alembic.autogenerate import compare_metadata
+from alembic.migration import MigrationContext
+from sqlalchemy import create_engine, delete, inspect, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from backend.app import attendance_sheet, services
+from backend.app.config import Settings
+from backend.app.db import Base
+from backend.app.jobs import sheet_sync
+from backend.app.jobs.queue import LeaseLostError, claim_next_job, complete_job, enqueue_job, fail_job
+from backend.app.jobs.sheet_sync import enqueue_attendance_import, process_next_sheet_sync_job
+from backend.app.models import AttendanceRecord, BackgroundJob, Person, SheetSyncRun
+from backend.tests.conftest import assert_envelope, user_headers
+
+NOW = datetime(2026, 12, 27, tzinfo=timezone.utc)
+RUN_FIELDS = {"id", "sync_type", "status", "started_at", "finished_at", "error_message", "created_at", "updated_at"}
+API_RUN_FIELDS = {"id", "status", "started_at", "finished_at", "error_message"}
+
+
+def utc(value):
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+@pytest.fixture
+def db(db_engine):
+    with Session(db_engine, expire_on_commit=False) as session:
+        yield session
+
+
+@pytest.fixture
+def settings():
+    return Settings(_env_file=None, sheet_sync_interval_minutes=1, google_credentials_path=None)
+
+
+def test_enqueue_dedup_and_reenqueue_after_success(db):
+    job, created = enqueue_job(db, job_type="test", dedup_key="same", payload={"x": 1}, run_after=NOW)
+    assert created and json.loads(job.payload_json) == {"x": 1}
+    assert job.status == "pending" and job.attempts == 0 and job.max_attempts == 5
+    same, created = enqueue_job(db, job_type="test", dedup_key="same")
+    assert not created and same.id == job.id
+    claim_next_job(db, worker_id="one", now=NOW)
+    same, created = enqueue_job(db, job_type="test", dedup_key="same")
+    assert not created and same.id == job.id
+    complete_job(db, job.id, worker_id="one", now=NOW)
+    new, created = enqueue_job(db, job_type="test", dedup_key="same")
+    assert created and new.id != job.id
+    assert new.payload_json == "{}"
+
+
+@pytest.mark.parametrize("status", ["pending", "running"])
+def test_database_enforces_partial_unique_index(db, status):
+    db.add(BackgroundJob(job_type="test", dedup_key="key", status=status, run_after=NOW))
+    db.commit()
+    with pytest.raises(IntegrityError):
+        with db.begin_nested():
+            db.add(BackgroundJob(job_type="test", dedup_key="key", run_after=NOW))
+            db.flush()
+    # NULL keys, different types and terminal history do not conflict.
+    for state in ("succeeded", "failed"):
+        db.add(BackgroundJob(job_type="test", dedup_key="key", status=state, run_after=NOW))
+    for _ in range(2):
+        enqueue_job(db, job_type="test")
+    enqueue_job(db, job_type="other", dedup_key="key")
+    db.commit()
+
+
+def test_enqueue_unique_race_preserves_outer_transaction(db, monkeypatch):
+    existing, _ = enqueue_job(db, job_type="test", dedup_key="race")
+    db.commit()
+    pending = Person(slug="outer", display_name="Outer transaction")
+    db.add(pending)
+    scalar = db.scalar
+    calls = 0
+
+    def missed_first_read(statement, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return None  # Simulate another transaction committing after our read.
+        return scalar(statement, *args, **kwargs)
+
+    monkeypatch.setattr(db, "scalar", missed_first_read)
+    duplicate, created = enqueue_job(db, job_type="test", dedup_key="race")
+    assert not created and duplicate.id == existing.id
+    db.commit()
+    assert db.get(Person, pending.id) is not None
+
+
+@pytest.mark.parametrize("field,value,name", [
+    ("status", "invalid", "ck_background_job_status"),
+    ("attempts", -1, "ck_background_job_attempts"),
+    ("max_attempts", 0, "ck_background_job_max_attempts"),
+])
+def test_named_checks(db, field, value, name):
+    job = BackgroundJob(job_type="test", run_after=NOW, **{field: value})
+    with pytest.raises(IntegrityError) as caught:
+        with db.begin_nested():
+            db.add(job)
+            db.flush()
+    if db.get_bind().dialect.name == "postgresql":
+        assert caught.value.orig.sqlstate == "23514"
+        assert caught.value.orig.diag.constraint_name == name
+    else:
+        assert name in str(caught.value.orig)
+
+
+def test_lease_exclusivity_takeover_and_owner_fencing(db, db_engine):
+    job, _ = enqueue_job(db, job_type="test", run_after=NOW)
+    db.commit()
+    first = claim_next_job(db, worker_id="first", now=NOW, lease_seconds=10)
+    db.commit()
+    assert first.id == job.id and first.attempts == 1
+    with Session(db_engine) as second:
+        assert claim_next_job(second, worker_id="second", now=NOW) is None
+        stolen = claim_next_job(second, worker_id="second", now=NOW + timedelta(seconds=10))
+        assert stolen.id == job.id and stolen.attempts == 2
+        second.commit()
+    for operation in (complete_job, fail_job):
+        kwargs = {"error_message": "old worker"} if operation is fail_job else {}
+        with pytest.raises(LeaseLostError):
+            operation(db, job.id, worker_id="first", now=NOW + timedelta(seconds=11), **kwargs)
+        db.rollback()
+    done = complete_job(db, job.id, worker_id="second", now=NOW + timedelta(seconds=11))
+    assert done.status == "succeeded" and done.lease_owner is None and done.lease_expires_at is None
+    db.commit()
+    with pytest.raises(LeaseLostError):
+        complete_job(db, job.id, worker_id="second", now=NOW + timedelta(seconds=11))
+
+
+@pytest.mark.parametrize("operation", [complete_job, fail_job])
+def test_expired_lease_cannot_finish_even_without_takeover(db, operation):
+    job, _ = enqueue_job(db, job_type="test", run_after=NOW)
+    claim_next_job(db, worker_id="one", now=NOW, lease_seconds=10)
+    kwargs = {"error_message": "late"} if operation is fail_job else {}
+    with pytest.raises(LeaseLostError):
+        operation(db, job.id, worker_id="one", now=NOW + timedelta(seconds=10), **kwargs)
+
+
+def test_retry_backoff_and_terminal_failure(db):
+    job, _ = enqueue_job(db, job_type="test", run_after=NOW, max_attempts=6)
+    now = NOW
+    for attempt, multiplier in enumerate([1, 2, 4, 8, 8, None], start=1):
+        claimed = claim_next_job(db, worker_id="worker", now=now)
+        assert claimed.id == job.id and claimed.attempts == attempt
+        failed = fail_job(db, job.id, worker_id="worker", error_message="synthetic failure", now=now)
+        assert failed.lease_owner is None and failed.lease_expires_at is None
+        assert failed.last_error == "synthetic failure"
+        if multiplier is not None:
+            assert failed.status == "pending" and failed.finished_at is None
+            assert utc(failed.run_after) == now + timedelta(seconds=60 * multiplier)
+            assert claim_next_job(db, worker_id="worker", now=now) is None
+            now = utc(failed.run_after)
+        else:
+            assert failed.status == "failed" and utc(failed.finished_at) == now
+            assert claim_next_job(db, worker_id="worker", now=now + timedelta(days=1)) is None
+
+
+def test_final_attempt_crash_is_terminal_and_next_job_runs(db):
+    exhausted, _ = enqueue_job(db, job_type="test", run_after=NOW, max_attempts=1)
+    claim_next_job(db, worker_id="crashed", lease_seconds=1, now=NOW)
+    next_job, _ = enqueue_job(db, job_type="test", run_after=NOW)
+    claimed = claim_next_job(db, worker_id="next", now=NOW + timedelta(seconds=1))
+    assert claimed.id == next_job.id
+    db.refresh(exhausted)
+    assert exhausted.status == "failed" and exhausted.attempts == 1
+
+
+def test_due_order_and_type_filter(db):
+    enqueue_job(db, job_type="other", run_after=NOW)
+    enqueue_job(db, job_type="test", run_after=NOW + timedelta(days=1))
+    first, _ = enqueue_job(db, job_type="test", run_after=NOW)
+    enqueue_job(db, job_type="test", run_after=NOW)
+    assert claim_next_job(db, worker_id="one", job_types=[], now=NOW) is None
+    assert claim_next_job(db, worker_id="one", job_types=["test"], now=NOW).id == first.id
+
+
+def test_concurrent_claims_have_only_one_winner(db_engine, tmp_path):
+    # StaticPool's one SQLite connection cannot represent concurrent transactions.
+    engine = db_engine
+    if engine.dialect.name == "sqlite":
+        engine = create_engine(f"sqlite:///{tmp_path / 'queue.db'}", connect_args={"timeout": 10})
+        Base.metadata.create_all(engine)
+    try:
+        with Session(engine) as session:
+            enqueue_job(session, job_type="test", run_after=NOW)
+            session.commit()
+        barrier = Barrier(2)
+
+        def claim(worker):
+            with Session(engine) as session:
+                barrier.wait(timeout=10)
+                job = claim_next_job(session, worker_id=worker, now=NOW)
+                result = job.id if job else None
+                session.commit()
+                return result
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(claim, ["one", "two"]))
+        assert sum(result is not None for result in results) == 1
+    finally:
+        if engine is not db_engine:
+            engine.dispose()
+
+
+def test_postgres_skips_locked_oldest_job(db, db_engine):
+    if db_engine.dialect.name != "postgresql":
+        pytest.skip("SKIP LOCKED is PostgreSQL-specific")
+    first, _ = enqueue_job(db, job_type="test", run_after=NOW)
+    second, _ = enqueue_job(db, job_type="test", run_after=NOW)
+    db.commit()
+    with Session(db_engine) as locker:
+        locker.scalar(select(BackgroundJob).where(BackgroundJob.id == first.id).with_for_update())
+        assert claim_next_job(db, worker_id="worker", now=NOW).id == second.id
+        db.commit()
+
+
+def attendance_snapshot(db):
+    # Generated row IDs and audit wall clocks differ by execution, not sheet semantics.
+    excluded = {"id", "created_at", "updated_at"}
+    return [
+        {c.name: getattr(row, c.name) for c in AttendanceRecord.__table__.columns if c.name not in excluded}
+        for row in db.scalars(select(AttendanceRecord).order_by(AttendanceRecord.person_id, AttendanceRecord.shift_date))
+    ]
+
+
+def run_snapshot(run):
+    assert set(SheetSyncRun.__table__.columns.keys()) == RUN_FIELDS
+    return {
+        name: (type(getattr(run, name)).__name__ if name in {"id", "created_at", "updated_at"} else getattr(run, name))
+        for name in RUN_FIELDS
+    }
+
+
+@pytest.mark.parametrize("fetch_fails", [False, True])
+def test_direct_import_and_queued_replay_parity(db, settings, monkeypatch, fetch_fails):
+    rows = [
+        attendance_sheet.SheetAttendanceRow("alpha", "Alpha", date(2026, 6, 1), "18:00", "03:00", "On time"),
+        attendance_sheet.SheetAttendanceRow("alpha", "Alpha", date(2026, 6, 2), "18:20", "", "15+ Late"),
+        attendance_sheet.SheetAttendanceRow("beta", "Beta", date(2026, 6, 1), "", "", "Absent"),
+    ]
+
+    def fetch(_):
+        if fetch_fails:
+            raise RuntimeError("Synthetic sheet failure")
+        return rows
+
+    monkeypatch.setattr(attendance_sheet, "_fetch_attendance_rows", fetch)
+    monkeypatch.setattr(attendance_sheet, "utc_now", lambda: NOW)
+    direct = attendance_sheet.import_attendance_sheet(settings, db)
+    db.refresh(direct)
+    expected_rows, expected_run = attendance_snapshot(db), run_snapshot(direct)
+    db.execute(delete(AttendanceRecord))
+    db.commit()
+    job, _ = enqueue_attendance_import(db, run_after=NOW)
+    db.commit()
+    processed, run = process_next_sheet_sync_job(db, settings, worker_id="replay", now=NOW)
+    db.refresh(run)
+    assert processed.id == job.id and processed.result_run_id == run.id
+    assert processed.status == ("pending" if fetch_fails else "succeeded")
+    assert attendance_snapshot(db) == expected_rows
+    assert run_snapshot(run) == expected_run
+    assert run.id != direct.id
+
+
+def test_runner_retries_persist_a_run_per_attempt(db, settings, monkeypatch):
+    def fetch(_):
+        raise RuntimeError("Synthetic failure")
+
+    monkeypatch.setattr(attendance_sheet, "_fetch_attendance_rows", fetch)
+    enqueue_attendance_import(db, run_after=NOW)
+    db.commit()
+    now = NOW
+    run_ids = []
+    for multiplier in [1, 2, 4, 8, None]:
+        job, run = process_next_sheet_sync_job(db, settings, worker_id="runner", now=now)
+        assert run.status == "failed" and job.result_run_id == run.id
+        run_ids.append(run.id)
+        if multiplier:
+            assert utc(job.run_after) == now + timedelta(seconds=60 * multiplier)
+            now = utc(job.run_after)
+        else:
+            assert job.status == "failed"
+    assert len(set(run_ids)) == 5
+
+
+@pytest.mark.parametrize("path", ["/api/v1/sheets/sync/attendance", "/api/v1/attendance/import-sheet"])
+def test_existing_route_envelope_and_run_contract(viper_client, db_engine, monkeypatch, path):
+    client, config = viper_client
+    monkeypatch.setattr(services, "get_settings", lambda: config)
+    # Prefer uvicorn[standard]'s event loop where installed. The sandbox's
+    # selector-loop cross-thread wakeups can stall Starlette's blocking portal.
+    transport = TestClient(client.app, backend_options={"use_uvloop": importlib.util.find_spec("uvloop") is not None})
+    try:
+        response = transport.post(path, headers=user_headers(config, "admin"))
+    finally:
+        transport.close()
+    body = assert_envelope(response, 200)
+    assert set(body["data"]) == API_RUN_FIELDS
+    with Session(db_engine) as session:
+        run = session.get(SheetSyncRun, body["data"]["id"])
+        assert run is not None and set(run.__table__.columns.keys()) == RUN_FIELDS
+        assert body["data"]["status"] == run.status
+        assert body["data"]["error_message"] == run.error_message
+        for field in ("started_at", "finished_at"):
+            assert utc(datetime.fromisoformat(body["data"][field].replace("Z", "+00:00"))) == utc(getattr(run, field))
+        assert list(session.scalars(select(BackgroundJob))) == []
+
+
+def test_periodic_schedule_is_deduped_and_survives_restart(db, settings, monkeypatch):
+    monkeypatch.setattr(attendance_sheet, "_fetch_attendance_rows", lambda _: [])
+    sheet_sync._enqueue_periodic(db, settings, NOW)
+    sheet_sync._enqueue_periodic(db, settings, NOW)
+    assert len(list(db.scalars(select(BackgroundJob)))) == 1
+    process_next_sheet_sync_job(db, settings, worker_id="one", now=NOW)
+    sheet_sync._enqueue_periodic(db, settings, NOW + timedelta(seconds=1))
+    pending = db.scalar(select(BackgroundJob).where(BackgroundJob.status == "pending"))
+    assert utc(pending.run_after) == NOW + timedelta(seconds=60)
+    assert process_next_sheet_sync_job(db, settings, worker_id="two", now=NOW + timedelta(seconds=59)) is None
+
+
+@pytest.mark.parametrize("enabled,credentials", [(False, "unused"), (True, None)])
+def test_worker_honors_disabled_configuration(settings, monkeypatch, enabled, credentials):
+    settings.sheet_sync_enabled = enabled
+    settings.google_credentials_path = credentials
+    monkeypatch.setattr(sheet_sync, "_worker_tick", lambda *_: pytest.fail("disabled worker ran"))
+    asyncio.run(sheet_sync.run_attendance_sync_worker(settings))
+
+
+def test_worker_drains_then_polls_and_survives_error(settings, monkeypatch):
+    settings.google_credentials_path = "synthetic-unused-path"
+    outcomes = iter([True, RuntimeError("synthetic outage"), False])
+    sleeps = []
+
+    def tick(*_):
+        value = next(outcomes)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    async def to_thread(fn, *args):
+        return fn(*args)
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 2:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(sheet_sync, "_worker_tick", tick)
+    monkeypatch.setattr(sheet_sync.asyncio, "to_thread", to_thread)
+    monkeypatch.setattr(sheet_sync.asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(sheet_sync.run_attendance_sync_worker(settings, worker_id="test"))
+    assert sleeps == [5.0, 5.0]
+
+
+def test_schema_matches_model_and_result_fk(db_engine):
+    with db_engine.connect() as conn:
+        assert compare_metadata(MigrationContext.configure(conn), Base.metadata) == []
+    indexes = {i["name"]: i for i in inspect(db_engine).get_indexes("background_jobs")}
+    assert indexes["uq_background_jobs_active_dedup"]["unique"]
+    assert indexes["ix_background_jobs_status_run_after"]["column_names"] == ["status", "run_after"]
+    assert indexes["ix_background_jobs_lease_expires_at"]["column_names"] == ["lease_expires_at"]
+    fk, = inspect(db_engine).get_foreign_keys("background_jobs")
+    assert fk["options"]["ondelete"] == "SET NULL"
+
+
+def test_enqueue_obeys_outer_rollback(db, db_engine):
+    enqueue_job(db, job_type="rollback")
+    db.rollback()
+    with Session(db_engine) as observer:
+        assert observer.scalar(select(BackgroundJob)) is None
+
+
+def test_concurrent_enqueues_deduplicate(db_engine, tmp_path):
+    engine = db_engine
+    if engine.dialect.name == "sqlite":
+        engine = create_engine(f"sqlite:///{tmp_path / 'enqueue.db'}", connect_args={"timeout": 10})
+        Base.metadata.create_all(engine)
+    try:
+        barrier = Barrier(2)
+
+        def enqueue(_):
+            with Session(engine) as session:
+                barrier.wait(timeout=10)
+                job, created = enqueue_job(session, job_type="race", dedup_key="same")
+                result = job.id, created
+                session.commit()
+                return result
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(enqueue, range(2)))
+        assert results[0][0] == results[1][0]
+        assert sorted(created for _, created in results) == [False, True]
+    finally:
+        if engine is not db_engine:
+            engine.dispose()
+
+
+def test_periodic_terminal_failure_keeps_capped_backoff_until_success(db, settings, monkeypatch):
+    def fail_fetch(_):
+        raise RuntimeError("Synthetic outage")
+
+    monkeypatch.setattr(attendance_sheet, "_fetch_attendance_rows", fail_fetch)
+    previous, _ = enqueue_attendance_import(db, run_after=NOW)
+    previous.status = "failed"
+    previous.attempts = 5
+    previous.finished_at = NOW
+    db.commit()
+    sheet_sync._enqueue_periodic(db, settings, NOW)
+    now = NOW + timedelta(seconds=480)
+    job, _ = process_next_sheet_sync_job(db, settings, worker_id="one", now=now)
+    assert job.attempts == 1 and utc(job.run_after) == now + timedelta(seconds=480)
+    monkeypatch.setattr(attendance_sheet, "_fetch_attendance_rows", lambda _: [])
+    now = utc(job.run_after)
+    job, _ = process_next_sheet_sync_job(db, settings, worker_id="one", now=now)
+    assert job.status == "succeeded"
+    sheet_sync._enqueue_periodic(db, settings, now)
+    next_job = db.scalar(select(BackgroundJob).where(BackgroundJob.status == "pending"))
+    assert utc(next_job.run_after) == now + timedelta(seconds=60)
+
+
+def test_migration_roundtrip_without_sqlite_env_guard(tmp_path):
+    # env.py intentionally permits only PostgreSQL. Exercise both migration
+    # bodies directly on SQLite, including actual indexes and clean downgrade.
+    from importlib import import_module
+    from alembic.operations import Operations
+
+    baseline = import_module("backend.migrations.versions.0001_baseline")
+    jobs = import_module("backend.migrations.versions.0002_background_jobs")
+    assert jobs.down_revision == baseline.revision
+    engine = create_engine(f"sqlite:///{tmp_path / 'migration.db'}")
+    try:
+        with engine.begin() as conn:
+            context = MigrationContext.configure(conn, opts={"compare_type": True, "compare_server_default": True})
+            with Operations.context(context):
+                baseline.upgrade()
+                jobs.upgrade()
+                assert compare_metadata(context, Base.metadata) == []
+                actual_checks = {c["name"]: c["sqltext"] for c in inspect(conn).get_check_constraints("background_jobs")}
+                from sqlalchemy import CheckConstraint
+                expected_checks = {c.name: str(c.sqltext) for c in BackgroundJob.__table__.constraints if isinstance(c, CheckConstraint)}
+                assert actual_checks == expected_checks
+                actual_indexes = {i["name"]: i for i in inspect(conn).get_indexes("background_jobs")}
+                predicate = actual_indexes["uq_background_jobs_active_dedup"]["dialect_options"]["sqlite_where"]
+                assert str(predicate) == "dedup_key IS NOT NULL AND status IN ('pending', 'running')"
+                jobs.downgrade()
+                assert "background_jobs" not in inspect(conn).get_table_names()
+                assert "sheet_sync_runs" in inspect(conn).get_table_names()
+                jobs.upgrade()
+                assert compare_metadata(context, Base.metadata) == []
+                jobs.downgrade()
+                baseline.downgrade()
+                assert inspect(conn).get_table_names() == []
+    finally:
+        engine.dispose()
+
+
+def test_worker_tick_uses_database_queue(db_engine, settings, monkeypatch):
+    monkeypatch.setattr(sheet_sync, "utc_now", lambda: NOW)
+    monkeypatch.setattr(attendance_sheet, "_fetch_attendance_rows", lambda _: [])
+    # Fix all queue clocks so a completed tick cannot advance into its next slot.
+    monkeypatch.setattr("backend.app.jobs.queue.utc_now", lambda: NOW)
+    assert sheet_sync._worker_tick(settings, "tick-worker") is True
+    assert sheet_sync._worker_tick(settings, "tick-worker") is False
+    with Session(db_engine) as session:
+        jobs = list(session.scalars(select(BackgroundJob).order_by(BackgroundJob.id)))
+        assert [job.status for job in jobs] == ["succeeded", "pending"]
+        assert session.get(SheetSyncRun, jobs[0].result_run_id).status == "success"
+
+
+@pytest.mark.parametrize("enabled,credentials", [(True, "synthetic-unused-path"), (False, "unused"), (True, None)])
+def test_lifespan_starts_and_cancels_only_enabled_worker(settings, monkeypatch, enabled, credentials):
+    from backend.app import main
+
+    settings.sheet_sync_enabled = enabled
+    settings.google_credentials_path = credentials
+    monkeypatch.setattr(main, "get_settings", lambda: settings)
+    monkeypatch.setattr(main, "validate_runtime_secrets", lambda _: None)
+    monkeypatch.setattr(main, "init_db", lambda: None)
+    observed = []
+
+    async def worker(config):
+        assert config is settings
+        observed.append("started")
+        try:
+            await asyncio.Future()
+        finally:
+            observed.append("cancelled")
+
+    monkeypatch.setattr(main, "run_attendance_sync_worker", worker)
+
+    async def exercise():
+        async with main.lifespan(main.app):
+            await asyncio.sleep(0)
+
+    asyncio.run(exercise())
+    assert observed == (["started", "cancelled"] if enabled and credentials else [])
+
+
+def test_import_result_cannot_overwrite_taken_over_lease(db, db_engine, settings, monkeypatch):
+    real_import = attendance_sheet.import_attendance_sheet
+    monkeypatch.setattr(attendance_sheet, "_fetch_attendance_rows", lambda _: [])
+    job, _ = enqueue_attendance_import(db, run_after=NOW)
+    db.commit()
+
+    def import_then_takeover(config, session):
+        run = real_import(config, session)
+        with Session(db_engine) as rival:
+            claimed = claim_next_job(rival, worker_id="rival", now=NOW + timedelta(seconds=1))
+            assert claimed.id == job.id
+            rival.commit()
+        return run
+
+    monkeypatch.setattr(sheet_sync, "import_attendance_sheet", import_then_takeover)
+    with pytest.raises(LeaseLostError):
+        process_next_sheet_sync_job(db, settings, worker_id="original", lease_seconds=1, now=NOW)
+    db.rollback()
+    db.refresh(job)
+    assert job.status == "running" and job.lease_owner == "rival" and job.result_run_id is None
+    assert len(list(db.scalars(select(SheetSyncRun)))) == 1

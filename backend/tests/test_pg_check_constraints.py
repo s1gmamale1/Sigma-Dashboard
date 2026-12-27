@@ -132,6 +132,19 @@ def _sheet_sync_run(db: Session, **overrides: object) -> models.SheetSyncRun:
     })
 
 
+def _background_job(db: Session, **overrides: object) -> models.BackgroundJob:
+    now = utc_now()
+    return models.BackgroundJob(**{
+        "job_type": "attendance_sheet_import",
+        "status": "pending",
+        "payload_json": "{}",
+        "attempts": 0,
+        "max_attempts": 5,
+        "run_after": now,
+        **overrides,
+    })
+
+
 @dataclass(frozen=True)
 class Case:
     """One CHECK constraint, and the values that must and must not get past it."""
@@ -183,6 +196,21 @@ CASES: tuple[Case, ...] = (
         "sheet_sync_runs", "ck_sheet_sync_status", "status", _sheet_sync_run,
         valid=models.SYNC_STATUSES,
         invalid=("", "SUCCESS", "pending", "error", "failure"),
+    ),
+    Case(
+        "background_jobs", "ck_background_job_status", "status", _background_job,
+        valid=("pending", "running", "succeeded", "failed"),
+        invalid=("", "PENDING", "done", "canceled", "queued"),
+    ),
+    Case(
+        "background_jobs", "ck_background_job_attempts", "attempts", _background_job,
+        valid=(0, 1, 5),
+        invalid=(-1, -100),
+    ),
+    Case(
+        "background_jobs", "ck_background_job_max_attempts", "max_attempts", _background_job,
+        valid=(1, 5, 10),
+        invalid=(0, -1, -5),
     ),
 )
 

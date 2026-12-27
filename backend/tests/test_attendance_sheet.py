@@ -200,37 +200,79 @@ class _StopLoop(Exception):
 
 
 def _drive_sync_loop(monkeypatch, interval_minutes: int, import_fn, stop_after: int = 1):
-    """Drive main._attendance_sync_loop for `stop_after` iterations, capturing each sleep."""
-    import asyncio
+    """Drive the DB-backed periodic sheet-sync job for `stop_after` runs, capturing each scheduled delay."""
+    from datetime import datetime, timedelta, timezone
 
-    import pytest
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import Session
+    from sqlalchemy.pool import StaticPool
 
-    from backend.app import config, main
+    from backend.app import config
+    from backend.app.db import Base
+    from backend.app.jobs import sheet_sync
+    from backend.app.models import BackgroundJob, SheetSyncRun
 
-    sleeps: list[float] = []
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
 
     settings = config.Settings(
         jwt_secret="unit-test-jwt-secret-0123456789",
         viper_token="unit-test-viper-token-0123456789",
         sheet_sync_interval_minutes=interval_minutes,
     )
-    monkeypatch.setattr(main, "get_settings", lambda: settings)
-    monkeypatch.setattr(main, "_run_attendance_import_once", import_fn)
 
-    async def fake_to_thread(fn, *args, **kwargs):
-        return fn(*args, **kwargs)
+    clock = [datetime(2026, 12, 27, 0, 0, 0, tzinfo=timezone.utc)]
 
-    async def fake_sleep(seconds):
-        sleeps.append(seconds)
-        if len(sleeps) >= stop_after:
-            raise _StopLoop
+    def fake_import(_settings, db: Session) -> SheetSyncRun:
+        status = import_fn()
+        run = SheetSyncRun(
+            sync_type="attendance_import",
+            status=status,
+            started_at=clock[0],
+            finished_at=clock[0],
+            error_message=None if status == "success" else "synthetic failure",
+        )
+        db.add(run)
+        db.commit()
+        return run
 
-    monkeypatch.setattr(main.asyncio, "to_thread", fake_to_thread)
-    monkeypatch.setattr(main.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(sheet_sync, "import_attendance_sheet", fake_import)
 
-    with pytest.raises(_StopLoop):
-        asyncio.run(main._attendance_sync_loop())
-    return sleeps
+    delays: list[float] = []
+    try:
+        with Session(engine, expire_on_commit=False) as db:
+            for i in range(stop_after):
+                sheet_sync._enqueue_periodic(db, settings, clock[0])
+                result = sheet_sync.process_next_sheet_sync_job(
+                    db, settings, worker_id=f"test-worker-{i}", now=clock[0]
+                )
+                assert result is not None
+                # Ensure the next periodic job is queued (after a terminal succeeded/failed job)
+                sheet_sync._enqueue_periodic(db, settings, clock[0])
+                pending = db.scalar(
+                    select(BackgroundJob)
+                    .where(
+                        BackgroundJob.job_type == sheet_sync.JOB_TYPE_ATTENDANCE_IMPORT,
+                        BackgroundJob.dedup_key == sheet_sync.PERIODIC_DEDUP_KEY,
+                        BackgroundJob.status == "pending",
+                    )
+                    .order_by(BackgroundJob.id.desc())
+                    .limit(1)
+                )
+                assert pending is not None
+                run_after = pending.run_after
+                if run_after.tzinfo is None:
+                    run_after = run_after.replace(tzinfo=timezone.utc)
+                delay = (run_after - clock[0]).total_seconds()
+                delays.append(delay)
+                clock[0] = run_after
+    finally:
+        engine.dispose()
+    return delays
 
 
 def test_sync_loop_imports_immediately_then_sleeps_the_interval(monkeypatch) -> None:
