@@ -55,6 +55,15 @@ export function messageForPasswordChangeError(error: unknown): string {
 export const SESSION_UNVERIFIED_MESSAGE =
   "Your server session could not be verified. A session may still be active.";
 
+/**
+ * The same settled-but-unknown state, reached because *this app* stopped
+ * waiting. Saying the API is unreachable would be a claim about the server that
+ * an aborted request cannot support: in QA's run the API was serving every other
+ * route while one `GET /session` was held open.
+ */
+export const SESSION_TIMED_OUT_MESSAGE =
+  "The session check timed out. A session may still be active.";
+
 /** Map a sign-in failure onto user-facing copy. */
 export function messageForError(error: unknown): string {
   if (!(error instanceof ApiError)) return MESSAGES.generic;

@@ -158,12 +158,58 @@ function peopleDetail(value: unknown): PersonProfile {
  * Team callers read their error bodies.
  */
 const EAGER_REFUSAL_STATUSES = [401, 403, 404] as const;
-async function read<T>(path: string, parser: Parser<T>, signal?: AbortSignal): Promise<T> {
-  const { data } = await apiFetch<unknown>(`/api/v1/platform${path}`, {
-    signal,
-    eagerErrorStatuses: EAGER_REFUSAL_STATUSES,
+/**
+ * How long one W3 read may take in total — the response *and* its body. Without
+ * it a hung proxy or a half-closed connection left a read pending forever: the
+ * page sat on "Loading records…" with no error, no retry and nothing to act on,
+ * because React Query cannot time out a fetch nobody aborts. A refusal already
+ * acts off the status line (`EAGER_REFUSAL_STATUSES`), so this bounds the
+ * statuses that do read a body — a 200 above all.
+ */
+const READ_TIMEOUT_MS = 15_000;
+/**
+ * The error a read that ran out of time rejects with. Deliberately none of the
+ * statuses that mean something: not 401/403/404, so it is never mistaken for a
+ * refusal, never buries a record and never asks for a session recheck. It is an
+ * ordinary retryable error — the page says data is unavailable and the next
+ * mount or refetch asks again.
+ */
+function timedOut(path: string): ApiError {
+  return new ApiError("The request took too long to answer.", {
+    status: 408,
+    code: "read_timeout",
+    rawDetail: path,
   });
-  return parser(data);
+}
+async function read<T>(path: string, parser: Parser<T>, signal?: AbortSignal): Promise<T> {
+  // Our own controller, chained to the caller's: React Query aborts on unmount
+  // and on cancel, and that has to keep working unchanged — an unmount abort is
+  // not a timeout and must stay the caller's own reason, so the revert/burial
+  // behaviour around it is untouched.
+  const controller = new AbortController();
+  const forwardAbort = () => controller.abort(signal?.reason);
+  signal?.throwIfAborted();
+  signal?.addEventListener("abort", forwardAbort, { once: true });
+  let expired = false;
+  const deadline = setTimeout(() => {
+    expired = true;
+    controller.abort();
+  }, READ_TIMEOUT_MS);
+  try {
+    const { data } = await apiFetch<unknown>(`/api/v1/platform${path}`, {
+      signal: controller.signal,
+      eagerErrorStatuses: EAGER_REFUSAL_STATUSES,
+    });
+    return parser(data);
+  } catch (error) {
+    // Only *our* deadline becomes a timeout. A caller's abort keeps its own
+    // error, and a refusal keeps its status.
+    if (expired && !signal?.aborted) throw timedOut(path);
+    throw error;
+  } finally {
+    clearTimeout(deadline);
+    signal?.removeEventListener("abort", forwardAbort);
+  }
 }
 export const w3Api = {
   home: (signal?: AbortSignal) => read("/home", home, signal),
