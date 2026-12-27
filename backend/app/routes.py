@@ -235,7 +235,7 @@ def login(
         # no-op after either `fail()` above. Its real job is the unexpected exception: a
         # reservation that never settles would park every later login in reserve()'s wait.
         ratelimit.release(client_key, rate_token)
-    token, expires_at = create_access_token(settings, username, role)
+    token, expires_at = create_access_token(settings, username, role, password_hash=expected_hash)
     return ok(
         LoginResponse(
             access_token=token,
@@ -1016,8 +1016,15 @@ def change_password(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> Envelope:
-    """Set a new password for the signed-in account. Clears the temp-password flag,
-    so after this call the rest of the API responds normally."""
+    """Set a new password, clear the temp-password flag, and require a fresh login."""
+    # Serialize with resets/deletes before checking the password. Auth may already
+    # have loaded this identity, so refresh it after acquiring the row lock.
+    user = db.scalar(
+        select(User).where(User.id == user.id).with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
     if not check_password(payload.current_password, user.password_hash):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Current password is incorrect")
     user.password_hash = _hash_or_422(payload.new_password)
@@ -1130,7 +1137,11 @@ def reset_user_password(
     admin: User = Depends(require_admin),
 ) -> Envelope:
     """Set a new temp password for a user (defaults to forcing a change on next login)."""
-    user = db.get(User, user_id)
+    # Match self-change/delete lock order: users first, then auth_sessions.
+    user = db.scalar(
+        select(User).where(User.id == user_id).with_for_update()
+        .execution_options(populate_existing=True)
+    )
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="user not found")
     user.password_hash = _hash_or_422(payload.temp_password)

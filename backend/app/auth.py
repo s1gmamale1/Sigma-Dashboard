@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import secrets
 from datetime import datetime, timedelta, timezone
 
@@ -47,10 +49,22 @@ def check_password(password: str, password_hash: str) -> bool:
         return False
 
 
-def create_access_token(settings: Settings, subject: str, role: str) -> tuple[str, datetime]:
+def _password_fingerprint(settings: Settings, password_hash: str) -> str:
+    """Bind bearer tokens to a password revision without exposing the stored hash."""
+    return hmac.new(
+        settings.jwt_secret.encode("utf-8"), password_hash.encode("utf-8"), hashlib.sha256,
+    ).hexdigest()[:16]
+
+
+def create_access_token(
+    settings: Settings, subject: str, role: str, *, password_hash: str,
+) -> tuple[str, datetime]:
     expires_at = datetime.now(timezone.utc) + timedelta(minutes=settings.access_token_minutes)
     token = jwt.encode(
-        {"sub": subject, "role": role, "exp": expires_at},
+        {
+            "sub": subject, "role": role, "exp": expires_at,
+            "pwd_fp": _password_fingerprint(settings, password_hash),
+        },
         settings.jwt_secret,
         algorithm=settings.jwt_algorithm,
     )
@@ -65,8 +79,8 @@ def get_current_user(
 ) -> User:
     """Resolve the authenticated user from the bearer JWT.
 
-    Loads the account from the DB on every request, so role changes and disables
-    take effect immediately. Does NOT enforce the temp-password gate — that lets
+    Loads the account from the DB on every request, so password changes, role changes
+    and disables take effect immediately. Does NOT enforce the temp-password gate — that lets
     `/auth/me` and `/auth/change-password` work while a password change is pending.
     """
     if credentials is None:
@@ -89,6 +103,11 @@ def get_current_user(
     username = payload.get("sub")
     user = db.scalar(select(User).where(User.username == username)) if username else None
     if user is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
+    fingerprint = payload.get("pwd_fp")
+    if not isinstance(fingerprint, str) or not secrets.compare_digest(
+        fingerprint.encode("utf-8"), _password_fingerprint(settings, user.password_hash).encode("ascii"),
+    ):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
     if not user.active:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is disabled")
@@ -244,10 +263,9 @@ def require_edit_or_viper(
         if allowlisted:
             return "viper"
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid Viper token")
-    if not allowlisted and x_viper_token is not None:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid Viper token")
-    if x_viper_token is not None and credentials is None:
-        # A Viper token was offered but didn't match — report that, not "Missing bearer token".
+    if request.headers.get(VIPER_HEADER) is not None:
+        # A presented header decides even alongside a valid user JWT or cookie.
+        # Valid allowlisted Viper credentials already returned above.
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid Viper token")
     # Otherwise fall back to an edit-capable JWT user (require_edit raises 401/403 as needed),
     # reusing the one edit gate so this endpoint can never drift from the others.

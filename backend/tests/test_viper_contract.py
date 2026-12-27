@@ -9,8 +9,17 @@ from backend.tests.conftest import (
     WRONG_TOKEN,
     assert_envelope,
     cookie_login,
-    user_headers,
+    COOKIE_PASSWORD,
 )
+
+
+def user_headers(client, role):
+    """Use the real login so the JWT binds to this fixture's stored password hash."""
+    response = client.post(
+        "/api/v1/auth/login", json={"username": role, "password": COOKIE_PASSWORD},
+    )
+    assert response.status_code == 200, response.text
+    return {"Authorization": f"Bearer {response.json()['data']['access_token']}"}
 
 
 def test_contract_covers_every_registered_viper_endpoint(viper_client):
@@ -77,13 +86,16 @@ def test_viper_validation_error_envelope(viper_client, path):
 
 @pytest.mark.parametrize("role", ["admin", "manager", "viewer"])
 @pytest.mark.parametrize("viper", [None, "wrong", "valid"])
-def test_import_sheet_dual_auth_preserves_jwt_fallback(viper_client, role, viper):
-    client, settings = viper_client
-    headers = user_headers(settings, role)
+def test_import_sheet_present_viper_header_decides_before_jwt(viper_client, role, viper):
+    client, _ = viper_client
+    headers = user_headers(client, role)
+    assert client.get("/api/v1/auth/me", headers=headers).status_code == 200
     if viper is not None:
         headers["X-Viper-Token"] = VIPER_TOKEN if viper == "valid" else WRONG_TOKEN
     response = client.post(IMPORT_PATH, headers=headers)
-    if role == "viewer" and viper != "valid":
+    if viper == "wrong":
+        assert_envelope(response, 401, message="Invalid Viper token")
+    elif role == "viewer" and viper != "valid":
         assert_envelope(response, 403, message="This account is read-only")
     else:
         body = assert_envelope(response, 200)
@@ -100,8 +112,7 @@ def test_header_precedence_over_legacy_bearer(viper_client, path, header):
     }
     response = client.post(path, headers=headers, json=ENDPOINTS[path])
     if header == "wrong":
-        message = "Invalid token" if path == IMPORT_PATH else "Invalid Viper token"
-        assert_envelope(response, 401, message=message)
+        assert_envelope(response, 401, message="Invalid Viper token")
     elif header == "empty":
         # W2 hardening: a present-but-empty X-Viper-Token is rejected (401) and never
         # falls through to the Authorization bearer token.
