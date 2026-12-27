@@ -60,6 +60,7 @@ from alembic.script import ScriptDirectory
 from alembic.util import CommandError
 from sqlalchemy import create_engine, event, func, inspect, select, text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from backend.app import (
@@ -761,7 +762,7 @@ def test_init_db_on_postgres_seeds_without_create_all_once_stamped(
     # Stand in for `alembic upgrade head`: build the schema, then stamp it.
     real_engine = create_engine(f"sqlite:///{path}")
     Base.metadata.create_all(bind=real_engine)
-    _stamp(real_engine, "0001_baseline")
+    _stamp(real_engine, next(iter(bootstrap.expected_heads())))
     real_engine.dispose()
 
     calls: list[object] = []
@@ -1048,6 +1049,103 @@ def test_pg_helper_reraise_withholds_the_whole_driver_message() -> None:
     assert err.value.__cause__ is None and err.value.__suppress_context__ is True
 
 
+TRUNCATE_CANARY = "FAKE_TRUNCATE_CREDENTIAL_7381"
+TRUNCATE_DRIVER_CANARY = "FAKE_UNREGISTERED_DRIVER_SECRET_4279"
+
+
+def _truncate_failure_engine(stage: str):
+    """Real SQLAlchemy transaction with injected failures; no PG connection.
+
+    SQLite stands in for PG. Only the TRUNCATE statement on the commit-error
+    path is replaced with SELECT 1, so it reaches the real transaction exit.
+    The engine URL is a fabricated credential-bearing diagnostic input only.
+    """
+    engine = create_engine("sqlite://")
+    engine.url = make_url(
+        f"postgresql+psycopg://u:{TRUNCATE_CANARY}@localhost/sigma_test_probe"
+        f"?password={TRUNCATE_CANARY}"
+    )
+
+    def fail():
+        raise OperationalError(
+            "probe statement", {},
+            RuntimeError(engine.url.render_as_string(hide_password=False)
+                         + " " + TRUNCATE_DRIVER_CANARY),
+        )
+
+    @event.listens_for(engine, "do_connect")
+    def connect_error(*args):
+        if stage == "connect":
+            fail()
+
+    @event.listens_for(engine, "connect")
+    def register(dbapi_connection, record):
+        dbapi_connection.create_function("current_database", 0, lambda: "sigma_test_probe")
+
+    @event.listens_for(engine, "before_cursor_execute", retval=True)
+    def query_error(conn, cursor, statement, parameters, context, executemany):
+        if stage == "identity" and statement == "SELECT current_database()":
+            fail()
+        if statement.startswith("TRUNCATE TABLE"):
+            if stage == "truncate":
+                fail()
+            return "SELECT 1", parameters
+        return statement, parameters
+
+    @event.listens_for(engine, "commit")
+    def commit_error(conn):
+        if stage == "commit":
+            fail()
+
+    return engine
+
+
+@pytest.mark.parametrize("stage", ["connect", "identity", "truncate", "commit"])
+def test_truncate_all_withholds_execution_errors(stage: str) -> None:
+    engine = _truncate_failure_engine(stage)
+    try:
+        with pytest.raises(pg_helper.PgFixtureError) as err:
+            pg_helper.truncate_all(engine, "sigma_test_probe")
+        assert "OperationalError" in str(err.value)
+        assert TRUNCATE_CANARY not in str(err.value)
+        assert TRUNCATE_DRIVER_CANARY not in str(err.value)
+        assert err.value.__cause__ is None
+        assert err.value.__suppress_context__ is True
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("stage", ["connect", "identity", "truncate", "commit"])
+def test_truncate_all_default_pytest_traceback_withholds_execution_errors(
+    tmp_path: Path, stage: str,
+) -> None:
+    probe = tmp_path / "test_truncate_probe.py"
+    probe.write_text(
+        "import os\n"
+        "from backend.tests.test_db_hardening import _truncate_failure_engine\n"
+        "from backend.tests import _pg_helper\n"
+        "def test_probe():\n"
+        "    engine = _truncate_failure_engine(os.environ['PROBE_FAILURE_STAGE'])\n"
+        "    try:\n"
+        "        _pg_helper.truncate_all(engine, 'sigma_test_probe')\n"
+        "    finally:\n"
+        "        engine.dispose()\n",
+        encoding="utf-8",
+    )
+    env = {**os.environ, "SIGMA_DATABASE_URL": "sqlite://", "SIGMA_TEST_PG_URL": "",
+           "PYTHONPATH": str(REPO_ROOT), "PYTEST_ADDOPTS": "", "PROBE_FAILURE_STAGE": stage}
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", str(probe), "-p", "no:cacheprovider"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    output = result.stdout + result.stderr
+    assert "PgFixtureError:" in output
+    assert "OperationalError" in output
+    assert TRUNCATE_CANARY not in output
+    assert TRUNCATE_DRIVER_CANARY not in output
+
+
 def test_pg_helper_throwaway_target_strips_an_overriding_query_key() -> None:
     """`parse_url` already refuses such a URL; stripping here as well means a
     target built from a hand-made URL cannot carry the bypass back in."""
@@ -1082,6 +1180,17 @@ def test_pg_helper_assert_connected_database_accepts_the_minted_name(tmp_path: P
     try:
         with engine.connect() as conn:
             pg_helper.assert_connected_database(conn, "sigma_test_abcd1234")
+    finally:
+        engine.dispose()
+
+
+def test_truncate_all_preserves_database_identity_refusal(tmp_path: Path) -> None:
+    engine = _answers_current_database(tmp_path / "foreign.db", "sigma_test_someone_else")
+    try:
+        with pytest.raises(pg_helper.PgFixtureError, match="refusing to TRUNCATE") as err:
+            pg_helper.truncate_all(engine, "sigma_test_probe")
+        assert "this fixture minted" in str(err.value)
+        assert "withheld" not in str(err.value)
     finally:
         engine.dispose()
 

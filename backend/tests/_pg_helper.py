@@ -586,6 +586,11 @@ def truncate_all(engine: Engine, expected_db_name: str) -> None:
     """
     __tracebackhide__ = True
     tables = ", ".join(f'"{name}"' for name in Base.metadata.tables)
-    with engine.begin() as conn:
-        require_throwaway_database(conn, expected_db_name)
-        conn.execute(text(f"TRUNCATE TABLE {tables} RESTART IDENTITY CASCADE"))
+    try:
+        with engine.begin() as conn:
+            require_throwaway_database(conn, expected_db_name)
+            conn.execute(text(f"TRUNCATE TABLE {tables} RESTART IDENTITY CASCADE"))
+    except PgFixtureError:
+        raise  # Preserve our own database-identity refusal, already safe to print.
+    except Exception as exc:  # noqa: BLE001 — driver text can contain credentials
+        _reraise("could not truncate the test database", exc, engine.url)
