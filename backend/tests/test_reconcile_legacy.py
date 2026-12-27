@@ -752,6 +752,74 @@ def test_dangling_foreign_key_is_caught(pair: Pair) -> None:
     assert "sqlite:" in messages and "person_id -> people" in messages and "9999" in messages
 
 
+#: The two W4 audit columns, each with the table its FK points at and a parent
+#: row the target can actually reference. Both are `TARGET_ONLY_COLUMNS`, so the
+#: snapshot has neither the column nor (for `project_id`) the parent table, and
+#: the FK is checked on the target side alone — which is precisely why each one
+#: needs a valid case as well as an orphan: a check that skipped the target too
+#: would pass the orphan silently.
+AUDIT_TARGET_ONLY_FKS = {
+    "actor_user_id": ("users", 1),
+    "project_id": ("delivery_projects", 1),
+}
+
+
+def _add_delivery_project(pair: Pair) -> None:
+    """A referable `delivery_projects` row, on the target only.
+
+    `delivery_projects` is in `PG_ONLY_TABLES`, so the row is invisible to every
+    other check; the snapshot does not have the table at all.
+    """
+    pair.insert(
+        "target", "delivery_projects", id=1, slug="synthetic-delivery-01",
+        name="Synthetic Delivery 01", description="", status="active",
+        created_by_user_id=1, archived_at=None, version=1, write_seq=0,
+        created_at=TS, updated_at=TS,  # metadata: UTC on both sides
+    )
+
+
+@pytest.mark.parametrize("column", sorted(AUDIT_TARGET_ONLY_FKS))
+def test_valid_target_only_audit_reference_reconciles(pair: Pair, column: str) -> None:
+    """A populated `actor_user_id`/`project_id` is not drift.
+
+    The snapshot cannot carry either column, so the whole run must still pass
+    with one set on the target: the projection keeps it out of the checksums,
+    the null counts and the sampled rows, and the FK resolves.
+    """
+    _, parent_id = AUDIT_TARGET_ONLY_FKS[column]
+    _add_delivery_project(pair)
+    pair.update("target", "audit_logs", 1, **{column: parent_id})
+
+    report = pair.reconcile()
+
+    assert report.ok, _messages(report, "foreign_keys") or report.failed_check_names
+    assert report.failed_check_names == set()
+
+
+@pytest.mark.parametrize("column", sorted(AUDIT_TARGET_ONLY_FKS))
+def test_orphan_target_only_audit_reference_is_caught(pair: Pair, column: str) -> None:
+    """An orphaned one fails `foreign_keys`, on the target side, and only there.
+
+    SQLite stands in for PostgreSQL here and runs with `PRAGMA foreign_keys` off,
+    so the orphan can be written at all — on PG17 the constraint itself refuses
+    it, which is the invariant this check exists to confirm before cutover.
+    """
+    parent, _ = AUDIT_TARGET_ONLY_FKS[column]
+    _add_delivery_project(pair)
+    pair.update("target", "audit_logs", 1, **{column: 9999})
+
+    report = pair.reconcile()
+
+    assert report.ok is False
+    assert "foreign_keys" in _failed(report)
+    messages = _messages(report, "foreign_keys")
+    assert "pg:" in messages and f"{column} -> {parent}" in messages and "9999" in messages
+    assert "sqlite:" not in messages  # the snapshot has no such column to check
+    # The column is still projected out of every value comparison.
+    assert _failed(report) == {"foreign_keys"}
+    assert {c.table for c in report.failed} == {"audit_logs"}
+
+
 def test_null_count_mismatch_is_caught(pair: Pair) -> None:
     pair.update("target", "attendance_records", 1, notes=None)
 

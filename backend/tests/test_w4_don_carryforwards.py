@@ -640,6 +640,64 @@ def test_renewal_connection_is_bounded_and_never_reused(race_engine):
         assert _timeouts(connection) == baseline, "the renewal's timeout leaked into the pool"
 
 
+@pytest.mark.parametrize("fail_at", ["construct", "start"])
+def test_heartbeat_that_never_starts_its_thread_discards_the_connection(race_engine, monkeypatch, fail_at):
+    """A thread that cannot be started must not strand the connection.
+
+    The connection is checked out before the thread exists, and only the thread
+    releases the thread's share of it, so a failure in between — `Thread(...)`
+    itself, or a `start()` that cannot spawn one, which is exactly what a process
+    out of threads does — left it checked out forever with the renewal's
+    timeouts still set. The block must discard it and re-raise: a caller that
+    believes it has a heartbeat and has none would hold a lease it stopped
+    renewing.
+    """
+    job_id, _ = _claim(race_engine, "owner", lease_seconds=300)
+    with race_engine.connect() as connection:
+        baseline = _timeouts(connection)
+    checked_out = race_engine.pool.checkedout()
+    real_connection = sheet_sync._heartbeat_connection
+    real_thread = threading.Thread
+    opened: list = []
+
+    def spy(engine, op_timeout):
+        connection = real_connection(engine, op_timeout)
+        opened.append(connection)
+        return connection
+
+    class _NoStartThread(real_thread):
+        def start(self) -> None:
+            raise RuntimeError("can't start new thread")
+
+    def fake_thread(*args, **kwargs):
+        # Only the heartbeat's own thread: patching `threading.Thread` is global,
+        # and nothing else in this process should inherit the failure.
+        if not str(kwargs.get("name", "")).startswith("sheet-sync-lease-"):
+            return real_thread(*args, **kwargs)
+        if fail_at == "construct":
+            raise RuntimeError("can't start new thread")
+        return _NoStartThread(*args, **kwargs)
+
+    monkeypatch.setattr(sheet_sync, "_heartbeat_connection", spy)
+    monkeypatch.setattr(threading, "Thread", fake_thread)
+
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        with sheet_sync.lease_heartbeat(
+            race_engine, job_id=job_id, worker_id="owner", lease_seconds=300,
+            interval=0.01, op_timeout=0.25,
+        ):
+            pytest.fail("the heartbeat yielded despite having no thread")
+
+    monkeypatch.undo()
+    connection, = opened
+    assert connection.closed, "the connection was left checked out"
+    assert race_engine.pool.checkedout() == checked_out, "a pool slot stayed checked out"
+    assert not any(t.name == f"sheet-sync-lease-{job_id}" for t in threading.enumerate())
+    # Discarded, not recycled: the next borrower gets a clean connection.
+    with race_engine.connect() as fresh:
+        assert _timeouts(fresh) == baseline, "the renewal's timeout leaked into the pool"
+
+
 def test_abandoned_heartbeat_releases_its_connection_when_it_finally_stops(
     race_engine, monkeypatch, caplog,
 ):

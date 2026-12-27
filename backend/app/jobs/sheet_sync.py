@@ -223,8 +223,6 @@ def lease_heartbeat(
     if connection is None:
         yield renewals
         return
-    stop = threading.Event()
-    period = interval if interval is not None else max(1.0, lease_seconds / 3.0)
     # Two users of one connection: this block (which cancels in-flight statements
     # on it) and the beat thread (which runs them). Each releases its share once
     # it is finished with the connection; the second release closes it. Under the
@@ -268,8 +266,28 @@ def lease_heartbeat(
             # nothing else is left to close it.
             _release()
 
-    thread = threading.Thread(target=beat, name=f"sheet-sync-lease-{job_id}", daemon=True)
-    thread.start()
+    # Everything from here to a running thread is inside the try: until `beat` is
+    # actually running there is nobody to release the thread's share, so any
+    # failure here — `Event()`, a bad `interval`, `Thread(...)`, or a
+    # `start()` that cannot spawn a thread — would otherwise strand the
+    # connection checked out for the life of the process, with its renewal
+    # timeouts still set, and the caller would never learn it has no heartbeat.
+    # `stop` and `period` are read by `beat` only once it runs, which is after
+    # they are bound.
+    try:
+        stop = threading.Event()
+        period = interval if interval is not None else max(1.0, lease_seconds / 3.0)
+        thread = threading.Thread(target=beat, name=f"sheet-sync-lease-{job_id}", daemon=True)
+        thread.start()
+    except BaseException:
+        # Drop both shares: the thread never reached `beat`, so its `finally`
+        # will never run. Going through `_release` rather than `_discard`
+        # directly keeps the close single and lock-guarded — a thread that did
+        # somehow begin and release later takes `users` below zero and closes
+        # nothing, instead of closing a connection twice.
+        _release()
+        _release()
+        raise
     try:
         yield renewals
     finally:

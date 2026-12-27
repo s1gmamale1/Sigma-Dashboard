@@ -476,8 +476,9 @@ siblings already use, so a table's constraints read as one family.
 | `fk_audit_logs_actor_user_id` | `audit_logs` | `actor_user_id` → `users.id`, `ON DELETE SET NULL` |
 | `fk_audit_logs_project_id` | `audit_logs` | `project_id` → `delivery_projects.id`, `ON DELETE SET NULL` |
 
-Every other foreign key in the eight new tables keeps the server's generated name: they are only ever
-dropped by `DROP TABLE`, so the downgrade never has to name them. No index or UNIQUE constraint was
+Apart from `fk_delivery_task_milestone` — named above in §2.4 because the composite constraint is
+declared explicitly — every other foreign key in the eight new tables keeps the server's generated
+name: they are only ever dropped by `DROP TABLE`, so the downgrade never has to name them. No index or UNIQUE constraint was
 added beyond the names §2 already gives — each bare "indexed" note there is served by the leading
 column(s) of a named constraint or index.
 
