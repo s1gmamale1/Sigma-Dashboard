@@ -543,10 +543,13 @@ Consequences, spelled out:
   needs the account to keep existing *with its current `role` and `active` flag* for the duration,
   not exclusive ownership of it. `FOR SHARE` blocks a concurrent role change, an `active` flip and a
   delete, while still letting two concurrent delivery writes by the same actor proceed — which `FOR
-  UPDATE` would needlessly serialize. `FOR KEY SHARE` was the first draft and is **wrong twice
-  over**: it only blocks changes to *key* columns, so a role change would slip past it, and
-  SQLAlchemy's `with_for_update(key_share=True)` compiles to `FOR NO KEY UPDATE` — an exclusive mode
-  that serializes same-actor writes and does not mean "may be read, must not be changed" at all.
+  UPDATE` would needlessly serialize. `FOR KEY SHARE` was the first draft and is the wrong mode
+  here: it only blocks changes to *key* columns, so a concurrent role change would slip straight
+  past it. The implementation bug was separate and worth stating precisely: the code called
+  `with_for_update(key_share=True)` **without `read=True`**, and in SQLAlchemy those two flags are
+  independent — `key_share` alone selects the *exclusive* `FOR NO KEY UPDATE`, `read=True` alone
+  gives `FOR SHARE`, and both together give `FOR KEY SHARE`. So the statement that actually reached
+  PG17 was `FOR NO KEY UPDATE`, which serialized same-actor writes across projects.
   The lock is therefore `with_for_update(read=True)`, with `ORDER BY id` inside the locking SELECT
   so the server really takes the rows in the stated order.
 - **`delete_user` is the one path that takes `FOR UPDATE`** on the `users` rows (ascending `id` when

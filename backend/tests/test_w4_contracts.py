@@ -99,16 +99,53 @@ def test_the_internal_write_lock_is_not_in_the_published_contract():
 
 
 def test_the_delivery_error_codes_are_a_frozen_union_in_the_snapshot(snapshot):
-    """A client branches on `error.code`, so the union has to be exported, not implied."""
-    from backend.app.schemas import DeliveryErrorCode
+    """A client branches on `error.code`, so the union has to be *in the contract* —
+    checking the hand-written client's text proved only that somebody retyped it."""
     from typing import get_args
+
+    from backend.app.schemas import DeliveryErrorCode
 
     codes = set(get_args(DeliveryErrorCode))
     assert "SELF_ACCEPTANCE_FORBIDDEN" in codes and "WRITE_CONFLICT_RETRY" in codes
-    # Every code the server can emit must also be reachable from the generated client.
+    published = snapshot["components"]["schemas"]["DeliveryErrorBody"]["properties"]["code"]
+    assert set(published["enum"]) == codes, {
+        "missing_from_snapshot": sorted(codes - set(published["enum"])),
+        "stale_in_snapshot": sorted(set(published["enum"]) - codes),
+    }
+
+
+def test_the_delivery_error_envelope_is_referenced_by_the_delivery_routes(snapshot):
+    """Declaring the schema is pointless if no operation points at it."""
+    referencing = [
+        (method.upper(), path, code)
+        for path, operations in snapshot["paths"].items()
+        if "/platform/projects" in path
+        for method, operation in operations.items()
+        for code, response in operation.get("responses", {}).items()
+        if "DeliveryErrorEnvelope"
+        in str(response.get("content", {}).get("application/json", {}).get("schema", ""))
+    ]
+    assert referencing, "no delivery operation documents DeliveryErrorEnvelope"
+    # Every write documents the coded refusals it can actually emit.
+    writes = {
+        (method.upper(), path)
+        for path, operations in snapshot["paths"].items()
+        if "/platform/projects" in path
+        for method in operations
+        if method.upper() in ("POST", "PATCH", "DELETE")
+    }
+    documented = {(method, path) for method, path, _ in referencing}
+    assert writes == documented, sorted(writes - documented)
+
+
+def test_the_client_derives_its_error_code_type_from_the_generated_types():
+    """Not a retyped copy: a second source of truth drifts the moment a code is added."""
     client = (CONTRACTS / "typescript" / "client.ts").read_text()
-    missing = sorted(code for code in codes if f'"{code}"' not in client)
-    assert not missing, f"codes missing from contracts/typescript/client.ts: {missing}"
+    assert 'components["schemas"]["DeliveryErrorBody"]["code"]' in client
+    assert 'import type { components, paths } from "./api";' in client
+    types = (CONTRACTS / "typescript" / "api.d.ts").read_text()
+    assert "DeliveryErrorBody" in types
+    assert "SELF_ACCEPTANCE_FORBIDDEN" in types
 
 
 def test_the_generated_typescript_is_checked_in_and_matches_the_snapshot():

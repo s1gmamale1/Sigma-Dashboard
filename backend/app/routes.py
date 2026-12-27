@@ -1280,6 +1280,19 @@ def _delete_user_locked(db: Session, admin_id: int, admin_username: str, user_id
             raise delivery_cleanup.MembershipSetChanged()
     db.expire_all()
 
+    # The *acting admin* is revalidated too, on every attempt (finding r2-2). The
+    # `require_admin` dependency ran before the locks, and a retry re-runs this body
+    # without re-running the dependency — so a demotion, a deactivation or a delete of
+    # the actor between attempts would otherwise go unnoticed and the delete would
+    # still commit. The refusals are the ones `require_admin` itself would give.
+    acting = db.get(User, admin_id, populate_existing=True)
+    if acting is None or not acting.active:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Account is disabled"
+        )
+    if acting.role != "admin":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required")
+
     user = db.get(User, user_id, populate_existing=True)
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="user not found")

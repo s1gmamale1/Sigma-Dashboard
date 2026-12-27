@@ -38,6 +38,7 @@ from .concurrency import (
 from .errors import DeliveryError
 from .schemas import (
     DeletedOut,
+    DeliveryErrorEnvelope,
     MemberCreate,
     MemberList,
     MemberOut,
@@ -71,8 +72,23 @@ def write_envelope(model: type, status_code: int = 200) -> dict:
         status_code: {
             "model": Envelope[model],
             "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`.",
-        }
+        },
+        **DELIVERY_ERROR_RESPONSES,
     }
+
+
+#: The coded refusals every delivery write can emit. Declaring them is what puts
+#: `DeliveryErrorCode` into the published contract — without it the union exists only
+#: in Python and a client has no generated type to branch on. Documentation only: the
+#: runtime bodies and headers are unchanged, and the legacy `ErrorBody` is untouched.
+DELIVERY_ERROR_RESPONSES: dict[int | str, dict] = {
+    400: {"model": DeliveryErrorEnvelope, "description": "Malformed `If-Match` or `Idempotency-Key`."},
+    409: {"model": DeliveryErrorEnvelope, "description": "Business conflict on a visible object."},
+    412: {"model": DeliveryErrorEnvelope, "description": "`If-Match` is stale; see `details.current_version`."},
+    422: {"model": DeliveryErrorEnvelope, "description": "Request validation, or a field this actor may not set."},
+    428: {"model": DeliveryErrorEnvelope, "description": "`If-Match` is required on this write."},
+    503: {"model": DeliveryErrorEnvelope, "description": "Write-lock contention; retry after `Retry-After`."},
+}
 
 #: Reads gate on the area's read authority; writes on its write authority. The one
 #: deliberate asymmetry (a `viewer` updating their own task) belongs to stage 2.

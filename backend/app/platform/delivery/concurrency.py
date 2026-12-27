@@ -115,6 +115,10 @@ _INTEGRITY_CONFLICTS: tuple[tuple[tuple[str, ...], int, str, str], ...] = (
     ),
 )
 
+#: A conflict that may really mean "a concurrent duplicate already did this". A 400 or
+#: 428 is a malformed request and a 503 is contention; neither is somebody else's win.
+_REPLAYABLE_AFTER_CONFLICT = frozenset({409, 412})
+
 #: UNIQUEs above, by name, so a test can assert the mapping covers the schema.
 MAPPED_UNIQUE_CONSTRAINTS = frozenset(
     fragment for fragments, *_ in _INTEGRITY_CONFLICTS for fragment in fragments
@@ -488,6 +492,8 @@ class WriteContext:
 
 
 Perform = Callable[[WriteContext], tuple[int, Any]]
+#: Route-specific authorization, shared by the handler and the replay gate.
+RouteAuthorize = Callable[[WriteContext], None]
 
 
 def _integrity_error_to_delivery(exc: IntegrityError) -> DeliveryError | None:
@@ -574,6 +580,7 @@ def authorize_attempt(
     project_id: int | None,
     require_authority: Sequence[str],
     area_write: bool,
+    route_authorize: "RouteAuthorize | None" = None,
 ) -> tuple[User, DeliveryProject | None, str]:
     """The route's authorization, resolved from live rows. Generic 404 on any refusal.
 
@@ -607,6 +614,15 @@ def authorize_attempt(
     # (the one such route is `PATCH task`), but "not a member at all" is still a 404.
     if authority == "none" or (require_authority and authority not in require_authority):
         raise not_found()
+    if route_authorize is not None:
+        # Route-specific authorization — task assignment, the manager-only field set —
+        # is *the same function* the route's own handler calls, not a second copy of
+        # it. Project authority alone does not satisfy a route that authorizes by
+        # object: a replay gated only on membership is a hole, which is exactly how
+        # an unassigned viewer replayed a PATCH they could no longer make.
+        route_authorize(
+            WriteContext(db=db, actor=actor, project=project, authority=authority, now=utc_now())
+        )
     return actor, project, authority
 
 
@@ -622,6 +638,7 @@ def run_write(
     idempotency: str = "none",
     body: Any = None,
     area_write: bool = True,
+    route_authorize: "RouteAuthorize | None" = None,
 ) -> JSONResponse:
     """Run one delivery write as a bounded-retry, lock-ordered transaction.
 
@@ -630,6 +647,13 @@ def run_write(
     pass `()` for the one route that decides its field set by authority.
     `area_write=False` for the two routes that gate on the area's *read* authority
     because an assignee must be able to touch their own task (§4.1).
+
+    `route_authorize` carries authorization a route adds on top of project authority
+    (assignment, the manager-only field set). It must be the **same callable the
+    handler itself uses to decide**, so the replay gate and the effect can never
+    disagree, and it must check authorization only — never a version or a state
+    precondition, because a replay legitimately holds a stale version and the effect
+    it receipts has already happened.
     """
     actor_id = actor.id
     referenced_ids = [int(user_id) for user_id in user_ids]
@@ -646,6 +670,7 @@ def run_write(
             project_id=project_id,
             require_authority=tuple(require_authority),
             area_write=area_write,
+            route_authorize=route_authorize,
         )
         replay = _lookup_replay(db, actor_id, key, fingerprint)
         if replay is not None:
@@ -662,13 +687,37 @@ def run_write(
                 project_id=project_id,
                 require_authority=tuple(require_authority),
                 area_write=area_write,
+                route_authorize=route_authorize,
                 perform=perform,
                 key=key,
                 fingerprint=fingerprint,
             )
-        except (DeliveryError, HTTPException):
-            # A refusal must not leave the lock's uncommitted `write_seq` bump behind.
+        except HTTPException:
+            # Authorization and existence refusals. A rollback must not leave the
+            # lock's uncommitted `write_seq` bump behind — and an authorization
+            # failure is **never** converted into a replay.
             db.rollback()
+            raise
+        except DeliveryError as exc:
+            db.rollback()
+            # §3.2: any rollback re-checks the key. A duplicate that won the race
+            # commits *after* our post-lock lookup and before our own precondition,
+            # so the loser sees a genuine 409/412 for a request that has in fact
+            # already succeeded. Replay the winner's stored response instead — but
+            # only after authorizing, and only for a business conflict: a 400/428
+            # protocol error and a 503 are not "somebody else already did this".
+            if key is not None and exc.status_code in _REPLAYABLE_AFTER_CONFLICT:
+                authorize_attempt(
+                    db,
+                    actor_id,
+                    project_id=project_id,
+                    require_authority=tuple(require_authority),
+                    area_write=area_write,
+                    route_authorize=route_authorize,
+                )
+                replay = _lookup_replay(db, actor_id, key, fingerprint)
+                if replay is not None:
+                    return replay
             raise
         except IntegrityError as exc:
             db.rollback()
@@ -737,6 +786,7 @@ def _attempt_write(
     project_id: int | None,
     require_authority: tuple[str, ...],
     area_write: bool,
+    route_authorize: "RouteAuthorize | None",
     perform: Perform,
     key: str | None,
     fingerprint: str,
@@ -764,6 +814,7 @@ def _attempt_write(
         project_id=project_id,
         require_authority=require_authority,
         area_write=area_write,
+        route_authorize=route_authorize,
     )
 
     if key is not None:
@@ -823,6 +874,7 @@ __all__ = [
     "ETAG_HEADER",
     "MAPPED_UNIQUE_CONSTRAINTS",
     "MAX_VERSION",
+    "RouteAuthorize",
     "authorize_attempt",
     "sqlstate_of",
     "IDEMPOTENCY_REPLAYED_HEADER",

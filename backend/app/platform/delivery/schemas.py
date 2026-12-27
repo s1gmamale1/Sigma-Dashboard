@@ -6,11 +6,11 @@ not a concurrency token, and is never serialized or accepted (§2.1).
 """
 
 from datetime import date, datetime
-from typing import ClassVar, Literal
+from typing import Any, ClassVar, Literal
 
 from pydantic import Field, field_validator, model_validator
 
-from ...schemas import StrictModel, UserRole
+from ...schemas import DeliveryErrorCode, StrictModel, UserRole
 
 ProjectStatus = Literal["active", "archived"]
 MemberKind = Literal["manager", "member"]
@@ -25,6 +25,29 @@ def _blank_to_error(value: str) -> str:
     if not value.strip():
         raise ValueError("must not be blank")
     return value.strip()
+
+
+class DeliveryErrorBody(StrictModel):
+    """`error` on a coded delivery refusal. The legacy `ErrorBody` is untouched: its
+    `code` stays a plain string, because generic 401/403/404 responses deliberately
+    carry `HTTP_ERROR` and legacy routes emit codes that are not in this union."""
+
+    #: The frozen union, exported through OpenAPI so a client can branch on it.
+    code: DeliveryErrorCode
+    message: str
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class DeliveryErrorEnvelope(StrictModel):
+    """The `{data, meta, error}` envelope as a coded delivery refusal renders it.
+
+    Declared for OpenAPI only — nothing constructs it at runtime, so no response body
+    and no header changes. `main.error_response` still builds the one real envelope.
+    """
+
+    data: None = None
+    meta: dict[str, Any] = Field(default_factory=dict)
+    error: DeliveryErrorBody
 
 
 class NullRejectingPatch(StrictModel):

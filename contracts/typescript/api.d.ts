@@ -1625,6 +1625,41 @@ export interface components {
             deleted: boolean;
         };
         /**
+         * DeliveryErrorBody
+         * @description `error` on a coded delivery refusal. The legacy `ErrorBody` is untouched: its
+         *     `code` stays a plain string, because generic 401/403/404 responses deliberately
+         *     carry `HTTP_ERROR` and legacy routes emit codes that are not in this union.
+         */
+        DeliveryErrorBody: {
+            /**
+             * Code
+             * @enum {string}
+             */
+            code: "IF_MATCH_REQUIRED" | "IF_MATCH_INVALID" | "IDEMPOTENCY_KEY_REQUIRED" | "IDEMPOTENCY_KEY_INVALID" | "IDEMPOTENCY_KEY_REUSED" | "IDEMPOTENCY_IN_PROGRESS" | "VERSION_CONFLICT" | "SLUG_TAKEN" | "INVALID_TRANSITION" | "ALREADY_MEMBER" | "MEMBER_ROLE_NOT_ELIGIBLE" | "LAST_MANAGER" | "MEMBER_HAS_TASKS" | "MILESTONE_TITLE_TAKEN" | "MILESTONE_NOT_EMPTY" | "ASSIGNEE_NOT_MEMBER" | "FIELD_NOT_PERMITTED" | "WEIGHT_INVALID" | "WEIGHT_IMMUTABLE" | "SCOPE_UNCHANGED" | "CANNOT_UNCOMMIT_ACCEPTED" | "BASELINE_UNCHANGED" | "SELF_ACCEPTANCE_FORBIDDEN" | "TASK_NOT_IN_REVIEW" | "PROJECT_ALREADY_LINKED" | "REPO_ALREADY_LINKED" | "USER_HAS_DELIVERY_HISTORY" | "WRITE_CONFLICT_RETRY";
+            /** Details */
+            details?: {
+                [key: string]: unknown;
+            };
+            /** Message */
+            message: string;
+        };
+        /**
+         * DeliveryErrorEnvelope
+         * @description The `{data, meta, error}` envelope as a coded delivery refusal renders it.
+         *
+         *     Declared for OpenAPI only — nothing constructs it at runtime, so no response body
+         *     and no header changes. `main.error_response` still builds the one real envelope.
+         */
+        DeliveryErrorEnvelope: {
+            /** Data */
+            data?: null;
+            error: components["schemas"]["DeliveryErrorBody"];
+            /** Meta */
+            meta?: {
+                [key: string]: unknown;
+            };
+        };
+        /**
          * Envelope
          * @description Standard response envelope used by every endpoint.
          *
@@ -3471,6 +3506,8 @@ export type SchemaChasePatchRequest = components['schemas']['ChasePatchRequest']
 export type SchemaChatRequest = components['schemas']['ChatRequest'];
 export type SchemaDashboardOverview = components['schemas']['DashboardOverview'];
 export type SchemaDeletedOut = components['schemas']['DeletedOut'];
+export type SchemaDeliveryErrorBody = components['schemas']['DeliveryErrorBody'];
+export type SchemaDeliveryErrorEnvelope = components['schemas']['DeliveryErrorEnvelope'];
 export type SchemaEnvelope = components['schemas']['Envelope'];
 export type SchemaEnvelopeActivityList = components['schemas']['Envelope_ActivityList_'];
 export type SchemaEnvelopeAttendanceOut = components['schemas']['Envelope_AttendanceOut_'];
@@ -4972,13 +5009,58 @@ export interface operations {
                     "application/json": components["schemas"]["Envelope_ProjectOut_"];
                 };
             };
-            /** @description Validation Error */
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
         };
@@ -5038,13 +5120,58 @@ export interface operations {
                     "application/json": components["schemas"]["Envelope_ProjectOut_"];
                 };
             };
-            /** @description Validation Error */
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
         };
@@ -5139,13 +5266,58 @@ export interface operations {
                     "application/json": components["schemas"]["Envelope_MemberOut_"];
                 };
             };
-            /** @description Validation Error */
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
         };
@@ -5171,13 +5343,58 @@ export interface operations {
                     "application/json": components["schemas"]["Envelope_DeletedOut_"];
                 };
             };
-            /** @description Validation Error */
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
         };
@@ -5207,13 +5424,58 @@ export interface operations {
                     "application/json": components["schemas"]["Envelope_MemberOut_"];
                 };
             };
-            /** @description Validation Error */
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
         };
@@ -5273,13 +5535,58 @@ export interface operations {
                     "application/json": components["schemas"]["Envelope_MilestoneOut_"];
                 };
             };
-            /** @description Validation Error */
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
         };
@@ -5305,13 +5612,58 @@ export interface operations {
                     "application/json": components["schemas"]["Envelope_DeletedOut_"];
                 };
             };
-            /** @description Validation Error */
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
         };
@@ -5341,13 +5693,58 @@ export interface operations {
                     "application/json": components["schemas"]["Envelope_MilestoneOut_"];
                 };
             };
-            /** @description Validation Error */
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
         };
@@ -5407,13 +5804,58 @@ export interface operations {
                     "application/json": components["schemas"]["Envelope_RepoLinkOut_"];
                 };
             };
-            /** @description Validation Error */
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
         };
@@ -5438,13 +5880,58 @@ export interface operations {
                     "application/json": components["schemas"]["Envelope_DeletedOut_"];
                 };
             };
-            /** @description Validation Error */
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
         };
@@ -5473,13 +5960,58 @@ export interface operations {
                     "application/json": components["schemas"]["Envelope_BaselineCreated_"];
                 };
             };
-            /** @description Validation Error */
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
         };
@@ -5546,13 +6078,58 @@ export interface operations {
                     "application/json": components["schemas"]["Envelope_TaskOut_"];
                 };
             };
-            /** @description Validation Error */
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
         };
@@ -5614,13 +6191,58 @@ export interface operations {
                     "application/json": components["schemas"]["Envelope_TaskOut_"];
                 };
             };
-            /** @description Validation Error */
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
         };
@@ -5650,13 +6272,58 @@ export interface operations {
                     "application/json": components["schemas"]["Envelope_TaskOut_"];
                 };
             };
-            /** @description Validation Error */
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
         };
@@ -5686,13 +6353,58 @@ export interface operations {
                     "application/json": components["schemas"]["Envelope_TaskOut_"];
                 };
             };
-            /** @description Validation Error */
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
         };
@@ -5722,13 +6434,58 @@ export interface operations {
                     "application/json": components["schemas"]["Envelope_TaskOut_"];
                 };
             };
-            /** @description Validation Error */
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
         };
@@ -5758,13 +6515,58 @@ export interface operations {
                     "application/json": components["schemas"]["Envelope_TaskOut_"];
                 };
             };
-            /** @description Validation Error */
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
         };
@@ -5794,13 +6596,58 @@ export interface operations {
                     "application/json": components["schemas"]["Envelope_TaskOut_"];
                 };
             };
-            /** @description Validation Error */
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
         };

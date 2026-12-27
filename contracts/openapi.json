@@ -516,6 +516,84 @@
         "title": "DeletedOut",
         "type": "object"
       },
+      "DeliveryErrorBody": {
+        "additionalProperties": false,
+        "description": "`error` on a coded delivery refusal. The legacy `ErrorBody` is untouched: its\n`code` stays a plain string, because generic 401/403/404 responses deliberately\ncarry `HTTP_ERROR` and legacy routes emit codes that are not in this union.",
+        "properties": {
+          "code": {
+            "enum": [
+              "IF_MATCH_REQUIRED",
+              "IF_MATCH_INVALID",
+              "IDEMPOTENCY_KEY_REQUIRED",
+              "IDEMPOTENCY_KEY_INVALID",
+              "IDEMPOTENCY_KEY_REUSED",
+              "IDEMPOTENCY_IN_PROGRESS",
+              "VERSION_CONFLICT",
+              "SLUG_TAKEN",
+              "INVALID_TRANSITION",
+              "ALREADY_MEMBER",
+              "MEMBER_ROLE_NOT_ELIGIBLE",
+              "LAST_MANAGER",
+              "MEMBER_HAS_TASKS",
+              "MILESTONE_TITLE_TAKEN",
+              "MILESTONE_NOT_EMPTY",
+              "ASSIGNEE_NOT_MEMBER",
+              "FIELD_NOT_PERMITTED",
+              "WEIGHT_INVALID",
+              "WEIGHT_IMMUTABLE",
+              "SCOPE_UNCHANGED",
+              "CANNOT_UNCOMMIT_ACCEPTED",
+              "BASELINE_UNCHANGED",
+              "SELF_ACCEPTANCE_FORBIDDEN",
+              "TASK_NOT_IN_REVIEW",
+              "PROJECT_ALREADY_LINKED",
+              "REPO_ALREADY_LINKED",
+              "USER_HAS_DELIVERY_HISTORY",
+              "WRITE_CONFLICT_RETRY"
+            ],
+            "title": "Code",
+            "type": "string"
+          },
+          "details": {
+            "additionalProperties": true,
+            "title": "Details",
+            "type": "object"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "DeliveryErrorBody",
+        "type": "object"
+      },
+      "DeliveryErrorEnvelope": {
+        "additionalProperties": false,
+        "description": "The `{data, meta, error}` envelope as a coded delivery refusal renders it.\n\nDeclared for OpenAPI only — nothing constructs it at runtime, so no response body\nand no header changes. `main.error_response` still builds the one real envelope.",
+        "properties": {
+          "data": {
+            "title": "Data",
+            "type": "null"
+          },
+          "error": {
+            "$ref": "#/components/schemas/DeliveryErrorBody"
+          },
+          "meta": {
+            "additionalProperties": true,
+            "title": "Meta",
+            "type": "object"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "title": "DeliveryErrorEnvelope",
+        "type": "object"
+      },
       "Envelope": {
         "additionalProperties": false,
         "description": "Standard response envelope used by every endpoint.\n\nOn success, `data` holds the typed payload and `error` is `null`. On failure,\n`data` is `null` and `error` carries a machine-readable `code` plus a `message`.\n`meta` carries optional pagination/context (e.g. `week_start`, `week_end`).",
@@ -8036,15 +8114,65 @@
             },
             "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
           "422": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
           }
         },
         "security": [
@@ -8138,15 +8266,65 @@
             },
             "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
           "422": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
           }
         },
         "security": [
@@ -8328,15 +8506,65 @@
             },
             "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
           "422": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
           }
         },
         "security": [
@@ -8384,15 +8612,65 @@
             },
             "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
           "422": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
           }
         },
         "security": [
@@ -8448,15 +8726,65 @@
             },
             "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
           "422": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
           }
         },
         "security": [
@@ -8550,15 +8878,65 @@
             },
             "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
           "422": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
           }
         },
         "security": [
@@ -8606,15 +8984,65 @@
             },
             "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
           "422": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
           }
         },
         "security": [
@@ -8670,15 +9098,65 @@
             },
             "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
           "422": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
           }
         },
         "security": [
@@ -8764,15 +9242,65 @@
             },
             "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
           "422": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
           }
         },
         "security": [
@@ -8820,15 +9348,65 @@
             },
             "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
           "422": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
           }
         },
         "security": [
@@ -8878,15 +9456,65 @@
             },
             "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
           "422": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
           }
         },
         "security": [
@@ -9068,15 +9696,65 @@
             },
             "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
           "422": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
           }
         },
         "security": [
@@ -9188,15 +9866,65 @@
             },
             "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
           "422": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
           }
         },
         "security": [
@@ -9255,15 +9983,65 @@
             },
             "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
           "422": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
           }
         },
         "security": [
@@ -9321,15 +10099,65 @@
             },
             "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
           "422": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
           }
         },
         "security": [
@@ -9387,15 +10215,65 @@
             },
             "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
           "422": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
           }
         },
         "security": [
@@ -9454,15 +10332,65 @@
             },
             "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
           "422": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
           }
         },
         "security": [
@@ -9520,15 +10448,65 @@
             },
             "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
           "422": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
           }
         },
         "security": [

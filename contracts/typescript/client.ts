@@ -12,40 +12,19 @@
  * No runtime dependency beyond `fetch`.
  */
 
-import type { paths } from "./api";
+import type { components, paths } from "./api";
 
 export type ApiPaths = paths;
 
-/** Every stable `error.code` a delivery route can emit. Mirrors `DeliveryErrorCode`. */
-export type DeliveryErrorCode =
-  | "IF_MATCH_REQUIRED"
-  | "IF_MATCH_INVALID"
-  | "IDEMPOTENCY_KEY_REQUIRED"
-  | "IDEMPOTENCY_KEY_INVALID"
-  | "IDEMPOTENCY_KEY_REUSED"
-  | "IDEMPOTENCY_IN_PROGRESS"
-  | "VERSION_CONFLICT"
-  | "SLUG_TAKEN"
-  | "INVALID_TRANSITION"
-  | "ALREADY_MEMBER"
-  | "MEMBER_ROLE_NOT_ELIGIBLE"
-  | "LAST_MANAGER"
-  | "MEMBER_HAS_TASKS"
-  | "MILESTONE_TITLE_TAKEN"
-  | "MILESTONE_NOT_EMPTY"
-  | "ASSIGNEE_NOT_MEMBER"
-  | "FIELD_NOT_PERMITTED"
-  | "WEIGHT_INVALID"
-  | "WEIGHT_IMMUTABLE"
-  | "SCOPE_UNCHANGED"
-  | "CANNOT_UNCOMMIT_ACCEPTED"
-  | "BASELINE_UNCHANGED"
-  | "SELF_ACCEPTANCE_FORBIDDEN"
-  | "TASK_NOT_IN_REVIEW"
-  | "PROJECT_ALREADY_LINKED"
-  | "REPO_ALREADY_LINKED"
-  | "USER_HAS_DELIVERY_HISTORY"
-  | "WRITE_CONFLICT_RETRY";
+/**
+ * Every stable `error.code` a delivery route can emit.
+ *
+ * **Derived from the generated types, not retyped.** A hand-maintained copy of this
+ * union is a second source of truth that drifts the moment the server adds a code;
+ * this one is whatever `DeliveryErrorBody.code` says in the snapshot, so adding a code
+ * server-side regenerates it here and a stale copy becomes a compile error.
+ */
+export type DeliveryErrorCode = components["schemas"]["DeliveryErrorBody"]["code"];
 
 /** Generic refusals keep `HTTP_ERROR` deliberately: an unauthorized response must not
  *  reveal anything through its code either. */

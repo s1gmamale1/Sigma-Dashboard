@@ -116,6 +116,47 @@ def _require_task(ctx: WriteContext, task_id: int) -> DeliveryTask:
     return task
 
 
+def authorize_task_patch(ctx: WriteContext, task_id: int, payload: TaskPatch) -> DeliveryTask:
+    """`PATCH task` authorization, in one place (finding r2-1).
+
+    The route gates on the area's *read* authority, so everything that decides whether
+    this actor may make *this* edit lives here: the task must belong to the project,
+    a member-authority actor must be its assignee, and a member-authority actor must
+    not be reaching for a manager-only field. `run_write` calls this before returning
+    any stored receipt and the handler calls it again under the locks, so a replay can
+    never be more permissive than the request it receipts.
+
+    Authorization only: no version check, no status check. A replay legitimately holds
+    a stale version, and the state it describes has already been committed.
+    """
+    task = _require_task(ctx, task_id)
+    if ctx.authority in ("admin", "manager"):
+        return task
+    if task.assignee_user_id != ctx.actor.id:
+        # Non-assignment is an existence-style refusal: it discloses nothing about the
+        # task's state.
+        raise not_found()
+    offending = [name for name in MANAGER_ONLY_TASK_FIELDS if name in payload.model_fields_set]
+    if offending:
+        # Named, never silently dropped — and only on a task the actor can already
+        # read, so the 422 discloses nothing.
+        raise DeliveryError(
+            422,
+            "FIELD_NOT_PERMITTED",
+            "Those fields are manager-only on this project.",
+            {"fields": offending},
+        )
+    return task
+
+
+def authorize_task_submit(ctx: WriteContext, task_id: int) -> DeliveryTask:
+    """`POST task/submit` authorization: admin, PM, or the assignee — nothing else."""
+    task = _require_task(ctx, task_id)
+    if ctx.authority not in ("admin", "manager") and task.assignee_user_id != ctx.actor.id:
+        raise not_found()
+    return task
+
+
 def _scope_event(
     ctx: WriteContext,
     task: DeliveryTask | None,
@@ -503,30 +544,16 @@ def patch_task(
     user: User = Depends(read_user),
     db: Session = Depends(get_db),
 ):
+    def authorize(ctx: WriteContext) -> DeliveryTask:
+        return authorize_task_patch(ctx, task_id, payload)
+
     def perform(ctx: WriteContext) -> tuple[int, TaskOut]:
         assert ctx.project is not None
-        if ctx.authority == "none":
-            raise not_found()
+        # The same authorization the replay gate applied, re-run under the locks.
+        task = authorize(ctx)
         expected = parse_if_match(request)
-        task = _require_task(ctx, task_id)
         fields = payload.model_dump(exclude_unset=True)
         manager_authority = ctx.authority in ("admin", "manager")
-
-        if not manager_authority:
-            if task.assignee_user_id != ctx.actor.id:
-                # Non-assignment is an existence-style refusal: it discloses nothing
-                # about the task's state.
-                raise not_found()
-            offending = [name for name in MANAGER_ONLY_TASK_FIELDS if name in fields]
-            if offending:
-                # Named, never silently dropped — and only on a task the actor can
-                # already read, so the 422 discloses nothing.
-                raise DeliveryError(
-                    422,
-                    "FIELD_NOT_PERMITTED",
-                    "Those fields are manager-only on this project.",
-                    {"fields": offending},
-                )
 
         values: dict = {}
         if "description" in fields:
@@ -619,6 +646,7 @@ def patch_task(
         # `none`, and the area is re-checked for *read* — an assignee has no write.
         require_authority=(),
         area_write=False,
+        route_authorize=authorize,
         user_ids=[payload.assignee_user_id] if payload.assignee_user_id else [],
         idempotency="optional",
         body=payload,
@@ -640,14 +668,13 @@ def submit_task(
 ):
     """Admin, PM, or any member-authority actor the task is assigned to."""
 
+    def authorize(ctx: WriteContext) -> DeliveryTask:
+        return authorize_task_submit(ctx, task_id)
+
     def perform(ctx: WriteContext) -> tuple[int, TaskOut]:
         assert ctx.project is not None
-        if ctx.authority == "none":
-            raise not_found()
+        task = authorize(ctx)
         expected = parse_if_match(request)
-        task = _require_task(ctx, task_id)
-        if ctx.authority not in ("admin", "manager") and task.assignee_user_id != ctx.actor.id:
-            raise not_found()
         updated = versioned_update(
             ctx.db,
             DeliveryTask,
@@ -700,6 +727,7 @@ def submit_task(
         # Gates on the area's *read* authority: a `viewer` assignee must be able to
         # submit their own work (§4.1's one deliberate asymmetry).
         area_write=False,
+        route_authorize=authorize,
         idempotency="optional",
         body=payload,
     )
