@@ -363,7 +363,14 @@ tbody tr.is-selected th { box-shadow: inset 3px 0 0 var(--link); }
 .action--quiet.is-active { background: var(--divider); }
 .action--link.is-hover { background: none; text-decoration: underline; }
 
+/* `aria-disabled` is styled with `[disabled]`, not instead of it: a control that
+   has to keep the focus standing on it (Retry, while the read it started runs)
+   cannot use the real attribute, because disabling the focused element blurs it.
+   It is refused in its click handler and it has to look refused too. Both
+   selectors outrank `.action:hover` and `.action--quiet:hover` on specificity,
+   so a pointer resting on one does not light it back up. */
 .action[disabled],
+.action[aria-disabled="true"],
 .action.is-disabled {
   cursor: not-allowed;
   background: var(--surface-wash);
@@ -374,7 +381,8 @@ tbody tr.is-selected th { box-shadow: inset 3px 0 0 var(--link); }
 /* Disabled is the one place opacity dimming is allowed; a live record never
    gets it. The label still clears 4.5:1 because it uses --secondary, not a
    faded copy of --ink. */
-.action[disabled] { opacity: 1; }
+.action[disabled],
+.action[aria-disabled="true"] { opacity: 1; }
 
 .field.is-focus,
 .field:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); border-color: var(--focus); }

@@ -1,0 +1,420 @@
+/**
+ * W5 follow-ups on the temp-password flow (QA `sigma-w4-gate` Minor, §7 Obs. B
+ * and Obs. C):
+ *
+ * 1. `POST /auth/change-password` had no deadline, so a hung request left the
+ *    screen on "Changing password…" forever. A deadline is an *uncertain*
+ *    outcome — the server may have changed the password and revoked every
+ *    session before its answer was lost — so it joins the existing
+ *    reconciliation against `GET /session` instead of claiming either result,
+ *    and the POST is never sent a second time.
+ * 2. Sign out was disabled while that POST was in flight, which is the one way
+ *    out of a screen that cannot finish. It stays enabled, and a sign-out wins:
+ *    whatever the POST says afterwards may not reopen this screen or overwrite
+ *    the signed-out state.
+ * 3. A rejected submit left focus on `<body>` (the pressed button was disabled
+ *    while pending), so nothing was announced and the field to fix was four
+ *    tabs away.
+ * 4. The session-recovery banner carried no ARIA live role.
+ *
+ * Everything goes through the real router, guards and provider; only `fetch` is
+ * a stand-in.
+ */
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { RouterProvider, createMemoryRouter } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { appRoutes } from "../app/router";
+import { ThemeProvider } from "../app/theme";
+import { setCsrfToken } from "../lib/api";
+import { AuthProvider } from "../lib/auth";
+import { serverAreas, w3ReadData } from "./serverFixtures";
+
+/** Node's undici Request rejects jsdom's AbortSignal; the router only needs this. */
+class RouterRequest {
+  readonly url: string;
+  readonly method: string;
+  readonly signal?: AbortSignal;
+  constructor(input: string | URL, init: { method?: string; signal?: AbortSignal } = {}) {
+    this.url = String(input);
+    this.method = init.method ?? "GET";
+    this.signal = init.signal;
+  }
+}
+vi.stubGlobal("Request", RouterRequest);
+
+function json(status: number, body: unknown) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+const VIEWER = {
+  username: "qa_viewer",
+  display_name: "QA Viewer",
+  role: "viewer",
+  must_change_password: true,
+  areas: serverAreas("viewer"),
+};
+
+/** The session the *server* holds, independent of what the SPA believes. */
+let signedIn: typeof VIEWER | null = null;
+/** What `GET /auth/session` answers, when the test wants something unusual. */
+let sessionResponse: (() => Response | Promise<Response>) | null = null;
+/** What `POST /auth/change-password` answers. */
+let changePasswordResponse: () => Response | Promise<Response> = () =>
+  json(200, { data: { password_changed: true }, meta: {}, error: null });
+
+const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+  const url = String(input);
+  const method = (init?.method ?? "GET").toUpperCase();
+  if (url.includes("/auth/session")) {
+    if (sessionResponse) return sessionResponse();
+    return signedIn
+      ? json(200, { data: signedIn, meta: {}, error: null })
+      : json(200, { data: null, meta: {}, error: null });
+  }
+  if (url.includes("/auth/change-password") && method === "POST") return changePasswordResponse();
+  if (url.includes("/auth/logout") && method === "POST") {
+    signedIn = null;
+    return json(200, { data: { logged_out: true }, meta: {}, error: null });
+  }
+  const w3 = w3ReadData(url, signedIn?.role ?? "viewer");
+  if (w3 !== undefined) return json(200, { data: w3, meta: {}, error: null });
+  return json(404, { detail: "Not found" });
+});
+
+const countCalls = (fragment: string, method?: string) =>
+  fetchMock.mock.calls.filter(([input, init]) => {
+    const matchesMethod = method
+      ? ((init as RequestInit | undefined)?.method ?? "GET").toUpperCase() === method
+      : true;
+    return String(input).includes(fragment) && matchesMethod;
+  }).length;
+
+const changePosts = () => countCalls("/auth/change-password", "POST");
+const logoutPosts = () => countCalls("/auth/logout", "POST");
+const sessionCalls = () => countCalls("/auth/session");
+
+function mountApp(initialPath = "/") {
+  const client = new QueryClient({
+    defaultOptions: { queries: { staleTime: 30_000, retry: false, refetchOnWindowFocus: false } },
+  });
+  const router = createMemoryRouter(appRoutes, { initialEntries: [initialPath] });
+  const view = render(
+    <QueryClientProvider client={client}>
+      <ThemeProvider>
+        <AuthProvider>
+          <RouterProvider router={router} />
+        </AuthProvider>
+      </ThemeProvider>
+    </QueryClientProvider>,
+  );
+  return { client, router, view };
+}
+
+const changeScreen = () => screen.queryByRole("heading", { name: /set a new password/i });
+const signInScreen = () => screen.queryByRole("heading", { name: /sign in to sigma/i });
+/** The submit control, under either of its labels ("Changing password…" while pending). */
+const submitButton = () => screen.getByRole("button", { name: /chang(e|ing) password/i });
+
+/** Type the three fields with a valid, self-consistent set of passwords. */
+function fillValidForm(current = "temp-pass", next = "newpassword") {
+  fireEvent.change(screen.getByLabelText(/current password/i), { target: { value: current } });
+  fireEvent.change(screen.getByLabelText(/^new password$/i), { target: { value: next } });
+  fireEvent.change(screen.getByLabelText(/confirm new password/i), { target: { value: next } });
+}
+
+/** A POST that never answers, as a stalled proxy or a dead socket leaves it. */
+const hangs = () => new Promise<Response>(() => {});
+
+/** The tab goes to the background, then comes back: the return revalidates. */
+async function leaveTab() {
+  await act(async () => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    window.dispatchEvent(new Event("blur"));
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+}
+async function returnToTab() {
+  await act(async () => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+}
+
+async function reachChangeScreen() {
+  signedIn = { ...VIEWER, must_change_password: true };
+  const mounted = mountApp("/");
+  await waitFor(() => expect(changeScreen()).toBeTruthy());
+  return mounted;
+}
+
+beforeEach(() => {
+  signedIn = null;
+  sessionResponse = null;
+  changePasswordResponse = () =>
+    json(200, { data: { password_changed: true }, meta: {}, error: null });
+  setCsrfToken(null);
+  fetchMock.mockClear();
+  vi.stubGlobal("fetch", fetchMock);
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+  setCsrfToken(null);
+});
+
+/* -------------------------------------------------------------------------- */
+/* 1. The POST has a deadline, and the deadline is an uncertain outcome         */
+/* -------------------------------------------------------------------------- */
+
+describe("the change-password POST has a bounded deadline", () => {
+  it("stops waiting and reconciles against GET /session instead of claiming either result", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    changePasswordResponse = hangs;
+    await reachChangeScreen();
+    const sessionsBefore = sessionCalls();
+
+    fillValidForm();
+    fireEvent.click(submitButton());
+    await waitFor(() => expect(changePosts()).toBe(1));
+    expect(submitButton()).toHaveAttribute("aria-busy", "true");
+
+    // Still waiting a second short of the deadline: nothing is claimed yet.
+    await act(async () => {
+      vi.advanceTimersByTime(14_000);
+    });
+    expect(screen.queryByText(/could not confirm whether your password/i)).toBeNull();
+    expect(submitButton()).toHaveAttribute("aria-busy", "true");
+
+    await act(async () => {
+      vi.advanceTimersByTime(2_000);
+    });
+
+    // The deadline asks the one authority on the cookie, exactly as an
+    // uncertain sign-in or sign-out does.
+    await waitFor(() => expect(sessionCalls()).toBeGreaterThan(sessionsBefore));
+    expect(
+      await screen.findByText(/could not confirm whether your password was changed/i),
+    ).toBeInTheDocument();
+    // Not a failure claim, and not a success claim. (The confirmed copy is
+    // "Your password was changed. Sign in again with your new password.")
+    expect(screen.queryByText(/could not change your password right now/i)).toBeNull();
+    expect(screen.queryByText(/sign in again with your new password/i)).toBeNull();
+  });
+
+  it("never sends the POST a second time", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    changePasswordResponse = hangs;
+    await reachChangeScreen();
+
+    fillValidForm();
+    fireEvent.click(submitButton());
+    await waitFor(() => expect(changePosts()).toBe(1));
+
+    await act(async () => {
+      vi.advanceTimersByTime(20_000);
+    });
+    await screen.findByText(/could not confirm whether your password was changed/i);
+    await act(async () => {
+      vi.advanceTimersByTime(60_000);
+    });
+
+    // One POST, whatever the reconciliation decides: a resend could change the
+    // password a second time.
+    expect(changePosts()).toBe(1);
+  });
+
+  it("leaves the form usable again once the deadline has settled", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    changePasswordResponse = hangs;
+    await reachChangeScreen();
+
+    fillValidForm();
+    fireEvent.click(submitButton());
+    await waitFor(() => expect(changePosts()).toBe(1));
+    await act(async () => {
+      vi.advanceTimersByTime(20_000);
+    });
+
+    await screen.findByText(/could not confirm whether your password was changed/i);
+    await waitFor(() => expect(submitButton()).not.toBeDisabled());
+    expect(screen.getByLabelText(/current password/i)).not.toBeDisabled();
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* 2. Sign out stays reachable, and wins                                        */
+/* -------------------------------------------------------------------------- */
+
+describe("sign out while the change-password POST is in flight", () => {
+  it("keeps the Sign out button enabled", async () => {
+    changePasswordResponse = hangs;
+    await reachChangeScreen();
+
+    fillValidForm();
+    fireEvent.click(submitButton());
+    await waitFor(() => expect(changePosts()).toBe(1));
+
+    expect(submitButton()).toBeDisabled();
+    expect(screen.getByRole("button", { name: /sign out/i })).not.toBeDisabled();
+  });
+
+  it("signs the visitor out without waiting for the hung POST", async () => {
+    changePasswordResponse = hangs;
+    await reachChangeScreen();
+
+    fillValidForm();
+    fireEvent.click(submitButton());
+    await waitFor(() => expect(changePosts()).toBe(1));
+
+    fireEvent.click(screen.getByRole("button", { name: /sign out/i }));
+
+    // The queue is serialized, so the sign-out can only run if the hung POST is
+    // given up — which is what the visitor asked for.
+    await waitFor(() => expect(logoutPosts()).toBe(1));
+    await waitFor(() => expect(signInScreen()).toBeTruthy());
+    expect(changeScreen()).toBeNull();
+  });
+
+  it("does not let the POST's own outcome reopen the screen or claim anything", async () => {
+    changePasswordResponse = hangs;
+    await reachChangeScreen();
+
+    fillValidForm();
+    fireEvent.click(submitButton());
+    await waitFor(() => expect(changePosts()).toBe(1));
+    fireEvent.click(screen.getByRole("button", { name: /sign out/i }));
+    await waitFor(() => expect(signInScreen()).toBeTruthy());
+
+    const sessionsAfterSignOut = sessionCalls();
+    // Let every microtask the abandoned POST still owns run out.
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(signInScreen()).toBeTruthy();
+    expect(changeScreen()).toBeNull();
+    // The sign-out is the one answer about the cookie, so no reconciliation is
+    // started behind it and no uncertain-change copy is published.
+    expect(sessionCalls()).toBe(sessionsAfterSignOut);
+    expect(screen.queryByText(/could not confirm whether your password/i)).toBeNull();
+    expect(screen.queryByText(/your server session could not be verified/i)).toBeNull();
+    expect(changePosts()).toBe(1);
+  });
+
+  /**
+   * The same rule one step earlier (W5 review R1, *Important*). The queue is
+   * serialized, so a submit made while something else holds it — a quiet
+   * return-to-front revalidation, here — is still *queued* when Sign out is
+   * pressed: there is no controller to abort yet, and a sign-out counter read
+   * when the body finally starts has already moved. The POST then goes out
+   * behind the sign-out and holds revocation for its whole 15s deadline.
+   */
+  it("never sends a POST that was queued when the visitor asked to sign out", async () => {
+    changePasswordResponse = hangs;
+    await reachChangeScreen();
+
+    // A return-to-front revalidation takes the queue and gets no answer: the
+    // form stays usable (it is not a counted mutation), so a submit queues.
+    sessionResponse = hangs;
+    await leaveTab();
+    await returnToTab();
+    await waitFor(() => expect(sessionCalls()).toBe(2));
+
+    fillValidForm();
+    fireEvent.click(submitButton());
+    // Queued behind the unanswered session read: nothing is on the wire yet.
+    expect(changePosts()).toBe(0);
+
+    fireEvent.click(screen.getByRole("button", { name: /sign out/i }));
+
+    // The sign-out gives up the session read, and the queued password change is
+    // discarded rather than sent — so revocation is not held behind it.
+    await waitFor(() => expect(logoutPosts()).toBe(1));
+    expect(changePosts()).toBe(0);
+    await waitFor(() => expect(signInScreen()).toBeTruthy());
+    expect(changeScreen()).toBeNull();
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* 3. Focus after a rejected submit                                             */
+/* -------------------------------------------------------------------------- */
+
+describe("focus after the server rejects a change-password submit", () => {
+  it("moves to the current-password field when that password was wrong", async () => {
+    changePasswordResponse = () => json(400, { detail: "current password is incorrect" });
+    await reachChangeScreen();
+
+    fillValidForm();
+    fireEvent.click(submitButton());
+
+    expect(await screen.findByText(/that current password is not correct/i)).toBeInTheDocument();
+    expect(document.activeElement).toBe(screen.getByLabelText(/current password/i));
+  });
+
+  it("moves to the new-password field when the new password was refused", async () => {
+    changePasswordResponse = () => json(422, { detail: "password too weak" });
+    await reachChangeScreen();
+
+    fillValidForm();
+    fireEvent.click(submitButton());
+
+    expect(await screen.findByText(/that new password was not accepted/i)).toBeInTheDocument();
+    expect(document.activeElement).toBe(screen.getByLabelText(/^new password$/i));
+  });
+
+  it("moves to the error message when no one field is to blame", async () => {
+    changePasswordResponse = () => json(429, { detail: "slow down" });
+    await reachChangeScreen();
+
+    fillValidForm();
+    fireEvent.click(submitButton());
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/too many attempts/i);
+    expect(document.activeElement).toBe(alert);
+  });
+
+  it("never leaves focus on <body>", async () => {
+    for (const status of [400, 422, 429, 404]) {
+      changePasswordResponse = () => json(status, { detail: "refused" });
+      const { view } = await reachChangeScreen();
+
+      fillValidForm();
+      fireEvent.click(submitButton());
+
+      await waitFor(() => expect(submitButton()).not.toBeDisabled());
+      expect(document.activeElement).not.toBe(document.body);
+      view.unmount();
+      fetchMock.mockClear();
+      signedIn = null;
+    }
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* 4. The session-recovery banner is a live region                              */
+/* -------------------------------------------------------------------------- */
+
+describe("the session-recovery banner", () => {
+  it("is announced: it carries a live role", async () => {
+    // A 500 is the app answering badly: nothing is known about the cookie, so
+    // the visitor gets the settled-but-unknown recovery banner.
+    sessionResponse = () => json(500, { detail: "boom" });
+    mountApp("/");
+
+    const text = await screen.findByText(/your server session could not be verified/i);
+    const region = text.closest("[role='status']");
+    expect(region).not.toBeNull();
+    expect(region).toHaveTextContent(/your server session could not be verified/i);
+    // The retry control belongs to the same announcement.
+    expect(region).toHaveTextContent(/check session/i);
+  });
+});

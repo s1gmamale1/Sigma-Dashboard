@@ -256,6 +256,27 @@ def _delivery_repo_link(db: Session, **overrides: object) -> models.DeliveryRepo
     })
 
 
+def _delivery_project_icon(db: Session, **overrides: object) -> models.DeliveryProjectIcon:
+    # One icon per project, so each row gets a fresh project.
+    project = models.DeliveryProject(
+        slug=_unique("ck-icon-project"), name="CK Icon Project", created_by_user_id=_user_id(db)
+    )
+    db.add(project)
+    db.commit()
+    return models.DeliveryProjectIcon(**{
+        "project_id": project.id,
+        "content_type": "image/png",
+        "data": b"\x89PNG\r\n\x1a\n-synthetic-not-a-real-png",
+        "sha256": "0" * 64,
+        "width": 256,
+        "height": 256,
+        "byte_size": 32,
+        "version": 1,
+        "uploaded_by_user_id": _user_id(db),
+        **overrides,
+    })
+
+
 def _idempotency_record(db: Session, **overrides: object) -> models.IdempotencyRecord:
     return models.IdempotencyRecord(**{
         "user_id": _user_id(db),
@@ -555,6 +576,49 @@ CASES: tuple[Case, ...] = (
         _delivery_repo_link,
         valid=("R_kgDOabcdef", "1", " padded "),
         invalid=("", " ", "  ", "     "),
+    ),
+    # W5 project icons. The pipeline already guarantees every one of these; the
+    # CHECKs are the backstop against a future caller that inserts a row without
+    # going through `normalize_icon`.
+    Case(
+        "delivery_project_icons", "ck_delivery_project_icon_content_type", "content_type",
+        _delivery_project_icon,
+        valid=models.DELIVERY_ICON_CONTENT_TYPES,
+        invalid=("", "image/PNG", "image/jpeg", "image/webp", "image/svg+xml", "text/html"),
+    ),
+    Case(
+        "delivery_project_icons", "ck_delivery_project_icon_width", "width",
+        _delivery_project_icon,
+        valid=(1, 128, 256),
+        invalid=(0, -1, 257, 4096),
+    ),
+    Case(
+        "delivery_project_icons", "ck_delivery_project_icon_height", "height",
+        _delivery_project_icon,
+        valid=(1, 128, 256),
+        invalid=(0, -1, 257, 4096),
+    ),
+    Case(
+        "delivery_project_icons", "ck_delivery_project_icon_byte_size", "byte_size",
+        _delivery_project_icon,
+        valid=(1, 32, 1024),
+        invalid=(0, -1),
+    ),
+    Case(
+        "delivery_project_icons", "ck_delivery_project_icon_version", "version",
+        _delivery_project_icon,
+        valid=(1, 2, 100),
+        invalid=(0, -1, -100),
+    ),
+    Case(
+        # A short digest is a digest of nothing, and the route serves these bytes
+        # with the hash as the validator. Longer than 64 is not listed: VARCHAR(64)
+        # refuses it as a DataError before any CHECK is evaluated, so it would
+        # prove the column type, not this constraint.
+        "delivery_project_icons", "ck_delivery_project_icon_sha256_length", "sha256",
+        _delivery_project_icon,
+        valid=("0" * 64, "a" * 64, "f" * 64),
+        invalid=("", "0" * 63, "0" * 32, "deadbeef"),
     ),
     Case(
         "platform_idempotency_keys", "ck_platform_idempotency_key_nonblank", "key",

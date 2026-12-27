@@ -81,6 +81,23 @@ export function messageForPasswordChangeError(error: unknown): string {
   return PASSWORD_CHANGE_MESSAGES.generic;
 }
 
+/**
+ * Which field a rejected change-password submit is about, so focus can be moved
+ * to the thing that needs fixing instead of being left on the submit button
+ * that was disabled while the request was in flight (QA `sigma-w4-gate` §7
+ * Obs. B: focus dropped to `<body>`, and the first field was four tabs away).
+ *
+ * Read off the same statuses as the copy above, so the two cannot drift. `null`
+ * means no one field is to blame — a rate limit, a 404, a 5xx — and the message
+ * itself is then where focus belongs.
+ */
+export function fieldForPasswordChangeError(error: unknown): "current" | "next" | null {
+  if (!(error instanceof ApiError)) return null;
+  if (error.status === 400) return "current";
+  if (error.status === 422) return "next";
+  return null;
+}
+
 /** Settled, but with no answer about the session cookie either way. */
 export const SESSION_UNVERIFIED_MESSAGE =
   "Your server session could not be verified. A session may still be active.";

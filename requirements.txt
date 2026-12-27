@@ -12,3 +12,4 @@ websockets==14.1
 ruff==0.17.8
 alembic==1.20.1
 psycopg[binary]==3.3.11
+pillow==13.0.0

@@ -833,6 +833,49 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/platform/projects/{project_id}/icon": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Serve the project icon
+         * @description Authorized on every request: no signed URL, no token in a query string, no public
+         *     path. Authority `none` and "this project has no icon" are the **same** generic 404,
+         *     byte for byte, so the response discloses neither.
+         *
+         *     `nosniff` because the bytes are user-supplied in origin even though the pipeline
+         *     re-encoded them; `no-store` because every platform response is uncacheable; `ETag`
+         *     is the **project** version, which both icon writes bump.
+         */
+        get: operations["read_project_icon_api_v1_platform_projects__project_id__icon_get"];
+        /**
+         * Upload or replace the project icon
+         * @description Raw image bytes, not `multipart/form-data`.
+         *
+         *     One icon per project, so upload and replace are the same route and no icon id
+         *     appears in any path. `Idempotency-Key` is **required** and `If-Match` carries the
+         *     *project* version; the receipt is resolved before that version is checked (§7.4).
+         */
+        put: operations["put_project_icon_api_v1_platform_projects__project_id__icon_put"];
+        post?: never;
+        /**
+         * Remove the project icon
+         * @description `If-Match` on the project; `Idempotency-Key` optional.
+         *
+         *     A keyless retry carrying the original validator is **412** — the first delete bumped
+         *     the project version, and that guard is what stops the retry removing a *replacement*
+         *     icon. A client that wants its retry to return 200 sends a key and gets the stored
+         *     receipt replayed under the unchanged W4 rule.
+         */
+        delete: operations["delete_project_icon_api_v1_platform_projects__project_id__icon_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/platform/projects/{project_id}/members": {
         parameters: {
             query?: never;
@@ -876,7 +919,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List project milestones */
+        /**
+         * List project milestones
+         * @description Unpaginated: a project's milestone count is bounded by human planning and the
+         *     index returns it in one scan. Each item carries the committed-set rollup, computed in
+         *     one grouped query, so the tab does not have to call `/progress` and re-match ids.
+         */
         get: operations["list_milestones_api_v1_platform_projects__project_id__milestones_get"];
         put?: never;
         /** Create a milestone */
@@ -937,8 +985,34 @@ export interface paths {
          *     constraints are the reservation; these pre-checks only turn them into usable codes.
          */
         post: operations["create_repo_link_api_v1_platform_projects__project_id__repo_link_post"];
-        /** Release a project's repository reservation */
-        delete: operations["delete_repo_link_api_v1_platform_projects__project_id__repo_link_delete"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/platform/projects/{project_id}/repo-link/{repo_link_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Release a project's repository reservation
+         * @description The link id is part of the path on purpose.
+         *
+         *     Resolving the link by project alone let a stale DELETE release a *replacement*
+         *     reservation: every new link starts at `version=1`, so a client that read link A,
+         *     lost the race to "delete A, reserve B" and retried its delete with A's version
+         *     found B sitting at exactly that version and released it (QA W4, Important).
+         *     Naming the link turns that retry into a lookup miss — the generic 404 — while
+         *     `If-Match` still guards the link the caller did name.
+         */
+        delete: operations["delete_repo_link_api_v1_platform_projects__project_id__repo_link__repo_link_id__delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -991,7 +1065,15 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Read one task */
+        /**
+         * Read one task
+         * @description `limit`/`offset` page `history` — the task's own scope and reopen events.
+         *
+         *     `ETag` stays the task's `version`. The added fields (names, `history`) are **not**
+         *     part of the concurrency token: they can change without the row's version changing,
+         *     which is correct, because `If-Match` guards the row the write targets, not the
+         *     caller's view of other people's names.
+         */
         get: operations["read_task_api_v1_platform_projects__project_id__tasks__task_id__get"];
         put?: never;
         post?: never;
@@ -1091,6 +1173,28 @@ export interface paths {
         put?: never;
         /** Take a task out of committed scope */
         post: operations["uncommit_task_api_v1_platform_projects__project_id__tasks__task_id__uncommit_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/platform/reviews": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Tasks awaiting acceptance, across every project this actor manages
+         * @description Oldest waiting first. A `project_id` the caller lacks manager authority on yields
+         *     an empty list, never a 404 that would confirm the project exists; an unknown or
+         *     unauthorized `submitted_by_user_id` or `assignee_user_id` does the same.
+         */
+        get: operations["list_reviews_api_v1_platform_reviews_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1458,6 +1562,16 @@ export interface components {
              */
             session: string;
         };
+        /** AcceptedTrendPoint */
+        AcceptedTrendPoint: {
+            /** Accepted Weight */
+            accepted_weight: number;
+            /**
+             * Week Start
+             * Format: date
+             */
+            week_start: string;
+        };
         /** ActionRequest */
         ActionRequest: {
             /**
@@ -1470,12 +1584,52 @@ export interface components {
                 [key: string]: unknown;
             };
         };
+        /**
+         * ActionState
+         * @description One capability.
+         *
+         *     - `authorized` — may this actor perform this action on this object: role, area,
+         *       project authority, assignment. **Never** depends on the object's status.
+         *     - `eligible` — would it succeed against this object's **current state**. `null` means
+         *       "not decidable at read time", because the outcome depends on the request body a
+         *       read does not have; the write's own error is the answer and the UI must not pretend
+         *       otherwise.
+         *     - `reason` — when `eligible` is `false`, the exact stable `error.code` the write would
+         *       return. **An unauthorized action never carries a reason**: `authorized: false`
+         *       always comes with `reason: null`, so "you are not a manager here" and "this is not
+         *       actionable" are not distinguishable beyond what `my_authority` already says.
+         */
+        ActionState: {
+            /** Authorized */
+            authorized: boolean;
+            /** Eligible */
+            eligible: boolean | null;
+            /** Reason */
+            reason: ("IF_MATCH_REQUIRED" | "IF_MATCH_INVALID" | "IDEMPOTENCY_KEY_REQUIRED" | "IDEMPOTENCY_KEY_INVALID" | "IDEMPOTENCY_KEY_REUSED" | "IDEMPOTENCY_IN_PROGRESS" | "VERSION_CONFLICT" | "SLUG_TAKEN" | "INVALID_TRANSITION" | "ALREADY_MEMBER" | "MEMBER_ROLE_NOT_ELIGIBLE" | "LAST_MANAGER" | "MEMBER_HAS_TASKS" | "MILESTONE_TITLE_TAKEN" | "MILESTONE_NOT_EMPTY" | "ASSIGNEE_NOT_MEMBER" | "FIELD_NOT_PERMITTED" | "WEIGHT_INVALID" | "WEIGHT_IMMUTABLE" | "SCOPE_UNCHANGED" | "CANNOT_UNCOMMIT_ACCEPTED" | "BASELINE_UNCHANGED" | "SELF_ACCEPTANCE_FORBIDDEN" | "TASK_NOT_IN_REVIEW" | "PROJECT_ALREADY_LINKED" | "REPO_ALREADY_LINKED" | "ICON_EMPTY" | "ICON_TOO_LARGE" | "ICON_UNSUPPORTED_FORMAT" | "ICON_INVALID_IMAGE" | "ICON_DIMENSIONS_EXCEEDED" | "ICON_ANIMATED" | "USER_HAS_DELIVERY_HISTORY" | "WRITE_CONFLICT_RETRY") | null;
+        };
         /** ActivityList */
         ActivityList: {
             /** Items */
-            items: components["schemas"]["ScopeEventOut"][];
+            items: components["schemas"]["ScopeEventItem"][];
             /** Total */
             total: number;
+        };
+        /**
+         * AgeBucket
+         * @description Lower bound inclusive, upper bound exclusive; the last `max_seconds` is `null`.
+         */
+        AgeBucket: {
+            /** Count */
+            count: number;
+            /**
+             * Key
+             * @enum {string}
+             */
+            key: "under_1d" | "1d_to_3d" | "3d_to_7d" | "over_7d";
+            /** Max Seconds */
+            max_seconds: number | null;
+            /** Min Seconds */
+            min_seconds: number;
         };
         /** AttendanceCell */
         AttendanceCell: {
@@ -1635,7 +1789,7 @@ export interface components {
              * Code
              * @enum {string}
              */
-            code: "IF_MATCH_REQUIRED" | "IF_MATCH_INVALID" | "IDEMPOTENCY_KEY_REQUIRED" | "IDEMPOTENCY_KEY_INVALID" | "IDEMPOTENCY_KEY_REUSED" | "IDEMPOTENCY_IN_PROGRESS" | "VERSION_CONFLICT" | "SLUG_TAKEN" | "INVALID_TRANSITION" | "ALREADY_MEMBER" | "MEMBER_ROLE_NOT_ELIGIBLE" | "LAST_MANAGER" | "MEMBER_HAS_TASKS" | "MILESTONE_TITLE_TAKEN" | "MILESTONE_NOT_EMPTY" | "ASSIGNEE_NOT_MEMBER" | "FIELD_NOT_PERMITTED" | "WEIGHT_INVALID" | "WEIGHT_IMMUTABLE" | "SCOPE_UNCHANGED" | "CANNOT_UNCOMMIT_ACCEPTED" | "BASELINE_UNCHANGED" | "SELF_ACCEPTANCE_FORBIDDEN" | "TASK_NOT_IN_REVIEW" | "PROJECT_ALREADY_LINKED" | "REPO_ALREADY_LINKED" | "USER_HAS_DELIVERY_HISTORY" | "WRITE_CONFLICT_RETRY";
+            code: "IF_MATCH_REQUIRED" | "IF_MATCH_INVALID" | "IDEMPOTENCY_KEY_REQUIRED" | "IDEMPOTENCY_KEY_INVALID" | "IDEMPOTENCY_KEY_REUSED" | "IDEMPOTENCY_IN_PROGRESS" | "VERSION_CONFLICT" | "SLUG_TAKEN" | "INVALID_TRANSITION" | "ALREADY_MEMBER" | "MEMBER_ROLE_NOT_ELIGIBLE" | "LAST_MANAGER" | "MEMBER_HAS_TASKS" | "MILESTONE_TITLE_TAKEN" | "MILESTONE_NOT_EMPTY" | "ASSIGNEE_NOT_MEMBER" | "FIELD_NOT_PERMITTED" | "WEIGHT_INVALID" | "WEIGHT_IMMUTABLE" | "SCOPE_UNCHANGED" | "CANNOT_UNCOMMIT_ACCEPTED" | "BASELINE_UNCHANGED" | "SELF_ACCEPTANCE_FORBIDDEN" | "TASK_NOT_IN_REVIEW" | "PROJECT_ALREADY_LINKED" | "REPO_ALREADY_LINKED" | "ICON_EMPTY" | "ICON_TOO_LARGE" | "ICON_UNSUPPORTED_FORMAT" | "ICON_INVALID_IMAGE" | "ICON_DIMENSIONS_EXCEEDED" | "ICON_ANIMATED" | "USER_HAS_DELIVERY_HISTORY" | "WRITE_CONFLICT_RETRY";
             /** Details */
             details?: {
                 [key: string]: unknown;
@@ -1760,6 +1914,15 @@ export interface components {
         /** Envelope[GoogleSheetPreview] */
         Envelope_GoogleSheetPreview_: {
             data?: components["schemas"]["GoogleSheetPreview"] | null;
+            error?: components["schemas"]["ErrorBody"] | null;
+            /** Meta */
+            meta?: {
+                [key: string]: unknown;
+            };
+        };
+        /** Envelope[IconUploaded] */
+        Envelope_IconUploaded_: {
+            data?: components["schemas"]["IconUploaded"] | null;
             error?: components["schemas"]["ErrorBody"] | null;
             /** Meta */
             meta?: {
@@ -1901,9 +2064,27 @@ export interface components {
                 [key: string]: unknown;
             };
         };
+        /** Envelope[ReviewList] */
+        Envelope_ReviewList_: {
+            data?: components["schemas"]["ReviewList"] | null;
+            error?: components["schemas"]["ErrorBody"] | null;
+            /** Meta */
+            meta?: {
+                [key: string]: unknown;
+            };
+        };
         /** Envelope[SheetSyncResult] */
         Envelope_SheetSyncResult_: {
             data?: components["schemas"]["SheetSyncResult"] | null;
+            error?: components["schemas"]["ErrorBody"] | null;
+            /** Meta */
+            meta?: {
+                [key: string]: unknown;
+            };
+        };
+        /** Envelope[TaskDetail] */
+        Envelope_TaskDetail_: {
+            data?: components["schemas"]["TaskDetail"] | null;
             error?: components["schemas"]["ErrorBody"] | null;
             /** Meta */
             meta?: {
@@ -2267,6 +2448,78 @@ export interface components {
             ts?: string | null;
         };
         /**
+         * IconActions
+         * @description `icon.delete` lives on the **icon**, not on the project, because the icon object
+         *     only exists when there is a row to delete — exactly like `repo_link.delete`.
+         *     `icon.upload` is on the project instead: it is the one that must be published when
+         *     there is no icon at all.
+         */
+        IconActions: {
+            "icon.delete": components["schemas"]["ActionState"];
+        };
+        /**
+         * IconDetail
+         * @description The icon as the project header read returns it. The bytes are never loaded for
+         *     this read — the metadata columns are selected on their own.
+         */
+        IconDetail: {
+            allowed_actions: components["schemas"]["IconActions"];
+            /** Byte Size */
+            byte_size: number;
+            /** Content Type */
+            content_type: string;
+            /** Height */
+            height: number;
+            /** Sha256 */
+            sha256: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /** Version */
+            version: number;
+            /** Width */
+            width: number;
+        };
+        /**
+         * IconOut
+         * @description The icon's **metadata**, never its bytes (plan §7.3).
+         *
+         *     `version` is the icon row's own replacement counter — 1 on the first upload, +1 per
+         *     replacement — which is what lets a client tell a new icon from a cached one. It is
+         *     **not** a concurrency token: `PUT` and `DELETE` take `If-Match` against the *project*
+         *     version, and `GET /icon`'s `ETag` is the project version too (§7.1).
+         */
+        IconOut: {
+            /** Byte Size */
+            byte_size: number;
+            /** Content Type */
+            content_type: string;
+            /** Height */
+            height: number;
+            /** Sha256 */
+            sha256: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /** Version */
+            version: number;
+            /** Width */
+            width: number;
+        };
+        /**
+         * IconUploaded
+         * @description `PUT /icon`'s payload: the stored icon plus the project whose `version` the same
+         *     write bumped, which is the `If-Match` a client's next write must carry.
+         */
+        IconUploaded: {
+            icon: components["schemas"]["IconOut"];
+            project: components["schemas"]["ProjectOut"];
+        };
+        /**
          * IdResult
          * @description Minimal acknowledgement returned by write endpoints that only confirm an id.
          */
@@ -2309,6 +2562,26 @@ export interface components {
             username: string;
         };
         /**
+         * ManagerRef
+         * @description A project manager, addressable without a second call.
+         *
+         *     `member_version` is here because `PATCH`/`DELETE` on a member take `If-Match`
+         *     against the **membership's** version, not the project's — `member_id` alone would
+         *     still force a `GET /members` before any change (plan §3.2).
+         */
+        ManagerRef: {
+            /** Display Name */
+            display_name: string;
+            /** Member Id */
+            member_id: number;
+            /** Member Version */
+            member_version: number;
+            /** User Id */
+            user_id: number;
+            /** Username */
+            username: string;
+        };
+        /**
          * MeOut
          * @description The signed-in user plus the role's permission map (drives frontend gating).
          */
@@ -2329,6 +2602,11 @@ export interface components {
             /** Username */
             username: string;
         };
+        /** MemberActions */
+        MemberActions: {
+            "member.delete": components["schemas"]["ActionState"];
+            "member.update": components["schemas"]["ActionState"];
+        };
         /** MemberCreate */
         MemberCreate: {
             /**
@@ -2343,9 +2621,42 @@ export interface components {
         /** MemberList */
         MemberList: {
             /** Items */
-            items: components["schemas"]["MemberOut"][];
+            items: components["schemas"]["MemberListItem"][];
             /** Total */
             total: number;
+        };
+        /**
+         * MemberListItem
+         * @description A membership as the members list reads it. The writes keep returning the plain
+         *     `MemberOut`, so no write response owes a capability map.
+         */
+        MemberListItem: {
+            /**
+             * Account Role
+             * @enum {string}
+             */
+            account_role: "admin" | "manager" | "viewer";
+            allowed_actions: components["schemas"]["MemberActions"];
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Display Name */
+            display_name: string;
+            /** Id */
+            id: number;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "manager" | "member";
+            /** User Id */
+            user_id: number;
+            /** Username */
+            username: string;
+            /** Version */
+            version: number;
         };
         /** MemberOut */
         MemberOut: {
@@ -2383,6 +2694,11 @@ export interface components {
              */
             kind: "manager" | "member";
         };
+        /** MilestoneActions */
+        MilestoneActions: {
+            "milestone.delete": components["schemas"]["ActionState"];
+            "milestone.update": components["schemas"]["ActionState"];
+        };
         /** MilestoneCreate */
         MilestoneCreate: {
             /**
@@ -2403,9 +2719,47 @@ export interface components {
         /** MilestoneList */
         MilestoneList: {
             /** Items */
-            items: components["schemas"]["MilestoneOut"][];
+            items: components["schemas"]["MilestoneListItem"][];
             /** Total */
             total: number;
+        };
+        /**
+         * MilestoneListItem
+         * @description A milestone as the Milestones tab reads it, so the tab need not call `/progress`
+         *     and re-match ids client-side.
+         */
+        MilestoneListItem: {
+            allowed_actions: components["schemas"]["MilestoneActions"];
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Description */
+            description: string;
+            /** Due Date */
+            due_date: string | null;
+            /** Id */
+            id: number;
+            /** Project Id */
+            project_id: number;
+            rollup: components["schemas"]["MilestoneRollup"];
+            /** Sort Order */
+            sort_order: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "open" | "closed";
+            /** Title */
+            title: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /** Version */
+            version: number;
         };
         /** MilestoneOut */
         MilestoneOut: {
@@ -2466,6 +2820,32 @@ export interface components {
             complete: boolean;
             /** Milestone Id */
             milestone_id: number;
+        };
+        /** MilestoneRef */
+        MilestoneRef: {
+            /** Id */
+            id: number;
+            /** Title */
+            title: string;
+        };
+        /**
+         * MilestoneRollup
+         * @description The same numbers `/progress` derives per milestone, over the committed set.
+         *
+         *     A milestone with no committed task reports zeros and `complete: false`, matching the
+         *     empty-scope rule.
+         */
+        MilestoneRollup: {
+            /** Accepted Task Count */
+            accepted_task_count: number;
+            /** Accepted Weight */
+            accepted_weight: number;
+            /** Committed Task Count */
+            committed_task_count: number;
+            /** Committed Weight */
+            committed_weight: number;
+            /** Complete */
+            complete: boolean;
         };
         /** NoteBody */
         NoteBody: {
@@ -2598,6 +2978,16 @@ export interface components {
             /** Sort Order */
             sort_order: number;
         };
+        /**
+         * PortfolioActions
+         * @description The collection's own capability. It lives in a **typed `data` field, never
+         *     `meta`**: `Envelope.meta` is an unrestricted `dict[str, Any]` that generates as
+         *     `[key: string]: unknown`, so a capability placed there would get no field-level
+         *     typing and no drift protection.
+         */
+        PortfolioActions: {
+            "project.create": components["schemas"]["ActionState"];
+        };
         /** ProgressBaseline */
         ProgressBaseline: {
             /** Committed Task Count */
@@ -2609,6 +2999,7 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            created_by: components["schemas"]["UserRef"] | null;
             /** Sequence */
             sequence: number;
         };
@@ -2619,9 +3010,13 @@ export interface components {
         ProgressOut: {
             /** Accepted Task Count */
             accepted_task_count: number;
+            /** Accepted Trend */
+            accepted_trend: components["schemas"]["AcceptedTrendPoint"][];
             /** Accepted Weight */
             accepted_weight: number;
             baseline: components["schemas"]["ProgressBaseline"] | null;
+            /** By Status */
+            by_status: components["schemas"]["StatusBreakdown"][];
             /** Committed Task Count */
             committed_task_count: number;
             /** Committed Weight */
@@ -2659,6 +3054,21 @@ export interface components {
             status?: string | null;
             /** Updated At */
             updated_at?: string | null;
+        };
+        /**
+         * ProjectActions
+         * @description Everything on this object is authorization-only: each outcome turns on a value in
+         *     the request body (a slug or title collision, the requested `status`, `user_id`,
+         *     `kind`, weight, assignee, or the committed task-id set a baseline compares).
+         */
+        ProjectActions: {
+            "icon.upload": components["schemas"]["ActionState"];
+            "member.add": components["schemas"]["ActionState"];
+            "milestone.create": components["schemas"]["ActionState"];
+            "project.update": components["schemas"]["ActionState"];
+            "repo_link.create": components["schemas"]["ActionState"];
+            "scope.baseline_set": components["schemas"]["ActionState"];
+            "task.create": components["schemas"]["ActionState"];
         };
         /** ProjectConditionOut */
         ProjectConditionOut: {
@@ -2703,6 +3113,7 @@ export interface components {
          * @description A single project read: the row plus what the caller may do with it.
          */
         ProjectDetail: {
+            allowed_actions: components["schemas"]["ProjectActions"];
             /** Archived At */
             archived_at: string | null;
             counts: components["schemas"]["ProjectCounts"];
@@ -2711,12 +3122,16 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            created_by: components["schemas"]["UserRef"] | null;
             /** Created By User Id */
             created_by_user_id: number;
             /** Description */
             description: string;
+            icon: components["schemas"]["IconDetail"] | null;
             /** Id */
             id: number;
+            /** Managers */
+            managers: components["schemas"]["ManagerRef"][];
             /**
              * My Authority
              * @enum {string}
@@ -2724,7 +3139,7 @@ export interface components {
             my_authority: "admin" | "manager" | "member" | "none";
             /** Name */
             name: string;
-            repo_link?: components["schemas"]["RepoLinkOut"] | null;
+            repo_link?: components["schemas"]["RepoLinkDetail"] | null;
             /** Slug */
             slug: string;
             /**
@@ -2742,8 +3157,9 @@ export interface components {
         };
         /** ProjectList */
         ProjectList: {
+            allowed_actions: components["schemas"]["PortfolioActions"];
             /** Items */
-            items: components["schemas"]["ProjectOut"][];
+            items: components["schemas"]["ProjectSummary"][];
             /** Total */
             total: number;
         };
@@ -2807,6 +3223,77 @@ export interface components {
             name?: string | null;
             /** Status */
             status?: ("active" | "archived") | null;
+        };
+        /**
+         * ProjectProgress
+         * @description The portfolio's per-project progress, derived exactly as `/progress` derives it.
+         *
+         *     Screens key completion on `complete`, **never** on the ratio: 60000/60001 rounds to
+         *     100.00 % and is not complete, and zero committed units is "nothing committed", not
+         *     "everything accepted".
+         */
+        ProjectProgress: {
+            /** Complete */
+            complete: boolean;
+            ratio: components["schemas"]["Ratio"];
+        };
+        /**
+         * ProjectRef
+         * @description The owning project of a queue row, from the page query's own join.
+         */
+        ProjectRef: {
+            /** Id */
+            id: number;
+            /** Name */
+            name: string;
+            /** Slug */
+            slug: string;
+        };
+        /**
+         * ProjectSummary
+         * @description A portfolio item: the row plus the four batched rollups of plan §3.1.
+         */
+        ProjectSummary: {
+            allowed_actions: components["schemas"]["ProjectActions"];
+            /** Archived At */
+            archived_at: string | null;
+            counts: components["schemas"]["ProjectCounts"];
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            created_by: components["schemas"]["UserRef"] | null;
+            /** Created By User Id */
+            created_by_user_id: number;
+            /** Description */
+            description: string;
+            /** Id */
+            id: number;
+            /** Managers */
+            managers: components["schemas"]["ManagerRef"][];
+            /**
+             * My Authority
+             * @enum {string}
+             */
+            my_authority: "admin" | "manager" | "member" | "none";
+            /** Name */
+            name: string;
+            progress: components["schemas"]["ProjectProgress"];
+            /** Slug */
+            slug: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "active" | "archived";
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /** Version */
+            version: number;
         };
         /**
          * ProjectTask
@@ -2874,6 +3361,8 @@ export interface components {
             last_at: string;
             /** Task Id */
             task_id: number;
+            /** Task Title */
+            task_title: string | null;
         };
         /** Reopens */
         Reopens: {
@@ -2881,6 +3370,10 @@ export interface components {
             tasks: components["schemas"]["ReopenedTask"][];
             /** Total */
             total: number;
+        };
+        /** RepoLinkActions */
+        RepoLinkActions: {
+            "repo_link.delete": components["schemas"]["ActionState"];
         };
         /** RepoLinkCreate */
         RepoLinkCreate: {
@@ -2893,6 +3386,31 @@ export interface components {
             provider_repo_id: string;
             /** Provider Repo Name */
             provider_repo_name?: string | null;
+        };
+        /**
+         * RepoLinkDetail
+         * @description The repo link as the project detail read returns it.
+         *
+         *     `repo_link.delete` is published **on the link**, not on the project, because the
+         *     delete names the link in its path: `DELETE /{project_id}/repo-link/{repo_link_id}`.
+         */
+        RepoLinkDetail: {
+            allowed_actions: components["schemas"]["RepoLinkActions"];
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Id */
+            id: number;
+            /** Provider */
+            provider: string;
+            /** Provider Repo Id */
+            provider_repo_id: string;
+            /** Provider Repo Name */
+            provider_repo_name: string | null;
+            /** Version */
+            version: number;
         };
         /** RepoLinkOut */
         RepoLinkOut: {
@@ -2945,6 +3463,52 @@ export interface components {
             /** Temp Password */
             temp_password: string;
         };
+        /** ReviewItem */
+        ReviewItem: {
+            project: components["schemas"]["ProjectRef"];
+            task: components["schemas"]["TaskRefs"];
+            /**
+             * Waiting Since
+             * Format: date-time
+             */
+            waiting_since: string;
+        };
+        /** ReviewList */
+        ReviewList: {
+            /** Items */
+            items: components["schemas"]["ReviewItem"][];
+            /** Submitters */
+            submitters: components["schemas"]["SubmitterRef"][];
+            /** Submitters Total */
+            submitters_total: number;
+            summary: components["schemas"]["ReviewSummary"];
+            /** Total */
+            total: number;
+        };
+        /**
+         * ReviewSummary
+         * @description Aggregates over **the same filtered, authorized set as `total`** — independent of
+         *     `limit` and `offset`, so paging never changes a number on the screen.
+         *
+         *     Computed as SQL aggregates, never by loading the set into Python, and against **one**
+         *     request-time `now` so every bucket and the median agree with each other.
+         */
+        ReviewSummary: {
+            /** Age Buckets */
+            age_buckets: components["schemas"]["AgeBucket"][];
+            /** Median Wait Seconds */
+            median_wait_seconds: number | null;
+            /** Oldest Submitted At */
+            oldest_submitted_at: string | null;
+            /** Project Count */
+            project_count: number;
+            /** Reopened Count */
+            reopened_count: number;
+            /** Self Submitted Count */
+            self_submitted_count: number;
+            /** Total Weight */
+            total_weight: number;
+        };
         /** ScopeChanges */
         ScopeChanges: {
             /** Committed Weight Added */
@@ -2965,8 +3529,14 @@ export interface components {
             /** Weight */
             weight: number;
         };
-        /** ScopeEventOut */
-        ScopeEventOut: {
+        /**
+         * ScopeEventItem
+         * @description A scope event with its actor named — `delivery_scope_events.actor_user_id` →
+         *     `users`, hydrated by the single batched lookup. `task_title` is already on the row
+         *     (the snapshot column that keeps a `SET NULL` row readable).
+         */
+        ScopeEventItem: {
+            actor: components["schemas"]["UserRef"] | null;
             /** Actor User Id */
             actor_user_id: number;
             /** Committed Weight After */
@@ -3042,6 +3612,34 @@ export interface components {
             /** Status */
             status: string;
         };
+        /**
+         * StatusBreakdown
+         * @description One row of `by_status`. Always present for every status, including zeros.
+         */
+        StatusBreakdown: {
+            /** Committed Weight */
+            committed_weight: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "todo" | "in_progress" | "in_review" | "accepted";
+            /** Task Count */
+            task_count: number;
+            /** Weight */
+            weight: number;
+        };
+        /** SubmitterRef */
+        SubmitterRef: {
+            /** Count */
+            count: number;
+            /** Display Name */
+            display_name: string;
+            /** User Id */
+            user_id: number;
+            /** Username */
+            username: string;
+        };
         /** Swarm */
         Swarm: {
             /** Coordinator */
@@ -3094,6 +3692,15 @@ export interface components {
             /** Updated At */
             updated_at?: string | null;
         };
+        /** TaskActions */
+        TaskActions: {
+            "task.accept": components["schemas"]["ActionState"];
+            "task.commit": components["schemas"]["ActionState"];
+            "task.reopen": components["schemas"]["ActionState"];
+            "task.submit": components["schemas"]["ActionState"];
+            "task.uncommit": components["schemas"]["ActionState"];
+            "task.update": components["schemas"]["ActionState"];
+        };
         /** TaskCreate */
         TaskCreate: {
             /** Assignee User Id */
@@ -3110,10 +3717,80 @@ export interface components {
             /** Weight */
             weight: number;
         };
+        /**
+         * TaskDetail
+         * @description Task detail: the hydrated row plus its own scope-change and reopen story.
+         *
+         *     `history` is `delivery_scope_events` filtered to `task_id = :task_id`, newest first.
+         *     **Baseline events are excluded by construction**: `baseline_set` rows are written
+         *     with `task_id = NULL` because a baseline is a project-level event. Task detail gets
+         *     its baseline context from `GET /{project_id}/progress` and
+         *     `GET /{project_id}/activity?kind=baseline_set`, not from this list — widening the
+         *     filter would pull unbounded project-wide rows into one task's list and could not use
+         *     `ix_delivery_scope_events_task`.
+         */
+        TaskDetail: {
+            /** Accepted At */
+            accepted_at: string | null;
+            accepted_by: components["schemas"]["UserRef"] | null;
+            /** Accepted By User Id */
+            accepted_by_user_id: number | null;
+            allowed_actions: components["schemas"]["TaskActions"];
+            /** Allowed Status Targets */
+            allowed_status_targets: ("todo" | "in_progress" | "in_review" | "accepted")[];
+            assignee: components["schemas"]["UserRef"] | null;
+            /** Assignee User Id */
+            assignee_user_id: number | null;
+            /** Committed */
+            committed: boolean;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Description */
+            description: string;
+            /** Editable Fields */
+            editable_fields: string[];
+            /** History */
+            history: components["schemas"]["ScopeEventItem"][];
+            /** History Total */
+            history_total: number;
+            /** Id */
+            id: number;
+            milestone: components["schemas"]["MilestoneRef"] | null;
+            /** Milestone Id */
+            milestone_id: number | null;
+            /** Project Id */
+            project_id: number;
+            /** Reopen Count */
+            reopen_count: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "todo" | "in_progress" | "in_review" | "accepted";
+            /** Submitted At */
+            submitted_at: string | null;
+            submitted_by: components["schemas"]["UserRef"] | null;
+            /** Submitted By User Id */
+            submitted_by_user_id: number | null;
+            /** Title */
+            title: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /** Version */
+            version: number;
+            /** Weight */
+            weight: number;
+        };
         /** TaskList */
         TaskList: {
             /** Items */
-            items: components["schemas"]["TaskOut"][];
+            items: components["schemas"]["TaskRefs"][];
             /** Total */
             total: number;
         };
@@ -3185,6 +3862,64 @@ export interface components {
             weight?: number | null;
         };
         /**
+         * TaskRefs
+         * @description A task with its four id columns resolved, via the §3.0 batch lookups.
+         */
+        TaskRefs: {
+            /** Accepted At */
+            accepted_at: string | null;
+            accepted_by: components["schemas"]["UserRef"] | null;
+            /** Accepted By User Id */
+            accepted_by_user_id: number | null;
+            allowed_actions: components["schemas"]["TaskActions"];
+            /** Allowed Status Targets */
+            allowed_status_targets: ("todo" | "in_progress" | "in_review" | "accepted")[];
+            assignee: components["schemas"]["UserRef"] | null;
+            /** Assignee User Id */
+            assignee_user_id: number | null;
+            /** Committed */
+            committed: boolean;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Description */
+            description: string;
+            /** Editable Fields */
+            editable_fields: string[];
+            /** Id */
+            id: number;
+            milestone: components["schemas"]["MilestoneRef"] | null;
+            /** Milestone Id */
+            milestone_id: number | null;
+            /** Project Id */
+            project_id: number;
+            /** Reopen Count */
+            reopen_count: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "todo" | "in_progress" | "in_review" | "accepted";
+            /** Submitted At */
+            submitted_at: string | null;
+            submitted_by: components["schemas"]["UserRef"] | null;
+            /** Submitted By User Id */
+            submitted_by_user_id: number | null;
+            /** Title */
+            title: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /** Version */
+            version: number;
+            /** Weight */
+            weight: number;
+        };
+        /**
          * TaskStatus
          * @enum {string}
          */
@@ -3243,6 +3978,21 @@ export interface components {
              * @enum {string}
              */
             role: "admin" | "manager" | "viewer";
+            /** Username */
+            username: string;
+        };
+        /**
+         * UserRef
+         * @description A person named on a read, from `users.username` / `users.display_name` only.
+         *
+         *     Never a password, a session or an account flag: the W5 reads inherit the existing
+         *     allowlist discipline rather than widening it.
+         */
+        UserRef: {
+            /** Display Name */
+            display_name: string;
+            /** User Id */
+            user_id: number;
             /** Username */
             username: string;
         };
@@ -3523,8 +4273,11 @@ export interface components {
     pathItems: never;
 }
 export type SchemaAbortRequest = components['schemas']['AbortRequest'];
+export type SchemaAcceptedTrendPoint = components['schemas']['AcceptedTrendPoint'];
 export type SchemaActionRequest = components['schemas']['ActionRequest'];
+export type SchemaActionState = components['schemas']['ActionState'];
 export type SchemaActivityList = components['schemas']['ActivityList'];
+export type SchemaAgeBucket = components['schemas']['AgeBucket'];
 export type SchemaAttendanceCell = components['schemas']['AttendanceCell'];
 export type SchemaAttendanceHistoryRow = components['schemas']['AttendanceHistoryRow'];
 export type SchemaAttendanceOut = components['schemas']['AttendanceOut'];
@@ -3549,6 +4302,7 @@ export type SchemaEnvelopeFeedbackOut = components['schemas']['Envelope_Feedback
 export type SchemaEnvelopeGoalOut = components['schemas']['Envelope_GoalOut_'];
 export type SchemaEnvelopeGoogleSheetImportResult = components['schemas']['Envelope_GoogleSheetImportResult_'];
 export type SchemaEnvelopeGoogleSheetPreview = components['schemas']['Envelope_GoogleSheetPreview_'];
+export type SchemaEnvelopeIconUploaded = components['schemas']['Envelope_IconUploaded_'];
 export type SchemaEnvelopeIdResult = components['schemas']['Envelope_IdResult_'];
 export type SchemaEnvelopeLoginResponse = components['schemas']['Envelope_LoginResponse_'];
 export type SchemaEnvelopeMeOut = components['schemas']['Envelope_MeOut_'];
@@ -3564,7 +4318,9 @@ export type SchemaEnvelopeProjectDetail = components['schemas']['Envelope_Projec
 export type SchemaEnvelopeProjectList = components['schemas']['Envelope_ProjectList_'];
 export type SchemaEnvelopeProjectOut = components['schemas']['Envelope_ProjectOut_'];
 export type SchemaEnvelopeRepoLinkOut = components['schemas']['Envelope_RepoLinkOut_'];
+export type SchemaEnvelopeReviewList = components['schemas']['Envelope_ReviewList_'];
 export type SchemaEnvelopeSheetSyncResult = components['schemas']['Envelope_SheetSyncResult_'];
+export type SchemaEnvelopeTaskDetail = components['schemas']['Envelope_TaskDetail_'];
 export type SchemaEnvelopeTaskList = components['schemas']['Envelope_TaskList_'];
 export type SchemaEnvelopeTaskOut = components['schemas']['Envelope_TaskOut_'];
 export type SchemaEnvelopeUserDeleted = components['schemas']['Envelope_UserDeleted_'];
@@ -3595,27 +4351,40 @@ export type SchemaGoogleSheetPreview = components['schemas']['GoogleSheetPreview
 export type SchemaGoogleSheetTabPreview = components['schemas']['GoogleSheetTabPreview'];
 export type SchemaHttpValidationError = components['schemas']['HTTPValidationError'];
 export type SchemaHeartbeat = components['schemas']['Heartbeat'];
+export type SchemaIconActions = components['schemas']['IconActions'];
+export type SchemaIconDetail = components['schemas']['IconDetail'];
+export type SchemaIconOut = components['schemas']['IconOut'];
+export type SchemaIconUploaded = components['schemas']['IconUploaded'];
 export type SchemaIdResult = components['schemas']['IdResult'];
 export type SchemaLoginRequest = components['schemas']['LoginRequest'];
 export type SchemaLoginResponse = components['schemas']['LoginResponse'];
+export type SchemaManagerRef = components['schemas']['ManagerRef'];
 export type SchemaMeOut = components['schemas']['MeOut'];
+export type SchemaMemberActions = components['schemas']['MemberActions'];
 export type SchemaMemberCreate = components['schemas']['MemberCreate'];
 export type SchemaMemberList = components['schemas']['MemberList'];
+export type SchemaMemberListItem = components['schemas']['MemberListItem'];
 export type SchemaMemberOut = components['schemas']['MemberOut'];
 export type SchemaMemberPatch = components['schemas']['MemberPatch'];
+export type SchemaMilestoneActions = components['schemas']['MilestoneActions'];
 export type SchemaMilestoneCreate = components['schemas']['MilestoneCreate'];
 export type SchemaMilestoneList = components['schemas']['MilestoneList'];
+export type SchemaMilestoneListItem = components['schemas']['MilestoneListItem'];
 export type SchemaMilestoneOut = components['schemas']['MilestoneOut'];
 export type SchemaMilestonePatch = components['schemas']['MilestonePatch'];
 export type SchemaMilestoneProgress = components['schemas']['MilestoneProgress'];
+export type SchemaMilestoneRef = components['schemas']['MilestoneRef'];
+export type SchemaMilestoneRollup = components['schemas']['MilestoneRollup'];
 export type SchemaNoteBody = components['schemas']['NoteBody'];
 export type SchemaOptionalReasonBody = components['schemas']['OptionalReasonBody'];
 export type SchemaOverview = components['schemas']['Overview'];
 export type SchemaPerformanceRow = components['schemas']['PerformanceRow'];
 export type SchemaPersonOut = components['schemas']['PersonOut'];
+export type SchemaPortfolioActions = components['schemas']['PortfolioActions'];
 export type SchemaProgressBaseline = components['schemas']['ProgressBaseline'];
 export type SchemaProgressOut = components['schemas']['ProgressOut'];
 export type SchemaProject = components['schemas']['Project'];
+export type SchemaProjectActions = components['schemas']['ProjectActions'];
 export type SchemaProjectConditionOut = components['schemas']['ProjectConditionOut'];
 export type SchemaProjectCounts = components['schemas']['ProjectCounts'];
 export type SchemaProjectDeleted = components['schemas']['ProjectDeleted'];
@@ -3625,6 +4394,9 @@ export type SchemaProjectLogCreate = components['schemas']['ProjectLogCreate'];
 export type SchemaProjectLogOut = components['schemas']['ProjectLogOut'];
 export type SchemaProjectOut = components['schemas']['ProjectOut'];
 export type SchemaProjectPatch = components['schemas']['ProjectPatch'];
+export type SchemaProjectProgress = components['schemas']['ProjectProgress'];
+export type SchemaProjectRef = components['schemas']['ProjectRef'];
+export type SchemaProjectSummary = components['schemas']['ProjectSummary'];
 export type SchemaProjectTask = components['schemas']['ProjectTask'];
 export type SchemaProjectUpdate = components['schemas']['ProjectUpdate'];
 export type SchemaRatingPoint = components['schemas']['RatingPoint'];
@@ -3632,27 +4404,38 @@ export type SchemaRatio = components['schemas']['Ratio'];
 export type SchemaReasonBody = components['schemas']['ReasonBody'];
 export type SchemaReopenedTask = components['schemas']['ReopenedTask'];
 export type SchemaReopens = components['schemas']['Reopens'];
+export type SchemaRepoLinkActions = components['schemas']['RepoLinkActions'];
 export type SchemaRepoLinkCreate = components['schemas']['RepoLinkCreate'];
+export type SchemaRepoLinkDetail = components['schemas']['RepoLinkDetail'];
 export type SchemaRepoLinkOut = components['schemas']['RepoLinkOut'];
 export type SchemaReportOut = components['schemas']['ReportOut'];
 export type SchemaResetPasswordRequest = components['schemas']['ResetPasswordRequest'];
+export type SchemaReviewItem = components['schemas']['ReviewItem'];
+export type SchemaReviewList = components['schemas']['ReviewList'];
+export type SchemaReviewSummary = components['schemas']['ReviewSummary'];
 export type SchemaScopeChanges = components['schemas']['ScopeChanges'];
 export type SchemaScopeDelta = components['schemas']['ScopeDelta'];
-export type SchemaScopeEventOut = components['schemas']['ScopeEventOut'];
+export type SchemaScopeEventItem = components['schemas']['ScopeEventItem'];
 export type SchemaSession = components['schemas']['Session'];
 export type SchemaSeverity = components['schemas']['Severity'];
 export type SchemaSheetSyncResult = components['schemas']['SheetSyncResult'];
+export type SchemaStatusBreakdown = components['schemas']['StatusBreakdown'];
+export type SchemaSubmitterRef = components['schemas']['SubmitterRef'];
 export type SchemaSwarm = components['schemas']['Swarm'];
 export type SchemaTask = components['schemas']['Task'];
+export type SchemaTaskActions = components['schemas']['TaskActions'];
 export type SchemaTaskCreate = components['schemas']['TaskCreate'];
+export type SchemaTaskDetail = components['schemas']['TaskDetail'];
 export type SchemaTaskList = components['schemas']['TaskList'];
 export type SchemaTaskOut = components['schemas']['TaskOut'];
 export type SchemaTaskPatch = components['schemas']['TaskPatch'];
+export type SchemaTaskRefs = components['schemas']['TaskRefs'];
 export type SchemaTaskStatus = components['schemas']['TaskStatus'];
 export type SchemaUncommittedScope = components['schemas']['UncommittedScope'];
 export type SchemaUserCreate = components['schemas']['UserCreate'];
 export type SchemaUserDeleted = components['schemas']['UserDeleted'];
 export type SchemaUserOut = components['schemas']['UserOut'];
+export type SchemaUserRef = components['schemas']['UserRef'];
 export type SchemaUserUpdate = components['schemas']['UserUpdate'];
 export type SchemaValidationError = components['schemas']['ValidationError'];
 export type SchemaValidationErrorBody = components['schemas']['ValidationErrorBody'];
@@ -5243,6 +6026,205 @@ export interface operations {
             };
         };
     };
+    read_project_icon_api_v1_platform_projects__project_id__icon_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The stored PNG. Carries `ETag` = the project version. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/png": string;
+                };
+            };
+            /** @description No access **or** no icon — one indistinguishable response. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_project_icon_api_v1_platform_projects__project_id__icon_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Envelope_IconUploaded_"];
+                };
+            };
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `ICON_TOO_LARGE` — the body exceeded the 2 MiB cap. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_project_icon_api_v1_platform_projects__project_id__icon_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Envelope_DeletedOut_"];
+                };
+            };
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+        };
+    };
     list_members_api_v1_platform_projects__project_id__members_get: {
         parameters: {
             query?: never;
@@ -5892,12 +6874,13 @@ export interface operations {
             };
         };
     };
-    delete_repo_link_api_v1_platform_projects__project_id__repo_link_delete: {
+    delete_repo_link_api_v1_platform_projects__project_id__repo_link__repo_link_id__delete: {
         parameters: {
             query?: never;
             header?: never;
             path: {
                 project_id: number;
+                repo_link_id: number;
             };
             cookie?: never;
         };
@@ -6055,6 +7038,7 @@ export interface operations {
                 status?: string | null;
                 assignee_user_id?: number | null;
                 committed?: boolean | null;
+                order?: "id" | "board" | "review_age";
                 limit?: number;
                 offset?: number;
             };
@@ -6168,7 +7152,10 @@ export interface operations {
     };
     read_task_api_v1_platform_projects__project_id__tasks__task_id__get: {
         parameters: {
-            query?: never;
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
             header?: never;
             path: {
                 project_id: number;
@@ -6184,7 +7171,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Envelope_TaskOut_"];
+                    "application/json": components["schemas"]["Envelope_TaskDetail_"];
                 };
             };
             /** @description Validation Error */
@@ -6626,6 +7613,86 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Envelope_TaskOut_"];
+                };
+            };
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_reviews_api_v1_platform_reviews_get: {
+        parameters: {
+            query?: {
+                project_id?: number | null;
+                assignee_user_id?: number | null;
+                submitted_by_user_id?: number | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Envelope_ReviewList_"];
                 };
             };
             /** @description Malformed `If-Match` or `Idempotency-Key`. */

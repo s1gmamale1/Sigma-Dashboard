@@ -585,7 +585,9 @@ def test_every_if_match_write_checks_the_version_before_business_state():
 # --------------------------------------------------------------------------- #
 
 
-def _if_match_writes(pid: int, member_id: int, milestone_id: int, task_id: int) -> list[tuple]:
+def _if_match_writes(
+    pid: int, member_id: int, milestone_id: int, task_id: int, repo_link_id: int
+) -> list[tuple]:
     """Every delivery write that takes `If-Match`, as `(method, path, body, extra)`.
 
     `scope/baseline` is the one that also requires `Idempotency-Key`, because it bumps
@@ -605,7 +607,7 @@ def _if_match_writes(pid: int, member_id: int, milestone_id: int, task_id: int) 
         ("POST", f"{PREFIX}/{pid}/tasks/{task_id}/commit", {}, {}),
         ("POST", f"{PREFIX}/{pid}/tasks/{task_id}/uncommit", {"reason": "descope"}, {}),
         ("POST", f"{PREFIX}/{pid}/scope/baseline", {}, {"key": "outsider-baseline"}),
-        ("DELETE", f"{PREFIX}/{pid}/repo-link", None, {}),
+        ("DELETE", f"{PREFIX}/{pid}/repo-link/{repo_link_id}", None, {}),
     ]
 
 
@@ -641,7 +643,7 @@ def two_projects(env):
         201,
     )
     task = make_task(client, settings, pid, assignee=user_id(db, "viewer"), key="t1")
-    data_of(
+    repo_link = data_of(
         client.post(
             f"{PREFIX}/{pid}/repo-link",
             json={"provider": "github", "provider_repo_id": "R_alpha"},
@@ -669,6 +671,7 @@ def two_projects(env):
         "member_id": member["id"],
         "milestone_id": milestone["id"],
         "task_id": task["id"],
+        "repo_link_id": repo_link["id"],
         "foreign_member_id": foreign_member["id"],
         "foreign_milestone_id": foreign_milestone["id"],
         "foreign_task_id": foreign_task["id"],
@@ -692,7 +695,9 @@ def test_a_stale_if_match_from_an_unauthorized_actor_is_the_generic_404_never_41
     """
     env_ = two_projects
     client, settings = env_["client"], env_["settings"]
-    cases = _if_match_writes(env_["pid"], env_["member_id"], env_["milestone_id"], env_["task_id"])
+    cases = _if_match_writes(
+        env_["pid"], env_["member_id"], env_["milestone_id"], env_["task_id"], env_["repo_link_id"]
+    )
 
     # 1. `manager2` is a `manager` account with no membership on this project: it
     #    cannot tell the project exists, so every route is the same 404.

@@ -6,7 +6,15 @@ from sqlalchemy.orm import Session
 
 from .auth import hash_password
 from .config import Settings, get_settings
-from .db import SQLITE_NOT_UPGRADED, Base, engine, missing_audit_delivery_columns, utc_now
+from .db import (
+    SQLITE_NOT_AUTOINCREMENT,
+    SQLITE_NOT_UPGRADED,
+    Base,
+    engine,
+    missing_audit_delivery_columns,
+    sqlite_tables_missing_autoincrement,
+    utc_now,
+)
 from .models import AttendancePolicy, AuditLog, ProjectTopic, User
 
 SEEDED_TOPICS = ("3", "5639", "9", "5631", "3569")
@@ -214,6 +222,13 @@ def init_db() -> None:
         stale = missing_audit_delivery_columns(engine)
         if stale:
             raise RuntimeError(SQLITE_NOT_UPGRADED.format(columns=", ".join(stale)))
+        # W5, same ruling for the same reason: `create_all` cannot add
+        # AUTOINCREMENT to a table that already exists, and a file whose
+        # delivery tables reuse deleted ids serves a stale `If-Match` against the
+        # replacement row. Refuse here too, before anything is written.
+        reusing = sqlite_tables_missing_autoincrement(engine)
+        if reusing:
+            raise RuntimeError(SQLITE_NOT_AUTOINCREMENT.format(tables=", ".join(reusing)))
         # The legacy :8001 deployment's SQLite file has no migration history —
         # its schema is still owned by create_all plus the two rebuilds above.
         migrate_off_day(engine)

@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from ...models import (
     AuditLog,
     DeliveryProject,
+    DeliveryProjectIcon,
     DeliveryProjectMember,
     DeliveryRepoLink,
     DeliveryScopeBaseline,
@@ -46,6 +47,11 @@ _HISTORY_REFERENCES = (
         DeliveryScopeBaseline.created_by_user_id,
     ),
     ("delivery_scope_event.actor_user_id", DeliveryScopeEvent, DeliveryScopeEvent.actor_user_id),
+    (
+        "delivery_project_icon.uploaded_by_user_id",
+        DeliveryProjectIcon,
+        DeliveryProjectIcon.uploaded_by_user_id,
+    ),
 )
 
 
@@ -53,7 +59,10 @@ def delivery_history_references(db: Session, user_id: int) -> list[str]:
     """Which history columns still name this account, as `table.column` strings."""
     found = []
     for label, model, column in _HISTORY_REFERENCES:
-        if db.scalar(select(model.id).where(column == user_id).limit(1)) is not None:
+        # Existence, not identity: `model.id` does not exist on every delivery table
+        # (`delivery_project_icons` is keyed by `project_id`), and the referencing
+        # column is never NULL in a row the `== user_id` filter matched.
+        if db.scalar(select(column).select_from(model).where(column == user_id).limit(1)) is not None:
             found.append(label)
     return found
 

@@ -125,6 +125,20 @@ def _discard(connection: Connection) -> None:
     connection.close()
 
 
+def _is_disconnected(connection: Connection) -> bool:
+    """Has this connection lost its driver connection — invalidated by a
+    disconnect, or closed?
+
+    It matters because SQLAlchemy *recovers* from a disconnect by itself: the
+    next use of an invalidated :class:`Connection` quietly checks out a
+    replacement from the pool, and that replacement never passed through
+    :func:`_bound_renewal_waits`. So the renewal would carry on, unbounded, on a
+    connection the heartbeat never bounded. The fix is to notice here and reopen
+    through :func:`_heartbeat_connection` instead.
+    """
+    return connection.invalidated or connection.closed
+
+
 def _heartbeat_connection(engine: Engine, op_timeout: float) -> Connection:
     """Check out a connection with bounded waits, or hand it back unused."""
     connection = engine.connect()
@@ -213,12 +227,31 @@ def lease_heartbeat(
                     return
                 except Exception:  # A blip must not end the import; the next beat retries.
                     logger.warning("attendance sheet lease renewal failed for job %s", job_id)
+                    if _is_disconnected(connection):
+                        # Retrying on it would hand the renewal an unbounded
+                        # replacement connection out of the pool. Discard this
+                        # one and open a bounded one instead — still from this
+                        # thread, which stays its only owner.
+                        _discard(connection)
+                        if stop.is_set():
+                            return
+                        try:
+                            connection = _heartbeat_connection(engine, op_timeout)
+                        except Exception:  # noqa: BLE001 — same rule as the first open.
+                            logger.warning(
+                                "attendance sheet lease renewal cannot reopen a bounded"
+                                " connection for job %s; stopping renewal", job_id,
+                            )
+                            return
                     continue
                 renewals.append(job_id)
         finally:
             # Every exit, including a join this block gave up waiting for: the
-            # thread is the only owner, so nothing else can close this.
-            _discard(connection)
+            # thread is the only owner of whatever connection it currently holds,
+            # so nothing else can close this. Already-discarded reads as closed,
+            # which is how a reopen that failed is not discarded twice.
+            if not connection.closed:
+                _discard(connection)
 
     thread = threading.Thread(target=beat, name=f"sheet-sync-lease-{job_id}", daemon=True)
     try:

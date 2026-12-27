@@ -13,7 +13,6 @@ from backend.tests._w4_helpers import (  # noqa: PLC0414 -- pytest fixture expor
     headers,
     make_project,
     make_task,
-    patch_task,
     progress_of,
     task_action,
     user_id,
@@ -101,7 +100,14 @@ def test_accept_then_reopen_moves_the_numerator_by_exactly_the_weight(project):
     assert back["complete"] is False
     assert back["reopens"]["total"] == 1
     assert back["reopens"]["tasks"] == [
-        {"task_id": task["id"], "count": 1, "last_at": back["reopens"]["tasks"][0]["last_at"]}
+        # W5 §3.3 adds `task_title` from `delivery_scope_events.task_title`, the snapshot
+        # column that keeps a `SET NULL` row readable — the panel showed bare task ids.
+        {
+            "task_id": task["id"],
+            "count": 1,
+            "last_at": back["reopens"]["tasks"][0]["last_at"],
+            "task_title": task["title"],
+        }
     ]
 
 

@@ -1,0 +1,15 @@
+{
+  "//": "Type-check only — never emits. `strict` is what makes the @ts-expect-error lines in typecheck.ts real assertions.",
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "exactOptionalPropertyTypes": false,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "types": []
+  },
+  "files": ["api.d.ts", "client.ts", "typecheck.ts"]
+}

@@ -161,14 +161,117 @@ that already succeeded replays its stored 200 rather than failing the now-stale 
 
 | Method | Path | Who | Returns |
 |---|---|---|---|
-| `GET` | `/` | `projects:read` | `{items, total}`. Admin sees every project; everyone else sees their memberships, and a non-member gets an empty list. Query: `status`, `limit` (1–100, default 50), `offset`. |
-| `GET` | `/{project_id}` | authority ≠ none | The project plus `my_authority`, `repo_link` and `counts {milestones, tasks, committed_tasks, members}`. Carries `ETag`. |
+| `GET` | `/` | `projects:read` | `{items, total}`. Admin sees every project; everyone else sees their memberships, and a non-member gets an empty list. Query: `status`, `limit` (1–100, default 50), `offset`. Each item also carries `my_authority`, `counts`, `progress`, `created_by` and `managers` (W5). |
+| `GET` | `/{project_id}` | authority ≠ none | The project plus `my_authority`, `repo_link`, `counts {milestones, tasks, committed_tasks, members}` and (W5) `created_by`, `managers`, `icon`. Carries `ETag`. |
 | `GET` | `/{project_id}/members` | authority ≠ none | `{items, total}` — each with `user_id`, `username`, `display_name`, `account_role`, `kind`, `version`. |
-| `GET` | `/{project_id}/milestones` | authority ≠ none | `{items, total}`, ordered by `sort_order` then `id`. |
-| `GET` | `/{project_id}/tasks` | authority ≠ none | `{items, total}`. Query: `milestone_id`, `status`, `assignee_user_id`, `committed`, `limit`, `offset`. |
-| `GET` | `/{project_id}/tasks/{task_id}` | authority ≠ none | One task. Carries `ETag`. |
+| `GET` | `/{project_id}/milestones` | authority ≠ none | `{items, total}`, ordered by `sort_order` then `id`. Unpaginated. Each item also carries `rollup` (W5). |
+| `GET` | `/{project_id}/tasks` | authority ≠ none | `{items, total}`. Query: `milestone_id`, `status`, `assignee_user_id`, `committed`, `order`, `limit`, `offset`. Each item also carries `assignee`, `submitted_by`, `accepted_by` and `milestone` (W5). |
+| `GET` | `/{project_id}/tasks/{task_id}` | authority ≠ none | One task with the four W5 references, plus `history` and `history_total`. Query: `limit`, `offset` (they page `history`). Carries `ETag`. |
 | `GET` | `/{project_id}/progress` | authority ≠ none | The derived progress payload below. |
-| `GET` | `/{project_id}/activity` | authority ≠ none | `{items, total}` of scope and reopen events, newest first. Query: `kind`, `limit`, `offset`. Never truncated by a baseline. |
+| `GET` | `/{project_id}/activity` | authority ≠ none | `{items, total}` of scope and reopen events, newest first. Query: `kind`, `limit`, `offset`. Never truncated by a baseline. Each item also carries `actor` (W5). |
+
+#### W5 read models — the added fields
+
+Every field below is **additive**: no existing field is removed or retyped, and a screen that
+does not need one ignores it. They are **not** part of the concurrency token — `ETag` stays the
+object's `version`, because `If-Match` guards the row a write targets, not the caller's view of
+other people's names.
+
+| Field | On | Source |
+|---|---|---|
+| `created_by {user_id, username, display_name}` | project list + detail | `delivery_projects.created_by_user_id` → `users` |
+| `managers [{user_id, username, display_name, member_id, member_version}]` | project list + detail | `kind='manager'` rows joined to `users`, filtered to `users.role IN ('admin','manager')` so the list matches what object authority resolves — a `viewer` holding a stale manager-kind row is **not** listed. `member_version` is included because member writes take `If-Match` on the **membership**, so no `GET /members` is needed first. |
+| `counts {milestones, tasks, committed_tasks, members}` | project list | the same four counts the detail read returns, batched per page |
+| `progress {ratio {numerator, denominator}, complete}` | project list | committed/accepted weight sums over `delivery_tasks`. **Key completion on `complete`, never on the ratio**: 60000/60001 rounds to 100.00 %, and zero committed units is "nothing committed", not "everything accepted". |
+| `my_authority` | project list | resolved from one page-scoped membership batch, by the same rule the write path's object authority uses |
+| `rollup {committed_weight, accepted_weight, committed_task_count, accepted_task_count, complete}` | milestone list | one grouped query over the committed set — the same numbers `/progress` derives per milestone, so the tab need not call `/progress` and re-match ids. A milestone with no committed task reports zeros and `complete: false`. |
+| `assignee`, `submitted_by`, `accepted_by` (`{user_id, username, display_name}` or `null`) | task list + detail + reviews | the matching `*_user_id` column → `users` |
+| `milestone {id, title}` or `null` | task list + detail + reviews | `milestone_id` → `delivery_milestones.title` |
+| `history [ScopeEvent]`, `history_total` | task detail | `delivery_scope_events` with `task_id = :task_id`, newest first. **Baseline events are excluded by construction** — `baseline_set` rows carry `task_id = NULL` — so baseline context comes from `/{project_id}/progress` and `/{project_id}/activity?kind=baseline_set`. |
+| `actor {user_id, username, display_name}` | activity + task `history` | `delivery_scope_events.actor_user_id` → `users` |
+| `reopens.tasks[].task_title` | progress | `delivery_scope_events.task_title`, the snapshot column that keeps a `SET NULL` row readable |
+| `baseline.created_by`, `original_baseline.created_by` | progress | `delivery_scope_baselines.created_by_user_id` → `users` |
+| `by_status: [{status, task_count, weight, committed_weight}]` | progress | one entry per task status, **in schema order, always all four** — a status with no tasks reports zeros. Derived from the same single scan. |
+| `icon {version, width, height, byte_size, content_type, sha256, updated_at, allowed_actions}` or `null` | project detail | `delivery_project_icons`, **metadata columns only** — the header read never selects `data`, so loading a workspace never pulls a PNG into memory. `version` is the icon's replacement counter (1 on first upload, +1 per replace), useful as a cache key; it is **not** a concurrency token. The bytes come from `GET /{project_id}/icon`. |
+| `accepted_trend: [{week_start, accepted_weight}]` | progress | weekly **cumulative** committed weight of tasks *currently* accepted, bucketed by `accepted_at` into ISO weeks (Monday, UTC). At most the last 12 weeks ending with the current week, never starting before the week of `delivery_projects.created_at`; the last point equals `ratio.numerator`. **A reopen clears `accepted_at`, so that task leaves the whole series** and every point drops by its weight — the series says what is accepted *now* and when it was accepted, never what was accepted as of that week. |
+
+**Capabilities — `allowed_actions`.** Every read model below carries a server-computed capability
+map, so a screen never decides whether to show an Accept button by reasoning about roles,
+membership, status and submitter. Each entry is `{authorized, eligible, reason}`:
+
+- `authorized` — may this actor perform this action on this object (role, area, project authority,
+  assignment). **Never** depends on the object's status.
+- `eligible` — would it succeed against this object's **current state**. `null` means "not
+  decidable at read time", because the outcome depends on the request body a read does not have;
+  the write's own error is the answer.
+- `reason` — when `eligible` is `false`, the exact stable `error.code` the write would return.
+  **An unauthorized action never carries a reason** (`authorized: false` always comes with
+  `reason: null`), so "you are not a manager here" and "this is not actionable" are not
+  distinguishable beyond what `my_authority` already says.
+
+Each key is published as an **explicit required property** under its dotted name, not as an open
+string-keyed map, so a removed or renamed key is a compile error against `contracts/` rather than an
+`undefined` at runtime. Every key listed is **always present**, whatever the caller's authority.
+
+| Object carrying it | Keys | `eligible` |
+|---|---|---|
+| `data.allowed_actions` on the project **list** | `project.create` | always `null` |
+| Project (list item and detail) | `project.update`, `member.add`, `milestone.create`, `task.create`, `scope.baseline_set`, `repo_link.create`, `icon.upload` | always `null` |
+| Milestone (list item) | `milestone.update` (`null`), `milestone.delete` | `MILESTONE_NOT_EMPTY` |
+| Member (list item) | `member.update` (`null`), `member.delete` | `LAST_MANAGER`, `MEMBER_HAS_TASKS` |
+| Task (list item, detail, reviews row) | `task.update` (`null`), `task.submit`, `task.accept`, `task.reopen`, `task.commit`, `task.uncommit` | status, `committed`, and whether the actor is the submitter |
+| Repo link (on `repo_link` in the project detail) | `repo_link.delete` | existence |
+| Icon (on `icon` in the project detail) | `icon.delete` | existence — the key is published only when the project has an icon, so an authorized caller is always eligible. `icon.upload` sits on the **project** instead, because it must be readable when there is no icon at all. |
+
+`allowed_actions` is **advisory in exactly one direction: it may never be the only check.** Every
+write re-authorizes under its own locks regardless of what any read said — a read is a snapshot,
+and both authority and state can change between the two.
+
+**Write responses keep the plain W4 shapes.** `POST`, `PATCH` and `DELETE` still return
+`ProjectOut`, `MemberOut`, `MilestoneOut`, `TaskOut` and `RepoLinkOut` — **no** `allowed_actions`,
+no hydrated references, no rollup. A write's body is the stored idempotency receipt, so it must be
+built before the commit and stay byte-identical on replay. **Refetch the read after a write** if you
+need the capability map: you should anyway, because the write may have changed capabilities on
+*other* objects too (accepting a task changes `task.reopen` on it; removing a member changes
+`member.delete` on the rest). The extended read shapes are all supersets of the write shapes, so
+this costs a type, not a parser.
+
+**`allowed_status_targets` and `editable_fields`** sit beside `allowed_actions` on every task,
+because a field set cannot predict a transition: at `todo`, `{status: "todo"}` is refused
+`INVALID_TRANSITION` and `{status: "in_progress"}` succeeds, with the identical field set. So the
+*values* are published instead of a verdict.
+
+- `allowed_status_targets` — the statuses this actor may move this task to **from its current
+  status**. `[]` for an `in_review` or `accepted` task: neither has an outgoing `PATCH` edge, and
+  those transitions belong to submit/accept/reopen, which record who did it.
+- `editable_fields` — the fields this actor may edit on **this** task now. Manager authority starts
+  from `{title, weight, milestone_id, assignee_user_id, description, status}` and an assignee from
+  `{description, status}`; live state then removes `weight` once the task is `committed`
+  (**409 `WEIGHT_IMMUTABLE`**) and `status` whenever `allowed_status_targets` is empty
+  (**409 `INVALID_TRANSITION`**), because keeping either would offer an edit that always fails.
+- Both are `[]` for an actor with no authority to patch at all — including a **project member who
+  is not the assignee**, whose `PATCH` is the generic **404**, decided before any field or
+  transition check.
+
+Only `users.username` and `users.display_name` ever leave a user row. No `password_hash`, no
+`must_change_password`, no session column, and `write_seq` appears nowhere.
+
+Every list resolves its references from batch lookups keyed on the ids in the page, so the number
+of statements a read issues is **identical at page size 1 and at page size 100**.
+
+**`order` on the task list** is opt-in with exactly three values; `id` stays the default, so no
+existing caller's behaviour changes. Every variant ends in `id`, so a page boundary cannot
+duplicate or drop a row *on an unchanged dataset* — offset pagination guarantees nothing across
+a concurrent insert, delete or sort-key change.
+
+| `order` | Sort |
+|---|---|
+| `id` (default) | `id ASC` |
+| `board` | milestone `sort_order ASC` (nulls last), `milestone_id ASC`, `status`, `id ASC` |
+| `review_age` | `submitted_at ASC` (nulls last), `id ASC` |
+
+Nulls last is written as an explicit leading `CASE` key: PostgreSQL and SQLite disagree on
+default null ordering, and the board must not depend on the engine.
 
 #### Writes
 
@@ -193,10 +296,44 @@ that already succeeded replays its stored 200 rather than failing the now-stale 
 | `POST` | `/{project_id}/tasks/{task_id}/uncommit` | admin, PM | IM (task) | `{reason}` | 200 (`committed=false`) | 409 `SCOPE_UNCHANGED`; 409 `CANNOT_UNCOMMIT_ACCEPTED` |
 | `POST` | `/{project_id}/scope/baseline` | admin, PM | Idem **and** IM (project) | `{reason?}` | **201** `{baseline, project}` | 409 `BASELINE_UNCHANGED` |
 | `POST` | `/{project_id}/repo-link` | admin, PM | Idem | `{provider, provider_repo_id, provider_repo_name?}` | **201** | 409 `PROJECT_ALREADY_LINKED`; 409 `REPO_ALREADY_LINKED` |
-| `DELETE` | `/{project_id}/repo-link` | admin, PM | IM (repo link) | — | 200 `{deleted: true}` | — |
+| `DELETE` | `/{project_id}/repo-link/{repo_link_id}` | admin, PM | IM (repo link) | — | 200 `{deleted: true}` | 404 when `repo_link_id` is not this project's current link |
+| `PUT` | `/{project_id}/icon` | admin, PM | Idem **and** IM (project) | **raw image bytes** (`image/png`, `image/jpeg`, `image/webp`), max 2 MiB | 200 `{icon, project}` | 413 `ICON_TOO_LARGE`; 422 `ICON_EMPTY`, `ICON_UNSUPPORTED_FORMAT`, `ICON_INVALID_IMAGE`, `ICON_DIMENSIONS_EXCEEDED`, `ICON_ANIMATED` |
+| `DELETE` | `/{project_id}/icon` | admin, PM | IM (project); Idem optional | — | 200 `{deleted: true}` | 404 when the project has no icon |
+| `GET` | `/{project_id}/icon` | authority ≠ none | — | — | 200 `image/png` bytes | 404 — the same response for no access **and** no icon |
 
 There is **no** task `DELETE`: a task leaves the picture by being uncommitted, which is recorded
 as a scope event, not by vanishing.
+
+#### Project icons (W5)
+
+One icon per project, so upload and replace are the same idempotent route and **no icon id
+appears in any path**. The body is **raw image bytes** — not `multipart/form-data`, and never a
+URL: no remote resource is ever fetched on a user's behalf. PNG, JPEG and WebP are accepted,
+detected from the bytes rather than from `Content-Type`; everything is stored re-encoded as a PNG
+fitted inside 256 × 256 with all metadata stripped, so `sha256` and `byte_size` describe the
+*stored* image, not the upload.
+
+- **Limits:** 2 MiB of input, 4096 px per side, 16 megapixels, single frame. The breached limit is
+  named in `error.details` (`max_bytes`, `max_side`/`max_pixels`, `max_frames`,
+  `allowed_formats`), so a client can say what to fix without holding a copy of the rules — and
+  without ever deciding acceptability itself.
+- **Request order on `PUT`:** authenticate → CSRF → authorize → **bounded body read** →
+  `Idempotency-Key` receipt → `If-Match` → decode and store. Two consequences worth relying on: an
+  unauthorized caller's body is never read (an oversized upload from one is 401/403/404, not 413),
+  and a retry that carries **the same key and the original, now-stale `If-Match` replays its stored
+  200** — a successful `PUT` bumps the project version, so checking the version first would refuse
+  a request that already succeeded. A *fresh* key with a stale validator is **412**, as everywhere
+  else.
+- **`If-Match` and `ETag` are the project's `version`** on all three routes; both writes bump it.
+  The icon's own `version` is a replacement counter for cache-busting, never a concurrency token.
+- **`DELETE`** takes an optional key: keyless, a retry carrying the original validator is **412**
+  (which is what stops it deleting a *replacement* icon); with a key it replays the stored 200, even
+  once the icon is gone. A `DELETE` on a project with no icon is the generic **404**, decided after
+  the version check, and does not bump the version.
+- **`GET` is authorized on every request** — no signed URL, no token in a query string, no public
+  path. It serves `Content-Type: image/png` with `X-Content-Type-Options: nosniff`,
+  `Cache-Control: no-store` and `ETag`. **No access and no icon are the identical generic 404**, so
+  the response discloses neither.
 
 #### Task lifecycle
 
@@ -266,6 +403,57 @@ submitted or accepted one, reserved a repo link, created a scope baseline, or ap
 scope-event actor). Disable the account instead (`PATCH active=false`). It also refuses with
 **409 `LAST_MANAGER`** when deleting it would leave a project without a manager. The success
 contract and response shape are unchanged.
+
+#### Reviews queue (W5) — `GET /api/v1/platform/reviews`
+
+The one cross-project delivery read: every other delivery read is scoped under
+`/projects/{project_id}`, so this one sits at the platform root.
+
+| Method | Path | Who | Returns |
+|---|---|---|---|
+| `GET` | `/api/v1/platform/reviews` | `projects:read` | `{items, total, summary, submitters, submitters_total}` where each item is `{task, project {id, slug, name}, waiting_since}`. Query: `project_id`, `assignee_user_id`, `submitted_by_user_id`, `limit` (1–100, default 50), `offset`. |
+
+- **Only work the caller could actually accept is returned.** Acceptance needs `admin` or
+  `manager` authority on the owning project, so a `viewer` — and a manager with no manager-kind
+  membership — gets `{"items": [], "total": 0}`. A queue listing items the caller cannot act on
+  would be a disclosure channel.
+- A `project_id` the caller lacks manager authority on yields an **empty list**, never a 404 that
+  would confirm the project exists — byte-identical to a `project_id` that does not exist.
+- `task` is the same shape the project task list returns, including `assignee`, `submitted_by`
+  and `milestone`.
+- `waiting_since` is `delivery_tasks.submitted_at`: the same column, named for the screen. No new
+  source.
+- Ordering is `submitted_at ASC, id ASC` — oldest waiting first, total-ordered.
+- Every id filter is bounded to the 32-bit id range; outside it is a **422**, because no row can
+  carry that id. An **unknown or unauthorized** id inside the range yields an **empty list** — never
+  a 404 and never a different shape.
+- **`summary`** aggregates the same filtered, authorized set as `total`, so it is **independent of
+  `limit` and `offset`**: `{total_weight, project_count, self_submitted_count, reopened_count,
+  median_wait_seconds, oldest_submitted_at, age_buckets}`. `reopened_count` counts rows with
+  `reopen_count > 0`. `median_wait_seconds` is `null` on an empty set and, with an even count, the
+  **mean of the two middle values rounded down**. `age_buckets` is
+  `[{key, min_seconds, max_seconds, count}]` for `under_1d`, `1d_to_3d`, `3d_to_7d` and `over_7d`,
+  with the lower bound **inclusive**, the upper bound **exclusive**, and the last `max_seconds`
+  `null`. All ages derive from one request-time `now`, so the median, the oldest row and the
+  buckets always agree with each other.
+- **`submitters`** is who has work waiting: the distinct submitters in the authorized set under the
+  `project_id` and `assignee_user_id` filters but **ignoring `submitted_by_user_id`** — a picker
+  narrowed by its own value could only ever offer the value already chosen. Each is
+  `{user_id, username, display_name, count}`, ordered by `count` descending then `user_id`, capped
+  at 50, with `submitters_total` carrying the uncapped distinct count.
+- Neither `summary` nor `submitters` ever counts a row from a project the caller cannot review:
+  they run through the same authority predicate as `items` and `total`.
+- Codes: 200, 401, 404 (denied area), 422 (bad query, including an id outside the 32-bit range).
+  No new error code.
+
+#### One change to `GET /api/v1/platform/home` (W5)
+
+Each `attendance_followup` item in `needs_attention` also carries **`person_display_name`**
+(`people.display_name`) and **`person_slug`** (`people.slug`). Home was showing `Person #3` and a
+raw record id. This discloses nothing new: every role with `home: read` — `admin`, `manager`,
+`viewer` — also has `people: read`, so all three can already read both columns for every person
+from `GET /api/v1/platform/people`. Nothing else on the item is widened, and `users_total` keeps
+its existing `administration` null-gate.
 
 ### Viper ingest (write API)
 | Method | Path | Auth | Purpose |

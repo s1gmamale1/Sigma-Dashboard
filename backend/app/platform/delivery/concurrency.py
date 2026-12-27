@@ -568,8 +568,13 @@ def _json_response(status_code: int, body: dict, headers: dict[str, str] | None 
     return JSONResponse(status_code=status_code, content=body, headers=headers)
 
 
-def _read_receipt(db: Session, user_id: int, key: str, fingerprint: str) -> JSONResponse | None:
+def _read_receipt(
+    db: Session, user_id: int, key: str, fingerprint: str
+) -> tuple[JSONResponse, dict] | None:
     """One stored receipt → the verbatim original response, or the reuse refusal.
+
+    Returns the response **and its parsed body**, because the one caller below has to
+    authorize against the object the receipt names before handing it back.
 
     **Private to `authorized_replay`.** Returning a receipt without re-authorizing is
     the bug this module has now been caught on twice, so this function is never called
@@ -594,7 +599,7 @@ def _read_receipt(db: Session, user_id: int, key: str, fingerprint: str) -> JSON
     version = _data_version(stored) if isinstance(stored, dict) else None
     if version is not None:
         headers[ETAG_HEADER] = etag(version)
-    return _json_response(record.response_status, body, headers)
+    return _json_response(record.response_status, body, headers), body
 
 
 def authorize_attempt(
@@ -677,7 +682,7 @@ def authorized_replay(
     added that forgets to authorize. An authorization refusal propagates as itself and
     is never converted into a replay.
     """
-    authorize_attempt(
+    actor, _, _ = authorize_attempt(
         db,
         actor_id,
         project_id=project_id,
@@ -685,7 +690,36 @@ def authorized_replay(
         area_write=area_write,
         route_authorize=route_authorize,
     )
-    return _read_receipt(db, actor_id, key, fingerprint)
+    found = _read_receipt(db, actor_id, key, fingerprint)
+    if found is None:
+        return None
+    replay, body = found
+    if project_id is None:
+        # Project creation is the one write with no project row to authorize against
+        # before the fact (§3.0.3), so the stored receipt is the only thing that names
+        # the object the request brought into being. Re-resolve authority on *that*
+        # project before handing the receipt back: a manager since removed from the
+        # project they created would otherwise keep replaying its creation-time
+        # snapshot (`docs/plans/w4-delivery-core.md:683-689`). A creator who is still
+        # an admin or still that project's manager still replays, byte for byte.
+        _require_receipt_authority(db, actor, body)
+    return replay
+
+
+def _require_receipt_authority(db: Session, actor: User, body: dict) -> None:
+    """The actor still has authority on the project a *create* receipt created.
+
+    Only reached for the `project_id is None` write (project creation). Nothing to
+    re-check means nothing to withhold: a receipt whose body names no project id is
+    returned as it always was.
+    """
+    data = body.get("data")
+    created_id = data.get("id") if isinstance(data, dict) else None
+    if not isinstance(created_id, int) or isinstance(created_id, bool):
+        return
+    project = db.get(DeliveryProject, created_id, populate_existing=True)
+    if project is None or project_authority(db, actor, project) == "none":
+        raise not_found()
 
 
 def run_write(

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { appRoutes } from "../app/router";
 import { ThemeProvider } from "../app/theme";
 import type { AuthUser } from "../lib/types";
+import { formatDate } from "../components/w3/primitives";
 import { serverAreas } from "./serverFixtures";
 
 const state = vi.hoisted(() => ({
@@ -181,7 +182,7 @@ describe("W3 read pages", () => {
     // three fields are asserted by their rendered form.
     expect(await screen.findByText("Needs chase")).toBeInTheDocument();
     const needsMe = screen.getByRole("region", { name: "What needs me" });
-    for (const [label, value] of [["Type", "Attendance follow-up"], ["Shift date", attention.shift_date], ["Chase state", "Needs chase"], ["Person", `Person #${attention.person_id}`], ["Attendance record", String(attention.attendance_id)]]) {
+    for (const [label, value] of [["Type", "Attendance follow-up"], ["Shift date", formatDate(attention.shift_date)], ["Chase state", "Needs chase"], ["Person", `Person #${attention.person_id}`], ["Attendance record", String(attention.attendance_id)]]) {
       expect(within(needsMe).getByText(label)).toBeInTheDocument();
       expect(within(needsMe).getByText(value)).toBeInTheDocument();
     }
@@ -219,12 +220,12 @@ describe("W3 read pages", () => {
     // actually sends, under its own label.
     expect(await screen.findByText(evaluation.what)).toBeInTheDocument();
     const evaluations = screen.getByRole("region", { name: "Evaluations" });
-    for (const [label, value] of [["Period start", evaluation.period_start], ["Period end", evaluation.period_end], ["Grade", evaluation.grade], ["Composite score", String(evaluation.composite_score)], ["What", evaluation.what], ["How", evaluation.how], ["Why", evaluation.why]]) {
+    for (const [label, value] of [["Period start", formatDate(evaluation.period_start)], ["Period end", formatDate(evaluation.period_end)], ["Grade", evaluation.grade], ["Composite score", String(evaluation.composite_score)], ["What", evaluation.what], ["How", evaluation.how], ["Why", evaluation.why]]) {
       expect(within(evaluations).getByText(label)).toBeInTheDocument();
       expect(within(evaluations).getByText(value)).toBeInTheDocument();
     }
     const feedbackSection = screen.getByRole("region", { name: "Feedback" });
-    for (const [label, value] of [["Date", feedbackRow.feedback_date], ["Note", feedbackRow.note], ["Source", feedbackRow.source], ["Grade adjustment", String(feedbackRow.grade_adjustment)]]) {
+    for (const [label, value] of [["Date", formatDate(feedbackRow.feedback_date)], ["Note", feedbackRow.note], ["Source", feedbackRow.source], ["Grade adjustment", String(feedbackRow.grade_adjustment)]]) {
       expect(within(feedbackSection).getByText(label)).toBeInTheDocument();
       expect(within(feedbackSection).getByText(value)).toBeInTheDocument();
     }
@@ -299,7 +300,8 @@ describe("W3 read pages", () => {
   });
   it.each(["/", "/performance", "/people", "/administration"])("handles unavailable %s honestly", async path => {
     status = 503; mount(path);
-    expect((await screen.findAllByText("Data is unavailable. Try again later.")).length).toBeGreaterThan(0);
+    expect((await screen.findAllByText("Data is unavailable.")).length).toBeGreaterThan(0);
+    expect((await screen.findAllByRole("button", { name: "Retry" })).length).toBeGreaterThan(0);
     expect(screen.queryByRole("table")).toBeNull();
   });
   it.each(["manager", "viewer"] as const)("omits the user count tile a %s may not see", async role => {

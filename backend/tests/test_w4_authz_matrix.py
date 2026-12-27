@@ -31,6 +31,7 @@ from backend.tests._w4_helpers import (  # noqa: PLC0414 -- pytest fixture expor
     user_id,
 )
 from backend.tests.conftest import PASSWORD_HASH
+from backend.tests.test_w5_icon_routes import ICON_PNG
 
 # Column order is the plan's, left to right.
 PROFILES = (
@@ -127,6 +128,27 @@ def _fresh_repo_link(ctx: Ctx) -> dict:
         ),
         201,
     )
+
+
+def _project_version(ctx: Ctx) -> int:
+    """The project's live `version`, read as admin: the icon routes take `If-Match` on
+    the project, and the setup upload above bumps it."""
+    return data_of(
+        ctx.client.get(f"{PREFIX}/{ctx.project['id']}", headers=_h(ctx, "admin")), 200
+    )["version"]
+
+
+def _fresh_icon(ctx: Ctx) -> None:
+    """An icon uploaded as admin, so the case under test is the delete or the read."""
+    response = ctx.client.put(
+        f"{PREFIX}/{ctx.project['id']}/icon",
+        content=ICON_PNG,
+        headers={
+            **_h(ctx, "admin", key=ctx.key("setup"), if_match=_project_version(ctx)),
+            "Content-Type": "image/png",
+        },
+    )
+    assert response.status_code == 200, response.text
 
 
 def _submitted_task(ctx: Ctx) -> dict:
@@ -365,13 +387,49 @@ MATRIX = (
     ),
     Action(
         "repo_link.delete",
+        # The link id is part of the path, so each case deletes the link it just made.
+        lambda ctx, actor: ctx.client.delete(
+            f"{PREFIX}/{ctx.project['id']}/repo-link/{_fresh_repo_link(ctx)['id']}",
+            headers=_h(ctx, actor, if_match=1),
+        ),
+        MANAGERIAL,
+    ),
+    Action(
+        "icon.upload",
+        # Raw image bytes, not a JSON body. Every column sends an oversized-for-nobody
+        # 40x24 PNG against the project's live version, so only authority decides.
+        lambda ctx, actor: ctx.client.put(
+            f"{PREFIX}/{ctx.project['id']}/icon",
+            content=ICON_PNG,
+            headers={
+                **_h(ctx, actor, key=ctx.key(actor), if_match=_project_version(ctx)),
+                "Content-Type": "image/png",
+            },
+        ),
+        MANAGERIAL,
+    ),
+    Action(
+        "icon.delete",
+        # Each case deletes an icon uploaded by admin, against the version that upload
+        # left behind: the icon's `If-Match` is the project's.
         lambda ctx, actor: (
-            _fresh_repo_link(ctx),
+            _fresh_icon(ctx),
             ctx.client.delete(
-                f"{PREFIX}/{ctx.project['id']}/repo-link", headers=_h(ctx, actor, if_match=1)
+                f"{PREFIX}/{ctx.project['id']}/icon",
+                headers=_h(ctx, actor, if_match=_project_version(ctx)),
             ),
         )[1],
         MANAGERIAL,
+    ),
+    Action(
+        "icon.read",
+        # Serving is a read: authority `none` and "no icon" are the same generic 404, so
+        # the icon has to exist for the allowed columns to be distinguishable at all.
+        lambda ctx, actor: (
+            _fresh_icon(ctx),
+            ctx.client.get(f"{PREFIX}/{ctx.project['id']}/icon", headers=_h(ctx, actor)),
+        )[1],
+        READABLE,
     ),
     Action(
         "project.list",
@@ -417,7 +475,10 @@ MATRIX_ROUTE_COVERAGE = {
     ("POST", PREFIX + "/{project_id}/tasks/{task_id}/uncommit"),
     ("POST", PREFIX + "/{project_id}/scope/baseline"),
     ("POST", PREFIX + "/{project_id}/repo-link"),
-    ("DELETE", PREFIX + "/{project_id}/repo-link"),
+    ("DELETE", PREFIX + "/{project_id}/repo-link/{repo_link_id}"),
+    ("PUT", PREFIX + "/{project_id}/icon"),
+    ("DELETE", PREFIX + "/{project_id}/icon"),
+    ("GET", PREFIX + "/{project_id}/icon"),
     ("GET", PREFIX + "/{project_id}/progress"),
     ("GET", PREFIX + "/{project_id}/activity"),
 }

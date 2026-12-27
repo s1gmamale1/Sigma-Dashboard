@@ -72,6 +72,9 @@ ALEMBIC_INI = str(REPO_ROOT / "backend" / "alembic.ini")
 #: The revision this wave adds, and the one it revises.
 W4_REVISION = "0003_delivery_core"
 W3_REVISION = "0002_background_jobs"
+#: W5's revisions, stacked on top of W4's; the last one is the head.
+W5_REVISION = "0004_project_icons"
+HEAD_REVISION = "0005_review_queue_index"
 
 #: The eight tables `0003_delivery_core` creates, parents before children —
 #: which is also the order `upgrade()` creates them in.
@@ -1069,13 +1072,20 @@ def test_pg_migration_matches_the_models(migration_url: URL) -> None:
 
 @requires_pg
 def test_pg_revision_chain_places_0003_after_0002(migration_url: URL) -> None:
-    """`0003_delivery_core` revises `0002_background_jobs` and is the only head,
-    so `init_db`'s Alembic guard has exactly one revision to expect."""
+    """`0003_delivery_core` revises `0002_background_jobs`, and the chain stays
+    linear, so `init_db`'s Alembic guard has exactly one revision to expect.
+
+    W5 stacks `0004_project_icons` then `0005_review_queue_index` on top of W4's;
+    this test owns the 0002→0003 link, and the W5 chain is pinned here so a
+    second head (a branch) still fails loudly from the W4 side.
+    """
     from alembic.script import ScriptDirectory
 
     scripts = ScriptDirectory.from_config(Config(ALEMBIC_INI))
-    assert scripts.get_heads() == [W4_REVISION]
+    assert scripts.get_heads() == [HEAD_REVISION]
     assert scripts.get_revision(W4_REVISION).down_revision == W3_REVISION
+    assert scripts.get_revision(W5_REVISION).down_revision == W4_REVISION
+    assert scripts.get_revision(HEAD_REVISION).down_revision == W5_REVISION
 
 
 # --------------------------------------------------------------------------- #
@@ -1467,7 +1477,9 @@ def test_sqlite_upgrade_holds_a_write_lock_for_every_statement(
     monkeypatch.setattr(app_db, "text", spy_text)
     app_db.upgrade_sqlite_audit_columns(target)
 
-    assert outcomes == ["database is locked", "database is locked"]
+    # Every statement, however many the command grows to (W5 added the
+    # AUTOINCREMENT inspection), sees a locked database.
+    assert outcomes and set(outcomes) == {"database is locked"}
     monkeypatch.undo()
     assert write_from_another_connection() == "wrote"
     # Only the row the released lock allowed in; nothing leaked from the attempts.
