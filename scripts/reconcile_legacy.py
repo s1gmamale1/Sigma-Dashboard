@@ -310,6 +310,7 @@ PG_ONLY_TABLES = (
     "delivery_scope_baselines",
     "delivery_scope_events",
     "delivery_repo_links",
+    "delivery_project_icons",
     "platform_idempotency_keys",
 )
 

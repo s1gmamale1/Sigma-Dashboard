@@ -553,10 +553,11 @@ def test_clean_match_passes_every_check_category(pair: Pair) -> None:
     for name in rl.CHECK_NAMES:
         assert [c for c in report.checks if c.check == name], f"no {name} results"
     # 15 domain tables; the PG-only ones are skipped with a reason, not failed —
-    # including the eight W4 delivery tables a pre-W4 snapshot cannot have.
+    # including the eight W4 delivery tables and W5's `delivery_project_icons`
+    # that a pre-W4 snapshot cannot have.
     assert len(report.tables) == 15
     assert set(report.skipped) == set(rl.PG_ONLY_TABLES)
-    assert len(rl.PG_ONLY_TABLES) == 10
+    assert len(rl.PG_ONLY_TABLES) == 11
     for name in rl.PG_ONLY_TABLES:
         assert "pg only" in report.skipped[name]
     assert "pg only" in report.skipped["auth_sessions"]

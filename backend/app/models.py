@@ -1,6 +1,7 @@
 from datetime import date, datetime
 
 from sqlalchemy import BigInteger, Boolean, CheckConstraint, Date, DateTime, ForeignKey, ForeignKeyConstraint, Index, Integer, String, Text, UniqueConstraint, text
+from sqlalchemy import LargeBinary  # W5 project icons; its own line to keep the append isolated
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base, TimestampMixin, utc_now
@@ -32,6 +33,14 @@ DELIVERY_REPO_PROVIDERS = ("github",)
 #: (`delivery_scope_baselines.committed_weight`, a BigInteger) out of reach of
 #: overflow no matter how many tasks a project carries.
 DELIVERY_TASK_MAX_WEIGHT = 1000
+
+
+#: W5: never reuse an integer primary key on SQLite. Without AUTOINCREMENT a
+#: deleted row's id is handed to the next insert, so a stale `If-Match` lands on
+#: the replacement row (Raphael, sigma-w4-gate §4). Carried by every delivery
+#: table with an integer PK; SQLite-only DDL, so the PostgreSQL schema (where
+#: sequences never reuse) is unchanged and needs no migration.
+SQLITE_AUTOINCREMENT = {"sqlite_autoincrement": True}
 
 
 def sql_in(column: str, values: tuple[str, ...]) -> str:
@@ -357,6 +366,7 @@ class DeliveryProject(TimestampMixin, Base):
             name="ck_delivery_project_archived_at",
         ),
         Index("ix_delivery_projects_status", "status"),
+        SQLITE_AUTOINCREMENT,
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -399,6 +409,7 @@ class DeliveryProjectMember(TimestampMixin, Base):
         CheckConstraint("version >= 1", name="ck_delivery_member_version"),
         # Drives "projects I can see"; leading `user_id` indexes that FK.
         Index("ix_delivery_members_user_project", "user_id", "project_id"),
+        SQLITE_AUTOINCREMENT,
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -427,6 +438,7 @@ class DeliveryMilestone(TimestampMixin, Base):
         CheckConstraint(sql_in("status", DELIVERY_MILESTONE_STATUSES), name="ck_delivery_milestone_status"),
         CheckConstraint("version >= 1", name="ck_delivery_milestone_version"),
         Index("ix_delivery_milestones_project_order", "project_id", "sort_order", "id"),
+        SQLITE_AUTOINCREMENT,
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -493,6 +505,34 @@ class DeliveryTask(TimestampMixin, Base):
         Index("ix_delivery_tasks_assignee_status", "assignee_user_id", "status"),
         # The review queue.
         Index("ix_delivery_tasks_project_status", "project_id", "status"),
+        # The cross-project reviews queue, ordered oldest-waiting-first. Partial:
+        # `in_review` is a small slice of a large table, so the index stays small
+        # and only a submit or an accept pays to maintain it.
+        Index(
+            "ix_delivery_tasks_review_queue",
+            "submitted_at",
+            "id",
+            sqlite_where=text("status = 'in_review'"),
+            postgresql_where=text("status = 'in_review'"),
+        ),
+        # The same queue under its `submitted_by_user_id` filter — the submitter picker
+        # the route builds from `_submitters` exists to set it. Without this index that
+        # filter is a *filter*, not a lookup: the queue index is walked in submitted_at
+        # order and the non-matching rows are discarded, which is four of the route's
+        # eight statements re-reading the whole `in_review` slice. Measured at 10k
+        # in_review over 200 projects (`receipts/w5-combined/review-index-plans.md`):
+        # PG17 1,470 -> 226 shared buffers and 19.6 -> 14.2 ms per request, SQLite
+        # 5.1 -> 0.16 ms on the filtered count. A `(project_id, submitted_at, id)`
+        # partial index was measured beside it and rejected — see the same receipt.
+        Index(
+            "ix_delivery_tasks_review_queue_submitter",
+            "submitted_by_user_id",
+            "submitted_at",
+            "id",
+            sqlite_where=text("status = 'in_review'"),
+            postgresql_where=text("status = 'in_review'"),
+        ),
+        SQLITE_AUTOINCREMENT,
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -541,6 +581,7 @@ class DeliveryScopeBaseline(Base):
         CheckConstraint("committed_weight >= 0", name="ck_delivery_baseline_committed_weight"),
         CheckConstraint("committed_task_count >= 0", name="ck_delivery_baseline_task_count"),
         Index("ix_delivery_baselines_project_sequence", "project_id", "sequence"),
+        SQLITE_AUTOINCREMENT,
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -582,6 +623,7 @@ class DeliveryScopeEvent(Base):
         # indexes that FK too.
         Index("ix_delivery_scope_events_project_created", "project_id", "created_at", "id"),
         Index("ix_delivery_scope_events_task", "task_id"),
+        SQLITE_AUTOINCREMENT,
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -624,6 +666,7 @@ class DeliveryRepoLink(TimestampMixin, Base):
         CheckConstraint(sql_in("provider", DELIVERY_REPO_PROVIDERS), name="ck_delivery_repo_link_provider"),
         CheckConstraint("version >= 1", name="ck_delivery_repo_link_version"),
         CheckConstraint("length(trim(provider_repo_id)) > 0", name="ck_delivery_repo_link_id_nonblank"),
+        SQLITE_AUTOINCREMENT,
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -661,6 +704,7 @@ class IdempotencyRecord(Base):
         ),
         # For a later reaper job. W4 does not reap; retention is deferred.
         Index("ix_platform_idempotency_created_at", "created_at"),
+        SQLITE_AUTOINCREMENT,
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -677,4 +721,73 @@ class IdempotencyRecord(Base):
     response_body_json: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, nullable=False
+    )
+
+
+# --------------------------------------------------------------------------- #
+# W5 project icons. Kept beside the model below rather than with the W4
+# vocabularies at the top of the file so the whole feature is one append.
+# --------------------------------------------------------------------------- #
+
+#: The pipeline re-encodes every accepted upload, so exactly one type is storable.
+DELIVERY_ICON_CONTENT_TYPES = ("image/png",)
+
+#: Both stored sides are bounded by the pipeline's fit box.
+DELIVERY_ICON_MAX_SIDE = 256
+
+
+class DeliveryProjectIcon(TimestampMixin, Base):
+    """W5: one project icon, stored inline as a re-encoded PNG.
+
+    `project_id` is the primary key, so one row per project is structural: an
+    upload is an insert-or-replace rather than an append, and `version` counts
+    the replacements so a client can tell a new icon from a cached one. `data`
+    is the output of `backend.app.icons.normalize_icon` only — never a caller's
+    bytes.
+    """
+
+    __tablename__ = "delivery_project_icons"
+    __table_args__ = (
+        CheckConstraint(sql_in("content_type", DELIVERY_ICON_CONTENT_TYPES), name="ck_delivery_project_icon_content_type"),
+        CheckConstraint(
+            f"width >= 1 AND width <= {DELIVERY_ICON_MAX_SIDE}",
+            name="ck_delivery_project_icon_width",
+        ),
+        CheckConstraint(
+            f"height >= 1 AND height <= {DELIVERY_ICON_MAX_SIDE}",
+            name="ck_delivery_project_icon_height",
+        ),
+        CheckConstraint("byte_size > 0", name="ck_delivery_project_icon_byte_size"),
+        CheckConstraint("version >= 1", name="ck_delivery_project_icon_version"),
+        CheckConstraint("length(sha256) = 64", name="ck_delivery_project_icon_sha256_length"),
+        # "Which icons did this user upload", and the only FK here without a
+        # leading-column index of its own.
+        Index("ix_delivery_project_icons_uploaded_by", "uploaded_by_user_id"),
+    )
+
+    #: The PK itself — no surrogate id, so "one icon per project" needs no
+    #: separate UNIQUE, and the PK index covers the FK.
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("delivery_projects.id", ondelete="CASCADE"),
+        primary_key=True,
+        autoincrement=False,
+        nullable=False,
+    )
+    #: Always `image/png`: the pipeline re-encodes every accepted input.
+    content_type: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="image/png", server_default="image/png"
+    )
+    #: BYTEA on PostgreSQL, BLOB on SQLite.
+    data: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    #: Hex SHA-256 of `data`, i.e. of the re-encoded PNG, not of the upload.
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    width: Mapped[int] = mapped_column(Integer, nullable=False)
+    height: Mapped[int] = mapped_column(Integer, nullable=False)
+    byte_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    #: 1 on first upload, +1 per replacement.
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    #: RESTRICT, not CASCADE: deleting an account must not silently drop a
+    #: project's icon. `delete_user` reassigns or refuses, as it does elsewhere.
+    uploaded_by_user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
     )
