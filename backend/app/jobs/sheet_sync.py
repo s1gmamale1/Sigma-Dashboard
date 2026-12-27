@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
@@ -10,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from sqlalchemy import select, text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import SingletonThreadPool, StaticPool
 
@@ -31,6 +32,22 @@ POLL_SECONDS = 5.0
 #: Ceiling for the consecutive-error backoff: a long DB outage polls once a
 #: minute instead of twelve times, and recovery is still noticed within a minute.
 MAX_POLL_BACKOFF_SECONDS = 60.0
+#: Where the doubling stops. The ceiling above is applied to the *result*, which
+#: is too late: ``consecutive_errors`` is unbounded, and ``POLL_SECONDS * 2 ** n``
+#: raises ``OverflowError`` converting the integer power to a float once ``n``
+#: passes 1024 — about 17 hours of outage — killing the loop the backoff exists
+#: to protect. Capping the exponent first keeps every delay a real float, and
+#: this value already overshoots the ceiling so the delays themselves are
+#: identical.
+MAX_POLL_BACKOFF_EXPONENT = max(
+    0, math.ceil(math.log2(max(1.0, MAX_POLL_BACKOFF_SECONDS / POLL_SECONDS))),
+)
+#: Ceiling on how long any one renewal statement may wait: for SQLite's write
+#: lock, for a PostgreSQL row lock, for the server at all. Without it a renewal
+#: blocks without end and :func:`lease_heartbeat` can only hope its thread returns.
+RENEWAL_OP_TIMEOUT_SECONDS = 5.0
+#: How many times the heartbeat escalates (join, then cancel) before giving up.
+RENEWAL_STOP_ATTEMPTS = 3
 logger = logging.getLogger("uvicorn.error")
 
 
@@ -57,40 +74,125 @@ def enqueue_attendance_import(
     return enqueue_job(db, job_type=JOB_TYPE_ATTENDANCE_IMPORT, dedup_key=dedup_key, run_after=run_after)
 
 
+def _bound_renewal_waits(connection: Connection, seconds: float) -> None:
+    """Make every statement on the heartbeat's connection give up after ``seconds``.
+
+    A renewal has to take the job row's write lock, and the import it is renewing
+    for holds locks of its own, so blocking is normal and *unbounded* blocking is
+    the problem: a thread inside a driver call is not watching its stop event, so
+    an unbounded wait is a thread that outlives the block that owns it.
+
+    This, not :func:`_cancel_inflight`, is what actually bounds a lock wait on
+    SQLite: ``sqlite3.Connection.interrupt`` does not break out of the busy
+    handler, so a ``BEGIN IMMEDIATE`` waiting on another writer runs to its
+    ``busy_timeout`` and nothing else can shorten it. Hence the timeout is set
+    before the thread starts rather than relied on at shutdown.
+    """
+    milliseconds = max(1, int(seconds * 1000))
+    dialect = connection.dialect.name
+    if dialect == "sqlite":
+        connection.exec_driver_sql(f"PRAGMA busy_timeout = {milliseconds}")
+    elif dialect == "postgresql":
+        connection.exec_driver_sql(f"SET lock_timeout = {milliseconds}")
+        connection.exec_driver_sql(f"SET statement_timeout = {milliseconds}")
+    # Commit rather than rollback: on PostgreSQL these settings are transactional,
+    # and SQLAlchemy has already opened a transaction around them.
+    connection.commit()
+
+
+def _cancel_inflight(connection: Connection, timeout: float) -> None:
+    """Abort the statement the heartbeat is running, from this thread.
+
+    An escalation, not the primary bound — :func:`_bound_renewal_waits` is that.
+    It covers the case a timeout does not: a statement the server is *executing*
+    rather than waiting to start, which on PostgreSQL ``statement_timeout``
+    bounds only as generously as it is set. ``sqlite3.Connection.interrupt`` and
+    psycopg's cancel are both documented as callable from another thread, which
+    is the only way to reach a thread already inside a driver call: it is not
+    checking the stop event, so setting the event changes nothing for it.
+
+    ``timeout`` is passed to ``cancel_safe``, which opens its own connection to
+    the server and waits 30 seconds by default: this runs on the shutdown path,
+    where a blocking cancel is the problem it was called to solve.
+    """
+    try:
+        raw = connection.connection.driver_connection
+    except Exception:  # noqa: BLE001 — already closed by the thread: nothing in flight.
+        return
+    for name in ("cancel_safe", "cancel", "interrupt"):
+        method = getattr(raw, name, None)
+        if not callable(method):
+            continue
+        try:
+            method(timeout=timeout) if name == "cancel_safe" else method()
+        except Exception:  # noqa: BLE001 — best effort; the join below reports failure.
+            logger.warning("attendance sheet lease renewal could not be cancelled")
+        return
+
+
 @contextmanager
 def lease_heartbeat(
     engine: Engine, *, job_id: int, worker_id: str, lease_seconds: float,
     interval: float | None = None, join_seconds: float = 30.0,
+    op_timeout: float = RENEWAL_OP_TIMEOUT_SECONDS,
 ) -> Iterator[list[int]]:
-    """Renew this worker's lease on its own session while its import runs.
+    """Renew this worker's lease on its own connection while its import runs.
 
-    Its own session because the worker's session is mid-import: a renewal there
-    would either join the import's transaction (and commit nothing until the
-    import does, which is far too late) or break it. The thread sleeps on an
-    Event rather than ``time.sleep`` so exiting the block stops it at once
-    instead of after the current interval, and it stops for good the moment the
-    lease is gone — a worker that was taken over must never re-extend its claim.
+    Its own connection because the worker's session is mid-import: a renewal
+    there would either join the import's transaction (and commit nothing until
+    the import does, which is far too late) or break it. The connection is
+    checked out *here*, in the caller's thread, and handed to the beat thread:
+    a heartbeat that checked out per beat could be blocked by pool exhaustion,
+    which is the one wait no statement timeout and no cancellation can reach.
+
+    Three things keep the thread from outliving this block, in order: the thread
+    sleeps on an Event rather than ``time.sleep`` so exiting stops it at once
+    instead of after the current interval, every statement on that connection is
+    bounded (:func:`_bound_renewal_waits`) so a beat caught mid-renewal returns
+    within a known time, and a thread still inside a driver call has that call
+    cancelled (:func:`_cancel_inflight`) before each further join. A renewal
+    that was in flight when the block exited is rolled back rather than
+    committed: extending a lease for work that has already stopped only delays
+    the next worker's reclaim. It also stops for good the moment the lease is
+    gone — a worker that was taken over must never re-extend its claim.
 
     Yields one entry per committed renewal, which is what makes a thread whose
     whole job is a side effect observable without waiting out a real lease.
     """
     renewals: list[int] = []
     if isinstance(engine.pool, (SingletonThreadPool, StaticPool)):
-        # "Its own session" is only true if the pool gives it its own connection.
-        # These two hand every session the same one, so the renewal would run
-        # inside the import's open transaction from another thread. Not renewing
-        # only risks a reclaim; writing there would corrupt the import itself.
+        # "Its own connection" is only true if the pool gives it one. These two
+        # hand every session the same one, so the renewal would run inside the
+        # import's open transaction from another thread. Not renewing only risks
+        # a reclaim; writing there would corrupt the import itself.
         logger.warning("attendance sheet lease renewal needs a pool that is not shared; skipped")
+        yield renewals
+        return
+    connection: Connection | None = None
+    try:
+        connection = engine.connect()
+        _bound_renewal_waits(connection, op_timeout)
+    except Exception:  # noqa: BLE001 — an unbounded renewal is worse than none.
+        if connection is not None:
+            connection.close()
+        logger.warning("attendance sheet lease renewal has no bounded connection; skipped")
         yield renewals
         return
     stop = threading.Event()
     period = interval if interval is not None else max(1.0, lease_seconds / 3.0)
 
     def beat() -> None:
+        # The connection is never closed here: this block closes it, and only
+        # once this thread is confirmed gone. Returning it to the pool from a
+        # thread the join might still see as alive would hand a connection that
+        # is still in use to an unrelated session.
         while not stop.wait(period):
             try:
-                with Session(engine) as session:
+                with Session(bind=connection) as session:
                     renew_lease(session, job_id, worker_id=worker_id, lease_seconds=lease_seconds)
+                    if stop.is_set():
+                        session.rollback()
+                        return
                     session.commit()
             except LeaseLostError:
                 logger.warning("attendance sheet lease for job %s is gone; stopping renewal", job_id)
@@ -106,9 +208,16 @@ def lease_heartbeat(
         yield renewals
     finally:
         stop.set()
-        thread.join(timeout=join_seconds)
-        if thread.is_alive():  # pragma: no cover - only a wedged driver call gets here
-            logger.warning("attendance sheet lease renewal for job %s did not stop", job_id)
+        for _ in range(RENEWAL_STOP_ATTEMPTS):
+            thread.join(timeout=join_seconds)
+            if not thread.is_alive():
+                connection.close()
+                break
+            _cancel_inflight(connection, op_timeout)
+        else:  # pragma: no cover - a driver that ignores both its timeout and cancel
+            # Deliberately left open: a connection a live thread may still write
+            # on must not go back to the pool for an unrelated session to reuse.
+            logger.error("attendance sheet lease renewal for job %s did not stop", job_id)
 
 
 def _lease_heartbeat(**kwargs: object):
@@ -170,17 +279,20 @@ def process_next_sheet_sync_job(
             # Held until this transaction ends, so a scheduler reading terminal
             # history cannot miss the completion that is about to land.
             _lock_periodic(session)
-        moment = now or utc_now()
+        # ``now`` is passed through rather than resolved here: with none given,
+        # the queue primitive reads the clock itself, after it holds the job
+        # row's lock. Resolving it now would be one more place a fence compares
+        # against a timestamp from before it finished waiting.
         if run.status == "success":
             finished.append(complete_job(
-                session, job_id, worker_id=worker_id, result_run_id=run.id, now=moment,
+                session, job_id, worker_id=worker_id, result_run_id=run.id, now=now,
             ))
         else:
             finished.append(fail_job(
                 session, job_id, worker_id=worker_id,
                 error_message=run.error_message or "Sheet import failed", result_run_id=run.id,
                 base_backoff_seconds=max(60.0, settings.sheet_sync_interval_minutes * 60) * (8 if previous_failed else 1),
-                max_backoff_multiplier=1 if previous_failed else 8, now=moment,
+                max_backoff_multiplier=1 if previous_failed else 8, now=now,
             ))
 
     renewing = nullcontext() if heartbeat is None else heartbeat(
@@ -279,7 +391,9 @@ async def run_attendance_sync_worker(settings: Settings, *, worker_id: str | Non
         except Exception:  # A DB outage must not kill the scheduler or echo credentials.
             consecutive_errors += 1
             logger.warning("attendance sheet worker tick failed; retrying")
-        delay = min(
-            POLL_SECONDS * 2 ** max(0, consecutive_errors - 1), MAX_POLL_BACKOFF_SECONDS,
-        )
+        # The exponent is capped before it is raised, not the delay after: an
+        # outage long enough to count past 1024 errors would otherwise overflow
+        # the float multiply and take the loop down (see MAX_POLL_BACKOFF_EXPONENT).
+        exponent = min(max(0, consecutive_errors - 1), MAX_POLL_BACKOFF_EXPONENT)
+        delay = min(POLL_SECONDS * 2 ** exponent, MAX_POLL_BACKOFF_SECONDS)
         await asyncio.sleep(delay)

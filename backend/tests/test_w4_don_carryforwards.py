@@ -14,6 +14,19 @@ Five regressions, each failing before its fix:
 4. (``ruff --select F401`` on the two touched test files; no test needed.)
 5. **Loop backoff.** Consecutive worker-loop errors back off, bounded, and reset.
 
+And three more the review of *this* lane found, which are the same three bugs one
+layer down — a fence that waited is a fence with a stale clock, a heartbeat that
+was merely asked to stop is a heartbeat still running, and a bound applied after
+the arithmetic is no bound at all:
+
+6. **A fence reads its clock after it stops waiting**, not before: neither pool
+   exhaustion nor lock contention can resurrect an expired lease.
+7. **Heartbeat shutdown is real**: an in-flight renewal is discarded rather than
+   committed, every renewal statement is bounded, and the thread is gone before
+   the block returns.
+8. **The backoff exponent is capped before it is raised**, so an outage past
+   1,025 ticks backs off instead of overflowing and killing the loop.
+
 Only the Google fetch and the clock are mocked. The importer, the audit writes
 and the queue all run against the real database.
 
@@ -51,13 +64,16 @@ from backend.app.jobs.queue import (
 )
 from backend.app.jobs.sheet_sync import enqueue_attendance_import, process_next_sheet_sync_job
 from backend.app.models import AttendanceRecord, BackgroundJob, SheetSyncRun
-from backend.tests._pg_helper import pg_url_from_env
+from backend.tests._pg_helper import engine_for, pg_url_from_env
 
 NOW = datetime(2026, 12, 27, tzinfo=timezone.utc)
 SHIFT = date(2026, 6, 1)
 #: Long enough that a hung fetch is the only way a test can wait on the clock,
 #: short enough that nothing hangs the suite if an assertion stops being true.
 WAIT_SECONDS = 10.0
+#: A lease short enough to expire while a fence is held still, and long enough
+#: that starting the thread which will be held still is not itself the race.
+LEASE_RACE_SECONDS = 0.5
 
 
 def utc(value: datetime) -> datetime:
@@ -99,6 +115,33 @@ def race_engine(db_engine: Engine, tmp_path: Path) -> Iterator[Engine]:
         return
     engine = create_engine(f"sqlite:///{tmp_path / 'w4-race.db'}", connect_args={"timeout": 10})
     Base.metadata.create_all(engine)
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture
+def single_connection_engine(db_engine: Engine, tmp_path: Path) -> Iterator[Engine]:
+    """An engine whose pool holds exactly one connection.
+
+    Pool exhaustion is the one wait a fence cannot time out or cancel its way out
+    of — it has not reached the driver yet — which makes it both the sharpest
+    version of the bug and the cleanest way to hold a fence still for longer than
+    the lease it is about to check. PostgreSQL gets a second engine on the same
+    throwaway database rather than a second database.
+    """
+    if db_engine.dialect.name == "sqlite":
+        engine = create_engine(
+            f"sqlite:///{tmp_path / 'w4-pool.db'}",
+            connect_args={"timeout": 10}, pool_size=1, max_overflow=0,
+        )
+        Base.metadata.create_all(engine)
+    else:
+        engine = engine_for(
+            db_engine.url, "could not build a single-connection test engine",
+            pool_size=1, max_overflow=0,
+        )
     try:
         yield engine
     finally:
@@ -365,6 +408,161 @@ def test_import_renews_its_lease_while_the_fetch_runs(race_engine, settings, mon
     assert job.id == job_id
 
 
+def _renew_in_thread(engine: Engine, job_id: int, *, worker_id: str = "owner"):
+    """Renew from another thread; report only whether the lease held."""
+    outcome: list[str] = []
+
+    def renew() -> None:
+        with Session(engine) as session:
+            try:
+                renew_lease(session, job_id, worker_id=worker_id, lease_seconds=300)
+                session.commit()
+                outcome.append("renewed")
+            except LeaseLostError:
+                session.rollback()
+                outcome.append("lost")
+            except Exception as exc:  # noqa: BLE001 — a surprise must not read as a pass
+                session.rollback()
+                outcome.append(type(exc).__name__)
+
+    return threading.Thread(target=renew, name=f"w4-renew-{job_id}", daemon=True), outcome
+
+
+@contextmanager
+def _job_row_lock_held(engine: Engine, job_id: int) -> Iterator[None]:
+    """Hold the job row's write lock on another connection until the block exits."""
+    with Session(engine) as holder:
+        if engine.dialect.name == "postgresql":
+            holder.execute(
+                select(BackgroundJob.id).where(BackgroundJob.id == job_id).with_for_update()
+            )
+        else:  # SQLite takes the whole database's write lock, not the row's.
+            holder.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        try:
+            yield
+        finally:
+            holder.rollback()
+
+
+def test_renew_lease_rereads_the_clock_after_waiting_for_a_connection(single_connection_engine):
+    """A renewal that waited out its own lease must not resurrect it.
+
+    ``renew_lease`` used to read the clock on entry and only then go looking for
+    a connection. Holding the pool's single connection past the lease's expiry
+    left the renewal comparing a *valid* stored expiry against a ``now`` from
+    before it — so the UPDATE matched and committed, and a job that was free for
+    the next worker to reclaim was claimed by the old owner for another 300s.
+    """
+    engine = single_connection_engine
+    job_id, claimed_until = _claim(engine, "owner", lease_seconds=LEASE_RACE_SECONDS)
+    thread, outcome = _renew_in_thread(engine, job_id)
+    with engine.connect():  # the pool's only connection, held past the expiry
+        thread.start()
+        _settle(lambda: utc_now() > claimed_until, what="the lease never expired")
+    thread.join(WAIT_SECONDS)
+    assert outcome == ["lost"]
+    with Session(engine) as session:
+        assert utc(session.get(BackgroundJob, job_id).lease_expires_at) == claimed_until
+
+
+def test_renew_lease_rereads_the_clock_after_waiting_for_the_row_lock(race_engine):
+    """The same staleness, reached through lock contention instead of the pool.
+
+    This is the shape production actually hits: the import holds the write lock
+    (SQLite) or the job row (PostgreSQL) while the heartbeat tries to renew.
+    """
+    job_id, claimed_until = _claim(race_engine, "owner", lease_seconds=LEASE_RACE_SECONDS)
+    thread, outcome = _renew_in_thread(race_engine, job_id)
+    with _job_row_lock_held(race_engine, job_id):
+        thread.start()
+        _settle(lambda: utc_now() > claimed_until, what="the lease never expired")
+    thread.join(WAIT_SECONDS)
+    assert outcome == ["lost"]
+    with Session(race_engine) as session:
+        assert utc(session.get(BackgroundJob, job_id).lease_expires_at) == claimed_until
+
+
+def test_heartbeat_shutdown_discards_an_in_flight_renewal(race_engine, monkeypatch):
+    """Leaving the block must leave no thread, and no renewal behind it.
+
+    The timed join used to merely *log* when it expired, so a renewal still
+    waiting on the database outlived the context — and committed once it was
+    released, extending the lease of work that had already stopped.
+    """
+    job_id, claimed_until = _claim(race_engine, "owner", lease_seconds=300)
+    name = f"sheet-sync-lease-{job_id}"
+    in_flight = threading.Event()
+    release = threading.Event()
+    real_renew = sheet_sync.renew_lease
+
+    def slow_renew(session, *args, **kwargs):
+        job = real_renew(session, *args, **kwargs)
+        in_flight.set()
+        release.wait(WAIT_SECONDS)  # still holding the row lock, uncommitted
+        return job
+
+    monkeypatch.setattr(sheet_sync, "renew_lease", slow_renew)
+    with sheet_sync.lease_heartbeat(
+        race_engine, job_id=job_id, worker_id="owner", lease_seconds=600,
+        interval=0.01, join_seconds=WAIT_SECONDS,
+    ) as renewals:
+        assert in_flight.wait(WAIT_SECONDS), "the heartbeat never started a renewal"
+        # Released only once the block is already exiting: that is the window the
+        # review found, a renewal in flight when the context returned.
+        threading.Timer(0.05, release.set).start()
+    release.set()
+    assert not any(thread.name == name for thread in threading.enumerate())
+    assert renewals == []
+    with Session(race_engine) as session:
+        assert utc(session.get(BackgroundJob, job_id).lease_expires_at) == claimed_until
+
+
+def test_heartbeat_stops_even_while_every_renewal_is_blocked(race_engine, monkeypatch, caplog):
+    """A renewal blocked on the database must not be able to outlive the block.
+
+    The lock is held for the whole context here, so every beat is a real blocked
+    database operation rather than a mocked one. The heartbeat's own connection
+    carries a bounded wait, which is what turns "blocked until someone else
+    commits" into "gave up, logged, and checked the stop event again".
+    """
+    job_id, claimed_until = _claim(race_engine, "owner", lease_seconds=300)
+    name = f"sheet-sync-lease-{job_id}"
+    monkeypatch.setattr(sheet_sync.logger, "disabled", False)
+    monkeypatch.setattr(sheet_sync.logger, "propagate", True)
+    with caplog.at_level(logging.WARNING, logger="uvicorn.error"):
+        with _job_row_lock_held(race_engine, job_id):
+            with sheet_sync.lease_heartbeat(
+                race_engine, job_id=job_id, worker_id="owner", lease_seconds=600,
+                interval=0.01, op_timeout=0.1, join_seconds=WAIT_SECONDS,
+            ) as renewals:
+                _settle(
+                    lambda: "lease renewal failed" in caplog.text,
+                    what="the renewal never gave up on the lock it could not take",
+                )
+                leaving = monotonic()
+            # The bound that matters is the heartbeat's own, not the engine's: a
+            # renewal sharing the engine's connection would wait that engine's
+            # whole timeout (10s here, and in production however long the import
+            # holds its lock) before the stop event could reach it again.
+            stopped_in = monotonic() - leaving
+            assert not any(thread.name == name for thread in threading.enumerate())
+    assert stopped_in < 2.0, f"the heartbeat took {stopped_in:.2f}s to stop"
+    assert renewals == []
+    with Session(race_engine) as session:
+        assert utc(session.get(BackgroundJob, job_id).lease_expires_at) == claimed_until
+
+
+def test_renewal_connection_waits_are_bounded(race_engine):
+    """The bound is a setting on the connection, so read it back off the server."""
+    with race_engine.connect() as connection:
+        sheet_sync._bound_renewal_waits(connection, 0.25)
+        if connection.dialect.name == "postgresql":
+            assert connection.exec_driver_sql("SHOW lock_timeout").scalar() == "250ms"
+            assert connection.exec_driver_sql("SHOW statement_timeout").scalar() == "250ms"
+        else:
+            assert connection.exec_driver_sql("PRAGMA busy_timeout").scalar() == 250
+
+
 def test_worker_tick_wires_its_own_renewal(db_engine, settings, monkeypatch):
     """The production worker renews: on the app engine, for the job it claimed."""
     captured: dict[str, object] = {}
@@ -420,6 +618,45 @@ def test_worker_loop_backs_off_on_consecutive_errors_then_resets(settings, monke
     assert sleeps == [5.0, 10.0, 20.0, 40.0, 60.0, 60.0, 5.0, 5.0, 5.0]
     assert sleeps[-1] == sheet_sync.POLL_SECONDS
     assert max(sleeps) == sheet_sync.MAX_POLL_BACKOFF_SECONDS
+
+
+def test_worker_loop_backoff_survives_an_outage_past_a_thousand_ticks(settings, monkeypatch):
+    """The capped delay was computed from an uncapped exponent.
+
+    ``POLL_SECONDS * 2 ** (errors - 1)`` is an int power handed to a float
+    multiply, so error 1025 — roughly 17 hours of a database outage at the capped
+    one-minute cadence — raised ``OverflowError``. That is raised by the backoff
+    arithmetic itself, outside the ``try`` that absorbs tick failures, so it ended
+    the very loop the backoff exists to keep alive.
+    """
+    settings.google_credentials_path = "synthetic-unused-path"
+    ticks = 1100  # past 1025, where the old expression overflowed
+    sleeps: list[float] = []
+
+    def tick(*_):
+        raise RuntimeError("synthetic outage")
+
+    async def to_thread(fn, *args):
+        return fn(*args)
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == ticks:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(sheet_sync, "_worker_tick", tick)
+    monkeypatch.setattr(sheet_sync.asyncio, "to_thread", to_thread)
+    monkeypatch.setattr(sheet_sync.asyncio, "sleep", fake_sleep)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(sheet_sync.run_attendance_sync_worker(settings, worker_id="overflow"))
+    assert len(sleeps) == ticks
+    assert set(sleeps[5:]) == {sheet_sync.MAX_POLL_BACKOFF_SECONDS}
+    # The cap is on the exponent, so it has to overshoot the delay ceiling for the
+    # ceiling to stay the thing that decides the delay.
+    assert (
+        sheet_sync.POLL_SECONDS * 2 ** sheet_sync.MAX_POLL_BACKOFF_EXPONENT
+        >= sheet_sync.MAX_POLL_BACKOFF_SECONDS
+    )
 
 
 # --------------------------------------------------------------------------- #
