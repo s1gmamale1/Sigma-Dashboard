@@ -2,7 +2,20 @@
 
 Claims must be committed before starting external work. Workers need distinct IDs
 for each process lifetime. Delivery is at least once: an expired lease can be
-reclaimed, and completion/failure is fenced by owner and lease expiry.
+reclaimed, and completion/failure is fenced by owner and lease expiry. Work that
+can outlive its lease renews it (:func:`renew_lease`) instead of claiming a lease
+sized for its worst case.
+
+Every fence is a conditional UPDATE on the job row, never a read followed by a
+write: the UPDATE matches owner plus unexpired lease and holds the row lock until
+the caller commits, so whatever else that transaction wrote lands only while the
+lease is still this worker's.
+
+The clock a fence compares against is read *after* the row lock is held
+(:func:`_lock_job_row`), never before. Reading it first and then blocking — on a
+pool checkout, or on another transaction's lock — is how an expired lease gets
+resurrected: the UPDATE eventually runs, but against a ``now`` from before the
+expiry it is supposed to detect.
 """
 from __future__ import annotations
 
@@ -112,10 +125,65 @@ def _owned(job_id: int, worker_id: str, now: datetime):
     )
 
 
+def _lock_job_row(db: Session, job_id: int) -> None:
+    """Take this transaction's write lock on the job row, before the clock is read.
+
+    Every wait a fence can hit happens here: checking a connection out of the
+    pool, and acquiring the lock itself. Once this returns, the row cannot change
+    until the caller commits, so a ``now`` read next is still accurate when the
+    conditional UPDATE runs — whereas a ``now`` read first and then blocked for a
+    lease-length can say "unexpired" about a lease that expired while waiting.
+
+    An expired-lease *claim* needs none of this: a stale ``now`` there only makes
+    ``_eligible`` stricter, so it under-claims rather than over-claims.
+    """
+    dialect = db.get_bind().dialect.name
+    connection = db.connection()  # The pool checkout, where a wait can start.
+    if dialect == "postgresql":
+        db.execute(select(BackgroundJob.id).where(BackgroundJob.id == job_id).with_for_update())
+    elif dialect == "sqlite":
+        # Session autobegin does not imply sqlite3 has begun a real transaction.
+        if not connection.connection.driver_connection.in_transaction:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+        else:
+            # Upgrade a deferred transaction without discarding caller work.
+            # This also safely retains an existing write lock; no rows change.
+            connection.exec_driver_sql("UPDATE background_jobs SET id = id WHERE 0")
+
+
+def renew_lease(
+    db: Session, job_id: int, *, worker_id: str, lease_seconds: float = 300,
+    now: datetime | None = None,
+) -> BackgroundJob:
+    """Extend a still-valid lease, for its current owner only.
+
+    One conditional UPDATE under the same ownership predicate the terminal
+    operations use, so a worker whose lease already expired or was taken over
+    cannot resurrect its claim — it is told the lease is gone instead. Long work
+    renews instead of claiming a lease long enough to cover its worst case.
+
+    This is the fence most exposed to a stale clock, because a heartbeat renews
+    from another thread and can be made to wait arbitrarily long for a connection
+    or for the import's own lock. Hence :func:`_lock_job_row` first, and the
+    clock only once nothing can block any more.
+    """
+    if lease_seconds <= 0:
+        raise ValueError("A positive lease is required")
+    _lock_job_row(db, job_id)
+    now = now or utc_now()
+    job = _updated(db, update(BackgroundJob).where(_owned(job_id, worker_id, now)).values(
+        lease_expires_at=now + timedelta(seconds=lease_seconds),
+    ))
+    if job is None:
+        raise LeaseLostError(f"Lease lost for job {job_id}")
+    return job
+
+
 def complete_job(
     db: Session, job_id: int, *, worker_id: str, result_run_id: int | None = None,
     now: datetime | None = None,
 ) -> BackgroundJob:
+    _lock_job_row(db, job_id)
     now = now or utc_now()
     job = _updated(db, update(BackgroundJob).where(_owned(job_id, worker_id, now)).values(
         status="succeeded", lease_owner=None, lease_expires_at=None, finished_at=now,
@@ -133,6 +201,7 @@ def fail_job(
 ) -> BackgroundJob:
     if base_backoff_seconds < 0 or max_backoff_multiplier < 1:
         raise ValueError("Backoff must be nonnegative with a multiplier of at least one")
+    _lock_job_row(db, job_id)
     now = now or utc_now()
     owned = _owned(job_id, worker_id, now)
     job = db.scalar(select(BackgroundJob).where(owned).execution_options(populate_existing=True))

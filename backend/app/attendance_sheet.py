@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
@@ -34,6 +35,7 @@ from .google_sheets import (
     _slug,
     resolve_spreadsheet_id,
 )
+from .jobs.queue import LeaseLostError
 from .models import AttendanceRecord, SheetSyncRun
 from .redaction import IMPORT_FAILED, controlled_failure, failure_message
 from .services import (
@@ -256,6 +258,36 @@ def _fetch_attendance_rows(settings: Settings) -> list[SheetAttendanceRow]:
     return parse_attendance_grid(values)
 
 
+#: A caller-supplied ownership check, run inside the transaction that writes the
+#: import. It is handed the session and the audit row (already flushed, so
+#: ``run.id`` is set) and raises :class:`LeaseLostError` when the caller may no
+#: longer write — see :func:`_commit_fenced`.
+Fence = Callable[[Session, SheetSyncRun], None]
+
+
+def _commit_fenced(db: Session, run: SheetSyncRun, fence: Fence | None) -> None:
+    """Commit ``run``, the attendance rows and whatever ``fence`` writes, or none of it.
+
+    A queued import runs under a lease that can expire mid-fetch and be taken
+    over, and the taking-over worker may import *newer* data and finish first.
+    The stale worker must then commit nothing at all — not the attendance rows it
+    computed from the old fetch, and not a ``SheetSyncRun`` claiming it ran.
+
+    Reading the job row and then committing is not a fence: the lease can be lost
+    in between. So the ownership check is a conditional UPDATE on the job row,
+    inside *this* transaction, which holds that row's lock until the commit
+    below. The audit row is flushed first for two reasons: ``run.id`` becomes
+    available to the fence, and on SQLite the flush is what takes the database's
+    write lock, so the check happens with the writer already excluded rather than
+    racing to acquire it.
+    """
+    db.add(run)
+    db.flush()
+    if fence is not None:
+        fence(db, run)
+    db.commit()
+
+
 def _new_run(status: str, started: datetime, message: str) -> SheetSyncRun:
     return SheetSyncRun(
         sync_type="attendance_import",
@@ -266,20 +298,29 @@ def _new_run(status: str, started: datetime, message: str) -> SheetSyncRun:
     )
 
 
-def _record_failed_run(db: Session, started: datetime, message: str) -> SheetSyncRun:
+def _record_failed_run(
+    db: Session, started: datetime, message: str, *, fence: Fence | None = None
+) -> SheetSyncRun:
     """Record a failed run under the lock (serialized with successful imports). Best-effort:
     if even this commit fails (e.g. SQLite write contention with an unrelated writer), roll
     back and return an unpersisted failed run rather than raise — the import contract is
-    'never raises', so neither the auto-sync loop nor the endpoint can blow up on a failure."""
+    'never raises', so neither the auto-sync loop nor the endpoint can blow up on a failure.
+
+    A ``fence`` that refuses is the one exception, and is re-raised: a worker that
+    lost its lease must not leave a failed run behind either, or the audit trail
+    gains a failure for an attempt whose result was discarded. That exception is
+    for *fenced* callers only — see :func:`import_attendance_sheet`."""
     message = controlled_failure(message)
     try:
         db.rollback()  # drop any partial/aborted transaction from a failed apply or commit
         with _import_lock:
             run = _new_run("failed", started, message)
-            db.add(run)
-            db.commit()
+            _commit_fenced(db, run, fence)
             return run
-    except Exception:  # noqa: BLE001 — last resort; must not propagate
+    except Exception as exc:  # last resort; only a fenced refusal propagates
+        if fence is not None and isinstance(exc, LeaseLostError):
+            db.rollback()
+            raise
         try:
             db.rollback()
         except Exception:  # noqa: BLE001
@@ -288,13 +329,24 @@ def _record_failed_run(db: Session, started: datetime, message: str) -> SheetSyn
         return _new_run("failed", started, message)
 
 
-def import_attendance_sheet(settings: Settings, db: Session) -> SheetSyncRun:
+def import_attendance_sheet(
+    settings: Settings, db: Session, *, fence: Fence | None = None
+) -> SheetSyncRun:
     """Fetch + parse + apply the attendance tab; records (and commits) a `SheetSyncRun` either way.
 
     Never raises: a settings, fetch, apply, *or commit* failure is rolled back and recorded as a
     failed run. The Google fetch runs unsynchronized (per-call client); the DB apply + commit run
     under ``_import_lock`` so concurrent attendance imports can't race the (person, shift_date)
     upserts.
+
+    ``fence`` is optional and the direct (non-queued) path passes none, so its
+    contract is exactly the above. A queued caller passes one to tie this import
+    to its job lease: see :func:`_commit_fenced`. A fence that refuses is the only
+    thing this function propagates, and it propagates with nothing committed —
+    and only for a call that *passed* a fence. An unfenced call has no lease to
+    lose, so a :class:`LeaseLostError` reaching it came from somewhere else (it
+    is a ``ValueError``, and anything in the fetch or apply may raise one) and is
+    recorded as a failed run like every other failure. Never raises means never.
     """
     started = utc_now()
     try:
@@ -308,12 +360,16 @@ def import_attendance_sheet(settings: Settings, db: Session) -> SheetSyncRun:
                 started,
                 f"imported {imported} of {len(rows)} rows from '{settings.attendance_tab}'",
             )
-            db.add(run)
-            db.commit()
+            _commit_fenced(db, run, fence)
             return run
-    except Exception as exc:  # noqa: BLE001 — any fetch/apply/commit failure is recorded, never raised
+    except Exception as exc:  # any fetch/apply/commit failure is recorded, never raised
+        if fence is not None and isinstance(exc, LeaseLostError):
+            # Not a failure to record, a result to discard: the rows this worker
+            # computed are stale and another worker already imported newer ones.
+            db.rollback()
+            raise
         try:
             message = failure_message(exc)
         except Exception:  # noqa: BLE001 — classification must not break the never-raises contract
             message = IMPORT_FAILED
-        return _record_failed_run(db, started, message)
+        return _record_failed_run(db, started, message, fence=fence)

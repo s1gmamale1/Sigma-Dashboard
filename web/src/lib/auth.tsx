@@ -91,6 +91,8 @@ import { ApiError, apiFetch, getCsrfToken, readCsrfCookie, setCsrfToken } from "
 import {
   LOGIN_RECOVERED_MESSAGE,
   LOGOUT_FAILED_MESSAGE,
+  PASSWORD_CHANGE_UNVERIFIED_MESSAGES,
+  SESSION_TIMED_OUT_MESSAGE,
   SESSION_UNVERIFIED_MESSAGE,
   messageForError,
 } from "./authMessages";
@@ -102,9 +104,32 @@ import type { AreaMap, AuthState, AuthUser, ServerSessionKnowledge } from "./typ
 const SESSION_TIMEOUT_MS = 10_000;
 
 const AUTH_BASE = "/api/v1/platform/auth";
-const ROLES: ReadonlyArray<AuthUser["role"]> = ["admin", "manager", "viewer", "lead"];
+/** The server's own three roles (backend/app/permissions.py). There is no `lead`. */
+const ROLES: ReadonlyArray<AuthUser["role"]> = ["admin", "manager", "viewer"];
 /** Gateway statuses that mean "the API is not answering", not "you are signed out". */
 const GATEWAY_STATUSES = new Set([502, 503, 504]);
+
+/**
+ * MOCKED preview is a *development* affordance and nothing else. A production
+ * build may neither offer it nor enter it — not on an outage, and not with
+ * `VITE_MOCK_AUTH=true`, which is a build setting anyone can set and which must
+ * never be able to put a fake viewer in front of real operators. What a
+ * production outage gets instead is the settled-but-unknown recovery screen,
+ * which is honest and retryable.
+ *
+ * `import.meta.env.DEV` is a real boolean in a Vite build; a stubbed env may
+ * hand it over as a string, so both are accepted and everything else is
+ * production.
+ */
+function isDevBuild(): boolean {
+  const dev: unknown = import.meta.env.DEV;
+  return dev === true || dev === "true";
+}
+
+/** Whether preview may be offered or entered at all in this build. */
+function previewAvailable(): boolean {
+  return isDevBuild();
+}
 
 /**
  * Read at each decision point rather than once at import: the flag decides
@@ -112,7 +137,7 @@ const GATEWAY_STATUSES = new Set([502, 503, 504]);
  * ahead of the answers the server gives.
  */
 function mockAuthForced(): boolean {
-  return import.meta.env.VITE_MOCK_AUTH === "true";
+  return previewAvailable() && import.meta.env.VITE_MOCK_AUTH === "true";
 }
 
 export { LOGOUT_FAILED_MESSAGE } from "./authMessages";
@@ -161,6 +186,8 @@ export interface AuthContextValue extends AuthState {
    *
    * - `"unreachable"` — the API did not answer at all (network failure, or a
    *   gateway status that never reached the app).
+   * - `"timeout"` — the session read hit this app's own deadline and we
+   *   aborted it. The server never got to answer, so it is not an outage.
    * - `"configured"` — `VITE_MOCK_AUTH=true` configures preview for this build;
    *   the server may well have answered, including with a 403.
    * - `"unverified"` — neither: a preview session is standing over a session
@@ -170,7 +197,7 @@ export interface AuthContextValue extends AuthState {
    * after a 403 the server definitely did answer — so the copy may not be
    * derived from it.
    */
-  previewReason: "unreachable" | "configured" | "unverified";
+  previewReason: "unreachable" | "timeout" | "configured" | "unverified";
   /** Message from the last failed logout, retained across the loading gate. */
   logoutError: string | null;
   /** Dismiss that message; a successful logout or login clears it too. */
@@ -184,6 +211,43 @@ export interface AuthContextValue extends AuthState {
   loginError: unknown;
   /** Dismiss that failure; the next attempt and a success clear it too. */
   clearLoginError(): void;
+  /**
+   * This visitor owes the server a new password: either the session payload says
+   * `must_change_password`, or a W3 read came back 403 with
+   * `X-Sigma-Auth-State: password-change-required`. Never true for a preview
+   * (MOCKED) viewer, which authenticates nobody and owes nothing.
+   *
+   * While it is true the app shell may not be rendered at all — not one W3 read
+   * may be asked for — so the router sends the visitor to /change-password.
+   */
+  passwordChangeRequired: boolean;
+  /**
+   * Record that obligation from a refusal the server answered, without asking
+   * `GET /session` again: the header is the answer, and a recheck here would
+   * close the gate, remount the page and re-ask the read that was refused.
+   * Idempotent, so repeated refusals cannot cycle.
+   */
+  requirePasswordChange(): void;
+  /**
+   * `POST /auth/change-password`. On success the backend revokes *every*
+   * session for the account and clears the cookies, so this clears the query
+   * cache and the local session state too and leaves the visitor signed out
+   * with `passwordChangedNotice` raised. Rejects with the `ApiError` so the
+   * screen can show what the server said about the input.
+   */
+  changePassword(currentPassword: string, newPassword: string): Promise<void>;
+  /** A change completed: the sign-in screen tells them to sign in again. */
+  passwordChangedNotice: boolean;
+  /**
+   * A change whose outcome could not be confirmed, reconciled against
+   * `GET /session` and explained in the visitor's own terms. Held by the
+   * provider because the reconciliation's gate unmounts the form that asked, so
+   * the message has to survive onto whichever screen the answer leads to — the
+   * form itself if the session is still standing, sign-in if it is gone.
+   */
+  passwordChangeMessage: string | null;
+  /** Dismiss that explanation; a new attempt and a sign-in clear it too. */
+  clearPasswordChangeMessage(): void;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -281,6 +345,23 @@ function provesNoSessionWasWritten(error: unknown): boolean {
 }
 
 /**
+ * Did the server answer `POST /change-password` *about the request itself*, so
+ * the password certainly did not change? A 4xx other than 401 (handled on its
+ * own, as the session's business) and 408 (a timeout, which is nobody's answer)
+ * is the backend refusing what was sent: a wrong current password, a rejected
+ * new one, a rate limit, a route that is not there.
+ *
+ * Everything else — a dead socket, a gateway, a 5xx, a 2xx that never said
+ * `password_changed: true` — may well have changed the password and revoked
+ * every session for the account before its answer was lost, so it proves
+ * nothing and has to be reconciled against `GET /session`.
+ */
+function changePasswordWasRefused(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return false;
+  return error.status >= 400 && error.status < 500 && error.status !== 401 && error.status !== 408;
+}
+
+/**
  * Did the API fail to *answer*, as opposed to answering something unwelcome? A
  * 403 is an answer; a dead socket and a gateway that never reached the app are
  * not. Only this may be described to the visitor as "not reachable".
@@ -303,6 +384,14 @@ interface Knowledge {
    * server very much did answer.
    */
   apiUnreachable: boolean;
+  /**
+   * The latest session read hit *our* deadline and we aborted it. That is a
+   * client timeout, not a verdict on the server: QA's §3 run had a healthy API
+   * serving every other route while one `GET /session` was held open, so
+   * "the API is not reachable" was a false claim. Recorded separately so the
+   * copy can say what actually happened.
+   */
+  sessionTimedOut: boolean;
 }
 
 /** Keeps the queue chain alive regardless of how an operation finished. */
@@ -353,6 +442,7 @@ function AuthFeedbackBanner({
   login,
   logout,
   unverified,
+  timedOut,
   onCheckSession,
   onDismissLogin,
   onDismissLogout,
@@ -361,6 +451,8 @@ function AuthFeedbackBanner({
   logout: LogoutFeedback | null;
   /** Settled, with no answer about the cookie either way. */
   unverified: boolean;
+  /** That state was reached by this app's own deadline, not by the server. */
+  timedOut: boolean;
   onCheckSession: () => void;
   onDismissLogin: () => void;
   onDismissLogout: () => void;
@@ -442,7 +534,7 @@ function AuthFeedbackBanner({
       {alerts}
       {unverified ? (
         <div style={bannerStyles.notice}>
-          <span>{SESSION_UNVERIFIED_MESSAGE}</span>
+          <span>{timedOut ? SESSION_TIMED_OUT_MESSAGE : SESSION_UNVERIFIED_MESSAGE}</span>
           <button
             type="button"
             className="action action--quiet action--small"
@@ -488,6 +580,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const mutationSeqRef = useRef(0);
   /** An uncertain login awaiting the session check that may vindicate it. */
   const loginRecoveryRef = useRef<{ id: number } | null>(null);
+  /**
+   * A preview sign-out the server answered 401 ("Missing bearer token"), whose
+   * feedback is waiting on `GET /session`. The POST always goes out — a preview
+   * may be standing over a real cookie — and with no cookie at all the backend
+   * answers 401, which is the server saying there was nothing to end rather
+   * than a sign-out that failed. Only a confirmed absence settles it that way.
+   */
+  const previewSignOutRef = useRef<{ id: number } | null>(null);
+  /**
+   * A password change whose outcome nobody can vouch for — a network failure, a
+   * 5xx, a 2xx that never confirmed — waiting on the `GET /session` that says
+   * whether the account's sessions were revoked (which is what a completed
+   * change does). No second POST is ever sent: the only thing asked again is
+   * the session.
+   */
+  const passwordChangeRecoveryRef = useRef<{ id: number } | null>(null);
   /** Watermarks that keep dismissed/superseded operations from publishing again. */
   const loginSuppressedRef = useRef(0);
   const logoutSuppressedRef = useRef(0);
@@ -497,6 +605,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     serverSession: "unknown",
     previewOffered: mockAuthForced(),
     apiUnreachable: false,
+    sessionTimedOut: false,
   }));
   /**
    * Knowledge as the queue last wrote it. Operations run long after the render
@@ -509,6 +618,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [isAuthMutating, setIsAuthMutating] = useState(false);
   const [loginFeedback, setLoginFeedback] = useState<LoginFeedback | null>(null);
   const [logoutFeedback, setLogoutFeedback] = useState<LogoutFeedback | null>(null);
+  /**
+   * A password-change obligation learned from a *refusal* rather than from the
+   * session payload — the 403 carrying `X-Sigma-Auth-State`. Kept beside the
+   * payload's own `mustChangePassword` instead of written into the user, so the
+   * next answer the server gives still owns what the session is.
+   */
+  const [refusedForPasswordChange, setRefusedForPasswordChange] = useState(false);
+  const [passwordChangedNotice, setPasswordChangedNotice] = useState(false);
+  /**
+   * Copy for an *unverified* change, held here rather than on the screen that
+   * asked: the reconciliation closes the gate, and the gate unmounts the
+   * change-password form. The same message then reaches whichever screen the
+   * answer sends the visitor to — the form again, or sign-in.
+   */
+  const [passwordChangeMessage, setPasswordChangeMessage] = useState<string | null>(null);
 
   /** Is a fresh server answer still owed to somebody? */
   const sessionAnswerOwed = useCallback(
@@ -535,6 +659,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         // a session revalidation discovered expiry while the shell was unmounted.
         queryClient?.clear();
       }
+      if (resolved.user && !resolved.user.isMocked) {
+        if (resolved.user.mustChangePassword) {
+          // Clear *before* publishing this user. An older tab restored from the
+          // back/forward cache still holds the records it read before the reset,
+          // and inside the client's staleTime window nothing re-asks the server
+          // for them — so the 403 the backend would now give is never seen and
+          // the stale records render again (QA evidence §1a/§1b). Dropping them
+          // here is what makes the obligation enforceable in the UI at once.
+          queryClient?.clear();
+        } else {
+          // The server says this account owes nothing, which retires a refusal
+          // recorded from a 403 header: the change went through.
+          setRefusedForPasswordChange(false);
+        }
+      }
       knowledgeRef.current = resolved;
       setKnowledge(resolved);
     },
@@ -548,12 +687,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
    * fallback is preserved, so revocation remains possible.
    */
   const applyUncertain = useCallback(
-    (previewOffered?: boolean, apiUnreachable = false) => {
+    (
+      previewOffered?: boolean,
+      apiUnreachable = false,
+      /**
+       * `sessionTimedOut` — our own deadline fired, so the copy may say so.
+       * `dropPreview` — the visitor asked to leave preview (a preview sign-out
+       * the server answered 401, i.e. "there was no session to end"), so the
+       * MOCKED viewer goes even though nothing about the cookie is known.
+       */
+      extra: { sessionTimedOut?: boolean; dropPreview?: boolean } = {},
+    ) => {
       writeKnowledge((previous) => ({
-        user: previous.user?.isMocked ? previous.user : null,
+        user: previous.user?.isMocked && !extra.dropPreview ? previous.user : null,
         serverSession: "unknown",
         previewOffered: previewOffered ?? previous.previewOffered,
         apiUnreachable,
+        sessionTimedOut: extra.sessionTimedOut === true,
       }));
     },
     [writeKnowledge],
@@ -569,6 +719,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         previewOffered,
         // It answered, so whatever preview is offered here is configured.
         apiUnreachable: false,
+        sessionTimedOut: false,
       });
     },
     [writeKnowledge],
@@ -678,9 +829,45 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const forced = mockAuthForced();
       /** The uncertain login, if any, whose fate this check decides. */
       const recovery = loginRecoveryRef.current;
+      /** The preview sign-out, if any, whose 401 this check is reconciling. */
+      const previewSignOut = previewSignOutRef.current;
+      /**
+       * Settle that sign-out's feedback from the answer, not from the 401: only
+       * a confirmed absence means there really was nothing to revoke. Anything
+       * else — a live session, a 5xx, a dead socket, our own deadline — leaves
+       * the sign-out unconfirmed, and the visitor is owed that.
+       */
+      const settlePreviewSignOut = (confirmedAbsent: boolean) => {
+        if (!previewSignOut) return;
+        if (confirmedAbsent) clearLogoutFeedbackThrough(previewSignOut.id);
+        else recordLogoutFailure(previewSignOut.id);
+      };
+      /** The unverified password change, if any, this check is reconciling. */
+      const passwordRecovery = passwordChangeRecoveryRef.current;
+      /**
+       * Tell the visitor what the session answer means for their change. A
+       * standing session is the sign it did not go through (the backend revokes
+       * every session for the account when it does); an absent one is the sign
+       * it may well have; no answer at all leaves both open, and says so.
+       */
+      const settlePasswordChange = (outcome: "present" | "absent" | "unknown") => {
+        if (!passwordRecovery) return;
+        setPasswordChangeMessage(
+          outcome === "present"
+            ? PASSWORD_CHANGE_UNVERIFIED_MESSAGES.sessionActive
+            : outcome === "absent"
+              ? PASSWORD_CHANGE_UNVERIFIED_MESSAGES.signedOut
+              : PASSWORD_CHANGE_UNVERIFIED_MESSAGES.unknown,
+        );
+      };
       const controller = new AbortController();
       sessionControllerRef.current = controller;
-      const deadline = setTimeout(() => controller.abort(), SESSION_TIMEOUT_MS);
+      /** Our deadline fired, as opposed to a logout cancelling this read. */
+      let timedOut = false;
+      const deadline = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, SESSION_TIMEOUT_MS);
 
       try {
         const { data } = await apiFetch<SessionPayload | null>(`${AUTH_BASE}/session`, {
@@ -695,6 +882,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             serverSession: "confirmed-present",
             previewOffered: forced,
             apiUnreachable: false,
+            sessionTimedOut: false,
           });
           if (recovery) {
             // A real session is standing. The sign-out that failed before this
@@ -703,29 +891,46 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             clearLogoutFeedbackThrough(recovery.id);
             markLoginRecovered(recovery.id);
           }
+          // A session is standing, so a preview sign-out that 401'd did not
+          // end it: that failure is real and the visitor has to hear about it.
+          settlePreviewSignOut(false);
+          settlePasswordChange("present");
           return user;
         }
         if (data === null) {
           // An explicit `{ data: null }` envelope is the server saying "no one".
           applyConfirmedAbsence(forced);
+          settlePreviewSignOut(true);
+          settlePasswordChange("absent");
           return null;
         }
         // A 2xx carrying something that is not a user proves nothing either way.
         applyUncertain(forced);
+        settlePreviewSignOut(false);
+        settlePasswordChange("unknown");
         return null;
       } catch (error) {
         const status = error instanceof ApiError ? error.status : -1;
+        settlePreviewSignOut(status === 401);
+        settlePasswordChange(status === 401 ? "absent" : "unknown");
         if (status === 401) {
           // The backend answered: this is a *real* signed-out state.
           applyConfirmedAbsence(forced);
+        } else if (timedOut) {
+          // Our own deadline, not the server's silence. The request was aborted
+          // before anything could answer, so the API's reachability is unknown
+          // and may not be reported as an outage (QA §3 / Observation D).
+          applyUncertain(previewAvailable(), false, { sessionTimedOut: true });
         } else if (status === 0 || !(error instanceof ApiError)) {
-          // Nothing answered at all, so preview is honest about the outage.
-          applyUncertain(true, true);
+          // Nothing answered at all, so preview — where a build has it — is
+          // honest about the outage. A production build has none, and the
+          // settled-but-unknown recovery screen carries the retry instead.
+          applyUncertain(previewAvailable(), true);
         } else if (status >= 500) {
           // A gateway status is "nothing reached the app"; a 500 is the app
           // itself answering badly, which is not an unreachable API.
           const gateway = GATEWAY_STATUSES.has(status);
-          applyUncertain(forced || gateway, gateway);
+          applyUncertain(forced || (gateway && previewAvailable()), gateway);
         } else {
           // 403, 422, 429 and anything else: not proof of absence — and not
           // proof of an outage either. The server answered.
@@ -740,6 +945,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (recovery && loginRecoveryRef.current?.id === recovery.id) {
           loginRecoveryRef.current = null;
         }
+        if (previewSignOut && previewSignOutRef.current?.id === previewSignOut.id) {
+          previewSignOutRef.current = null;
+        }
+        if (passwordRecovery && passwordChangeRecoveryRef.current?.id === passwordRecovery.id) {
+          passwordChangeRecoveryRef.current = null;
+        }
         // A logout-cancelled read did not answer its revalidation ask. Leave it
         // owed so the queue gets a fresh answer after the mutation completes.
         if (!controller.signal.aborted || pendingLogoutsRef.current === 0) {
@@ -753,6 +964,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       applyUncertain,
       clearLogoutFeedbackThrough,
       markLoginRecovered,
+      recordLogoutFailure,
       syncGate,
       writeKnowledge,
     ],
@@ -842,6 +1054,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // A fresh attempt supersedes whatever the previous ones had to say; a
       // sign-out failure is a different channel and is left standing.
       clearLoginFeedbackThrough(id - 1);
+      // They are acting on the "sign in again" notice, so it has been read —
+      // and so is the explanation left by a change nobody could vouch for.
+      setPasswordChangedNotice(false);
+      setPasswordChangeMessage(null);
       return enqueue(async () => {
         loginRecoveryRef.current = null;
         const forced = mockAuthForced();
@@ -886,6 +1102,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             serverSession: "confirmed-present",
             previewOffered: forced,
             apiUnreachable: false,
+            sessionTimedOut: false,
           });
           // This attempt succeeded, so no sign-in failure it or an earlier
           // attempt raised is worth showing any more — and neither is a
@@ -960,7 +1177,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     syncGate();
     return enqueue(async () => {
       loginRecoveryRef.current = null;
+      previewSignOutRef.current = null;
       const forced = mockAuthForced();
+      // Read when the sign-out actually executes, not when it was requested:
+      // whatever the queue left standing is the session being signed out of.
+      const fromPreview = knowledgeRef.current.user?.isMocked === true;
       // Held rather than rethrown from the catch: the bookkeeping below has to
       // run on the failing path too, or a bfcache restore that dropped to the
       // loading gate mid-logout would stay there forever.
@@ -993,6 +1214,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           serverSession: "confirmed-absent",
           previewOffered: forced,
           apiUnreachable: false,
+          sessionTimedOut: false,
         });
         clearLogoutFeedbackThrough(id);
         if (otherWorkPending()) void askForSessionCheck();
@@ -1000,13 +1222,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         return;
       }
 
+      // A preview sign-out the server answered 401: there was no bearer and no
+      // session, so the POST this invariant requires had nothing to revoke.
+      // That is a *likely* success, not a proven one — this browser's answer is
+      // not the whole world — so the feedback waits on `GET /session` while the
+      // preview itself ends either way: they asked to sign out, and a MOCKED
+      // viewer is this browser's own presentation, never a claim about a cookie.
+      const previewMissingSession =
+        fromPreview && failure instanceof ApiError && failure.status === 401;
+
       // Every other outcome — a 401, a 403, a 5xx, a network error, a 2xx that
       // never confirmed — leaves the revocation unconfirmed. The POST may well
       // have ended the session before its answer was lost, so hold the gate and
       // let a fresh GET /session say what the cookie is, rather than leaving a
       // stale "authenticated" standing or guessing "signed out".
-      applyUncertain(undefined, apiWasUnreachable(failure));
-      recordLogoutFailure(id);
+      applyUncertain(undefined, apiWasUnreachable(failure), {
+        dropPreview: previewMissingSession,
+      });
+      if (previewMissingSession) previewSignOutRef.current = { id };
+      else recordLogoutFailure(id);
       void askForSessionCheck();
       throw failure;
     });
@@ -1021,9 +1255,102 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     writeKnowledge,
   ]);
 
+  /**
+   * A refusal told us this account owes a new password. No `GET /session` is
+   * asked for: the server already answered, and a recheck would close the gate,
+   * remount the page behind it and re-ask the very read that was refused — the
+   * recheck loop the W3 401 path had to be bounded against. Setting the same
+   * value again is a no-op, so repeated refusals cannot cycle either.
+   */
+  const requirePasswordChange = useCallback(() => {
+    setRefusedForPasswordChange(true);
+  }, []);
+
+  const clearPasswordChangeMessage = useCallback(() => {
+    setPasswordChangeMessage(null);
+  }, []);
+
+  const changePassword = useCallback(
+    (currentPassword: string, newPassword: string): Promise<void> => {
+      // This attempt supersedes whatever the previous one could not confirm.
+      // Cleared here rather than inside the queued body, so the form's own
+      // message is not outranked by a stale explanation while it waits a turn.
+      setPasswordChangeMessage(null);
+      // Queued like every other auth call, so it cannot interleave with a
+      // session check — but deliberately *not* counted as a pending mutation:
+      // the derived gate would unmount the form mid-submit, and the form owns
+      // its own pending state (and its own fields, which are the password).
+      return enqueue(async () => {
+        const forced = mockAuthForced();
+        try {
+          const { data } = await apiFetch<{ password_changed?: boolean } | null>(
+            `${AUTH_BASE}/change-password`,
+            {
+              method: "POST",
+              // apiFetch attaches X-CSRF-Token from the cookie, then the
+              // in-memory login token. The passwords are arguments and nothing
+              // keeps them: no storage, no provider state, no log.
+              body: JSON.stringify({
+                current_password: currentPassword,
+                new_password: newPassword,
+              }),
+            },
+          );
+          // A 2xx that does not confirm is not a change — same rule as logout.
+          if (data?.password_changed !== true) {
+            throw new ApiError("The password change was not confirmed.", {
+              status: 200,
+              code: "malformed_change_password_response",
+            });
+          }
+        } catch (error) {
+          if (error instanceof ApiError && error.status === 401) {
+            // Normal session handling: a mutation's 401 is not an answer about
+            // the cookie, so hold nothing and let GET /session have the word.
+            applyUncertain(undefined, false);
+            void askForSessionCheck();
+          } else if (!changePasswordWasRefused(error)) {
+            // Nobody answered about *this request*: a dead socket, a gateway, a
+            // 5xx, or a 2xx that never confirmed. The server may have changed
+            // the password and revoked every session for the account before the
+            // response was lost, so the UI may not keep standing on an
+            // authenticated state it has no evidence for — and may not retry the
+            // POST either, which could change a password a second time. Exactly
+            // the login/logout reconciliation: drop to unknown, hold the gate,
+            // and let one fresh GET /session say what the cookie is.
+            passwordChangeRecoveryRef.current = { id: (mutationSeqRef.current += 1) };
+            setPasswordChangeMessage(PASSWORD_CHANGE_UNVERIFIED_MESSAGES.checking);
+            applyUncertain(undefined, apiWasUnreachable(error));
+            void askForSessionCheck();
+          }
+          throw error;
+        }
+        // Confirmed. The backend revoked every session for this account and
+        // cleared the cookies, so this browser is signed out: the memory token
+        // is dead, and `writeKnowledge` clears the query cache as it publishes
+        // the confirmed absence.
+        setCsrfToken(null);
+        setRefusedForPasswordChange(false);
+        setPasswordChangedNotice(true);
+        setPasswordChangeMessage(null);
+        writeKnowledge({
+          user: null,
+          serverSession: "confirmed-absent",
+          previewOffered: forced,
+          apiUnreachable: false,
+          sessionTimedOut: false,
+        });
+      });
+    },
+    [applyUncertain, askForSessionCheck, enqueue, writeKnowledge],
+  );
+
   const loginAsMockedPreview = useCallback(
     (username = "preview"): boolean => {
       const forced = mockAuthForced();
+      // A production build has no preview to enter, whatever the server said
+      // and whatever `VITE_MOCK_AUTH` was set to at build time.
+      if (!previewAvailable()) return false;
       // Preview is only legitimate when the backend could not be reached or the
       // build configures it; otherwise it would fake a session the guard trusts.
       if (!forced && !knowledgeRef.current.previewOffered) return false;
@@ -1087,16 +1414,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       loginAsMockedPreview,
       isAuthMutating,
       // An outage outranks the configuration: when the API really did not
-      // answer, that is the more useful true thing to say.
+      // answer, that is the more useful true thing to say. A timeout is not an
+      // outage, though — we stopped waiting, and the server may be fine.
       previewReason: knowledge.apiUnreachable
         ? "unreachable"
-        : mockAuthForced()
-          ? "configured"
-          : "unverified",
+        : knowledge.sessionTimedOut
+          ? "timeout"
+          : mockAuthForced()
+            ? "configured"
+            : "unverified",
       logoutError: logoutFeedback?.message ?? null,
       clearLogoutError,
       loginError: loginFeedback?.kind === "failure" ? loginFeedback.error : null,
       clearLoginError,
+      // A preview viewer owes nothing: it authenticates nobody, reads nothing
+      // real and can change no password.
+      passwordChangeRequired:
+        !isPreview &&
+        knowledge.user !== null &&
+        (knowledge.user.mustChangePassword === true || refusedForPasswordChange),
+      requirePasswordChange,
+      changePassword,
+      passwordChangedNotice,
+      passwordChangeMessage,
+      clearPasswordChangeMessage,
     };
   }, [
     knowledge,
@@ -1110,6 +1451,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     clearLogoutError,
     loginFeedback,
     clearLoginError,
+    refusedForPasswordChange,
+    requirePasswordChange,
+    changePassword,
+    passwordChangedNotice,
+    passwordChangeMessage,
+    clearPasswordChangeMessage,
   ]);
 
   return (
@@ -1120,6 +1467,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         login={loginFeedback}
         logout={logoutFeedback}
         unverified={!gateClosed && knowledge.serverSession === "unknown"}
+        timedOut={knowledge.sessionTimedOut}
         onCheckSession={() => {
           void refreshSession();
         }}

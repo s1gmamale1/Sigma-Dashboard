@@ -283,6 +283,23 @@ def _sqlite_engine(path: Path) -> Engine:
     return create_engine(f"sqlite+pysqlite:///{path}")
 
 
+#: `audit_logs` as it stood before `0003_delivery_core`: the six original
+#: columns, no delivery foreign keys, no `ix_audit_logs_project_created`.
+#: SQLite refuses `DROP COLUMN` for a column a table constraint names, so the
+#: snapshot's copy is dropped and rebuilt from this instead of altered.
+PRE_W4_AUDIT_LOGS_DDL = """
+CREATE TABLE audit_logs (
+    id INTEGER NOT NULL,
+    actor VARCHAR(80) NOT NULL,
+    action VARCHAR(120) NOT NULL,
+    resource VARCHAR(120) NOT NULL,
+    detail_json TEXT NOT NULL,
+    created_at DATETIME NOT NULL,
+    PRIMARY KEY (id)
+)
+"""
+
+
 # --------------------------------------------------------------------------- #
 # Fixture pair: a "snapshot" (naive local) and a PostgreSQL stand-in (UTC)
 # --------------------------------------------------------------------------- #
@@ -353,11 +370,16 @@ def pair(tmp_path: Path) -> Iterator[Pair]:
 
     Base.metadata.create_all(snapshot)
     Base.metadata.create_all(target)
-    # The legacy app predates ADR 0003 sessions, so a real snapshot has no
-    # `auth_sessions` table at all. Drop it to exercise the PG-only skip path.
+    # A real snapshot predates every table in `PG_ONLY_TABLES` — ADR 0003
+    # sessions, background jobs and the eight W4 delivery tables — and its
+    # `audit_logs` still has only the six columns it had before 0003 added
+    # `actor_user_id` and `project_id`. Make the snapshot genuinely pre-W4 so
+    # both the PG-only skip path and the legacy-column projection are exercised.
     with snapshot.begin() as conn:
-        conn.exec_driver_sql("DROP TABLE auth_sessions")
-        conn.exec_driver_sql("DROP TABLE background_jobs")
+        for name in reversed(rl.PG_ONLY_TABLES):  # children before parents
+            conn.exec_driver_sql(f"DROP TABLE {name}")
+        conn.exec_driver_sql("DROP TABLE audit_logs")
+        conn.exec_driver_sql(PRE_W4_AUDIT_LOGS_DDL)
 
     _populate(snapshot, utc=False)
     _populate(target, utc=True)
@@ -530,9 +552,13 @@ def test_clean_match_passes_every_check_category(pair: Pair) -> None:
     assert set(rl.CHECK_NAMES) == {c.check for c in report.checks}
     for name in rl.CHECK_NAMES:
         assert [c for c in report.checks if c.check == name], f"no {name} results"
-    # 15 domain tables; auth_sessions is skipped as PG-only, not failed.
+    # 15 domain tables; the PG-only ones are skipped with a reason, not failed —
+    # including the eight W4 delivery tables a pre-W4 snapshot cannot have.
     assert len(report.tables) == 15
-    assert set(report.skipped) == {"auth_sessions", "background_jobs"}
+    assert set(report.skipped) == set(rl.PG_ONLY_TABLES)
+    assert len(rl.PG_ONLY_TABLES) == 10
+    for name in rl.PG_ONLY_TABLES:
+        assert "pg only" in report.skipped[name]
     assert "pg only" in report.skipped["auth_sessions"]
     assert "--include-auth-sessions" in report.skipped["auth_sessions"]
     assert "--include-auth-sessions" not in report.skipped["background_jobs"]
@@ -724,6 +750,74 @@ def test_dangling_foreign_key_is_caught(pair: Pair) -> None:
     assert "foreign_keys" in _failed(report)
     messages = _messages(report, "foreign_keys")
     assert "sqlite:" in messages and "person_id -> people" in messages and "9999" in messages
+
+
+#: The two W4 audit columns, each with the table its FK points at and a parent
+#: row the target can actually reference. Both are `TARGET_ONLY_COLUMNS`, so the
+#: snapshot has neither the column nor (for `project_id`) the parent table, and
+#: the FK is checked on the target side alone — which is precisely why each one
+#: needs a valid case as well as an orphan: a check that skipped the target too
+#: would pass the orphan silently.
+AUDIT_TARGET_ONLY_FKS = {
+    "actor_user_id": ("users", 1),
+    "project_id": ("delivery_projects", 1),
+}
+
+
+def _add_delivery_project(pair: Pair) -> None:
+    """A referable `delivery_projects` row, on the target only.
+
+    `delivery_projects` is in `PG_ONLY_TABLES`, so the row is invisible to every
+    other check; the snapshot does not have the table at all.
+    """
+    pair.insert(
+        "target", "delivery_projects", id=1, slug="synthetic-delivery-01",
+        name="Synthetic Delivery 01", description="", status="active",
+        created_by_user_id=1, archived_at=None, version=1, write_seq=0,
+        created_at=TS, updated_at=TS,  # metadata: UTC on both sides
+    )
+
+
+@pytest.mark.parametrize("column", sorted(AUDIT_TARGET_ONLY_FKS))
+def test_valid_target_only_audit_reference_reconciles(pair: Pair, column: str) -> None:
+    """A populated `actor_user_id`/`project_id` is not drift.
+
+    The snapshot cannot carry either column, so the whole run must still pass
+    with one set on the target: the projection keeps it out of the checksums,
+    the null counts and the sampled rows, and the FK resolves.
+    """
+    _, parent_id = AUDIT_TARGET_ONLY_FKS[column]
+    _add_delivery_project(pair)
+    pair.update("target", "audit_logs", 1, **{column: parent_id})
+
+    report = pair.reconcile()
+
+    assert report.ok, _messages(report, "foreign_keys") or report.failed_check_names
+    assert report.failed_check_names == set()
+
+
+@pytest.mark.parametrize("column", sorted(AUDIT_TARGET_ONLY_FKS))
+def test_orphan_target_only_audit_reference_is_caught(pair: Pair, column: str) -> None:
+    """An orphaned one fails `foreign_keys`, on the target side, and only there.
+
+    SQLite stands in for PostgreSQL here and runs with `PRAGMA foreign_keys` off,
+    so the orphan can be written at all — on PG17 the constraint itself refuses
+    it, which is the invariant this check exists to confirm before cutover.
+    """
+    parent, _ = AUDIT_TARGET_ONLY_FKS[column]
+    _add_delivery_project(pair)
+    pair.update("target", "audit_logs", 1, **{column: 9999})
+
+    report = pair.reconcile()
+
+    assert report.ok is False
+    assert "foreign_keys" in _failed(report)
+    messages = _messages(report, "foreign_keys")
+    assert "pg:" in messages and f"{column} -> {parent}" in messages and "9999" in messages
+    assert "sqlite:" not in messages  # the snapshot has no such column to check
+    # The column is still projected out of every value comparison.
+    assert _failed(report) == {"foreign_keys"}
+    assert {c.table for c in report.failed} == {"audit_logs"}
 
 
 def test_null_count_mismatch_is_caught(pair: Pair) -> None:

@@ -441,6 +441,39 @@ def test_periodic_terminal_failure_keeps_capped_backoff_until_success(db, settin
     assert utc(next_job.run_after) == now + timedelta(seconds=60)
 
 
+# W4 added eight `delivery_` / `platform_` tables and two `audit_logs` columns in
+# `0003_delivery_core`, which — unlike 0001 and 0002 — cannot be replayed on
+# SQLite at all: it adds foreign keys to a table that already exists, and
+# SQLite's ALTER TABLE has no ADD CONSTRAINT. An existing SQLite file is upgraded
+# by the explicit `python -m backend.app.db upgrade-sqlite <path>` command
+# instead (see backend/tests/test_w4_delivery_schema.py). So this round trip
+# compares against the *pre-W4* half of the models and says so, rather than
+# quietly widening to a schema these two revisions never claimed to build.
+_W4_TABLES = frozenset({
+    "delivery_projects", "delivery_project_members", "delivery_milestones",
+    "delivery_tasks", "delivery_scope_baselines", "delivery_scope_events",
+    "delivery_repo_links", "platform_idempotency_keys",
+})
+_W4_AUDIT_COLUMNS = frozenset({"actor_user_id", "project_id"})
+
+
+def _is_pre_w4(object_, name, type_, reflected, compare_to):
+    """Hide everything `0003_delivery_core` adds from `compare_metadata`."""
+    if type_ == "table":
+        return name not in _W4_TABLES
+    owner = getattr(object_, "table", None)
+    if owner is not None and owner.name in _W4_TABLES:
+        return False
+    if type_ == "column":
+        return not (owner is not None and owner.name == "audit_logs" and name in _W4_AUDIT_COLUMNS)
+    if type_ in ("index", "foreign_key_constraint", "unique_constraint"):
+        touched = {column.name for column in getattr(object_, "columns", ())}
+        return not (
+            owner is not None and owner.name == "audit_logs" and touched & _W4_AUDIT_COLUMNS
+        )
+    return True
+
+
 def test_migration_roundtrip_without_sqlite_env_guard(tmp_path):
     # env.py intentionally permits only PostgreSQL. Exercise both migration
     # bodies directly on SQLite, including actual indexes and clean downgrade.
@@ -453,7 +486,14 @@ def test_migration_roundtrip_without_sqlite_env_guard(tmp_path):
     engine = create_engine(f"sqlite:///{tmp_path / 'migration.db'}")
     try:
         with engine.begin() as conn:
-            context = MigrationContext.configure(conn, opts={"compare_type": True, "compare_server_default": True})
+            context = MigrationContext.configure(
+                conn,
+                opts={
+                    "compare_type": True,
+                    "compare_server_default": True,
+                    "include_object": _is_pre_w4,
+                },
+            )
             with Operations.context(context):
                 baseline.upgrade()
                 jobs.upgrade()
@@ -525,7 +565,9 @@ def test_import_result_cannot_overwrite_taken_over_lease(db, db_engine, settings
     job, _ = enqueue_attendance_import(db, run_after=NOW)
     db.commit()
 
-    def import_then_takeover(config, session):
+    def import_then_takeover(config, session, **_):
+        # Deliberately drops the fence: this is the "importer already committed,
+        # then the lease went" shape, which the caller's own retry must catch.
         run = real_import(config, session)
         with Session(db_engine) as rival:
             claimed = claim_next_job(rival, worker_id="rival", now=NOW + timedelta(seconds=1))
@@ -639,8 +681,11 @@ def test_worker_redacts_credentials_when_failed_audit_cannot_persist(db, setting
     failed_audit = False
 
     def transient_audit_failure():
+        # The audit row is flushed before the lease fence runs, so it is already
+        # persistent (not `db.new`) by the time this commit is reached.
         nonlocal failed_audit
-        if not failed_audit and any(isinstance(row, SheetSyncRun) for row in db.new):
+        held = list(db.new) + list(db.identity_map.values())
+        if not failed_audit and any(isinstance(row, SheetSyncRun) for row in held):
             failed_audit = True
             raise RuntimeError("Synthetic audit write failure")
         return commit()
@@ -677,7 +722,7 @@ def test_worker_redacts_credentials_when_failed_audit_cannot_persist(db, setting
 ])
 def test_worker_redacts_error_at_boundary(db, settings, monkeypatch, message, secret):
     # Simulate an importer returning an unsanitized failure, independently of audit logging.
-    monkeypatch.setattr(sheet_sync, "import_attendance_sheet", lambda *_: SheetSyncRun(
+    monkeypatch.setattr(sheet_sync, "import_attendance_sheet", lambda *_, **__: SheetSyncRun(
         sync_type="attendance_import", status="failed", started_at=NOW,
         finished_at=NOW, error_message=message,
     ))

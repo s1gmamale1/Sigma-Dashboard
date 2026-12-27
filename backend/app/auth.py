@@ -27,8 +27,12 @@ viper_scheme = APIKeyHeader(
 MAX_BCRYPT_PASSWORD_BYTES = 72
 
 # Distinct marker so the frontend can tell "you must rotate your temp password" apart
-# from an ordinary 403. Carried in the error detail since the envelope code is generic.
+# from an ordinary 403. Carried in the error detail since the envelope code is generic,
+# and mirrored in a response header so an interceptor can route to the change-password
+# screen without parsing the body (main.py exposes it for cross-origin readers).
 PASSWORD_CHANGE_REQUIRED = "PASSWORD_CHANGE_REQUIRED"
+AUTH_STATE_HEADER = "X-Sigma-Auth-State"
+AUTH_STATE_PASSWORD_CHANGE = "password-change-required"
 
 
 def hash_password(password: str) -> str:
@@ -136,6 +140,7 @@ def _gate_password(user: User) -> None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"{PASSWORD_CHANGE_REQUIRED}: set a new password before continuing",
+            headers={AUTH_STATE_HEADER: AUTH_STATE_PASSWORD_CHANGE},
         )
 
 

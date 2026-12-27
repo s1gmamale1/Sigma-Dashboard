@@ -6,7 +6,7 @@ Each wave below is a contract: goal, deliverables, scope, evidence, risks, and a
 definition of done. This file is the phase plan; [WISHLIST.md](WISHLIST.md) is the append-only
 capture inbox; [docs/adr/](docs/adr/) holds the architecture decisions this plan depends on.
 
-**Status: Wave 0 — all waves below are Spec-only; nothing built.**
+**Status: W1, W2 and W3 Built and merged · W4 Built · W5 is the next wave and is Spec-only; W6 and later remain Spec-only.**
 
 ## Product-truth legend
 
@@ -80,7 +80,7 @@ mock-ups are on the branch. Direction B is the default; Leo may override at revi
 
 # W1 — Foundation
 
-**Status: Spec-only · Next after W0 merge (direction B default)**
+**Status: Built and merged**
 Nov phase mapping: **P0** (baseline, security fixes, tooling).
 
 ### Goal
@@ -194,7 +194,10 @@ schema, an unverified pipeline, and an auth model we have already decided to ret
 
 # W2 — Legacy data and Team
 
-**Status: Spec-only · Locked**
+**Status: Built and merged — under revised scope.** The wave shipped the Team surfaces and the
+legacy read paths; the legacy *import* and the real-data migration this section describes were not
+done and remain open under **Decisions 2 and 9**. Read the wave description below as the original
+plan, not as what merged.
 Nov phase mapping: none directly (the Nov plan retained SQLite instead of migrating) — effort TBD at
 wave plan.
 
@@ -278,7 +281,7 @@ cutover window. Doing Team first also validates the redesign against the densest
 
 # W3 — Rest of legacy in new structure
 
-**Status: Spec-only · Locked**
+**Status: Built and merged**
 Nov phase mapping: none directly — effort TBD at wave plan.
 
 ### Goal
@@ -361,7 +364,12 @@ hybrid shell the plan rules out. The sheet importer also needs to become a real 
 
 # W4 — Delivery core
 
-**Status: Spec-only · Locked**
+**Status: Built — under the revised scope in the coordinator's W4 brief,** whose owner decisions
+override this section in three places: **three account roles only** (`admin`, `manager`, `viewer`),
+not the six listed below, with project membership an assignment rather than a role; **legacy project
+topics dropped**, with no import or migration of them; and **contract drift checked locally** by
+`contracts/check_drift.sh`, with CI still SKIP and `.github/` untouched. QA sign-off and merge are
+still pending.
 Nov phase mapping: **P1** (data model, authorization, identity) + **P2 backend** (projects, tasks,
 milestones, scope, acceptance, progress).
 
@@ -447,7 +455,7 @@ condition with a JSON checklist (`backend/app/models.py:142-167`).
 
 # W5 — Delivery UI
 
-**Status: Spec-only · Locked**
+**Status: Spec-only · Next**
 Nov phase mapping: **P2 UI** (portfolio, workspace, board, task detail, review dialogs).
 
 ### Goal

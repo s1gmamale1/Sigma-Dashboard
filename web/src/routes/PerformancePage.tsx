@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { useW3Query, w3Api, type Evaluation, type Feedback, type PerformanceItem } from "../lib/w3Api";
-import { Empty, Facts, Metrics, PageHead, QueryState, Records, Section, Table, valueText } from "../components/w3/primitives";
+import { Empty, Facts, Metrics, PageHead, QueryState, Records, Section, Table, isRecordId, isUnusableId, valueText } from "../components/w3/primitives";
 import NotFoundPage from "./NotFoundPage";
 
 /**
@@ -38,8 +38,11 @@ export default function PerformancePage() {
 }
 export function PerformanceDetailPage() {
   const { personId = "" } = useParams();
-  const query = useW3Query("performance", ["detail", personId], signal => w3Api.performanceDetail(personId, signal));
-  if (query.denied) return <NotFoundPage />;
+  // Same rule as the person profile: an unaskable id is the generic not-found,
+  // and a 422 on an askable one is the server saying the record is not there.
+  const askable = isRecordId(personId);
+  const query = useW3Query("performance", ["detail", personId], signal => w3Api.performanceDetail(personId, signal), askable);
+  if (!askable || query.denied || isUnusableId(query.error)) return <NotFoundPage />;
   return <>
     <PageHead title="Performance detail" description="Recorded evaluations and feedback for this person." preview={query.preview}><Link className="action action--quiet" to="/performance">Back to Performance</Link></PageHead>
     <QueryState query={query} />

@@ -1,0 +1,113 @@
+# Delivery authorization matrix (W4)
+
+**This file is a mirror, not the source.** The source is `MATRIX` in
+`backend/tests/test_w4_authz_matrix.py`: every cell below is one parametrized test case,
+and `test_the_doc_mirrors_this_table_verbatim` fails if this table drifts from it. Edit
+the matrix in the test, re-render, and paste the result here — never the other way round.
+
+Scope: every route under `/api/v1/platform/projects` (28 actions x 7 columns
+= 196 asserted cells). Derived from `docs/plans/w4-delivery-core.md` section 4.3.
+
+## Columns
+
+Columns are **object-relative**: they describe this actor's relationship to *this*
+project, not their account tier alone.
+
+| Column | Account role | Membership on this project |
+|---|---|---|
+| Global Admin | `admin` | none needed — a Global Admin has `admin` authority on every project |
+| PM (assigned) | `manager` | `kind='manager'` |
+| PM (as member) | `manager` | `kind='member'` |
+| PM (other) | `manager` | none |
+| User (assignee) | `viewer` | `kind='member'`, and the task is assigned to them |
+| User (member) | `viewer` | `kind='member'`, task not theirs |
+| User (non-member) | `viewer` | none |
+
+## The matrix
+
+`allow` = 2xx. Everything else is the HTTP status, with the stable `error.code` where
+the response carries a specific one. A bare **404** is the generic not-found: `error.code`
+is `HTTP_ERROR` and `error.message` is `Not found`, identical whether the object is
+missing, outside the actor's authority, or in a denied area.
+
+| Action | Global Admin | PM (assigned) | PM (as member) | PM (other) | User (assignee) | User (member) | User (non-member) |
+|---|---|---|---|---|---|---|---|
+| `project.create` | allow | allow | allow | allow | **404** | **404** | **404** |
+| `project.read` | allow | allow | allow | **404** | allow | allow | **404** |
+| `project.update` | allow | allow | **404** | **404** | **404** | **404** | **404** |
+| `member.add` | allow | allow | **404** | **404** | **404** | **404** | **404** |
+| `member.update` | allow | allow | **404** | **404** | **404** | **404** | **404** |
+| `member.remove` | allow | allow | **404** | **404** | **404** | **404** | **404** |
+| `member.list` | allow | allow | allow | **404** | allow | allow | **404** |
+| `milestone.create` | allow | allow | **404** | **404** | **404** | **404** | **404** |
+| `milestone.update` | allow | allow | **404** | **404** | **404** | **404** | **404** |
+| `milestone.delete` | allow | allow | **404** | **404** | **404** | **404** | **404** |
+| `milestone.list` | allow | allow | allow | **404** | allow | allow | **404** |
+| `task.create` | allow | allow | **404** | **404** | **404** | **404** | **404** |
+| `task.read` | allow | allow | allow | **404** | allow | allow | **404** |
+| `task.list` | allow | allow | allow | **404** | allow | allow | **404** |
+| `task.update — manager-only fields` | allow | allow | **404** | **404** | **422** `FIELD_NOT_PERMITTED` | **404** | **404** |
+| `task.update — assignee-limited fields` | allow | allow | **404** | **404** | allow | **404** | **404** |
+| `task.submit` | allow | allow | **404** | **404** | allow | **404** | **404** |
+| `task.accept` | allow | allow | **404** | **404** | **404** | **404** | **404** |
+| `task.reopen` | allow | allow | **404** | **404** | **404** | **404** | **404** |
+| `scope.commit` | allow | allow | **404** | **404** | **404** | **404** | **404** |
+| `scope.uncommit` | allow | allow | **404** | **404** | **404** | **404** | **404** |
+| `scope.weight_change` | allow | allow | **404** | **404** | **422** `FIELD_NOT_PERMITTED` | **404** | **404** |
+| `scope.baseline_set` | allow | allow | **404** | **404** | **404** | **404** | **404** |
+| `repo_link.create` | allow | allow | **404** | **404** | **404** | **404** | **404** |
+| `repo_link.delete` | allow | allow | **404** | **404** | **404** | **404** | **404** |
+| `project.list` | allow | allow | allow | allow | allow | allow | allow |
+| `progress.read` | allow | allow | allow | **404** | allow | allow | **404** |
+| `activity.read` | allow | allow | allow | **404** | allow | allow | **404** |
+
+## Rules the table encodes
+
+1. **Acceptance is human and never self.** `X-Viper-Token` does not authenticate a
+   platform route at all — the allowlist confines it to `/api/v1/viper/*` — so a request
+   presenting only that header is **401** and never reaches authorization. No service or
+   machine caller can accept. Asserted for every route in the table by
+   `test_a_viper_token_alone_is_401_on_every_delivery_route`.
+2. **Self-acceptance is 409, not 404.** The actor submitted the task, so they
+   demonstrably can see it; hiding it would be theatre and would stop the UI explaining
+   *why*. Stable code `SELF_ACCEPTANCE_FORBIDDEN`, asserted for both accepting roles.
+3. **Only two refusals diverge from the generic 404** — that one, and **422
+   `FIELD_NOT_PERMITTED`** on an assignee's over-reaching `PATCH`. Both fire only on an
+   object the actor can already read, so neither discloses existence.
+4. **A member-authority actor cannot change scope.** The limit is by *field*, not only by
+   object: `title`, `weight`, `milestone_id` and `assignee_user_id` are manager-only, and
+   a member-authority assignee sending one gets a 422 **naming the offending fields** —
+   never a silent drop.
+5. **An assignee can submit but cannot accept**, even their own work, even as the
+   project's only member. There is no role, and no combination of membership and account
+   tier, under which submit and accept are the same person.
+6. **Membership and account role are independent in both directions.** A `viewer`
+   holding a stale `kind='manager'` row has **member** authority (authorization re-reads
+   the live `users.role`), and a `manager` holding `kind='member'` also has member
+   authority. Both are asserted directly.
+7. **Authentication alone grants nothing.** Being signed in with a valid session on a
+   project you are not a member of is indistinguishable from the project not existing.
+
+## Two cells the table states only one half of
+
+- **`task.update` — assignee-limited fields, PM (as member).** The table's **404** is the
+  *not assigned* half: a member-authority actor who is not the assignee gets an
+  existence-style refusal. The *assigned* half — any member-authority actor, whatever
+  their account tier, may patch `description` and move `todo` to `in_progress` and back —
+  is asserted by `test_a_manager_as_member_is_assignee_limited_on_the_same_route` in
+  `backend/tests/test_w4_acceptance.py`.
+- **`project.list`.** Always 200, because a collection expresses "you cannot tell it
+  exists" as an **empty list** rather than a 404: a Global Admin sees every project,
+  everyone else sees only the projects they are a member of, and a non-member sees
+  `{"items": [], "total": 0}`.
+
+## Area gate
+
+Every route first passes the single server-side role-to-area map in
+`backend/app/permissions.py`: `projects` is `read`+`write` for `admin` and `manager`, and
+`read` only for `viewer`. A denied area is the same generic 404, so a `viewer` hitting a
+write route never sees a 403.
+
+The one deliberate asymmetry: `PATCH /tasks/{task_id}` and `POST /tasks/{task_id}/submit`
+gate on **read**, because an assignee with no area write must still be able to update and
+submit their own work. Those two routes then authorize at the object level by assignment.

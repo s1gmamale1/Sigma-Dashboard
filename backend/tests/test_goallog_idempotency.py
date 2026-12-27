@@ -106,13 +106,17 @@ def test_duplicate_body_is_scoped_to_goal(submit_goal, db_engine):
     assert [row.body for row in logs(db_engine, second["id"])] == ["First milestone"]
 
 
-def test_resending_older_body_does_not_append(submit_goal, db_engine):
+def test_resending_older_body_appends_again(submit_goal, db_engine):
+    """A, B, A is three real updates: dedupe only compares the latest log, so coming back
+    to an earlier body records that it happened again instead of swallowing it."""
     goal = submit_goal(payload())
     submit_goal(payload("Second milestone"))
     original = logs(db_engine, goal["id"])
+    assert [row.body for row in original] == ["First milestone", "Second milestone"]
     submit_goal(payload())
-    assert len(original) == 2
-    assert logs(db_engine, goal["id"]) == original
+    appended = logs(db_engine, goal["id"])
+    assert [row.body for row in appended] == ["First milestone", "Second milestone", "First milestone"]
+    assert appended[:2] == original
 
 
 def test_matches_legacy_whitespace_without_rewriting_history(submit_goal, db_engine):

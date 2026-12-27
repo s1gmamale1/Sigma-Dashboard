@@ -56,6 +56,44 @@ class SheetSyncResult(StrictModel):
 
 UserRole = Literal["admin", "manager", "viewer"]
 
+# Frozen union of every stable `error.code` a delivery route can emit, exported
+# through OpenAPI so a client branches on the code instead of string-matching the
+# message. Generic refusals (401/403/404) deliberately keep `HTTP_ERROR`.
+DeliveryErrorCode = Literal[
+    # Protocol (400/409/412/428)
+    "IF_MATCH_REQUIRED",
+    "IF_MATCH_INVALID",
+    "IDEMPOTENCY_KEY_REQUIRED",
+    "IDEMPOTENCY_KEY_INVALID",
+    "IDEMPOTENCY_KEY_REUSED",
+    "IDEMPOTENCY_IN_PROGRESS",
+    "VERSION_CONFLICT",
+    # Business conflicts on objects the actor can already see (409/422)
+    "SLUG_TAKEN",
+    "INVALID_TRANSITION",
+    "ALREADY_MEMBER",
+    "MEMBER_ROLE_NOT_ELIGIBLE",
+    "LAST_MANAGER",
+    "MEMBER_HAS_TASKS",
+    "MILESTONE_TITLE_TAKEN",
+    "MILESTONE_NOT_EMPTY",
+    "ASSIGNEE_NOT_MEMBER",
+    "FIELD_NOT_PERMITTED",
+    "WEIGHT_INVALID",
+    "WEIGHT_IMMUTABLE",
+    "SCOPE_UNCHANGED",
+    "CANNOT_UNCOMMIT_ACCEPTED",
+    "BASELINE_UNCHANGED",
+    "SELF_ACCEPTANCE_FORBIDDEN",
+    "TASK_NOT_IN_REVIEW",
+    "PROJECT_ALREADY_LINKED",
+    "REPO_ALREADY_LINKED",
+    # Legacy `delete_user`, refusing on delivery history it must not erase (§2.0)
+    "USER_HAS_DELIVERY_HISTORY",
+    # Contention, not conflict (503)
+    "WRITE_CONFLICT_RETRY",
+]
+
 
 class LoginRequest(StrictModel):
     username: str = Field(min_length=1, max_length=120, examples=["admin"])

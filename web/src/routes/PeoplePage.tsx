@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { useW3Query, w3Api, type Person, type PersonActivity } from "../lib/w3Api";
-import { Empty, Facts, Metrics, PageHead, QueryState, Section, Table } from "../components/w3/primitives";
+import { Empty, Facts, Metrics, PageHead, QueryState, Section, Table, isRecordId, isUnusableId } from "../components/w3/primitives";
 import NotFoundPage from "./NotFoundPage";
 
 /**
@@ -32,8 +32,11 @@ export default function PeoplePage() {
 }
 export function PersonPage() {
   const { personId = "" } = useParams();
-  const query = useW3Query("people", ["detail", personId], signal => w3Api.person(personId, signal));
-  if (query.denied) return <NotFoundPage />;
+  // An id the route cannot be asked about (`/people/abc`, `/people/0`) is the
+  // generic not-found without a request: the server could only answer 422.
+  const askable = isRecordId(personId);
+  const query = useW3Query("people", ["detail", personId], signal => w3Api.person(personId, signal), askable);
+  if (!askable || query.denied || isUnusableId(query.error)) return <NotFoundPage />;
   return <>
     <PageHead title="Person profile" description="Profile metadata and recorded activity." preview={query.preview}><Link className="action action--quiet" to="/people">Back to People</Link></PageHead>
     <QueryState query={query} />

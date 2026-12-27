@@ -1749,6 +1749,11 @@ def test_password_rotation_locks_user_before_verification_and_writes(env, monkey
 
     def observe(state):
         statement = state.statement
+        if state.is_update and getattr(getattr(statement, "table", None), "name", None) == "users":
+            # The self-change writes with a compare-and-swap on the hash it just verified,
+            # not with an ORM flush, so this Core UPDATE is the password write itself.
+            assert "password_hash" in statement.compile(dialect=postgresql.dialect()).params
+            events.append("write")
         if getattr(statement, "_for_update_arg", None) is not None:
             compiled = statement.compile(dialect=postgresql.dialect())
             assert "FROM users" in str(compiled)
@@ -1788,7 +1793,13 @@ def test_password_rotation_locks_user_before_verification_and_writes(env, monkey
     finally:
         event.remove(db, "do_orm_execute", observe)
         event.remove(db, "before_flush", flushed)
-    expected = ["lock", "verify", "hash", "flush", "revoke"] if operation == "self-change" else ["lock", "hash", "flush", "revoke"]
+    # Self-change: lock, verify the old hash, hash the new one, CAS-write `users`, then
+    # revoke. Admin reset still writes through the ORM flush. Both keep the users ->
+    # auth_sessions lock order that claim_login and delete_user also take.
+    expected = (
+        ["lock", "verify", "hash", "write", "revoke"] if operation == "self-change"
+        else ["lock", "hash", "flush", "revoke"]
+    )
     assert events == expected
 
 

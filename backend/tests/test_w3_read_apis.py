@@ -7,6 +7,7 @@ from sqlalchemy import delete, select
 
 from backend.app.auth import require_view
 from backend.app.db import utc_now
+from backend.app.platform.read_routes import business_today
 from backend.app.models import (
     AttendanceRecord,
     AuthSession,
@@ -36,7 +37,10 @@ def get(client, path, headers, status=200, message=None):
 @pytest.fixture
 def seeded(w3_env):
     client, db, settings = w3_env
-    today = utc_now().date()
+    # Home/Performance windows end on today in the business timezone, not UTC, so the
+    # fixture rows must be dated the same way or "today" and "future" rows land in the
+    # wrong window for the five UTC hours that are already tomorrow in Asia/Tashkent.
+    today = business_today(settings)
     first = Person(slug="alpha", display_name="Alpha", sort_order=2)
     second = Person(slug="beta", display_name="Beta", sort_order=1, active=False)
     db.add_all([first, second])
@@ -205,7 +209,7 @@ def test_performance_bounds(w3_env, days):
 
 def test_performance_window_boundaries_and_people_without_activity(seeded):
     client, db, settings, first_id, _ = seeded
-    today = utc_now().date()
+    today = business_today(settings)
     empty = Person(slug="empty", display_name="No activity")
     db.add(empty)
     for age, score in ((29, 72), (30, 70), (-1, 99)):

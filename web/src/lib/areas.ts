@@ -1,6 +1,7 @@
 import type { AreaKey, AreaMap, AuthUser } from "./types";
 
-export const AREA_KEYS = ["home", "team", "performance", "people", "administration"] as const;
+/** Mirrors backend `PLATFORM_AREAS`, in navigation order. */
+export const AREA_KEYS = ["home", "team", "performance", "people", "projects", "administration"] as const;
 
 /** Present maps must be complete and boolean; malformed grants never fall back. */
 export function parseAreas(value: unknown): AreaMap {

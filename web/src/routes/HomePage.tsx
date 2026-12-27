@@ -2,11 +2,12 @@ import { Link } from "react-router-dom";
 import { useAuth } from "../lib/auth";
 import { AREA_KEYS, canReadArea, getUserAreas } from "../lib/areas";
 import { useW3Query, w3Api, type AttendanceFollowup } from "../lib/w3Api";
-import { Empty, Metrics, PageHead, QueryState, Records, Section } from "../components/w3/primitives";
+import type { AreaKey } from "../lib/types";
+import { Empty, Metrics, PageHead, QueryState, Records, Section, isRecordId, readableValue, type ValueRenderers } from "../components/w3/primitives";
 import NotFoundPage from "./NotFoundPage";
 
-const links = { home: "/", team: "/team", performance: "/performance", people: "/people", administration: "/administration" };
-const labels = { home: "Home", team: "Team", performance: "Performance", people: "People", administration: "Administration" };
+const links: Record<AreaKey, string> = { home: "/", team: "/team", performance: "/performance", people: "/people", projects: "/projects", administration: "/administration" };
+const labels: Record<AreaKey, string> = { home: "Home", team: "Team", performance: "Performance", people: "People", projects: "Projects", administration: "Administration" };
 /**
  * Every field GET /api/v1/platform/home puts on a `needs_attention` row, in
  * reading order. Keyed off the parsed shape so a renamed backend field fails
@@ -16,6 +17,21 @@ const attentionLabels: Record<keyof AttendanceFollowup, string> = {
   type: "Type", shift_date: "Shift date", chase_state: "Chase state",
   person_id: "Person", attendance_id: "Attendance record",
 };
+/**
+ * The row carries a numeric `person_id` and no name — GET /home does not join
+ * the directory — so the reference is shown as the id it is. No name is
+ * invented, and the reference becomes a link only for a visitor the server lets
+ * read the people area; for anyone else it stays the plain reference, since the
+ * profile behind it would answer the generic not-found.
+ */
+function personReference(value: unknown, canOpen: boolean) {
+  if (typeof value !== "string" && typeof value !== "number") return readableValue(value);
+  const id = String(value);
+  // Link text that still names the person reference when read on its own, out
+  // of the row, the way a screen reader's link list presents it.
+  const text = `Person #${id}`;
+  return canOpen && isRecordId(id) ? <Link to={`/people/${encodeURIComponent(id)}`}>{text}</Link> : text;
+}
 export default function HomePage() {
   const { user } = useAuth();
   const query = useW3Query("home", ["summary"], signal => w3Api.home(signal));
@@ -23,13 +39,27 @@ export default function HomePage() {
   // the generic not-found is the only thing the visitor may be told.
   if (query.denied) return <NotFoundPage />;
   const areas = query.data?.areas ?? getUserAreas(user);
+  const canOpenPerson = canReadArea(user, "people") && areas.people.read;
+  const attentionRender: ValueRenderers = {
+    type: readableValue, chase_state: readableValue,
+    person_id: value => personReference(value, canOpenPerson),
+  };
+  /**
+   * GET /home gates `users_total` on the administration capability: a count for
+   * an admin, null for everyone else. An em dash in that tile told a manager
+   * their user count was merely missing, so the tile is shown only when the
+   * payload carries a number — and, before the payload lands, only to a visitor
+   * whose session may read administration, so nobody else sees it flash.
+   */
+  const summary = query.data?.summary;
+  const showUsers = summary ? typeof summary.users_total === "number" : areas.administration.read;
   return <>
     <PageHead title="Home" description="What needs me. A clear view of the work and access available to you." preview={query.preview} />
-    <Metrics values={query.data?.summary} labels={{ active_people: "Active people", pending_attendance_followups: "Attendance follow-ups", recent_reports_7d: "Reports · last 7 days", users_total: "Users" }} />
+    <Metrics values={summary} labels={{ active_people: "Active people", pending_attendance_followups: "Attendance follow-ups", recent_reports_7d: "Reports · last 7 days", ...(showUsers ? { users_total: "Users" } : {}) }} />
     <div className="editorial"><div className="stack">
       <Section title="What needs me">
         <QueryState query={query} />
-        {query.data && (query.data.needs_attention.length ? <Records items={query.data.needs_attention} labels={attentionLabels} /> : <Empty>Nothing needs attention.</Empty>)}
+        {query.data && (query.data.needs_attention.length ? <Records items={query.data.needs_attention} labels={attentionLabels} render={attentionRender} /> : <Empty>Nothing needs attention.</Empty>)}
       </Section>
       <Section title="Quick links"><div className="w3-links">{AREA_KEYS.filter(area => area !== "home" && canReadArea(user, area) && areas[area].read).map(area => <Link key={area} className="action action--quiet" to={links[area]}>{labels[area]}</Link>)}</div></Section>
     </div><div className="rail"><Section title="Your access"><p className="support">{query.data?.role ?? user?.role} · access reported for your session</p><dl className="w3-access">{AREA_KEYS.map(area => <div key={area}><dt>{labels[area]}</dt><dd>{areas[area].read ? areas[area].write ? "Read and write" : "Read only" : "No access"}</dd></div>)}</dl></Section></div></div>

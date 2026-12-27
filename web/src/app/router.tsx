@@ -2,7 +2,14 @@ import { createBrowserRouter } from "react-router-dom";
 import type { RouteObject } from "react-router-dom";
 
 import { AppShell } from "./AppShell";
-import { RedirectIfSignedIn, RequireAdmin, RequireArea, RequireSession } from "./RequireSession";
+import {
+  RedirectIfSignedIn,
+  RequireAdmin,
+  RequireArea,
+  RequirePasswordChange,
+  RequireSession,
+} from "./RequireSession";
+import ChangePasswordPage from "../routes/ChangePasswordPage";
 import HomePage from "../routes/HomePage";
 import ProjectsPage from "../routes/ProjectsPage";
 import ProjectOverviewPage from "../routes/ProjectOverviewPage";
@@ -31,8 +38,10 @@ export const appRoutes: RouteObject[] = [
         element: <AppShell />,
         children: [
           { element: <RequireArea area="home" />, children: [{ index: true, element: <HomePage /> }] },
-          { path: "projects", element: <ProjectsPage /> },
-          { path: "projects/:projectId", element: <ProjectOverviewPage /> },
+          { element: <RequireArea area="projects" />, children: [
+            { path: "projects", element: <ProjectsPage /> },
+            { path: "projects/:projectId", element: <ProjectOverviewPage /> },
+          ] },
           { path: "reviews", element: <ReviewsPage /> },
           { element: <RequireArea area="team" />, children: [{ path: "team", element: <TeamPage /> }] },
           { element: <RequireArea area="performance" />, children: [
@@ -54,6 +63,16 @@ export const appRoutes: RouteObject[] = [
     ],
   },
   { path: "/login", element: <LoginRoute /> },
+  // Outside RequireSession and outside the shell: while a password change is
+  // pending the shell may not mount, and no W3 read may be asked for.
+  {
+    path: "/change-password",
+    element: (
+      <RequirePasswordChange>
+        <ChangePasswordPage />
+      </RequirePasswordChange>
+    ),
+  },
 ];
 
 export const router = createBrowserRouter(appRoutes);

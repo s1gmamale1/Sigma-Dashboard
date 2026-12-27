@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import traceback
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
@@ -9,12 +10,19 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from .auth import AUTH_STATE_HEADER
 from .bootstrap import init_db
 from .config import get_settings, validate_runtime_secrets
 from .jobs.sheet_sync import run_attendance_sync_worker
+from .platform.delivery.errors import DeliveryError
 from .routes import router
 from .services import UnknownPersonError
 from .schemas import Envelope, ErrorBody
+
+# Headers the SPA must be able to read off a platform response. `X-Sigma-Auth-State`
+# drives the temp-password flow; `ETag` is the `If-Match` token a client echoes back;
+# `Idempotency-Replayed` tells a retry it was a replay; `Retry-After` paces a 503.
+_EXPOSED_PLATFORM_HEADERS = (AUTH_STATE_HEADER, "ETag", "Idempotency-Replayed", "Retry-After")
 
 # Use uvicorn's logger so scheduler + sync messages appear in the normal server output.
 logger = logging.getLogger("uvicorn.error")
@@ -94,13 +102,49 @@ def safe_validation_errors(exc: RequestValidationError) -> list[dict]:
     ]
 
 
-def error_response(status_code: int, code: str, message: str, details: dict | None = None) -> JSONResponse:
+def error_response(
+    status_code: int,
+    code: str,
+    message: str,
+    details: dict | None = None,
+    headers: dict | None = None,
+) -> JSONResponse:
     envelope = Envelope(
         data=None,
         meta={},
         error=ErrorBody(code=code, message=message, details=details or {}),
     )
-    return JSONResponse(status_code=status_code, content=jsonable_encoder(envelope))
+    return JSONResponse(status_code=status_code, content=jsonable_encoder(envelope), headers=headers)
+
+
+# The only thing an unexpected platform failure ever says. Exception text can carry a DSN,
+# a credential or a row's contents, and Starlette's default 500 body is plaintext, which
+# would also break the envelope contract the SPA parses.
+PLATFORM_INTERNAL_ERROR = "Something went wrong. Try again."
+PLATFORM_LOG_PREFIX = "/api/v1/platform"
+
+
+def _log_route(request: Request) -> str:
+    """The matched route *template* (never the concrete path, which carries row ids).
+
+    FastAPI records the matched APIRoute in `scope["route"]` before it solves dependencies,
+    so it is set for the failures this handler sees; when it is not, fall back to the fixed
+    prefix rather than echoing the request path.
+    """
+    path = getattr(request.scope.get("route"), "path", None)
+    return path if isinstance(path, str) else PLATFORM_LOG_PREFIX
+
+
+def _safe_frames(exc: BaseException) -> str:
+    """The traceback as `file:line:function` only.
+
+    `logger.exception` / `exc_info` would write the exception's own message and its whole
+    `__cause__`/`__context__` chain into the log — a DSN, a bound SQL parameter or a row's
+    contents. The frame list says where the failure happened without reproducing any value,
+    and only this exception's own traceback is walked, never the chain.
+    """
+    frames = traceback.extract_tb(exc.__traceback__)
+    return " < ".join(f"{frame.filename}:{frame.lineno}:{frame.name}" for frame in frames) or "no frames"
 
 
 def create_app() -> FastAPI:
@@ -119,7 +163,10 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(HTTPException)
     async def http_exception_handler(_: Request, exc: HTTPException) -> JSONResponse:
-        return error_response(exc.status_code, "HTTP_ERROR", str(exc.detail))
+        # Keep the exception's own headers: the temp-password gate carries
+        # `X-Sigma-Auth-State: password-change-required` on its 403, and WWW-Authenticate
+        # rides along the same way. Without this they are dropped by the envelope handler.
+        return error_response(exc.status_code, "HTTP_ERROR", str(exc.detail), headers=exc.headers)
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
@@ -130,6 +177,14 @@ def create_app() -> FastAPI:
     @app.exception_handler(UnknownPersonError)
     async def unknown_person_handler(_: Request, exc: UnknownPersonError) -> JSONResponse:
         return error_response(422, "UNKNOWN_PERSON", str(exc))
+
+    @app.exception_handler(DeliveryError)
+    async def delivery_error_handler(_: Request, exc: DeliveryError) -> JSONResponse:
+        # Delivery refusals carry a *stable* code through `error.code` and a structured
+        # `error.details` (current_version, offending fields). The generic HTTPException
+        # handler above would flatten every one of them to `HTTP_ERROR`, which is right
+        # for 401/403/404 and wrong for a conflict the actor can already see.
+        return error_response(exc.status_code, exc.code, exc.message, exc.details, headers=exc.headers)
 
     app.include_router(router)
 
@@ -148,14 +203,43 @@ def create_app() -> FastAPI:
     from .platform.read_routes import router as platform_read_router
     app.include_router(platform_read_router)
 
+    from .platform.delivery.routes import router as delivery_router
+    app.include_router(delivery_router)
+
+    from .platform.delivery.tasks import router as delivery_tasks_router
+    app.include_router(delivery_tasks_router)
+
     @app.middleware("http")
-    async def _no_store_platform_auth(request, call_next):
-        # Session/login/logout responses (including 401/403/429) must never be
-        # cached, so Back after logout cannot replay an authenticated response.
-        response = await call_next(request)
-        if request.url.path.startswith(platform_auth_router.prefix):
+    async def _no_store_platform(request, call_next):
+        # Every /api/v1/platform response — auth *and* the per-area reads, successes and
+        # errors alike (401/403/404/422/429/500) — must never be cached: Back after logout
+        # must not replay an authenticated response, and a shared cache must not serve one
+        # user's area data to the next. The read router's prefix covers the auth router's.
+        is_platform = request.url.path.startswith(platform_read_router.prefix)
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            # An exception escaping call_next would otherwise reach Starlette's
+            # ServerErrorMiddleware, which answers with a plaintext "Internal Server Error"
+            # outside this middleware — so no envelope and no cache headers. Convert it
+            # here instead, for platform routes only: the client gets one fixed message and
+            # the log gets class name + frames, no exception text and no exc_info. Non-platform
+            # routes keep the old behaviour.
+            if not is_platform:
+                raise
+            logger.error(
+                "unhandled error on %s %s: %s at %s",
+                request.method,
+                _log_route(request),
+                type(exc).__name__,
+                _safe_frames(exc),
+            )
+            response = error_response(500, "INTERNAL_ERROR", PLATFORM_INTERNAL_ERROR)
+        if is_platform:
             response.headers["Cache-Control"] = "no-store"
             response.headers["Pragma"] = "no-cache"
+            # Browser JS can only read these headers cross-origin if they are exposed.
+            response.headers["Access-Control-Expose-Headers"] = ", ".join(_EXPOSED_PLATFORM_HEADERS)
         return response
 
     dist = Path(settings.frontend_dist_path)

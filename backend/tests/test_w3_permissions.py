@@ -13,12 +13,14 @@ from backend.app.main import create_app
 from backend.app.models import User
 from backend.tests.conftest import COOKIE_PASSWORD, PASSWORD_HASH, assert_envelope, user_headers
 
-AREAS = ("home", "team", "performance", "people", "administration")
+# W4 adds `projects` between `people` and `administration`: admin and manager
+# read+write, viewer read only (plan §4.1). Order matches `PLATFORM_AREAS`.
+AREAS = ("home", "team", "performance", "people", "projects", "administration")
 EXPECTED = {
-    "admin": ((True, False), (True, True), (True, True), (True, True), (True, True)),
-    "manager": ((True, False), (True, True), (True, True), (True, True), (False, False)),
-    "viewer": ((True, False), (True, False), (True, False), (True, False), (False, False)),
-    "unknown": ((False, False),) * 5,
+    "admin": ((True, False), (True, True), (True, True), (True, True), (True, True), (True, True)),
+    "manager": ((True, False), (True, True), (True, True), (True, True), (True, True), (False, False)),
+    "viewer": ((True, False), (True, False), (True, False), (True, False), (True, False), (False, False)),
+    "unknown": ((False, False),) * 6,
 }
 
 
@@ -59,7 +61,8 @@ def test_exact_role_area_map(role):
     for area, access in expected_areas(role).items():
         assert permissions.can_access_area(role, area) is access["read"]
         assert permissions.can_access_area(role, area, write=True) is access["write"]
-    for held in ("hq", "assistant", "ask_viper", "goals", "projects", "users", "missing"):
+    # `projects` left this list in W4: it is now a real platform area (plan §4.1).
+    for held in ("hq", "assistant", "ask_viper", "goals", "users", "missing"):
         assert permissions.can_access_area(role, held) is False
         assert permissions.can_access_area(role, held, write=True) is False
 
