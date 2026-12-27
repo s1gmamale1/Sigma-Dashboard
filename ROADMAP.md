@@ -6,7 +6,7 @@ Each wave below is a contract: goal, deliverables, scope, evidence, risks, and a
 definition of done. This file is the phase plan; [WISHLIST.md](WISHLIST.md) is the append-only
 capture inbox; [docs/adr/](docs/adr/) holds the architecture decisions this plan depends on.
 
-**Status: W1, W2 and W3 Built and merged · W4 Built · W5 is the next wave and is Spec-only; W6 and later remain Spec-only.**
+**Status: W1, W2, W3 and W4 Built and merged · W5's backend phase is Built, its screens in `web/` remain Spec-only and are held for phase 2; W6 and later remain Spec-only.**
 
 ## Product-truth legend
 
@@ -364,7 +364,7 @@ hybrid shell the plan rules out. The sheet importer also needs to become a real 
 
 # W4 — Delivery core
 
-**Status: Built — under the revised scope in the coordinator's W4 brief,** whose owner decisions
+**Status: Built and merged — under the revised scope in the coordinator's W4 brief,** whose owner decisions
 override this section in three places: **three account roles only** (`admin`, `manager`, `viewer`),
 not the six listed below, with project membership an assignment rather than a role; **legacy project
 topics dropped**, with no import or migration of them; and **contract drift checked locally** by
@@ -455,7 +455,9 @@ condition with a JSON checklist (`backend/app/models.py:142-167`).
 
 # W5 — Delivery UI
 
-**Status: Spec-only · Next**
+**Status: Backend phase Built · screens Spec-only, held for phase 2.** Built: the delivery read
+models, the cross-project Reviews queue, server-computed `allowed_actions`, project icons, and the
+frontend carry-forward fixes. The W5 screens in `web/` are not started and wait on phase 2.
 Nov phase mapping: **P2 UI** (portfolio, workspace, board, task detail, review dialogs).
 
 ### Goal
