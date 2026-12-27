@@ -58,7 +58,7 @@ def _make_client() -> tuple[TestClient, Session]:
 
 def _auth() -> dict[str, str]:
     settings = get_settings()
-    token = create_access_token(settings, settings.admin_username, "admin")[0]
+    token = create_access_token(settings, settings.admin_username, "admin", password_hash="unused-for-token-auth")[0]
     return {"Authorization": f"Bearer {token}"}
 
 

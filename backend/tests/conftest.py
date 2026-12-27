@@ -149,7 +149,7 @@ WRONG_TOKEN = "synthetic-wrong-viper-token"
 IMPORT_PATH = "/api/v1/attendance/import-sheet"
 PERSON = {"slug": "contract-person", "display_name": "Contract Person"}
 COOKIE_PASSWORD = "synthetic-cookie-password"
-PASSWORD_HASH = hash_password(COOKIE_PASSWORD)
+PASSWORD_HASH = "$2b$12$9hg.5MVbPHBFyLx4x2SHDe853wbz/q7pb03XPaHVWIS5vtDwZ1XrS"  # hash_password(COOKIE_PASSWORD); deterministic across conftest imports
 ENDPOINTS = {
     "/api/v1/viper/attendance": {"person": PERSON, "shift_date": "2026-06-01"},
     "/api/v1/viper/report": {
@@ -243,6 +243,6 @@ def cookie_login(client, username: str) -> str:
     return response.json()["data"]["csrf_token"]
 
 
-def user_headers(settings, role):
-    token, _ = create_access_token(settings, role, role)
+def user_headers(settings, role, *, password_hash=PASSWORD_HASH):
+    token, _ = create_access_token(settings, role, role, password_hash=password_hash)
     return {"Authorization": f"Bearer {token}"}

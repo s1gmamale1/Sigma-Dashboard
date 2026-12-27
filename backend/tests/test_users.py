@@ -154,8 +154,11 @@ def test_temp_password_gate_blocks_until_changed() -> None:
     )
     assert changed.status_code == 200
     assert changed.json()["data"]["must_change_password"] is False
-    # gate lifted
-    assert client.get("/api/v1/goals", headers=headers).status_code == 200
+    # old bearer JWT is invalidated by password change (W3 carry-forward)
+    assert client.get("/api/v1/goals", headers=headers).status_code == 401
+    # fresh login with the new password has the temp-password gate lifted
+    fresh_headers = _bearer(_token(client, "cody", "cody-new-pass"))
+    assert client.get("/api/v1/goals", headers=fresh_headers).status_code == 200
 
 
 def test_viewer_is_read_only() -> None:
