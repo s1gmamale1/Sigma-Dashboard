@@ -353,8 +353,13 @@ describe("a session that must change its password", () => {
       new_password: "newpassword",
     });
     expect((init as RequestInit).headers).toMatchObject({ "X-CSRF-Token": "csrf-synth" });
-    // Pending: the one submit control is disabled so it cannot be sent twice.
-    expect(screen.getByRole("button", { name: /changing password/i })).toBeDisabled();
+    // Pending: the one submit control is marked unavailable — `aria-disabled`,
+    // not `disabled`, so it keeps the keyboard — and the handler is what
+    // refuses a second send.
+    expect(screen.getByRole("button", { name: /changing password/i })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
 
     signedIn = null;
     release();

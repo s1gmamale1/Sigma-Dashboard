@@ -437,6 +437,20 @@ const bannerStyles: Record<string, CSSProperties> = {
     color: "var(--attention)",
     fontSize: "var(--fs-support, 13px)",
   },
+  /**
+   * The same notice with nothing in it yet. The region is mounted in every
+   * state, because an `aria-live` node has to *exist* before its text changes
+   * for the change to be announced — a `role="status"` inserted already
+   * carrying its message is the shape most screen readers stay quiet about.
+   * (`components/w3/primitives.tsx` keeps one host for the same reason.)
+   *
+   * Out of flow when empty, so it costs nothing: an absolutely positioned child
+   * of a grid is not a grid item, so the container's `gap` keeps no track for
+   * it, and with both offsets auto it stays at its static position. Unlike
+   * `display: none` or `visibility: hidden`, it stays in the accessibility tree
+   * — which is the whole point of mounting it early.
+   */
+  noticeEmpty: { position: "absolute", padding: 0, border: "none" },
   action: { flex: "none" },
 };
 
@@ -540,25 +554,32 @@ function AuthFeedbackBanner({
       }}
     >
       {alerts}
-      {unverified ? (
-        /* A live region, so a visitor who is not watching this corner still
-           hears that the session could not be verified — and that there is a
-           retry here. `status` rather than `alert`: it is a state of affairs
-           with something to do about it, not an error, so it is announced
-           politely, after whatever the screen reader is already saying. Matches
-           the sign-in screen's own notices. */
-        <div role="status" style={bannerStyles.notice}>
-          <span>{timedOut ? SESSION_TIMED_OUT_MESSAGE : SESSION_UNVERIFIED_MESSAGE}</span>
-          <button
-            type="button"
-            className="action action--quiet action--small"
-            style={bannerStyles.action}
-            onClick={onCheckSession}
-          >
-            Check session
-          </button>
-        </div>
-      ) : null}
+      {/* A live region, so a visitor who is not watching this corner still
+          hears that the session could not be verified — and that there is a
+          retry here. `status` rather than `alert`: it is a state of affairs
+          with something to do about it, not an error, so it is announced
+          politely, after whatever the screen reader is already saying. Matches
+          the sign-in screen's own notices.
+
+          Mounted in every state, with only its *contents* conditional: the
+          region has to be on the page before the text arrives in it, or the
+          insertion is not a change to a live region at all (QA sigma-w5-gate
+          M-28). Empty, it is taken out of flow and carries no box. */}
+      <div role="status" style={unverified ? bannerStyles.notice : bannerStyles.noticeEmpty}>
+        {unverified ? (
+          <>
+            <span>{timedOut ? SESSION_TIMED_OUT_MESSAGE : SESSION_UNVERIFIED_MESSAGE}</span>
+            <button
+              type="button"
+              className="action action--quiet action--small"
+              style={bannerStyles.action}
+              onClick={onCheckSession}
+            >
+              Check session
+            </button>
+          </>
+        ) : null}
+      </div>
     </div>
   );
 }
