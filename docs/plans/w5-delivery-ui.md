@@ -1,6 +1,8 @@
 # W5 — Delivery UI: backend read models, allowed actions and the icon contract
 
-**Status: §3, §4, §5, §6 and §7 are Built. §8 (`web/` adoption) is still Spec-only.** This
+**Status: §3, §4, §5, §6 and §7 are Built. Phase 2 is unlocked — the W5 screens and the approved
+restyle are being built in `web/` — and §8 (`web/` adoption) stays Spec-only until the frontend lane
+is folded in.** This
 document was written against `main` `5af8858` (W4, PR #14) as a plan for the Leonardo (backend)
 lane of W5; sections 3–7 have since been implemented (§3–§6 on `wave5-leo-reads`, §7 on
 `wave5-leo-icons`) and the section headings below say which parts are Built, with the pre-build
@@ -17,13 +19,17 @@ What is Built, as of this revision:
 | §5 `/platform/home` names | **Built** | `person_display_name` and `person_slug` |
 | §6 `allowed_actions`, `allowed_status_targets`, `editable_fields` | **Built** | Including `icon.upload` and `icon.delete` |
 | §7 Project icons | **Built** | The three routes, the §3.2 `icon` field, the `IconRejected` → envelope mapping and the `delete_user` guard, on Donatello's `delivery_project_icons`, migration `0004` and `icons.py` |
-| §8 `web/` consumes `contracts/` | **Spec-only** | Held for phase 2 |
+| §8 `web/` consumes `contracts/` | **Spec-only** | Phase 2 is unlocked and this is being built in `web/`; stays Spec-only here until the frontend lane is folded in |
 
 Labels used throughout: **Built** = exists in the tree. **Spec-only** = planned here.
 **Proposed** = planned here *and* needs another lane's agreement before it is contract.
 
-Scope boundary: this file plans the API. Screens are Michelangelo's lane and are held for phase 2
-(Decision 4, Decision 8, Leo's restyle sign-off). Storage and image decoding are Donatello's lane.
+Scope boundary: this file plans the API. Screens are Michelangelo's lane and live in `web/`. Phase 2
+is **unlocked** — Decision 4, Decision 8 and Leo's restyle sign-off all landed on Dec 28, 2026 (§10)
+— so the screens and the approved restyle are being built in `web/`, and unbuilt areas such as
+Documents stay hidden rather than faked. They remain labelled **Spec-only** in this document; their
+status is finalized when the frontend lane is folded in. Storage and image decoding are Donatello's
+lane.
 
 ## 1. Invariants this plan does not get to change
 
@@ -1281,16 +1287,23 @@ Donatello's half is the malformed, oversized, polyglot, decode-bomb and animated
 
 ## 10. Open items — not decided here
 
-- **Decision 4 — dense-data extension of the chosen visual direction.** Open
-  (`ROADMAP.md:868`). The board and the Reviews queue are where it bites first. This plan does not
-  decide it and does not pre-empt it: nothing in §3–§6 assumes a row height, a column count or a
-  table-versus-card rendering. The API returns the same fields either way.
-- **Decision 8 — mobile scope.** Open (`ROADMAP.md:872`); the standing proposal is Home, Team
-  Tonight and Reviews fully mobile with Projects readable. Not decided here. The read models are
-  deliberately not split into "mobile" and "desktop" variants, because that split would bake the
-  undecided answer into the contract.
-- **Leo's restyle sign-off.** Open. W5 screens in `web/` stay held until Jorvis unlocks phase 2;
-  this plan covers the API only, which is why it can land first.
+- **Decision 4 — dense-data extension of the chosen visual direction.** **Decided Dec 28, 2026**
+  (`ROADMAP.md:885`): dense data follows the approved W5 mockups — glass is for chrome, data sits on
+  solid surfaces, and numbers come with their context (never a bare percentage; the fraction,
+  baseline and scope deltas travel with it). Every chart or count must trace to a field the API
+  returns. The board and the Reviews queue are where it bites first. Nothing in §3–§6 changes: the
+  plan never assumed a row height, a column count or a table-versus-card rendering, and the API
+  returns the same fields either way — what the decision adds is that no screen may render a mark
+  these payloads do not source.
+- **Decision 8 — mobile scope.** **Decided Dec 28, 2026** (`ROADMAP.md:889`): Home, Team Tonight and
+  Reviews are fully usable on mobile; Projects is readable and read-only on mobile; anything else on
+  mobile is a WISHLIST item. The read models stay unsplit — no "mobile" and "desktop" variants — so
+  the same payloads serve both, and the read-only line is enforced where it already is, by
+  `allowed_actions` (§6) and the write guards behind it.
+- **Leo's restyle sign-off.** **Approved Dec 28, 2026**: the liquid-glass redesign with glowing
+  bubbles, from the Glass Console design in Tuff Designs. W5 phase 2 is unlocked and the screens and
+  the restyle are being built in `web/`; this plan still covers the API only, which is why it landed
+  first.
 - **Icon contract — closed and Built.** §7 was agreed with Donatello (storage table, `icons.py`,
   limits, codes and the split) and is now implemented on both halves. The two obligations it created
   for this lane are met: `delete_user` refuses accounts referenced by `uploaded_by_user_id` (§7.1,

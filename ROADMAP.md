@@ -6,7 +6,7 @@ Each wave below is a contract: goal, deliverables, scope, evidence, risks, and a
 definition of done. This file is the phase plan; [WISHLIST.md](WISHLIST.md) is the append-only
 capture inbox; [docs/adr/](docs/adr/) holds the architecture decisions this plan depends on.
 
-**Status: W1, W2, W3 and W4 Built and merged · W5's backend phase is Built, its screens in `web/` remain Spec-only and are held for phase 2; W6 and later remain Spec-only.**
+**Status: W1, W2, W3 and W4 Built and merged · W5's backend phase is Built and phase 2 is unlocked — the W5 screens and the approved restyle are being built in `web/`, and the screens stay Spec-only here until the frontend lane is folded in; W6 and later remain Spec-only.**
 
 ## Product-truth legend
 
@@ -455,9 +455,12 @@ condition with a JSON checklist (`backend/app/models.py:142-167`).
 
 # W5 — Delivery UI
 
-**Status: Backend phase Built · screens Spec-only, held for phase 2.** Built: the delivery read
-models, the cross-project Reviews queue, server-computed `allowed_actions`, project icons, and the
-frontend carry-forward fixes. The W5 screens in `web/` are not started and wait on phase 2.
+**Status: Backend phase Built · phase 2 unlocked · screens Spec-only until the frontend lane is
+folded in.** Built: the delivery read models, the cross-project Reviews queue, server-computed
+`allowed_actions`, project icons, and the frontend carry-forward fixes. Phase 2 is unlocked by Leo's
+Dec 28, 2026 decisions (4, 8 and the restyle approval): the W5 screens and the approved liquid-glass
+restyle are being built in `web/`. They stay labelled **Spec-only** here, and their status is
+finalized when the frontend lane is folded in.
 Nov phase mapping: **P2 UI** (portfolio, workspace, board, task detail, review dialogs).
 
 ### Goal
@@ -468,7 +471,10 @@ and mobile, without touching an API client.
 ### Deliverables
 
 - Portfolio and project workspace with sub-navigation cut to five: Overview, Work, Milestones,
-  Documents, Activity (Michelangelo, new, proposed paths under `frontend/src/features/delivery/`).
+  Documents, Activity. The W5 screens live in `web/` (Michelangelo, new, proposed paths under
+  `web/src/`); unbuilt areas such as Documents stay hidden, not faked.
+- The approved restyle — the liquid-glass redesign with glowing bubbles, from the Glass Console
+  design in Tuff Designs — applied across `web/` (Michelangelo).
 - Board, task detail, review/accept dialogs, scope editor, Reviews queue (Michelangelo).
 - Project icon upload with validation closed: decode, validate, re-encode server-side, serve only
   after authorization (Leonardo + Donatello, new, proposed path).
@@ -504,10 +510,15 @@ end-to-end proof was never done for the platform UI at all
 
 - **ADR 0001** fixes the frontend stack (Vite, TypeScript, TanStack Router + Query, Radix
   primitives, plain CSS custom-property tokens).
-- Mobile scope is **open decision 8 for Leo**; the proposal is Home, Team Tonight and Reviews fully
-  mobile, Projects readable. W5's mobile acceptance depends on that answer.
-- Dense-data handling inside the chosen visual direction is **open decision 4**; the Reviews queue
-  and board are where it bites first.
+- Mobile scope is **decided (decision 8, Dec 28, 2026)**: Home, Team Tonight and Reviews are fully
+  usable on mobile; Projects is readable and read-only on mobile; anything else on mobile is a
+  WISHLIST item. W5's mobile acceptance criteria follow that line.
+- Dense-data handling is **decided (decision 4, Dec 28, 2026)**: dense data follows the approved W5
+  mockups — glass is for chrome, data sits on solid surfaces, and numbers come with their context,
+  with every chart or count tracing to a field the API returns. The Reviews queue and the board are
+  where it bites first and are built to that rule.
+- The restyle is **approved**: the liquid-glass redesign with glowing bubbles, from the Glass Console
+  design in Tuff Designs, applied across `web/`.
 
 ### Risks
 
@@ -515,13 +526,16 @@ end-to-end proof was never done for the platform UI at all
 |---|---|
 | Icon upload validation gap repeats (`docs/platform/STATUS.md:33`). | Validation is server-side with malformed/polyglot fixtures in the test suite; the UI never decides acceptability. |
 | E2E proof is deferred again, as it was in the Nov work. | The signed-in E2E run is the wave's definition of done, not a follow-up. |
-| Board and queue become dense grids the visual direction does not support. | Decision 4 is requested before unlock; dense-data patterns are documented as an extension, not improvised. |
-| Mobile scope creeps to every screen. | Decision 8 bounds it; anything outside is a WISHLIST item. |
+| Board and queue become dense grids the visual direction does not support. | Decision 4 is decided: dense data follows the approved W5 mockups — glass for chrome, data on solid surfaces, numbers with their context — and is not improvised. |
+| A chart or count is invented rather than read from the API. | Decision 4 requires every chart or count to trace to a field the API returns; unbuilt areas such as Documents stay hidden, not faked. |
+| Mobile scope creeps to every screen. | Decision 8 bounds it to Home, Team Tonight and Reviews fully usable, Projects readable and read-only; anything outside is a WISHLIST item. |
 
 ### Definition of done
 
 - Full path project → committed scope → work → review → acceptance → progress completes in a real
-  signed-in browser, desktop and mobile, recorded.
+  signed-in browser, recorded. Because Projects is read-only on mobile (decision 8), the full
+  creation path is proven on **desktop**, and **mobile** proves Reviews actions and a readable
+  Projects.
 - Icon upload validation closed: malformed and oversized files are rejected server-side with tests.
 - Keyboard-only path through board and review dialogs; reduced-motion substitution verified;
   contrast probe clean.
@@ -824,8 +838,9 @@ through every prior wave (ADR 0004), so this is the first wave where it changes 
 - **W2 → W3:** data lands before the remaining legacy features are rebuilt on it.
 - **Decisions 5 and 6 (keep/drop features; legacy topics) before W3 is unlocked**, so nothing is
   built to be deleted.
-- **W4 → W5:** the contract and authorization matrix precede the UI. Decisions 4 and 8
-  (dense-data extension, mobile scope) are needed before W5 acceptance criteria are fixed.
+- **W4 → W5:** the contract and authorization matrix precede the UI. Decisions 4 and 8 (dense-data
+  extension, mobile scope) were needed before W5's acceptance criteria could be fixed, and both were
+  decided on Dec 28, 2026 along with the restyle approval, which unlocks W5 phase 2.
 - **W4 → W6:** documents reuse the platform write conventions and the repo↔project key.
 - **W7 needs the W4 project↔repo link** and Leo's confirmation to repoint the App's URLs at the
   test environment.
@@ -867,12 +882,21 @@ which had no Nov estimate at all.
 | 1 | Hosting and budget — the legacy Mac is offline | W9 (and staging for any earlier rehearsal) | ADR 0004 |
 | 2 | Storage: consolidate legacy attendance into PostgreSQL (recommended) vs retain SQLite behind an adapter (Nov plan) | W2 | **ADR 0002 — open sub-decision** |
 | 3 | Redesign depth: override default **B** (full Tuff Designs redesign) to **A** (Glass Console evolved)? | W1 token swap only; does not block W1 | ADR 0001 (stack only; visual direction is Michelangelo's W0 comps) |
-| 4 | Dense-data extension of the chosen visual direction | W5 acceptance criteria | ADR 0001 |
+| 4 | Dense-data extension of the chosen visual direction — **decided Dec 28, 2026** | W5 acceptance criteria (unblocked) | ADR 0001 + W5 wave scope |
 | 5 | Keep or drop HQ, Ask Viper, Goals, the legacy topics view | W3 scope | — (wave scope) |
 | 6 | Legacy project topics: import, keep, or drop | W3, and the W4 project model | — (wave scope) |
 | 7 | Cutover timing, downtime, and rollback window | W9 switch | ADR 0004 |
-| 8 | Mobile scope — proposal: Home, Team Tonight, Reviews fully; Projects readable | W5 acceptance criteria | — (wave scope) |
+| 8 | Mobile scope — **decided Dec 28, 2026**: Home, Team Tonight, Reviews fully; Projects readable and read-only | W5 acceptance criteria (unblocked) | — (wave scope) |
 | 9 | Access to a legacy DB copy for rehearsal | W2 rehearsal | ADR 0002 |
+
+Decisions 4 and 8 are kept in the table for the record; both were **decided by Leo on Dec 28, 2026**
+and no longer block anything. Decision 4: dense data follows the approved W5 mockups — glass is for
+chrome, data sits on solid surfaces, and numbers come with their context (no bare percentage;
+fraction, baseline and deltas travel with it), and every chart or count must trace to a field the
+API returns. Decision 8: Home, Team Tonight and Reviews are fully usable on mobile, Projects is
+readable and read-only on mobile, and anything else on mobile is a WISHLIST item. The restyle is
+also approved: the liquid-glass redesign with glowing bubbles, from the Glass Console design in Tuff
+Designs.
 
 Decision 2 is the only one that stops planning today: it makes W2 unplannable in detail. Decision 3
 only swaps W1 tokens if Leo overrides to A.
