@@ -645,9 +645,44 @@ function projectOfKey(key: readonly unknown[]): number | null {
   return typeof key[1] === "number" ? key[1] : null;
 }
 
-/** "Bury only what belongs to this project" — see `conceal` in `w3Api`. */
-function withinProject(projectId: number) {
-  return (relativeKey: readonly unknown[]) => projectOfKey(relativeKey) === projectId;
+/**
+ * The cross-project queue: `GET /reviews`, one cache entry holding rows from
+ * every project.
+ *
+ * A row is not a summary of a task, it *is* the task record — the whole
+ * `TaskRefs` with its own `allowed_actions` — and the queue renders it with a
+ * live Accept and Reopen beside it. So when a write against one project's task
+ * is refused, the refused record is still on screen there: a 404 left both
+ * queue rows, the title, the description and an enabled confirmation dialog up.
+ * The queue is one entry, so burying it takes the other projects' rows with it;
+ * that is the honest answer for an aggregate whose latest word about any row is
+ * now in doubt, and the entry is stale, so the queue re-asks.
+ *
+ * `projects` is not here: a portfolio row is a project summary the list route
+ * authorized on its own, and burying it on a refused write against one of them
+ * is exactly the area-wide burial that was wrong the first time round.
+ */
+const AGGREGATE_READS = new Set(["reviews"]);
+
+/**
+ * "Bury only what belongs to this project" — see `conceal` in `w3Api`.
+ *
+ * `aggregates` widens it to the cross-project queue above. A *write* names the
+ * object the person was acting on, and the queue is the other place that same
+ * record is shown with its own controls; a refused *read* of one project leaves
+ * the queue alone, since it is answering for every other project too.
+ */
+function withinProject(projectId: number, aggregates = false) {
+  return (relativeKey: readonly unknown[]) => {
+    if (projectOfKey(relativeKey) === projectId) return true;
+    return aggregates && typeof relativeKey[0] === "string" && AGGREGATE_READS.has(relativeKey[0]);
+  };
+}
+
+/** How wide a refusal reaches inside the area it was answered for. */
+export interface RefusalScope {
+  /** Also bury the cross-project queue showing the named project's records. */
+  aggregates?: boolean;
 }
 
 /**
@@ -658,8 +693,8 @@ function withinProject(projectId: number) {
  */
 export function useDeliveryRefusal() {
   const handle = useRefusalHandler(DELIVERY_NAMESPACE, "projects");
-  return (error: unknown, projectId?: number | null): boolean =>
-    handle(error, typeof projectId === "number" ? withinProject(projectId) : undefined);
+  return (error: unknown, projectId?: number | null, scope: RefusalScope = {}): boolean =>
+    handle(error, typeof projectId === "number" ? withinProject(projectId, scope.aggregates) : undefined);
 }
 
 /** One delivery read. `enabled=false` asks nothing at all. */
@@ -995,7 +1030,13 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
         // behind the error, and nobody asks who is still signed in. Nothing is
         // invalidated afterwards: a refetch would re-ask for what was refused.
         const subject = projectIdRef.current;
-        if (refusalRef.current(apiError, typeof subject === "function" ? subject(vars) : subject)) {
+        // `aggregates`: a refused write is also refused in the cross-project
+        // queue, where the same task record sits with its own Accept.
+        if (
+          refusalRef.current(apiError, typeof subject === "function" ? subject(vars) : subject, {
+            aggregates: true,
+          })
+        ) {
           return { ok: false, error: apiError, unknown: false };
         }
         // 412/428 mean the record moved on: refetch so the screen stops showing

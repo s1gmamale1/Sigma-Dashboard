@@ -169,13 +169,15 @@ function useTaskWrites(projectId: number): TaskWrites {
  * One write's outcome, as a live region.
  *
  * Always mounted so the announcement is reliable, contents conditional, and out
- * of the layout while empty (`:empty` in the sheet) so no gapped grid parent
- * pays a track for it.
+ * of the layout while empty (`[data-empty]` in the sheet) so no gapped grid
+ * parent pays a track for it — `display: none` and `visibility: hidden` would
+ * both take it out of the accessibility tree, which is the announcement.
  */
 function WriteNotice({
   write,
   label,
   onRetry,
+  readOnly = false,
 }: {
   write: { error: unknown; retry: () => unknown };
   label: string;
@@ -187,21 +189,82 @@ function WriteNotice({
    * that has to empty its fields and close — hands that whole handler in here.
    * Without it a successful retry left the dialog open with its Create button
    * live, and the next press was a *new* intent the server has no receipt for.
+   *
+   * It hands back the write's own promise, so the button below can stay mounted
+   * and `aria-disabled` for exactly as long as the request is in flight.
    */
-  onRetry?: () => void;
+  onRetry?: () => void | Promise<unknown>;
+  /**
+   * The compact shell renders no write control, and a retry is a write.
+   *
+   * The message stays — it is what happened, and a person who rotated their
+   * phone after a failed save deserves to read it — but the control that would
+   * re-send the request goes with every other one. Before this, a desktop write
+   * that answered 503 left "Try again" live on a surface marked
+   * `data-read-only="true"`, and pressing it issued the write.
+   */
+  readOnly?: boolean;
 }) {
   const detail = deliveryMessage(write.error);
+  /**
+   * The retry this notice itself started.
+   *
+   * Pressing Try again clears `write.error`, which empties this notice — and
+   * the element that was deleted is the one the keyboard was on, which inside a
+   * dialog drops focus outside the trap entirely. So the notice holds its last
+   * message while its own retry is in flight and keeps the button mounted,
+   * focusable and `aria-disabled`, with the handler refusing the repeat.
+   */
+  const [retrying, setRetrying] = useState(false);
+  const held = useRef<ReturnType<typeof deliveryMessage>>(null);
+  if (detail) held.current = detail;
+  const shown = detail ?? (retrying ? held.current : null);
+
+  const again = () => {
+    if (retrying) return;
+    setRetrying(true);
+    void Promise.resolve(onRetry ? onRetry() : write.retry()).finally(() => setRetrying(false));
+  };
+
+  /**
+   * Where the keyboard stands once the retry it was on has finished.
+   *
+   * The button really does go away then — the write landed, there is nothing
+   * left to retry — and on this screen nothing takes its place, so focus falls
+   * to `<body>`. This host is mounted in every state, so it can hold it: only
+   * from `<body>`, so a visitor who moved on keeps their place, and never on a
+   * dialog's own notice, whose unmount hands focus back to the trigger.
+   */
+  const host = useRef<HTMLDivElement | null>(null);
+  const wasShowing = useRef(false);
+  const showing = shown !== null;
+  useEffect(() => {
+    const went = wasShowing.current && !showing;
+    wasShowing.current = showing;
+    if (!went) return;
+    if (document.activeElement !== document.body) return;
+    host.current?.focus();
+  }, [showing]);
+
   return (
-    <div className="delivery-work__notice" role="alert" data-label={label}>
-      {detail ? (
+    <div
+      className="delivery-work__notice"
+      role="alert"
+      data-label={label}
+      data-empty={shown ? undefined : "true"}
+      ref={host}
+      tabIndex={-1}
+    >
+      {shown ? (
         <>
-          <p className="delivery-work__notice-text">{detail.message}</p>
-          {detail.hint ? <p className="support">{detail.hint}</p> : null}
-          {detail.retryable ? (
+          <p className="delivery-work__notice-text">{shown.message}</p>
+          {shown.hint ? <p className="support">{shown.hint}</p> : null}
+          {shown.retryable && !readOnly ? (
             <button
               type="button"
               className="action action--quiet"
-              onClick={() => (onRetry ? onRetry() : void write.retry())}
+              aria-disabled={retrying ? true : undefined}
+              onClick={again}
             >
               Try again
             </button>
@@ -264,11 +327,12 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
   useCloseWhenReadOnly(readOnly, closeDialogs);
 
   /**
-   * The card a move has just been asked for, so the keyboard can follow it.
+   * The card a transition has just been asked for, so the keyboard can follow it.
    *
-   * A move is a PATCH of `status`, and the refetch behind it puts the card in
-   * another column — which unmounts the button that was pressed, leaving a
-   * keyboard-only visitor on `<body>` with no way back to the card they moved.
+   * A move is a PATCH of `status` and a submit is `POST /submit`; both are
+   * refetched, and the refetch puts the card in another column — which unmounts
+   * the button that was pressed, leaving a keyboard-only visitor on `<body>`
+   * with no way back to the card they just moved.
    */
   const [followTaskId, setFollowTaskId] = useState<number | null>(null);
   const followRef = useRef<number | null>(null);
@@ -310,8 +374,8 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
         onAssignee={(value) => refilter(() => setAssigneeId(value))}
         onCommitted={(value) => refilter(() => setCommitted(value))}
       />
-      <WriteNotice write={writes.patch} label="move" />
-      <WriteNotice write={writes.submit} label="submit" />
+      <WriteNotice write={writes.patch} label="move" readOnly={readOnly} />
+      <WriteNotice write={writes.submit} label="submit" readOnly={readOnly} />
       <ScreenState
         state={tasks}
         empty="No tasks on this project."
@@ -351,7 +415,7 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
                             writes={writes}
                             onAccept={() => setAcceptingId(task.id)}
                             onReopen={() => setReopeningId(task.id)}
-                            onMove={() => setFollowTaskId(task.id)}
+                            onTransition={() => setFollowTaskId(task.id)}
                           />
                         ))}
                       </ul>
@@ -520,15 +584,19 @@ function BoardCard({
   writes,
   onAccept,
   onReopen,
-  onMove,
+  onTransition,
 }: {
   task: TaskRefs;
   readOnly: boolean;
   writes: TaskWrites;
   onAccept: () => void;
   onReopen: () => void;
-  /** Told before the PATCH goes out, so the board can follow the card. */
-  onMove: () => void;
+  /**
+   * Told before a write that changes this card's status goes out, so the board
+   * can follow the card into its new column. Both the moves and the submit: a
+   * submit sends the card to In review just as surely as a PATCH does.
+   */
+  onTransition: () => void;
 }) {
   /**
    * A move is a PATCH of `status`, which the contract allows only into `todo`
@@ -582,7 +650,7 @@ function BoardCard({
               aria-disabled={writes.patch.pending ? true : undefined}
               onClick={() => {
                 if (writes.patch.pending) return;
-                onMove();
+                onTransition();
                 void writes.patch.submit({ task, body: { status: target } });
               }}
             >
@@ -593,7 +661,13 @@ function BoardCard({
             action={task.allowed_actions["task.submit"]}
             className="action action--quiet"
             pending={writes.submit.pending}
-            onClick={() => void writes.submit.submit({ task, note: "" })}
+            onClick={() => {
+              // The card leaves this column for In review, which takes this
+              // very button with it: the board is told first, so the keyboard
+              // lands on the card rather than on `<body>`.
+              onTransition();
+              void writes.submit.submit({ task, note: "" });
+            }}
           >
             Submit for review
           </ActionButton>
@@ -671,10 +745,7 @@ function CreateTaskDialog({
       .then(complete);
   };
 
-  const again = () => {
-    if (write.pending) return;
-    void write.retry().then(complete);
-  };
+  const again = () => write.retry().then(complete);
 
   return (
     <Dialog
@@ -871,9 +942,9 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
                 </ActionButton>
               </div>
             )}
-            <WriteNotice write={writes.submit} label="submit" />
-            <WriteNotice write={writes.patch} label="update" />
-            <WriteNotice write={writes.commit} label="scope" />
+            <WriteNotice write={writes.submit} label="submit" readOnly={readOnly} />
+            <WriteNotice write={writes.patch} label="update" readOnly={readOnly} />
+            <WriteNotice write={writes.commit} label="scope" readOnly={readOnly} />
 
             <section className="d-card delivery-task__facts" aria-label="Task fields">
               <dl className="delivery-task__fields">
@@ -1079,6 +1150,12 @@ function EditTaskDialog({
   const detail = deliveryMessage(write.error);
   const fields = detail?.fields ?? {};
 
+  /** A saved edit closes this dialog, whether it was the first attempt or a
+      retry of it: the same intent landing has the same ending. */
+  const complete = (result: { ok: boolean }) => {
+    if (result.ok) onClose();
+  };
+
   const send = () => {
     if (write.pending) return;
     const body: TaskPatch = {};
@@ -1087,9 +1164,7 @@ function EditTaskDialog({
     if (editable.has("weight")) body.weight = Number(weight);
     if (editable.has("milestone_id")) body.milestone_id = milestoneId === "" ? null : Number(milestoneId);
     if (editable.has("assignee_user_id")) body.assignee_user_id = assigneeId === "" ? null : Number(assigneeId);
-    void write.submit({ task, body }).then((result) => {
-      if (result.ok) onClose();
-    });
+    void write.submit({ task, body }).then(complete);
   };
 
   return (
@@ -1198,7 +1273,7 @@ function EditTaskDialog({
         ) : null}
         {editable.size === 0 ? <p className="support">There is nothing on this task you may change.</p> : null}
       </form>
-      <WriteNotice write={write} label="update" />
+      <WriteNotice write={write} label="update" onRetry={() => write.retry().then(complete)} />
     </Dialog>
   );
 }
@@ -1220,6 +1295,20 @@ function ScopeDialog({
   const [reason, setReason] = useState("");
   const label = committed ? "Take out of scope" : "Commit to scope";
   const empty = reason.trim().length === 0;
+
+  /**
+   * What finishing this intent means — an emptied reason and a closed dialog.
+   *
+   * The retry below runs the *same* handler: a retried commit that lands is a
+   * committed task, and leaving the dialog open with its reason and a live
+   * button invited a second press, which is a new intent under a new key and so
+   * a second scope change on the project's history.
+   */
+  const complete = (result: { ok: boolean }) => {
+    if (!result.ok) return;
+    setReason("");
+    onClose();
+  };
 
   return (
     <Dialog
@@ -1250,12 +1339,7 @@ function ScopeDialog({
             aria-disabled={write.pending || empty ? true : undefined}
             onClick={() => {
               if (write.pending || empty) return;
-              void write.submit({ task, reason, on: !committed }).then((result) => {
-                if (result.ok) {
-                  setReason("");
-                  onClose();
-                }
-              });
+              void write.submit({ task, reason, on: !committed }).then(complete);
             }}
           >
             {write.pending ? "Saving…" : label}
@@ -1274,7 +1358,7 @@ function ScopeDialog({
           onChange={(event) => setReason(event.target.value)}
         />
       </div>
-      <WriteNotice write={write} label="scope" />
+      <WriteNotice write={write} label="scope" onRetry={() => write.retry().then(complete)} />
     </Dialog>
   );
 }

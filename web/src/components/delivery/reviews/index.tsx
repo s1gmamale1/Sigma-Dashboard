@@ -40,7 +40,15 @@ import {
   type TaskRefs,
 } from "../../../lib/deliveryApi";
 import { formatTimestamp } from "../../w3/primitives";
-import { AcceptDialog, ActionButton, countLabel, Pagination, ReopenDialog, useCompactShell } from "../shared";
+import {
+  AcceptDialog,
+  ActionButton,
+  countLabel,
+  Pagination,
+  ReopenDialog,
+  resolveAction,
+  useCompactShell,
+} from "../shared";
 import "./reviews.css";
 
 const PAGE_SIZE = 50;
@@ -141,8 +149,26 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
   const byTaskId = (taskId: number | null) =>
     taskId === null ? null : items.find((item) => item.task.id === taskId) ?? null;
   const selected = byTaskId(selectedTaskId);
-  const accepting = byTaskId(acceptingTaskId);
-  const reopening = byTaskId(reopeningTaskId);
+  /**
+   * The row a decision dialog is deciding on — and only while the server still
+   * offers that decision on it.
+   *
+   * "The row is still in the queue" is not the same question. Every write
+   * refetches the queue, and a refetch may answer with the same row carrying a
+   * narrower authority: an acceptance handed to someone else is
+   * `authorized: false`, a submitter accepting their own work is
+   * `SELF_ACCEPTANCE_FORBIDDEN`. The panel's own button reads that same
+   * `ActionState` and disappears with it, so a dialog that kept confirming
+   * would be the one control on the screen still acting on authority the server
+   * has withdrawn.
+   */
+  const decidable = (taskId: number | null, action: "task.accept" | "task.reopen") => {
+    const item = byTaskId(taskId);
+    if (!item) return null;
+    return resolveAction(item.task.allowed_actions?.[action]).visibility === "enabled" ? item : null;
+  };
+  const accepting = decidable(acceptingTaskId, "task.accept");
+  const reopening = decidable(reopeningTaskId, "task.reopen");
 
   const accept = useDeliveryWrite<{ item: ReviewItem; note: string }, TaskOut>({
     run: (v, ctx) =>
@@ -317,8 +343,9 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
         busy={reviews.isFetching}
       />
 
-      {/* `open` is the *live* row, not the press: a row the server has since
-          refused or decided takes its dialog with it. */}
+      {/* `open` is the *live* row and its *live* authority, not the press: a row
+          the server has since refused, decided, or stopped offering this
+          decision on takes its dialog with it. */}
       <AcceptDialog
         open={accepting !== null}
         taskTitle={accepting?.task.title ?? ""}
@@ -531,8 +558,10 @@ function ReviewPanel({
       <p className="support">Waiting since {formatTimestamp(item.waiting_since)}.</p>
       {task.description === "" ? null : <p className="delivery-reviews__description">{task.description}</p>}
       <div className="d-actions">
+        {/* `?.[]`: a 200 whose row omits `allowed_actions` must fail closed —
+            `ActionButton` hides an undefined action — not throw. */}
         <ActionButton
-          action={task.allowed_actions["task.accept"]}
+          action={task.allowed_actions?.["task.accept"]}
           className="action"
           pending={acceptPending}
           onClick={onAccept}
@@ -540,7 +569,7 @@ function ReviewPanel({
           Accept
         </ActionButton>
         <ActionButton
-          action={task.allowed_actions["task.reopen"]}
+          action={task.allowed_actions?.["task.reopen"]}
           className="action action--quiet"
           pending={reopenPending}
           onClick={onReopen}

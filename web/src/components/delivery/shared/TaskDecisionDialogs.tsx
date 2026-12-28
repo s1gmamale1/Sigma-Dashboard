@@ -6,7 +6,7 @@
  * The caller owns the write hook: it knows which object's `version` the route
  * guards and which reads the write invalidates.
  */
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
 import { Dialog } from "./Dialog";
 import { deliveryMessage } from "./errors";
@@ -41,28 +41,52 @@ export interface DecisionDialogProps {
 function retryThenClose(
   onRetry: DecisionDialogProps["onRetry"],
   onClose: () => void,
-): (() => void) | undefined {
+): (() => Promise<void>) | undefined {
   if (!onRetry) return undefined;
-  return () => {
-    void Promise.resolve(onRetry()).then((done) => {
+  return () =>
+    Promise.resolve(onRetry()).then((done) => {
       if (done === true) onClose();
     });
-  };
 }
 
-function WriteProblem({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
+function WriteProblem({ error, onRetry }: { error: unknown; onRetry?: () => Promise<void> }) {
   const detail = deliveryMessage(error);
+  /**
+   * The retry this problem block started.
+   *
+   * Pressing Try again clears the write's error, which empties this block — and
+   * the element deleted is the one the keyboard is on, which drops focus to
+   * `<body>`, outside the dialog's own trap, mid-decision. So the message is
+   * held while its own retry runs and the button stays mounted, focusable and
+   * `aria-disabled`, with the handler refusing the repeat.
+   */
+  const [retrying, setRetrying] = useState(false);
+  const held = useRef<ReturnType<typeof deliveryMessage>>(null);
+  if (detail) held.current = detail;
+  const shown = detail ?? (retrying ? held.current : null);
+
+  const again = () => {
+    if (retrying || !onRetry) return;
+    setRetrying(true);
+    void onRetry().finally(() => setRetrying(false));
+  };
+
   // Always mounted, contents conditional: a `role="alert"` that appears with its
   // text is not reliably announced, and one that leaves the tree takes its own
   // announcement with it.
   return (
     <div className="delivery-dialog__problem" role="alert">
-      {detail ? (
+      {shown ? (
         <>
-          <p className="delivery-dialog__problem-text">{detail.message}</p>
-          {detail.hint ? <p className="support">{detail.hint}</p> : null}
-          {detail.retryable && onRetry ? (
-            <button type="button" className="action action--quiet" onClick={onRetry}>
+          <p className="delivery-dialog__problem-text">{shown.message}</p>
+          {shown.hint ? <p className="support">{shown.hint}</p> : null}
+          {shown.retryable && onRetry ? (
+            <button
+              type="button"
+              className="action action--quiet"
+              aria-disabled={retrying ? true : undefined}
+              onClick={again}
+            >
               Try again
             </button>
           ) : null}

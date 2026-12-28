@@ -13,6 +13,26 @@
    ========================================================================== */
 
 .delivery-board { display: grid; gap: 12px; min-width: 0; }
+
+/* ---- The write notice ---------------------------------------------------
+   Mounted in every state so its `role="alert"` is a live region, and out of
+   the layout while it has nothing to say: `.delivery-board` and
+   `.delivery-task` are gapped grids, so two and three empty notices were
+   costing them 24px and 36px of dead space on every loaded screen. Clipped
+   rather than hidden — `display: none` or `visibility: hidden` would take it
+   out of the accessibility tree, and the keyboard parks here when the retry it
+   was on finishes, which needs it focusable and without a ring on a 1px box. */
+.delivery-work__notice { display: grid; gap: var(--sp-1); min-inline-size: 0; font-size: var(--fs-support); }
+.delivery-work__notice[data-empty="true"] {
+  position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%);
+}
+.delivery-work__notice:focus { outline: none; }
+/* The text fills the column so a long message wraps in it; the control does
+   not — a grid item stretches by default, which drew Try again a full board
+   wide. */
+.delivery-work__notice > .action { justify-self: start; }
+.delivery-work__notice-text { font-weight: 600; color: var(--error); }
+
 .delivery-board__columns {
   display: grid;
   grid-template-columns: repeat(4, minmax(220px, 1fr));

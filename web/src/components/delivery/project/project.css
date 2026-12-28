@@ -246,6 +246,20 @@
   display: flex; flex-wrap: wrap; gap: var(--sp-2);
   margin: 0; padding: 0; list-style: none; min-inline-size: 0;
 }
+/* These three are sentences, not status words: "7 scope changes · 70 added ·
+   30 removed · 2 re-weighted" is around 350px of text, and `.chip`'s own
+   `white-space: nowrap` — right for a one-word status — carried it straight
+   past a 390px viewport. They wrap inside the card instead, with the dot kept
+   on the first line and the capsule grown to the lines it now has. */
+.delivery-overview__chips .chip {
+  white-space: normal;
+  align-items: flex-start;
+  padding-block: 5px;
+  line-height: 1.35;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+.delivery-overview__chips .chip::before { margin-block-start: 0.45em; }
 
 /* The ring. Its sweep is decorative; the counts inside it are the value. */
 .delivery-ring { display: grid; justify-items: center; gap: var(--sp-1); inline-size: 124px; position: relative; }
