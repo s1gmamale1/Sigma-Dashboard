@@ -9,7 +9,7 @@ thread), because the in-memory `db_engine` fixture shares a single connection th
 import re
 import threading
 import time
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -19,12 +19,18 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.app import main, routes, services
-from backend.app.auth import AUTH_STATE_HEADER, AUTH_STATE_PASSWORD_CHANGE, check_password, hash_password
+from backend.app.auth import (
+    AUTH_STATE_HEADER,
+    AUTH_STATE_PASSWORD_CHANGE,
+    RequestCredential,
+    check_password,
+    hash_password,
+)
 from backend.app.db import Base, get_db, utc_now
 from backend.app.models import Goal, GoalLog, SheetSyncRun, User
 from backend.app.platform import read_routes
 from backend.app.platform.read_routes import business_today
-from backend.app.platform.sessions import CSRF_HEADER
+from backend.app.platform.sessions import CSRF_HEADER, hash_token
 from backend.app.redaction import IMPORT_FAILED
 from backend.app.schemas import ChangePasswordRequest, ViperGoalUpsert
 from backend.tests._pg_helper import requires_pg
@@ -442,9 +448,20 @@ def test_password_self_change_loses_race_to_admin_reset_on_sqlite(file_engine, m
         with Session(file_engine) as db:
             user = db.scalar(select(User).where(User.username == "racer"))
             try:
+                # The credential this request authenticated with, captured from the
+                # pre-reset hash exactly as the auth dependency would have. With the W5
+                # recheck in place the self-change now loses this race one step earlier
+                # — at the recheck rather than at the compare-and-swap — but with the
+                # same 401 and the same stored outcome, and the CAS stays as the guard
+                # for the remaining window between that read and the write.
                 routes.apply_password_change(
                     db, user,
                     ChangePasswordRequest(current_password=COOKIE_PASSWORD, new_password=NEW_PASSWORD),
+                    credential=RequestCredential(
+                        kind="bearer", user_id=user.id,
+                        password_hash_digest=hash_token(user.password_hash),
+                        expires_at=utc_now() + timedelta(hours=1),
+                    ),
                 )
                 outcome.append(200)
             except HTTPException as exc:

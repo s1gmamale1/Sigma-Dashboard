@@ -101,7 +101,9 @@ def credential_unauthorized(credential: RequestCredential | None) -> HTTPExcepti
     return HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
 
 
-def recheck_credential(db: Session, credential: RequestCredential) -> None:
+def recheck_credential(
+    db: Session, credential: RequestCredential, *, gate_password: bool = True
+) -> None:
     """Re-resolve `credential` from live rows; raise the dependency's own 401/403.
 
     Cookie sessions: the row must still exist, be unrevoked and unexpired — the three
@@ -116,6 +118,12 @@ def recheck_credential(db: Session, credential: RequestCredential) -> None:
     not turn that into a 401. `must_change_password` *is* decided here, because the
     dependency's 403 runs ahead of every area and object check and a reset that lands
     mid-request has to be refused the same way.
+
+    `gate_password=False` drops only that last check, for the one route whose whole job
+    is to clear the flag: `/auth/change-password` is reachable *because* the account
+    must change its password (`get_current_user` deliberately does not gate it), so
+    rechecking the same credential at the commit boundary must not refuse it. Every
+    other check still applies there.
     """
     user = db.get(User, credential.user_id, populate_existing=True)
     if user is None:
@@ -133,7 +141,8 @@ def recheck_credential(db: Session, credential: RequestCredential) -> None:
         expires_at = credential.expires_at
         if expires_at is None or expires_at <= datetime.now(timezone.utc):
             raise credential_unauthorized(credential)
-    _gate_password(user)
+    if gate_password:
+        _gate_password(user)
 
 
 def hash_password(password: str) -> str:

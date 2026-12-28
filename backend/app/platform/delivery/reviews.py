@@ -29,7 +29,7 @@ from ...models import DeliveryProject, DeliveryProjectMember, DeliveryTask, User
 from ...permissions import require_area
 from ...routes import ok
 from ...schemas import Envelope
-from ..ids import MAX_PLATFORM_ID, MIN_PLATFORM_ID, BoundedIdRoute
+from ..ids import MAX_PLATFORM_ID, MAX_PLATFORM_OFFSET, MIN_PLATFORM_ID, BoundedIdRoute
 from . import authority as authz
 from .hydrate import task_refs
 from .routes import DELIVERY_ERROR_RESPONSES
@@ -262,7 +262,7 @@ def list_reviews(
         default=None, ge=MIN_PLATFORM_ID, le=MAX_PLATFORM_ID
     ),
     limit: int = Query(default=50, ge=1, le=100),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=MAX_PLATFORM_OFFSET),
     user: User = Depends(read_user),
     db: Session = Depends(get_db),
 ) -> Envelope:
