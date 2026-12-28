@@ -562,7 +562,10 @@ and still would not cover the row a concurrent `DELETE /users/{user_id}` is remo
 
 With the lock taken before any row lock, the second such transaction reads the count after the first
 has committed and gets the 409 that already existed; a three-way race ends with one admin standing,
-and a self-demotion racing a delete of the other admin leaves exactly one of the two succeeding.
+and three admins whose removals together cover all three — one of them deleting another while the
+two that would be left retire themselves, so the lanes are issued by *different* admins — end with
+two successes, one coded refusal (**409**, or **403** once the losing lane's own actor has been
+demoted) and one admin standing.
 `delete_user` and `update_user` share the one key, so they serialize against each other too. A
 request that cannot retire an admin — a rename, or `active: true` — takes nothing extra, because the
 decision is read from the payload before anything is locked. SQLite needs nothing here either. The
@@ -588,22 +591,67 @@ decided before the flush and is unchanged.
 
 `POST /api/v1/platform/auth/change-password` charges the per-client login budget (5 failed attempts
 per 60s, shared with `POST /api/v1/platform/auth/login`) for a **wrong current password — 400 — only**.
-Every `401` this route can raise comes from the pre-commit recheck above: the session was revoked or
-expired, the acting account was deleted or deactivated, or the password compare-and-swap lost to an
-admin reset. None of those is a guess, and none is reachable by trying passwords — `get_current_user`
+Every `401` raised by `apply_password_change` — that is, every 401 raised after the reservation is
+taken — comes from a recheck of the credential the request already authenticated with: the session
+was revoked or expired, the acting account was deleted or deactivated, the stored password moved
+between authentication and the row read, or the password compare-and-swap lost to an admin reset.
+(The 401s raised *before* the reservation — a missing or invalid bearer token, a missing session
+cookie, a logged-out session — are the auth dependency's own and never touch the budget either way.)
+None of those is a guess, and none is reachable by trying passwords — `get_current_user`
 has already accepted the credential before the reservation is taken — so charging them let a
 concurrent reset or logout storm spend the budget of everyone behind one NAT, proxy or office
 address and lock them all out of signing in. Those refusals now refund their reservation. The `429`
 after five wrong current passwords is unchanged, and `POST /api/v1/platform/auth/login` is untouched:
 a login that loses the same race is still a failed login and still spends its slot.
 
+#### A double-submitted change-password is a 401, not a charged 400
+
+`apply_password_change` reads the account row (`FOR UPDATE` on PostgreSQL) and then verifies the
+typed current password against it. Between the auth dependency accepting the credential and that
+read, the stored password can move: a double-submitted form, a second tab, or an admin reset commits
+a new hash first. The loser's typed password *was* correct when it authenticated, but it is compared
+against the hash the winner wrote, so the route answered **400 `Current password is incorrect`** —
+and the 400 is the one status this route charges, so **five double-submits from one address locked
+that address out of signing in** for the rest of the 60s window, everyone behind that NAT or proxy
+included.
+
+The stored hash is now compared against the revision the credential authenticated with — the same
+comparison the pre-commit recheck makes, made here because it has to be decided *before* bcrypt —
+and a request whose row has moved is refused with the recheck's own **401 `Invalid session`** (or
+`Invalid token` for the legacy bearer route), which refunds its reservation. No lock is taken and no
+bcrypt runs for that check: it is a digest compare against the hash already in hand.
+
+A genuinely wrong current password against an **unchanged** stored password is unaffected: still
+**400**, still charged, still **429** on the fifth attempt — including when the acting session was
+revoked in the meantime, because the revocation does not move the password column. On SQLite the
+same race was already a 401 (its lock-free `SELECT` let the loser read the *old* hash and the
+recheck catch it one step later); the two engines now refuse it in the same place.
+
+#### Long usernames can be audited
+
+`UserCreate.username` allows 120 characters, and the `/users` writes record the acting account's
+username as `audit_logs.actor` and `"user:" + username` as `audit_logs.resource`. Those columns were
+`varchar(80)` and `varchar(120)`, so on PostgreSQL a username of 116 characters or more overflowed
+the resource with a `StringDataRightTruncation` — a `DataError`, not an `IntegrityError`, so no
+handler classified it and `POST /api/v1/users` answered a bare **500**. (SQLite does not enforce
+`VARCHAR` lengths, so it answered 200 throughout.)
+
+The columns are now `varchar(120)` and `varchar(125)` — exactly the username and `"user:"` plus the
+username — widened on an existing database by migration `0006_audit_log_widths`. Widening a
+`varchar` is a catalogue-only change: no rewrite, no revalidation, every stored value untouched. Its
+**downgrade refuses** rather than truncating: if any stored `actor` is longer than 80 characters or
+any `resource` longer than 120, it names every breach and alters nothing. `UserCreate.username`
+stays at 120; no request shape, response shape or status changes.
+
 #### A session whose account is deleted mid-request answers 401, not 500
 
 Every cookie-authenticated request stamps `auth_sessions.last_used_at` between the session lookup and
 the route body. `DELETE /api/v1/users/{user_id}` removes the account's session rows in the same
 transaction as the account itself, so a request belonging to that account could find its own row gone
-and the stamp matched no rows at all — which escaped as a bare `Internal Server Error` with **no
-`{data, meta, error}` envelope**. It is now the same **401 `Invalid session`** the session lookup
+and the stamp matched no rows at all — which escaped as a **500**, and as a bare
+`Internal Server Error` with **no `{data, meta, error}` envelope** on the legacy `/api/v1` routes;
+under the platform prefix, which has its own handler, the same failure was a 500 *in* the envelope
+(`INTERNAL_ERROR`). It is now the same **401 `Invalid session`** the session lookup
 itself returns when the row is already gone, in the envelope. Only that one condition is converted;
 any other database error still surfaces as the platform prefix's `500 INTERNAL_ERROR`, because a
 transient fault is not a dead session.

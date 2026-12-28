@@ -64,6 +64,11 @@ INDEXES: dict[str, list[str]] = {
 }
 HEAD_REVISION = "0005_review_queue_index"
 PRIOR_REVISION = "0004_project_icons"
+#: The migration head the models now describe. `0006_audit_log_widths` widens two
+#: `audit_logs` columns, so the no-drift comparison below — which is what proves this
+#: revision renders what the models declare — has to be read at the head, not at
+#: `0005`, where those columns are deliberately still narrow.
+MODEL_HEAD_REVISION = "0006_audit_log_widths"
 
 #: What the predicate must mention. Asserted as terms rather than as text because
 #: each server renders it its own way — PostgreSQL stores
@@ -357,10 +362,16 @@ def test_pg_upgrade_downgrade_upgrade_preserves_delivery_task_rows(
         assert _task_rows(engine) == original
 
         # No drift: the gate in `test_alembic_baseline.py` must stay clean, which
-        # is what proves the migration renders what the models declare.
+        # is what proves the migration renders what the models declare. Read at the
+        # head and then wound back to this revision, so the comparison still covers
+        # the indexes created above without owing anything to later revisions.
+        alembic_command.upgrade(config, MODEL_HEAD_REVISION)
         with engine.connect() as conn:
             context = MigrationContext.configure(conn)
             assert compare_metadata(context, Base.metadata) == []
+        alembic_command.downgrade(config, HEAD_REVISION)
+        _assert_review_index(engine)
+        assert _task_rows(engine) == original
 
         alembic_command.downgrade(config, PRIOR_REVISION)
         assert INDEX not in {ix["name"] for ix in inspect(engine).get_indexes("delivery_tasks")}

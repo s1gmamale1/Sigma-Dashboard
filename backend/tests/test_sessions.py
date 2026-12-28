@@ -1869,7 +1869,14 @@ def test_password_rotation_locks_user_before_verification_and_writes(env, monkey
 
 
 def test_self_change_rechecks_hash_after_concurrent_reset(race_env):
-    """A User loaded by auth must be refreshed by the lock query before checking its hash."""
+    """A User loaded by auth must be refreshed by the lock query before checking its hash.
+
+    The refusal is a **401**: the reset moved the stored password away from the revision
+    this credential authenticated against, and that is now compared before bcrypt runs
+    (W5 cleanup item 1), so the request is refused as a dead credential rather than as a
+    wrong password. What the test guards is unchanged — a cached pre-reset hash must not
+    authorize an overwrite, and the reset's password still stands below.
+    """
     from fastapi import HTTPException
 
     from backend.app import routes
@@ -1884,7 +1891,7 @@ def test_self_change_rechecks_hash_after_concurrent_reset(race_env):
             ChangePasswordRequest(current_password=PASSWORD, new_password="synthetic-third-password"),
             _direct_call_request(cached_user), db, cached_user,
         )
-    assert exc.value.status_code == 400
+    assert exc.value.status_code == 401
     db.rollback()
     with production_sessionmaker(engine)() as check:
         current = check.get(User, cached_user.id)

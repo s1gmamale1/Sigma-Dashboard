@@ -289,9 +289,14 @@ class AuditLog(Base):
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    actor: Mapped[str] = mapped_column(String(80), nullable=False)
+    # 120 = `UserCreate.username`'s own limit, and 125 = `"user:"` plus such a username,
+    # which is what the `/users` writes record as the resource. Narrower columns made a
+    # 116-character username a 500 on PostgreSQL (`StringDataRightTruncation`, which is
+    # not an `IntegrityError`, so nothing classified it); `0006_audit_log_widths` widens
+    # them on an existing database.
+    actor: Mapped[str] = mapped_column(String(120), nullable=False)
     action: Mapped[str] = mapped_column(String(120), nullable=False)
-    resource: Mapped[str] = mapped_column(String(120), nullable=False)
+    resource: Mapped[str] = mapped_column(String(125), nullable=False)
     detail_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     # Deleting the account or the project leaves the audit row in place with the

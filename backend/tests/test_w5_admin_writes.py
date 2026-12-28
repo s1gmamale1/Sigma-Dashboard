@@ -39,6 +39,7 @@ import ast
 import inspect
 import pathlib
 import sqlite3
+import textwrap
 import threading
 from datetime import timedelta
 
@@ -430,18 +431,44 @@ def test_the_other_writes_keep_the_password_change_gate(env, monkeypatch):
 # --------------------------------------------------------------------------- #
 
 
+def _call_positions(function) -> dict[str, tuple[int, int]]:
+    """Where each interesting call *really* is, parsed rather than string-searched.
+
+    `ast` sees calls only, so a comment or a docstring that names `db.commit()` — and
+    `create_user` carries one, explaining what used to surface out of it — is not a
+    position. A string search has to choose between `index` (which finds that comment)
+    and `rindex` (which answers "before the **last** commit", not the first, and so lets
+    a real `db.commit()` be inserted ahead of the recheck).
+    """
+    tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
+    found: dict[str, list[tuple[int, int]]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if isinstance(node.func, ast.Name):
+            key = node.func.id
+        elif isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+            key = f"{node.func.value.id}.{node.func.attr}"
+        else:
+            continue
+        found.setdefault(key, []).append((node.lineno, node.col_offset))
+    # `ast.walk` is breadth-first, so sort: the first call in the source, not the first
+    # one the walk happened to reach.
+    return {key: min(positions) for key, positions in found.items()}
+
+
 def test_every_admin_user_write_recheck_runs_before_its_commit():
     """Read out of the source, so a new write cannot be added without the guard."""
     for name in ("create_user", "update_user", "reset_user_password", "_delete_user_locked",
                  "apply_password_change"):
-        source = inspect.getsource(getattr(routes, name))
-        assert "_recheck_acting_credential" in source, name
-        assert "check_credential_expiry" in source, name
-        # `rindex` for the commit: `create_user`'s comment on its new pre-expiry flush
-        # explains what used to surface out of `db.commit()`, and an `index` finds that
-        # mention of the call rather than the call itself.
-        assert source.index("check_credential_expiry") < source.rindex("db.commit()"), name
-        assert source.index("_recheck_acting_credential") < source.rindex("db.commit()"), name
+        positions = _call_positions(getattr(routes, name))
+        assert "_recheck_acting_credential" in positions, name
+        assert "check_credential_expiry" in positions, name
+        assert "db.commit" in positions, name
+        # The *first* real commit: anything this transaction could leave behind is
+        # already durable by then, so both guards have to be strictly ahead of it.
+        assert positions["check_credential_expiry"] < positions["db.commit"], name
+        assert positions["_recheck_acting_credential"] < positions["db.commit"], name
 
 
 def test_apply_password_change_requires_its_credential():
