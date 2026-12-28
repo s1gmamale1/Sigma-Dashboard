@@ -99,10 +99,13 @@ export function MembersPanel({ projectId, addAction }: MembersPanelProps) {
           </table>
         )}
       />
+      {/* A retry is a write, so the compact shell takes its control with every
+          other one — the message it explains stays. */}
       <WriteNotice
         error={patch.error ?? remove.error}
         onRetry={patch.error ? patch.retry : remove.retry}
         pending={patch.pending || remove.pending}
+        readOnly={readOnly}
       />
       {readOnly ? null : (
         <AddMemberForm projectId={projectId} action={addAction} />

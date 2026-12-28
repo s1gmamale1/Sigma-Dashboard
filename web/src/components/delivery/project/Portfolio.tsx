@@ -14,7 +14,7 @@ import { Link } from "react-router-dom";
 
 import { useProjects } from "../../../lib/deliveryApi";
 import type { ProjectList, ProjectSummary } from "../../../lib/deliveryApi";
-import { ActionButton, countLabel, Pagination, useCloseWhenReadOnly, useMobileReadOnly } from "../shared";
+import { ActionButton, countLabel, isActionLive, Pagination, useCloseWhenReadOnly, useMobileReadOnly } from "../shared";
 import { CreateProjectDialog } from "./CreateProjectDialog";
 import { ProgressBar, ScreenState } from "./parts";
 
@@ -37,16 +37,17 @@ export function ProjectPortfolio() {
     [status, offset],
   );
   const projects = useProjects(params);
+  /* The create action, as the latest list read left it — read on every render,
+     because the dialog it opens is a write control and a refetch that withdraws
+     the action has to take that with the button. */
+  const createAction = projects.data?.allowed_actions?.["project.create"];
 
   return (
     <section className="delivery-screen" aria-labelledby="delivery-portfolio-title">
       <header className="delivery-screen__head">
         <h1 className="page-title" id="delivery-portfolio-title">Projects</h1>
         {readOnly ? null : (
-          <ActionButton
-            action={projects.data?.allowed_actions?.["project.create"]}
-            onClick={() => setCreating(true)}
-          >
+          <ActionButton action={createAction} onClick={() => setCreating(true)}>
             New project
           </ActionButton>
         )}
@@ -97,7 +98,11 @@ export function ProjectPortfolio() {
         }
       />
 
-      <CreateProjectDialog open={creating && !readOnly} onClose={() => setCreating(false)} />
+      <CreateProjectDialog
+        open={creating && !readOnly && isActionLive(createAction)}
+        action={createAction}
+        onClose={() => setCreating(false)}
+      />
     </section>
   );
 }

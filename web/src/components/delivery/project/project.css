@@ -376,6 +376,14 @@
    for it. */
 .delivery-notice { display: grid; gap: var(--sp-1); min-inline-size: 0; font-size: var(--fs-support); }
 .delivery-notice[data-empty="true"] { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); }
+/* Clipped rather than hidden: `display: none` or `visibility: hidden` would take
+   it out of the accessibility tree, and the keyboard parks here when the retry
+   it was on finishes — which needs it focusable and without a focus ring drawn
+   around a 1px box. */
+.delivery-notice:focus { outline: none; }
+/* The message fills the column so a long one wraps in it; the control does not —
+   a grid item stretches by default, which drew Try again a whole panel wide. */
+.delivery-notice > .action { justify-self: start; }
 .delivery-notice__message { font-weight: 600; color: var(--error); }
 
 /* ---- 11. Mobile ---------------------------------------------------------

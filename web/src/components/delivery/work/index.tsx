@@ -60,7 +60,7 @@ import {
   ReopenDialog,
   countLabel,
   deliveryMessage,
-  resolveAction,
+  isActionLive,
   useCloseWhenReadOnly,
   useMobileReadOnly,
 } from "../shared";
@@ -315,8 +315,25 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
   const loaded = tasks.data?.items;
   const byId = (taskId: number | null) =>
     taskId === null ? null : loaded?.find((task) => task.id === taskId) ?? null;
-  const accepting = byId(acceptingId);
-  const reopening = byId(reopeningId);
+  /**
+   * The card a decision dialog is deciding on — and only while the server still
+   * offers that decision on it.
+   *
+   * "The card is still on the board" is not the same question. Every write
+   * refetches the board, and a refetch may answer with the same card carrying a
+   * narrower authority; the card's own button reads that `ActionState` and
+   * disappears with it, so a dialog gated on the record alone was the one
+   * control left acting on authority the server had withdrawn.
+   */
+  const decidable = (taskId: number | null, action: "task.accept" | "task.reopen") => {
+    const task = byId(taskId);
+    if (!task) return null;
+    return isActionLive(task.allowed_actions?.[action]) ? task : null;
+  };
+  const accepting = decidable(acceptingId, "task.accept");
+  const reopening = decidable(reopeningId, "task.reopen");
+  /** The new-task dialog is a write control too, under the project's own action. */
+  const canCreate = isActionLive(project.data?.allowed_actions?.["task.create"]);
   const closeDialogs = useCallback(() => {
     setCreating(false);
     setAcceptingId(null);
@@ -395,7 +412,7 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
                       </p>
                       {status === "todo" && !readOnly ? (
                         <ActionButton
-                          action={project.data?.allowed_actions["task.create"]}
+                          action={project.data?.allowed_actions?.["task.create"]}
                           className="action action--quiet"
                           onClick={() => setCreating(true)}
                         >
@@ -434,21 +451,24 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
         )}
       />
       <CreateTaskDialog
-        open={creating && !readOnly}
+        open={creating && !readOnly && canCreate}
+        authorized={canCreate}
         onClose={() => setCreating(false)}
         milestones={milestones.data}
         members={members.data}
         write={writes.create}
       />
-      {/* Open while the *live* board still has the row, and never while the
-          shell is read-only. */}
+      {/* Open while the *live* board still offers this decision on this row, and
+          never while the shell is read-only. Both handlers ask that same
+          question again as they run — a retry is the same request once more, so
+          it is refused on the same fact the confirm is. */}
       <AcceptDialog
         open={accepting !== null && !readOnly}
         taskTitle={accepting?.title ?? ""}
         onClose={() => setAcceptingId(null)}
         pending={writes.accept.pending}
         error={writes.accept.error}
-        onRetry={async () => (await writes.accept.retry()).ok}
+        onRetry={async () => (accepting ? (await writes.accept.retry()).ok : false)}
         onConfirm={async (note) => {
           if (!accepting) return false;
           return (await writes.accept.submit({ task: accepting, note })).ok;
@@ -460,7 +480,7 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
         onClose={() => setReopeningId(null)}
         pending={writes.reopen.pending}
         error={writes.reopen.error}
-        onRetry={async () => (await writes.reopen.retry()).ok}
+        onRetry={async () => (reopening ? (await writes.reopen.retry()).ok : false)}
         onConfirm={async (reason) => {
           if (!reopening) return false;
           return (await writes.reopen.submit({ task: reopening, reason })).ok;
@@ -604,7 +624,7 @@ function BoardCard({
    * pair is reached through its own action — submit, accept or reopen — so it is
    * not offered twice.
    */
-  const canUpdate = resolveAction(task.allowed_actions["task.update"]).visibility === "enabled";
+  const canUpdate = isActionLive(task.allowed_actions?.["task.update"]);
   const moves: PatchableStatus[] = canUpdate
     ? task.allowed_status_targets.filter(
         (target): target is PatchableStatus => isPatchable(target) && isPatchable(task.status),
@@ -658,7 +678,7 @@ function BoardCard({
             </button>
           ))}
           <ActionButton
-            action={task.allowed_actions["task.submit"]}
+            action={task.allowed_actions?.["task.submit"]}
             className="action action--quiet"
             pending={writes.submit.pending}
             onClick={() => {
@@ -671,10 +691,10 @@ function BoardCard({
           >
             Submit for review
           </ActionButton>
-          <ActionButton action={task.allowed_actions["task.accept"]} className="action action--quiet" onClick={onAccept}>
+          <ActionButton action={task.allowed_actions?.["task.accept"]} className="action action--quiet" onClick={onAccept}>
             Accept
           </ActionButton>
-          <ActionButton action={task.allowed_actions["task.reopen"]} className="action action--quiet" onClick={onReopen}>
+          <ActionButton action={task.allowed_actions?.["task.reopen"]} className="action action--quiet" onClick={onReopen}>
             Reopen
           </ActionButton>
         </div>
@@ -692,12 +712,19 @@ function BoardCard({
  */
 function CreateTaskDialog({
   open,
+  authorized,
   onClose,
   milestones,
   members,
   write,
 }: {
   open: boolean;
+  /**
+   * `task.create`, as the latest read left it. The caller already closes this
+   * dialog when the server withdraws it; the handlers below refuse on the same
+   * fact, so a press that raced the refetch cannot get a request out either.
+   */
+  authorized: boolean;
   onClose: () => void;
   milestones: MilestoneList | undefined;
   members: MemberList | undefined;
@@ -731,7 +758,7 @@ function CreateTaskDialog({
   };
 
   const send = () => {
-    if (write.pending || !usable) return;
+    if (write.pending || !usable || !authorized) return;
     void write
       .submit({
         body: {
@@ -745,7 +772,7 @@ function CreateTaskDialog({
       .then(complete);
   };
 
-  const again = () => write.retry().then(complete);
+  const again = () => (authorized ? write.retry().then(complete) : Promise.resolve());
 
   return (
     <Dialog
@@ -892,7 +919,25 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
       <ScreenState
         state={task}
         empty="This task is not available."
-        ready={(data) => (
+        ready={(data) => {
+          /**
+           * Each dialog's own action, as the *latest* read left it.
+           *
+           * The board holds a task id and re-reads the row; this screen holds a
+           * boolean, so the record it is open over is `data` and the authority
+           * has to be re-asked on every render from `data` itself. Without it a
+           * refetch that withdrew `task.accept` — an acceptance handed to
+           * someone else, a submitter who may not accept their own work — left
+           * the dialog open and still submitting, while the Accept button
+           * behind it had already gone.
+           */
+          const live = {
+            accept: isActionLive(data.allowed_actions?.["task.accept"]),
+            reopen: isActionLive(data.allowed_actions?.["task.reopen"]),
+            update: isActionLive(data.allowed_actions?.["task.update"]),
+            scope: isActionLive(data.allowed_actions?.[data.committed ? "task.uncommit" : "task.commit"]),
+          };
+          return (
           <>
             <header className="delivery-task__head">
               <h2 className="delivery-task__title">{data.title}</h2>
@@ -909,32 +954,32 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
             {readOnly ? null : (
               <div className="d-actions delivery-task__actions">
                 <ActionButton
-                  action={data.allowed_actions["task.update"]}
+                  action={data.allowed_actions?.["task.update"]}
                   className="action action--quiet"
                   onClick={() => setEditing(true)}
                 >
                   Edit task
                 </ActionButton>
                 <ActionButton
-                  action={data.allowed_actions["task.submit"]}
+                  action={data.allowed_actions?.["task.submit"]}
                   className="action action--quiet"
                   pending={writes.submit.pending}
                   onClick={() => void writes.submit.submit({ task: data, note: "" })}
                 >
                   Submit for review
                 </ActionButton>
-                <ActionButton action={data.allowed_actions["task.accept"]} className="action" onClick={() => setAccepting(true)}>
+                <ActionButton action={data.allowed_actions?.["task.accept"]} className="action" onClick={() => setAccepting(true)}>
                   Accept
                 </ActionButton>
                 <ActionButton
-                  action={data.allowed_actions["task.reopen"]}
+                  action={data.allowed_actions?.["task.reopen"]}
                   className="action action--quiet"
                   onClick={() => setReopening(true)}
                 >
                   Reopen
                 </ActionButton>
                 <ActionButton
-                  action={data.allowed_actions[data.committed ? "task.uncommit" : "task.commit"]}
+                  action={data.allowed_actions?.[data.committed ? "task.uncommit" : "task.commit"]}
                   className="action action--quiet"
                   onClick={() => setScoping(true)}
                 >
@@ -1006,9 +1051,10 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
               />
             </section>
 
-            {editing && !readOnly ? (
+            {editing && !readOnly && live.update ? (
               <EditTaskDialog
                 task={data}
+                authorized={live.update}
                 milestones={milestones.data}
                 members={members.data}
                 write={writes.patch}
@@ -1017,32 +1063,38 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
             ) : null}
 
             <AcceptDialog
-              open={accepting && !readOnly}
+              open={accepting && !readOnly && live.accept}
               taskTitle={data.title}
               onClose={() => setAccepting(false)}
               pending={writes.accept.pending}
               error={writes.accept.error}
-              onRetry={async () => (await writes.accept.retry()).ok}
-              onConfirm={async (note) => (await writes.accept.submit({ task: data, note })).ok}
+              onRetry={async () => (live.accept ? (await writes.accept.retry()).ok : false)}
+              onConfirm={async (note) =>
+                live.accept ? (await writes.accept.submit({ task: data, note })).ok : false
+              }
             />
             <ReopenDialog
-              open={reopening && !readOnly}
+              open={reopening && !readOnly && live.reopen}
               taskTitle={data.title}
               onClose={() => setReopening(false)}
               pending={writes.reopen.pending}
               error={writes.reopen.error}
-              onRetry={async () => (await writes.reopen.retry()).ok}
-              onConfirm={async (reason) => (await writes.reopen.submit({ task: data, reason })).ok}
+              onRetry={async () => (live.reopen ? (await writes.reopen.retry()).ok : false)}
+              onConfirm={async (reason) =>
+                live.reopen ? (await writes.reopen.submit({ task: data, reason })).ok : false
+              }
             />
             <ScopeDialog
-              open={scoping && !readOnly}
+              open={scoping && !readOnly && live.scope}
+              authorized={live.scope}
               committed={data.committed}
               onClose={() => setScoping(false)}
               write={writes.commit}
               task={data}
             />
           </>
-        )}
+          );
+        }}
       />
     </article>
   );
@@ -1130,12 +1182,16 @@ const EDITABLE_LABEL: Record<string, string> = {
 
 function EditTaskDialog({
   task,
+  authorized,
   milestones,
   members,
   write,
   onClose,
 }: {
   task: TaskDetail;
+  /** `task.update`, as the latest read left it. The caller unmounts this dialog
+      when the server withdraws it; the handlers refuse on the same fact. */
+  authorized: boolean;
   milestones: MilestoneList | undefined;
   members: MemberList | undefined;
   write: TaskWrites["patch"];
@@ -1157,7 +1213,7 @@ function EditTaskDialog({
   };
 
   const send = () => {
-    if (write.pending) return;
+    if (write.pending || !authorized) return;
     const body: TaskPatch = {};
     if (editable.has("title")) body.title = title;
     if (editable.has("description")) body.description = description;
@@ -1273,7 +1329,11 @@ function EditTaskDialog({
         ) : null}
         {editable.size === 0 ? <p className="support">There is nothing on this task you may change.</p> : null}
       </form>
-      <WriteNotice write={write} label="update" onRetry={() => write.retry().then(complete)} />
+      <WriteNotice
+        write={write}
+        label="update"
+        onRetry={() => (authorized ? write.retry().then(complete) : Promise.resolve())}
+      />
     </Dialog>
   );
 }
@@ -1281,12 +1341,16 @@ function EditTaskDialog({
 /** Commit and uncommit: one route each, one required reason, one dialog. */
 function ScopeDialog({
   open,
+  authorized,
   committed,
   onClose,
   write,
   task,
 }: {
   open: boolean;
+  /** `task.commit` or `task.uncommit` — whichever this dialog is about — as the
+      latest read left it. */
+  authorized: boolean;
   committed: boolean;
   onClose: () => void;
   write: TaskWrites["commit"];
@@ -1338,7 +1402,7 @@ function ScopeDialog({
             className="action"
             aria-disabled={write.pending || empty ? true : undefined}
             onClick={() => {
-              if (write.pending || empty) return;
+              if (write.pending || empty || !authorized) return;
               void write.submit({ task, reason, on: !committed }).then(complete);
             }}
           >
@@ -1358,7 +1422,11 @@ function ScopeDialog({
           onChange={(event) => setReason(event.target.value)}
         />
       </div>
-      <WriteNotice write={write} label="scope" onRetry={() => write.retry().then(complete)} />
+      <WriteNotice
+        write={write}
+        label="scope"
+        onRetry={() => (authorized ? write.retry().then(complete) : Promise.resolve())}
+      />
     </Dialog>
   );
 }

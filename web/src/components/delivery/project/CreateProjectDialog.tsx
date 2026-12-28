@@ -12,16 +12,24 @@ import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import { deliveryApi, deliveryKeys, useDeliveryWrite } from "../../../lib/deliveryApi";
-import type { ProjectCreate, ProjectOut } from "../../../lib/deliveryApi";
-import { Dialog } from "../shared";
+import type { ActionState, ProjectCreate, ProjectOut } from "../../../lib/deliveryApi";
+import { Dialog, isActionLive } from "../shared";
 import { WriteNotice } from "./parts";
 
 export interface CreateProjectDialogProps {
   open: boolean;
+  /**
+   * `project.create` from the live list read.
+   *
+   * The portfolio closes this dialog when the server withdraws it; the handlers
+   * here refuse on the same fact, so a press that raced the refetch sends
+   * nothing. An absent action fails closed, which is also the authority rule.
+   */
+  action: ActionState | undefined;
   onClose: () => void;
 }
 
-export function CreateProjectDialog({ open, onClose }: CreateProjectDialogProps) {
+export function CreateProjectDialog({ open, action, onClose }: CreateProjectDialogProps) {
   const navigate = useNavigate();
   const [name, setName] = useState("");
   const [slug, setSlug] = useState("");
@@ -42,8 +50,10 @@ export function CreateProjectDialog({ open, onClose }: CreateProjectDialogProps)
     },
   });
 
+  const authorized = isActionLive(action);
+
   const submit = () => {
-    if (create.pending) return;
+    if (create.pending || !authorized) return;
     void create.submit({ name: name.trim(), slug: slug.trim(), description: description.trim() });
   };
 
@@ -94,7 +104,11 @@ export function CreateProjectDialog({ open, onClose }: CreateProjectDialogProps)
           readOnly={create.pending}
           onChange={(event) => setDescription(event.target.value)}
         />
-        <WriteNotice error={create.error} onRetry={create.retry} pending={create.pending} />
+        <WriteNotice
+          error={create.error}
+          onRetry={authorized ? create.retry : undefined}
+          pending={create.pending}
+        />
       </form>
     </Dialog>
   );

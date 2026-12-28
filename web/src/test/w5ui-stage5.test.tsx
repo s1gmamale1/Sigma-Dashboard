@@ -142,7 +142,11 @@ describe("the board past the route's 100-item ceiling", () => {
     // The column head states a count rather than "shown" once the board holds
     // everything the server counted.
     expect(within(todo).getByText(/150 tasks ·/)).toBeInTheDocument();
-  });
+    // Three pages is the smallest board that reaches past the route's 100-item
+    // ceiling, so this case renders 150 cards and re-renders them twice. That is
+    // ~2.5s of jsdom on its own and has crossed the 5s default under a loaded
+    // box; the margin is the only thing being bought here.
+  }, 20000);
 
   it("never asks for more than the route's own ceiling in one request", async () => {
     mount(<WorkBoard projectId={12} />, "/projects/12/work");

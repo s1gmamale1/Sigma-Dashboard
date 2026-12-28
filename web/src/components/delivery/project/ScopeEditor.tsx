@@ -23,7 +23,7 @@ import {
 } from "../../../lib/deliveryApi";
 import type { ProgressOut, TaskOut, TaskRefs } from "../../../lib/deliveryApi";
 import { formatTimestamp } from "../../w3/primitives";
-import { ActionButton, Dialog, useCloseWhenReadOnly, useMobileReadOnly } from "../shared";
+import { ActionButton, Dialog, isActionLive, useCloseWhenReadOnly, useMobileReadOnly } from "../shared";
 import { Panel, WriteNotice } from "./parts";
 
 const HISTORY_LIMIT = 5;
@@ -60,6 +60,23 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
     intent && intent.kind !== "baseline"
       ? tasks.data?.items.find((task) => task.id === intent.taskId) ?? null
       : null;
+  /**
+   * Is the server still offering *this* intent?
+   *
+   * "The row is still in the list" is not the same question. Every write
+   * refetches the project's reads, and a refetch may answer with the same task
+   * carrying a narrower authority — or with the baseline action withdrawn
+   * because this visitor was demoted. The row's own button reads that
+   * `ActionState` and disappears with it, so a dialog gated on the record alone
+   * was the one control left acting on authority the server had withdrawn.
+   */
+  const intentLive =
+    intent === null
+      ? false
+      : intent.kind === "baseline"
+        ? isActionLive(project.data?.allowed_actions?.["scope.baseline_set"])
+        : intentTask !== null &&
+          isActionLive(intentTask.allowed_actions?.[intent.kind === "commit" ? "task.commit" : "task.uncommit"]);
 
   const baseline = useDeliveryWrite<{ reason: string }, unknown>({
     run: (body, ctx) =>
@@ -94,12 +111,14 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
   const pending = baseline.pending || scopeTask.pending;
 
   const submit = () => {
-    if (!intent || pending) return;
+    // Refused closed on the live action, not only on the record: the row may
+    // have been refused or deleted, or this change withdrawn, while the dialog
+    // was open.
+    if (!intent || pending || readOnly || !intentLive) return;
     if (intent.kind === "baseline") {
       void baseline.submit({ reason: reason.trim() });
       return;
     }
-    // The row may have been refused or deleted while the dialog was open.
     if (!intentTask) return;
     void scopeTask.submit({ task: intentTask, commit: intent.kind === "commit", reason: reason.trim() });
   };
@@ -177,7 +196,7 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
       )}
 
       <Dialog
-        open={intent !== null && !readOnly && (intent.kind === "baseline" || intentTask !== null)}
+        open={intentLive && !readOnly}
         title={
           intent?.kind === "baseline"
             ? "Set the scope baseline"
@@ -211,8 +230,9 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
           />
           <WriteNotice
             error={baseline.error ?? scopeTask.error}
-            onRetry={baseline.error ? baseline.retry : scopeTask.retry}
+            onRetry={intentLive ? (baseline.error ? baseline.retry : scopeTask.retry) : undefined}
             pending={pending}
+            readOnly={readOnly}
           />
         </form>
       </Dialog>

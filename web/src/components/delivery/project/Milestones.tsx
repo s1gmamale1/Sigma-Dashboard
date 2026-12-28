@@ -22,7 +22,7 @@ import {
 } from "../../../lib/deliveryApi";
 import type { DeletedOut, MilestoneList, MilestoneOut, MilestonePatch } from "../../../lib/deliveryApi";
 import { formatDate } from "../../w3/primitives";
-import { ActionButton, Dialog, useCloseWhenReadOnly, useMobileReadOnly } from "../shared";
+import { ActionButton, Dialog, isActionLive, useCloseWhenReadOnly, useMobileReadOnly } from "../shared";
 import { Panel, ScreenState, WriteNotice } from "./parts";
 
 type Milestone = MilestoneList["items"][number];
@@ -47,8 +47,20 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
    */
   const [editingId, setEditingId] = useState<number | "new" | null>(null);
   const rows = milestones.data?.items;
+  const row: Milestone | null = editingId === "new" ? null : rows?.find((item) => item.id === editingId) ?? null;
+  /**
+   * The create action, as the latest read left it — and the edited row's own.
+   *
+   * "The row is still in the list" is not the same question as "the server is
+   * still offering this edit": a refetch may answer with the same milestone
+   * carrying a narrower authority, and the card's Edit button reads that
+   * `ActionState` and disappears with it. A dialog gated on the record alone was
+   * the one control left acting on authority the server had withdrawn.
+   */
+  const canCreate = isActionLive(project.data?.allowed_actions?.["milestone.create"]);
+  const canEdit = row !== null && isActionLive(row.allowed_actions?.["milestone.update"]);
   const editing: Milestone | "new" | null =
-    editingId === "new" ? "new" : rows?.find((row) => row.id === editingId) ?? null;
+    editingId === "new" ? (canCreate ? "new" : null) : canEdit ? row : null;
   useCloseWhenReadOnly(readOnly, () => setEditingId(null));
 
   const patch = useDeliveryWrite<{ milestone: Milestone; body: MilestonePatch }, MilestoneOut>({
@@ -116,10 +128,13 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
             )
           }
         />
+        {/* A retry is a write, so the compact shell takes its control with
+            every other one — the message it explains stays. */}
         <WriteNotice
           error={patch.error ?? remove.error}
           onRetry={patch.error ? patch.retry : remove.retry}
           pending={patch.pending || remove.pending}
+          readOnly={readOnly}
         />
       </Panel>
 
@@ -128,9 +143,13 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
       <MilestoneDialog
         projectId={projectId}
         target={readOnly ? null : editing}
+        canCreate={canCreate && !readOnly}
         onClose={() => setEditingId(null)}
         onPatch={(body) => {
-          if (editing && editing !== "new") void patch.submit({ milestone: editing, body });
+          // The row may have been refused, deleted, or had this edit withdrawn
+          // while the dialog was open.
+          if (readOnly || !canEdit || row === null) return;
+          void patch.submit({ milestone: row, body });
         }}
         patchPending={patch.pending}
         patchError={patch.error}
@@ -186,10 +205,14 @@ function MilestoneCard({
 
 /** One dialog for both create and edit: the same fields, two different writes. */
 function MilestoneDialog({
-  projectId, target, onClose, onPatch, patchPending, patchError, onPatchRetry,
+  projectId, target, canCreate, onClose, onPatch, patchPending, patchError, onPatchRetry,
 }: {
   projectId: number;
   target: Milestone | "new" | null;
+  /** `milestone.create`, as the latest read left it. The caller already closes
+      this dialog when the server withdraws it; the create handler below refuses
+      on the same fact, so a press that raced the refetch sends nothing. */
+  canCreate: boolean;
   onClose: () => void;
   onPatch: (body: MilestonePatch) => void;
   patchPending: boolean;
@@ -225,6 +248,7 @@ function MilestoneDialog({
   const submit = () => {
     if (pending) return;
     if (creating) {
+      if (!canCreate) return;
       void create.submit({
         title: title.trim(),
         description: description.trim(),
@@ -266,7 +290,7 @@ function MilestoneDialog({
         <input id="milestone-due" className="field" type="date" value={dueDate} readOnly={pending} onChange={(event) => setDueDate(event.target.value)} />
         <WriteNotice
           error={creating ? create.error : patchError}
-          onRetry={creating ? create.retry : onPatchRetry}
+          onRetry={creating ? (canCreate ? create.retry : undefined) : onPatchRetry}
           pending={pending}
         />
       </form>

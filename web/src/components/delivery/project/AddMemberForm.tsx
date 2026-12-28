@@ -32,6 +32,7 @@ import {
   useProjectMemberCandidates,
 } from "../../../lib/deliveryApi";
 import type { ActionState, MemberCandidateList, MemberOut } from "../../../lib/deliveryApi";
+import { isActionLive } from "../shared";
 import { ScreenState, WriteNotice } from "./parts";
 
 /** One page of the picker. The route allows 1–100; a picker wants a short list. */
@@ -46,7 +47,11 @@ export interface AddMemberFormProps {
 export function AddMemberForm({ projectId, action }: AddMemberFormProps) {
   // `authorized: false` renders nothing at all — the contract guarantees no
   // reason there, so there is nothing to explain — and asks for nothing either.
-  const authorized = action?.authorized === true;
+  // Read on every render from the project record the panel re-reads, so a
+  // refetch that withdraws `member.add` takes this form with it; `isActionLive`
+  // rather than `authorized` so an add the server has already ruled out does not
+  // get a picker and a candidate read either.
+  const authorized = isActionLive(action);
 
   const [draft, setDraft] = useState("");
   const [q, setQ] = useState("");
@@ -90,7 +95,7 @@ export function AddMemberForm({ projectId, action }: AddMemberFormProps) {
 
   const submit = () => {
     const id = Number(userId);
-    if (add.pending || !Number.isSafeInteger(id) || id <= 0) return;
+    if (add.pending || !authorized || !Number.isSafeInteger(id) || id <= 0) return;
     void add.submit({ user_id: id, kind: effectiveKind });
   };
 

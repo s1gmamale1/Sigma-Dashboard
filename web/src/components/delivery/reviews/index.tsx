@@ -44,9 +44,9 @@ import {
   AcceptDialog,
   ActionButton,
   countLabel,
+  isActionLive,
   Pagination,
   ReopenDialog,
-  resolveAction,
   useCompactShell,
 } from "../shared";
 import "./reviews.css";
@@ -160,12 +160,13 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
    * `SELF_ACCEPTANCE_FORBIDDEN`. The panel's own button reads that same
    * `ActionState` and disappears with it, so a dialog that kept confirming
    * would be the one control on the screen still acting on authority the server
-   * has withdrawn.
+   * has withdrawn. `isActionLive` is the shared form of that rule — every write
+   * surface in the area asks it, so there is one answer rather than seven.
    */
   const decidable = (taskId: number | null, action: "task.accept" | "task.reopen") => {
     const item = byTaskId(taskId);
     if (!item) return null;
-    return resolveAction(item.task.allowed_actions?.[action]).visibility === "enabled" ? item : null;
+    return isActionLive(item.task.allowed_actions?.[action]) ? item : null;
   };
   const accepting = decidable(acceptingTaskId, "task.accept");
   const reopening = decidable(reopeningTaskId, "task.reopen");
@@ -345,14 +346,16 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
 
       {/* `open` is the *live* row and its *live* authority, not the press: a row
           the server has since refused, decided, or stopped offering this
-          decision on takes its dialog with it. */}
+          decision on takes its dialog with it. Both handlers re-ask it as they
+          run — a retry is the same request once more, so it is refused on the
+          same fact the confirm is. */}
       <AcceptDialog
         open={accepting !== null}
         taskTitle={accepting?.task.title ?? ""}
         onClose={() => setAcceptingTaskId(null)}
         pending={accept.pending}
         error={accept.error}
-        onRetry={async () => (await accept.retry()).ok}
+        onRetry={async () => (accepting ? (await accept.retry()).ok : false)}
         onConfirm={async (note) => {
           if (!accepting) return false;
           return (await accept.submit({ item: accepting, note })).ok;
@@ -364,7 +367,7 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
         onClose={() => setReopeningTaskId(null)}
         pending={reopen.pending}
         error={reopen.error}
-        onRetry={async () => (await reopen.retry()).ok}
+        onRetry={async () => (reopening ? (await reopen.retry()).ok : false)}
         onConfirm={async (reason) => {
           if (!reopening) return false;
           return (await reopen.submit({ item: reopening, reason })).ok;

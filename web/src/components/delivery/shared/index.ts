@@ -4,7 +4,7 @@
 import "./delivery.css";
 import "./shared.css";
 
-export { ActionButton, resolveAction } from "./actions";
+export { ActionButton, isActionLive, resolveAction } from "./actions";
 export type { ActionVisibility, ResolvedAction } from "./actions";
 export { deliveryMessage, reasonText } from "./errors";
 export type { DeliveryErrorKind, DeliveryMessage } from "./errors";

@@ -18,7 +18,7 @@ import { useEffect, useRef, useState } from "react";
 import { ApiError, isPasswordChangeRequired } from "../../../lib/api";
 import { deliveryApi, projectReadKeys, useDeliveryRefusal, useDeliveryWrite } from "../../../lib/deliveryApi";
 import type { DeletedOut, IconDetail, IconUploaded } from "../../../lib/deliveryApi";
-import { ActionButton } from "../shared";
+import { ActionButton, isActionLive } from "../shared";
 import { WriteNotice } from "./parts";
 
 /** The client-side hint. The server's own cap is what actually decides. */
@@ -117,6 +117,9 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
   const onPick = (file: File | null) => {
     setHint(null);
     if (!file) return;
+    // The control is rendered from the live action; the handler refuses on the
+    // same fact, so a pick that raced a refetch uploads nothing.
+    if (!isActionLive(uploadAction) || readOnly) return;
     if (file.size > SIZE_HINT_BYTES) {
       setHint("That image is over 2 MB. Use a smaller one.");
       if (inputRef.current) inputRef.current.value = "";
@@ -137,8 +140,12 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
      a stacked "Remove icon" button under the project's name is chrome standing
      where the header should be reading the project's identity. */
   const [open, setOpen] = useState(false);
-  const canUpload = uploadAction?.authorized === true;
-  const canRemove = icon !== null && icon.allowed_actions?.["icon.delete"] !== undefined;
+  /* `isActionLive`, not `authorized === true`: this disclosure stays open across
+     a refetch, so an `eligible: false` the server has already decided would
+     otherwise leave a picker that uploads into a refusal. The file input cannot
+     carry a reason the way `ActionButton` does, so it fails closed instead. */
+  const canUpload = isActionLive(uploadAction);
+  const canRemove = icon !== null && isActionLive(icon.allowed_actions?.["icon.delete"]);
 
   return (
     <div className="delivery-icon">
@@ -197,7 +204,10 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
                   action={icon.allowed_actions?.["icon.delete"]}
                   pending={remove.pending}
                   className="action action--quiet"
-                  onClick={() => void remove.submit(undefined)}
+                  /* The button is drawn from the live action; the handler
+                     refuses on the same fact, so a press that raced a refetch
+                     deletes nothing. */
+                  onClick={() => { if (canRemove && !readOnly) void remove.submit(undefined); }}
                 >
                   Remove icon
                 </ActionButton>
@@ -205,8 +215,9 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
               {hint ? <p className="support" role="status">{hint}</p> : null}
               <WriteNotice
                 error={error instanceof ApiError ? error : null}
-                onRetry={upload.error ? upload.retry : remove.retry}
+                onRetry={upload.error ? (canUpload ? upload.retry : undefined) : canRemove ? remove.retry : undefined}
                 pending={upload.pending || remove.pending}
+                readOnly={readOnly}
               />
             </div>
           ) : null}

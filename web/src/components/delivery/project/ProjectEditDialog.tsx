@@ -12,7 +12,7 @@ import { useEffect, useState } from "react";
 
 import { deliveryApi, projectReadKeys, useDeliveryWrite } from "../../../lib/deliveryApi";
 import type { ProjectDetail, ProjectPatch } from "../../../lib/deliveryApi";
-import { Dialog } from "../shared";
+import { Dialog, isActionLive } from "../shared";
 import { WriteNotice } from "./parts";
 
 export interface ProjectEditDialogProps {
@@ -44,6 +44,17 @@ export function ProjectEditDialog({ open, project, version, onClose }: ProjectEd
   });
 
   const archived = project.status === "archived";
+  /**
+   * `project.update`, as the latest read left it — both controls below write
+   * through that one action, so both read it.
+   *
+   * `project` is the live record the shell re-reads, not a snapshot, so a
+   * refetch that demotes the visitor mid-edit is seen here on the next render.
+   * The shell closes this dialog on the same fact; these handlers refuse on it
+   * so a press that raced the refetch cannot get a PATCH out either.
+   */
+  const authorized = isActionLive(project.allowed_actions?.["project.update"]);
+  const blocked = patch.pending || !authorized;
 
   return (
     <Dialog
@@ -57,7 +68,7 @@ export function ProjectEditDialog({ open, project, version, onClose }: ProjectEd
             type="button"
             className="action action--quiet"
             aria-disabled={patch.pending ? true : undefined}
-            onClick={() => { if (!patch.pending) void patch.submit({ status: archived ? "active" : "archived" }); }}
+            onClick={() => { if (!blocked) void patch.submit({ status: archived ? "active" : "archived" }); }}
           >
             {archived ? "Restore project" : "Archive project"}
           </button>
@@ -65,7 +76,7 @@ export function ProjectEditDialog({ open, project, version, onClose }: ProjectEd
             type="button"
             className="action"
             aria-disabled={patch.pending ? true : undefined}
-            onClick={() => { if (!patch.pending) void patch.submit({ name: name.trim(), description: description.trim() }); }}
+            onClick={() => { if (!blocked) void patch.submit({ name: name.trim(), description: description.trim() }); }}
           >
             Save changes
           </button>
@@ -92,7 +103,11 @@ export function ProjectEditDialog({ open, project, version, onClose }: ProjectEd
         />
         {/* The short name is not editable: no field on the patch accepts it. */}
         <p className="support">Short name: {project.slug}</p>
-        <WriteNotice error={patch.error} onRetry={patch.retry} pending={patch.pending} />
+        <WriteNotice
+          error={patch.error}
+          onRetry={authorized ? patch.retry : undefined}
+          pending={patch.pending}
+        />
       </form>
     </Dialog>
   );

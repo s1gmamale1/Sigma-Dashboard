@@ -16,7 +16,7 @@ import { NavLink, Outlet, useOutletContext, useParams } from "react-router-dom";
 import NotFoundPage from "../../../routes/NotFoundPage";
 import { useCrumbTitle } from "../../../app/crumbTitles";
 import { parseRecordId, useProject } from "../../../lib/deliveryApi";
-import { ActionButton, countLabel, useCloseWhenReadOnly, useMobileReadOnly } from "../shared";
+import { ActionButton, countLabel, isActionLive, useCloseWhenReadOnly, useMobileReadOnly } from "../shared";
 import { IconPanel } from "./IconPanel";
 import { ProjectEditDialog } from "./ProjectEditDialog";
 import "./project.css";
@@ -148,9 +148,12 @@ export function ProjectWorkspace() {
 
       <Outlet context={{ projectId } satisfies WorkspaceContext} />
 
+      {/* Open while the shell is wide *and* the server still offers the edit: a
+          refetch that demotes the visitor takes the Edit button above with it,
+          and this dialog is a write control too. */}
       {record ? (
         <ProjectEditDialog
-          open={editing && !mobileReadOnly}
+          open={editing && !mobileReadOnly && isActionLive(record.allowed_actions?.["project.update"])}
           project={record}
           version={version}
           onClose={() => setEditing(false)}

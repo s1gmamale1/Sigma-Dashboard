@@ -6,7 +6,7 @@
  * rounded percentage is what makes 99.6% read as finished; completion is
  * `complete`, a field, and it is the only thing that says "Complete".
  */
-import { useId } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 
 import type { ApiError } from "../../../lib/api";
@@ -51,9 +51,25 @@ export function ScreenState<T>({ state, empty, ready }: { state: ReadState<T>; e
 
 export interface WriteNoticeProps {
   error: ApiError | null;
-  /** Re-sends the same intent under the same `Idempotency-Key`. */
-  onRetry?: () => void;
+  /**
+   * Re-sends the same intent under the same `Idempotency-Key`.
+   *
+   * It hands back the write's own promise where it has one, so the button below
+   * can stay mounted and `aria-disabled` for exactly as long as the request is
+   * in flight rather than being deleted the instant the error clears.
+   */
+  onRetry?: () => void | Promise<unknown>;
   pending?: boolean;
+  /**
+   * The compact shell renders no write control, and a retry is a write.
+   *
+   * The message stays — it is what happened, and somebody who rotated their
+   * phone after a failed save deserves to read it — but the control that would
+   * re-send the request goes with every other one. Before this, a desktop write
+   * that answered 503 on Milestones or Members left "Try again" live on a
+   * surface marked `data-read-only="true"`, and pressing it issued the write.
+   */
+  readOnly?: boolean;
 }
 
 /**
@@ -65,10 +81,60 @@ export interface WriteNoticeProps {
  * is absolutely positioned when it has nothing to say) so a gapped grid parent
  * keeps no track for it.
  */
-export function WriteNotice({ error, onRetry, pending = false }: WriteNoticeProps) {
-  const message = deliveryMessage(error);
+export function WriteNotice({ error, onRetry, pending = false, readOnly = false }: WriteNoticeProps) {
+  const detail = deliveryMessage(error);
+  /**
+   * The retry this notice itself started.
+   *
+   * Pressing Try again clears the write's error, which empties this notice —
+   * and the element deleted is the one the keyboard is on. Inside a dialog that
+   * drops focus outside the trap entirely, mid-save. So the notice holds its
+   * last message while *its own* retry is in flight (a local flag, not the
+   * write's `pending`, or another control's write would redisplay a stale
+   * message here) and keeps the button mounted, focusable and `aria-disabled`,
+   * with the handler refusing the repeat.
+   */
+  const [retrying, setRetrying] = useState(false);
+  const held = useRef<ReturnType<typeof deliveryMessage>>(null);
+  if (detail) held.current = detail;
+  const message = detail ?? (retrying ? held.current : null);
+
+  const again = () => {
+    if (retrying || pending || readOnly || !onRetry) return;
+    setRetrying(true);
+    void Promise.resolve(onRetry()).finally(() => setRetrying(false));
+  };
+
+  /**
+   * Where the keyboard stands once the retry it was on has finished.
+   *
+   * The button really does go then — the write landed, there is nothing left to
+   * retry — and where this notice sits on a panel rather than in a dialog,
+   * nothing takes its place, so focus falls to `<body>`. This host is mounted
+   * in every state, so it can hold it: only from `<body>`, so a visitor who
+   * moved on keeps their place. In a dialog the notice unmounts with the
+   * dialog, so this never runs there and `Dialog`'s own return-to-trigger is
+   * what answers.
+   */
+  const host = useRef<HTMLDivElement | null>(null);
+  const wasShowing = useRef(false);
+  const showing = message !== null;
+  useEffect(() => {
+    const went = wasShowing.current && !showing;
+    wasShowing.current = showing;
+    if (!went) return;
+    if (document.activeElement !== document.body) return;
+    host.current?.focus();
+  }, [showing]);
+
   return (
-    <div className="delivery-notice" role="status" data-empty={message ? undefined : "true"}>
+    <div
+      className="delivery-notice"
+      role="status"
+      data-empty={message ? undefined : "true"}
+      ref={host}
+      tabIndex={-1}
+    >
       {message ? (
         <>
           <p className="delivery-notice__message">{message.message}</p>
@@ -76,8 +142,13 @@ export function WriteNotice({ error, onRetry, pending = false }: WriteNoticeProp
           {Object.entries(message.fields).map(([field, text]) => (
             <p className="support" key={field}>{field}: {text}</p>
           ))}
-          {message.retryable && onRetry ? (
-            <button type="button" className="action action--quiet" aria-disabled={pending ? true : undefined} onClick={() => { if (!pending) onRetry(); }}>
+          {message.retryable && onRetry && !readOnly ? (
+            <button
+              type="button"
+              className="action action--quiet"
+              aria-disabled={pending || retrying ? true : undefined}
+              onClick={again}
+            >
               Try again
             </button>
           ) : null}
