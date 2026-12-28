@@ -178,11 +178,13 @@ describe("the work board", () => {
     board();
     expect(await screen.findByText(/Showing 4 of 9 tasks/)).toBeInTheDocument();
 
+    /* Stage 5 replaced "ask for a bigger page" with "ask for the next offset",
+       because `limit` stops at the route's 100 and the board does not. */
     await user.click(screen.getByRole("button", { name: /Load more tasks/ }));
-    await waitFor(() => expect(lastOf(taskCalls())?.url).toContain("limit=100"));
+    await waitFor(() => expect(lastOf(taskCalls())?.url).toContain("offset=50"));
   });
 
-  it("says when the board is capped rather than implying the page is the project", async () => {
+  it("states a big total honestly rather than implying the page is the project", async () => {
     tasksResponse = () => json(200, envelope(taskList({ total: 480 })));
     board();
     expect(await screen.findByText(/Showing 4 of 480 tasks/)).toBeInTheDocument();

@@ -73,7 +73,7 @@ export function ProjectActivity({ projectId }: ProjectScreenProps) {
                   {list.items.map((event) => (
                     <li key={event.id} className="delivery-feed__item">
                       <p className="delivery-feed__head">
-                        <span className="pill pill--quiet">{KIND_LABELS.get(event.kind) ?? event.kind}</span>
+                        <span className="chip chip--open">{KIND_LABELS.get(event.kind) ?? event.kind}</span>
                         {event.task_title ? <span className="delivery-feed__title">{event.task_title}</span> : null}
                       </p>
                       <p className="support">

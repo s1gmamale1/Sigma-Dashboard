@@ -88,9 +88,13 @@
   --focus: #0062cc;
   --track: var(--p-track);
 
-  --success: #1b7a33;     --success-bg: rgba(27, 122, 51, 0.14);
-  --attention: #b25000;   --attention-bg: rgba(178, 80, 0, 0.14);
-  --error: #d70015;       --error-bg: rgba(215, 0, 21, 0.12);
+  /* Tuned against the *tinted* surface a status chip can land on (the project
+     workspace header resolves to #e1e8e7), not only against white: on white the
+     old trio cleared 4.5:1 and on that grey they sat at 4.18-4.36. Each is the
+     same hue, darkened until it clears 4.5:1 with headroom on both. */
+  --success: #176e2d;     --success-bg: rgba(23, 110, 45, 0.08);
+  --attention: #964400;   --attention-bg: rgba(150, 68, 0, 0.08);
+  --error: #c1000f;       --error-bg: rgba(193, 0, 15, 0.08);
   --neutral: var(--p-label-2); --neutral-bg: var(--p-fill-2);
 
   /* Chart series. One hue per series, the same hue everywhere that series
@@ -190,7 +194,7 @@
   --secondary: var(--p-chalk-2);
 
   --accent: #0a84ff;
-  --link: #0a84ff;
+  --link: #4da2ff;
   --action: #0062cc;
   --on-action: #ffffff;
   --action-hover: #0a6fd6;
@@ -202,9 +206,9 @@
   --focus: #ffffff;
   --track: var(--p-track-d);
 
-  --success: #30d158;     --success-bg: rgba(48, 209, 88, 0.16);
-  --attention: #ff9f0a;   --attention-bg: rgba(255, 159, 10, 0.18);
-  --error: #ff453a;       --error-bg: rgba(255, 69, 58, 0.18);
+  --success: #30d158;     --success-bg: rgba(48, 209, 88, 0.10);
+  --attention: #ff9f0a;   --attention-bg: rgba(255, 159, 10, 0.10);
+  --error: #ff453a;       --error-bg: rgba(255, 69, 58, 0.10);
   --neutral: var(--p-chalk-2); --neutral-bg: var(--p-fill-2-d);
 
   /* On the dark card the raw brand hues already clear 5.2:1, so the series
@@ -261,9 +265,13 @@
   --focus: #0062cc;
   --track: var(--p-track);
 
-  --success: #1b7a33;     --success-bg: rgba(27, 122, 51, 0.14);
-  --attention: #b25000;   --attention-bg: rgba(178, 80, 0, 0.14);
-  --error: #d70015;       --error-bg: rgba(215, 0, 21, 0.12);
+  /* Tuned against the *tinted* surface a status chip can land on (the project
+     workspace header resolves to #e1e8e7), not only against white: on white the
+     old trio cleared 4.5:1 and on that grey they sat at 4.18-4.36. Each is the
+     same hue, darkened until it clears 4.5:1 with headroom on both. */
+  --success: #176e2d;     --success-bg: rgba(23, 110, 45, 0.08);
+  --attention: #964400;   --attention-bg: rgba(150, 68, 0, 0.08);
+  --error: #c1000f;       --error-bg: rgba(193, 0, 15, 0.08);
   --neutral: var(--p-label-2); --neutral-bg: var(--p-fill-2);
 
   --series-1: #0062cc;
@@ -306,7 +314,7 @@
     --secondary: var(--p-chalk-2);
 
     --accent: #0a84ff;
-    --link: #0a84ff;
+    --link: #4da2ff;
     --action: #0062cc;
     --action-hover: #0a6fd6;
     --action-pressed: #0057b3;
@@ -317,9 +325,9 @@
     --focus: #ffffff;
     --track: var(--p-track-d);
 
-    --success: #30d158;     --success-bg: rgba(48, 209, 88, 0.16);
-    --attention: #ff9f0a;   --attention-bg: rgba(255, 159, 10, 0.18);
-    --error: #ff453a;       --error-bg: rgba(255, 69, 58, 0.18);
+    --success: #30d158;     --success-bg: rgba(48, 209, 88, 0.10);
+    --attention: #ff9f0a;   --attention-bg: rgba(255, 159, 10, 0.10);
+    --error: #ff453a;       --error-bg: rgba(255, 69, 58, 0.10);
     --neutral: var(--p-chalk-2); --neutral-bg: var(--p-fill-2-d);
 
     --series-1: #67a7ff;

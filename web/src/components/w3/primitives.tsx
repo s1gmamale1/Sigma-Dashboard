@@ -2,8 +2,13 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { ApiError } from "../../lib/api";
 import "./w3.css";
 
-export function PageHead({ title, description, preview, children }: { title: string; description: string; preview: boolean; children?: ReactNode }) {
-  return <div className="page-head"><div className="page-head__text"><span className="overline">Workspace / Overview</span><h1 className="page-title">{title}</h1><p className="support">{description}</p></div><div className="page-head__actions">{preview && <span className="chip chip--mock">MOCKED</span>}{children}</div></div>;
+/**
+ * `overline` defaults to the breadcrumb every W3 screen carries. Home passes a
+ * greeting instead: the title stays "Home" (it is the screen's name, and the
+ * app's own landmark for "signed in"), so the personal line belongs above it.
+ */
+export function PageHead({ title, description, preview, overline = "Workspace / Overview", children }: { title: string; description: string; preview: boolean; overline?: ReactNode; children?: ReactNode }) {
+  return <div className="page-head"><div className="page-head__text"><span className="overline">{overline}</span><h1 className="page-title">{title}</h1><p className="support">{description}</p></div><div className="page-head__actions">{preview && <span className="chip chip--mock">MOCKED</span>}{children}</div></div>;
 }
 export function Empty({ children = "No records to show." }: { children?: ReactNode }) {
   return <div className="empty"><p>{children}</p></div>;

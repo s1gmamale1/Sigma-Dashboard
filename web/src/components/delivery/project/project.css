@@ -53,20 +53,51 @@
 .delivery-screen > * { min-inline-size: 0; overflow-wrap: anywhere; }
 
 /* ---- 2. The project icon ----------------------------------------------- */
-.delivery-icon { display: grid; gap: var(--sp-2); justify-items: center; }
+/* The icon is the header's fixed column, so its controls must not set that
+   column's width: a file input left to size itself ran to ~350px and pushed
+   the project's name into the right half of the header, which is not what the
+   approved workspace and board mockups show. The frame stays 56px and the
+   controls stack under it inside a bounded column. */
+.delivery-icon { display: grid; gap: var(--sp-2); justify-items: center; max-inline-size: 184px; }
+/* With no image the frame is the initials tile: a rounded tinted square, not an
+   empty bordered box. The border is only drawn around real bytes, where it
+   separates the artwork from the page; under initials it would ring a label. */
 .delivery-icon__frame {
   inline-size: 56px; block-size: 56px;
   display: grid; place-items: center;
   overflow: hidden;
-  border: 1px solid var(--card-border);
   border-radius: var(--r-tile);
+  background: var(--surface-wash);
+}
+.delivery-icon__frame[data-has-image="true"] {
+  border: 1px solid var(--card-border);
   background: var(--surface-2);
 }
 .delivery-icon__image { inline-size: 100%; block-size: 100%; object-fit: cover; }
 .delivery-icon__monogram {
-  font-size: var(--fs-section); font-weight: 600; color: var(--secondary);
+  font-size: var(--fs-section); line-height: 1; font-weight: 700;
+  letter-spacing: 0.02em; color: var(--ink);
 }
-.delivery-icon__controls { display: flex; flex-wrap: wrap; gap: var(--sp-1); justify-content: center; }
+/* The upload sits behind a quiet disclosure so the header column holds the
+   icon and nothing else at rest. */
+.delivery-icon__toggle { min-block-size: 28px; padding: 0 var(--sp-2); font-size: var(--fs-micro); }
+.delivery-icon__controls {
+  display: grid; gap: var(--sp-1); justify-items: stretch;
+  inline-size: 100%; min-inline-size: 0;
+}
+/* The real control, kept focusable and in the tab order — its own label is what
+   is drawn. `clip` rather than `display: none`, which would take it out of the
+   a11y tree and leave the label pointing at nothing. The input is the label's
+   previous sibling in the markup so the keyboard ring can reach the label. */
+.delivery-icon__file {
+  position: absolute; inline-size: 1px; block-size: 1px;
+  padding: 0; margin: -1px; overflow: hidden;
+  clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+}
+.delivery-icon__pick { cursor: pointer; text-align: center; }
+.delivery-icon__file:focus-visible + .delivery-icon__pick {
+  outline: var(--focus-ring); outline-offset: var(--focus-offset);
+}
 
 /* ---- 3. Record cards (portfolio projects, milestones) -------------------
    Cards, not a table: each record carries a progress bar, and a bar inside a
@@ -113,7 +144,7 @@
   display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2);
   font-size: var(--fs-support);
 }
-.delivery-progress__counts { font-variant-numeric: tabular-nums; font-weight: 600; }
+.delivery-progress__counts { font-variant-numeric: tabular-nums; font-weight: 600; color: var(--ink); }
 
 /* ---- 5. Facts, tables and lists ---------------------------------------- */
 .delivery-facts {

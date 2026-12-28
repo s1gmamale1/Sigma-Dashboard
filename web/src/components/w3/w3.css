@@ -63,3 +63,35 @@
 .w3-access > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--sp-2); }
 .w3-access dd { margin: 0; color: var(--secondary); }
 @media (max-width: 600px) { .w3-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } .w3-controls label { flex-wrap: wrap; } }
+
+/* ---- Home: "What needs me" as rows -------------------------------------
+   One line per follow-up: initials, the person (a link where the visitor may
+   open the profile), the shift and kind under it, and the chase state as a
+   chip on the right. The labelled field stack this replaced spent five lines a
+   row restating field names and showed the raw attendance id. */
+.w3-followups { display: grid; gap: var(--sp-2); margin: 0; padding: 0; list-style: none; }
+.w3-followup {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--sp-3);
+  min-inline-size: 0;
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--card-border);
+  border-radius: var(--r-record);
+  background: var(--surface);
+}
+.w3-followup__avatar {
+  display: grid; place-items: center;
+  inline-size: 32px; block-size: 32px;
+  border-radius: 50%;
+  background: var(--surface-wash);
+  color: var(--ink);
+  font-size: var(--fs-micro); font-weight: 700; letter-spacing: 0.02em;
+}
+.w3-followup__who { display: grid; gap: 1px; min-inline-size: 0; }
+.w3-followup__name { font-weight: 600; overflow-wrap: anywhere; }
+.w3-followup__sub {
+  font-size: var(--fs-micro); line-height: var(--lh-micro);
+  color: var(--secondary); overflow-wrap: anywhere;
+}

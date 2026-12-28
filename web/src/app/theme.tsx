@@ -79,10 +79,16 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   const resolvedTheme: ResolvedTheme =
     preference === "system" ? systemTheme : preference;
 
-  // tokens.css keys dark off [data-theme="dark"] on the root, with a
-  // prefers-color-scheme fallback for the first paint before React mounts.
+  /* tokens.css keys dark off [data-theme="dark"] on the root. index.html sets
+     the attribute synchronously before the first paint, so this effect is what
+     keeps it true afterwards — a preference change, or the OS flipping under a
+     "system" preference. Writing only on a difference matters: setting the
+     same value still invalidates style for the whole document, which is the
+     post-mount restyle the bootstrap exists to avoid. */
   useEffect(() => {
-    document.documentElement.setAttribute("data-theme", resolvedTheme);
+    if (document.documentElement.getAttribute("data-theme") !== resolvedTheme) {
+      document.documentElement.setAttribute("data-theme", resolvedTheme);
+    }
   }, [resolvedTheme]);
 
   const setPreference = useCallback((next: ThemePreference) => {

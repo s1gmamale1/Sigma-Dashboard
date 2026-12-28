@@ -25,12 +25,13 @@
  * call `useMobileReadOnly`: a decision waiting on someone has to be actionable
  * from a phone.
  */
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 
 import {
   deliveryApi,
   projectReadKeys,
   useDeliveryWrite,
+  useProjects,
   useReviews,
   type ReviewItem,
   type ReviewList,
@@ -39,10 +40,13 @@ import {
   type TaskRefs,
 } from "../../../lib/deliveryApi";
 import { formatTimestamp } from "../../w3/primitives";
-import { AcceptDialog, ActionButton, Pagination, ReopenDialog } from "../shared";
+import { AcceptDialog, ActionButton, countLabel, Pagination, ReopenDialog } from "../shared";
 import "./reviews.css";
 
 const PAGE_SIZE = 50;
+
+/** One page of `GET /projects` for the filter. The route's own ceiling is 100. */
+const PROJECT_PICKER_LIMIT = 100;
 
 /** The aggregate block beside the page — one figure set for the whole queue. */
 type ReviewSummary = ReviewList["summary"];
@@ -84,28 +88,18 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
   const submittersTotal = typeof data?.submitters_total === "number" ? data.submitters_total : submitters.length;
 
   /**
-   * The projects this queue has named, kept as they are seen.
+   * The projects the filter offers: `GET /projects`, the route that answers
+   * "which projects may this visitor see".
    *
    * `/reviews` publishes no project list — only `summary.project_count` and the
-   * `project` on each row — so the picker offers exactly the projects the queue
-   * has shown. Holding them matters: filtering down to one project must not
-   * strand the visitor with that project as the only remaining choice.
+   * `project` on each row — so a picker built from the loaded pages could not
+   * offer a project whose review sits on page 2, or one with nothing waiting at
+   * all. The rows this queue has named are still folded in, so a project the
+   * list read has not answered for (or cannot) never removes a choice the queue
+   * itself is showing.
    */
-  const [seenProjects, setSeenProjects] = useState<ReadonlyMap<number, string>>(new Map());
-  useEffect(() => {
-    if (!data) return;
-    setSeenProjects((previous) => {
-      let changed = false;
-      const next = new Map(previous);
-      for (const item of data.items) {
-        if (next.get(item.project.id) !== item.project.name) {
-          next.set(item.project.id, item.project.name);
-          changed = true;
-        }
-      }
-      return changed ? next : previous;
-    });
-  }, [data]);
+  const projects = useProjectFilterOptions(data);
+  const projectOptions = projects.options;
 
   /** A filter change starts again: page 3 of the old filter is not page 3 of the new one. */
   const refilter = (apply: () => void) => {
@@ -168,7 +162,7 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
             }
           >
             <option value="">All projects</option>
-            {[...seenProjects].map(([id, name]) => (
+            {projectOptions.map(([id, name]) => (
               <option key={id} value={id}>
                 {name}
               </option>
@@ -192,6 +186,11 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
             ))}
           </select>
         </label>
+        {projects.listed < projects.total ? (
+          <p className="support">
+            {projects.listed} of {projects.total} projects listed.
+          </p>
+        ) : null}
         {submitters.length < submittersTotal ? (
           <p className="support">
             {submitters.length} of {submittersTotal} submitters listed.
@@ -291,6 +290,35 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
   );
 }
 
+/**
+ * The choices the project filter offers, as `[id, name]` pairs.
+ *
+ * `GET /projects` is the authority on which projects the visitor can see, so it
+ * is the list. Its own page ceiling is 100; when the visitor can see more than
+ * that the screen says how many are listed rather than implying the picker is
+ * complete. Projects named by the loaded queue rows are folded in so a row on
+ * screen always has a matching choice, including while the list read is still
+ * in flight or if it fails — the queue stays usable either way.
+ */
+function useProjectFilterOptions(data: ReviewList | undefined): {
+  options: readonly (readonly [number, string])[];
+  listed: number;
+  total: number;
+} {
+  const params = useMemo(() => ({ limit: PROJECT_PICKER_LIMIT, offset: 0 }), []);
+  const projects = useProjects(params);
+  const listed = projects.data?.items;
+  const rows = data?.items;
+  return useMemo(() => {
+    const byId = new Map<number, string>();
+    for (const project of listed ?? []) byId.set(project.id, project.name);
+    for (const item of rows ?? []) if (!byId.has(item.project.id)) byId.set(item.project.id, item.project.name);
+    const options = [...byId].sort((a, b) => a[1].localeCompare(b[1]));
+    const total = typeof projects.data?.total === "number" ? projects.data.total : options.length;
+    return { options, listed: listed?.length ?? options.length, total: Math.max(total, options.length) };
+  }, [listed, rows, projects.data]);
+}
+
 /* -------------------------------------------------------------------------- */
 /* Summary and chart                                                           */
 /* -------------------------------------------------------------------------- */
@@ -306,11 +334,15 @@ function QueueSummary({ total, summary }: { total: number; summary: ReviewSummar
   return (
     <>
       <section className="delivery-reviews__summary" aria-label="Queue summary">
-        <p className="delivery-reviews__stat">{total} in review</p>
-        <p className="delivery-reviews__stat">{plural(summary.project_count, "project")}</p>
-        <p className="delivery-reviews__stat">{summary.total_weight} weight</p>
-        <p className="delivery-reviews__stat">{summary.reopened_count} reopened</p>
-        <p className="delivery-reviews__stat">{summary.self_submitted_count} submitted by you</p>
+        {/* Figure and label are two nodes inside one `<p>`, so the accessible
+            name is still the single sentence ("12 in review") while the figure
+            can be set at display size. Splitting them into sibling elements is
+            what would read as two unrelated things. */}
+        <Kpi figure={total} label="in review" />
+        <Kpi figure={summary.project_count} label={summary.project_count === 1 ? "project" : "projects"} />
+        <Kpi figure={summary.total_weight} label="weight" />
+        <Kpi figure={summary.reopened_count} label="reopened" />
+        <Kpi figure={summary.self_submitted_count} label="submitted by you" />
         <p className="support delivery-reviews__stat-note">
           {summary.median_wait_seconds === null
             ? "No queue median wait yet."
@@ -320,6 +352,18 @@ function QueueSummary({ total, summary }: { total: number; summary: ReviewSummar
       </section>
       <AgeChart buckets={summary.age_buckets} />
     </>
+  );
+}
+
+/** One summary tile: the figure at display size over its own short label. */
+function Kpi({ figure, label }: { figure: number; label: string }) {
+  return (
+    <p className="delivery-reviews__stat">
+      {/* The space is load-bearing: without it the tile's own text is
+          "12in review", which is what a screen reader reads out. */}
+      <span className="delivery-reviews__stat-figure">{figure}</span>{" "}
+      <span className="delivery-reviews__stat-label">{label}</span>
+    </p>
   );
 }
 
@@ -339,10 +383,12 @@ function AgeChart({ buckets }: { buckets: ReviewSummary["age_buckets"] }) {
   return (
     <div className="d-card delivery-reviews__chart" role="img" aria-label={label}>
       {buckets.map((bucket) => (
-        <div key={bucket.key} className="delivery-reviews__bar">
+        <div key={bucket.key} className={`delivery-reviews__bar delivery-reviews__bar--${bucket.key}`}>
           <span className="delivery-reviews__bar-label">{BUCKET_LABEL[bucket.key] ?? bucket.key}</span>
           {/* `.d-track` is the shared bar: the length is a share of the tallest
-              bucket, which is why the count sits beside it rather than inside. */}
+              bucket, which is why the count sits beside it rather than inside.
+              The fill colour is the bucket's own: four identical bars make the
+              oldest band look no different from today's. */}
           <span
             className="d-track"
             style={{ ["--len" as string]: `${Math.round((bucket.count / tallest) * 100)}%` }}
@@ -451,18 +497,14 @@ function waitSeconds(item: ReviewItem): number {
   return Math.max(0, (Date.now() - since) / 1000);
 }
 
-function plural(count: number, noun: string): string {
-  return `${count} ${noun}${count === 1 ? "" : "s"}`;
-}
-
 function formatWait(seconds: number): string {
   const total = Math.max(0, Math.round(seconds));
   const days = Math.floor(total / 86_400);
   const hours = Math.floor((total % 86_400) / 3_600);
   const minutes = Math.floor((total % 3_600) / 60);
-  if (days > 0) return hours > 0 ? `${plural(days, "day")} ${plural(hours, "hour")}` : plural(days, "day");
-  if (hours > 0) return minutes > 0 ? `${plural(hours, "hour")} ${plural(minutes, "minute")}` : plural(hours, "hour");
-  return plural(minutes, "minute");
+  if (days > 0) return hours > 0 ? `${countLabel(days, "day")} ${countLabel(hours, "hour")}` : countLabel(days, "day");
+  if (hours > 0) return minutes > 0 ? `${countLabel(hours, "hour")} ${countLabel(minutes, "minute")}` : countLabel(hours, "hour");
+  return countLabel(minutes, "minute");
 }
 
 /**

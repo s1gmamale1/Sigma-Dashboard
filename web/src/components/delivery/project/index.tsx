@@ -15,7 +15,7 @@ import { NavLink, Outlet, useOutletContext, useParams } from "react-router-dom";
 
 import NotFoundPage from "../../../routes/NotFoundPage";
 import { parseRecordId, useProject } from "../../../lib/deliveryApi";
-import { ActionButton, useMobileReadOnly } from "../shared";
+import { ActionButton, countLabel, useMobileReadOnly } from "../shared";
 import { IconPanel } from "./IconPanel";
 import { ProjectEditDialog } from "./ProjectEditDialog";
 import "./project.css";
@@ -103,10 +103,10 @@ export function ProjectWorkspace() {
                 {record.description ? ` · ${record.description}` : ""}
               </p>
               <p className="delivery-workspace__meta">
-                <span className={`pill ${record.status === "active" ? "pill--good" : "pill--quiet"}`}>
+                <span className={`chip ${record.status === "active" ? "chip--ok" : "chip--open"}`}>
                   {record.status === "active" ? "Active" : "Archived"}
                 </span>
-                <span className="support">{record.counts.members} members</span>
+                <span className="support">{countLabel(record.counts.members, "member")}</span>
                 {record.managers.length > 0 ? (
                   <span className="support">
                     {record.managers.length === 1 ? "Manager" : "Managers"}:{" "}

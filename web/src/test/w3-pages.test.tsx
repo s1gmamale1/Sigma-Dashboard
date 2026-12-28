@@ -184,11 +184,16 @@ describe("W3 read pages", () => {
     // Twice over: once as this row's chase state, once as a counted group in
     // the breakdown beside it.
     expect(await screen.findAllByText("Needs chase")).toHaveLength(2);
+    /* "What needs me" is one compact row per follow-up now rather than a
+       labelled field stack: every actionable fact is still on screen, read as
+       prose, and the raw `attendance_id` — an internal reference nobody can act
+       on — is gone from the page. */
     const needsMe = screen.getByRole("region", { name: "What needs me" });
-    for (const [label, value] of [["Type", "Attendance follow-up"], ["Shift date", formatDate(attention.shift_date)], ["Chase state", "Needs chase"], ["Person", `Person #${attention.person_id}`], ["Attendance record", String(attention.attendance_id)]]) {
-      expect(within(needsMe).getByText(label)).toBeInTheDocument();
-      expect(within(needsMe).getByText(value)).toBeInTheDocument();
+    const row = within(needsMe).getByRole("listitem");
+    for (const value of ["Attendance follow-up", formatDate(attention.shift_date), "Needs chase", `Person #${attention.person_id}`]) {
+      expect(within(row).getByText(value)).toBeInTheDocument();
     }
+    expect(row.textContent).not.toContain(String(attention.attendance_id));
     expect(screen.queryByText("Record details are unavailable.")).toBeNull();
     expect(screen.getByText("12")).toBeInTheDocument();
     expect(within(screen.getByRole("region", { name: "Quick links" })).queryByRole("link", { name: "Administration" })).toBeNull();

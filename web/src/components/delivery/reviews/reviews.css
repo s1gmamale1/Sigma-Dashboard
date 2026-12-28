@@ -9,24 +9,40 @@
 /* ---- Summary -----------------------------------------------------------
    Each tile is one statement in one element: a figure split from its unit into
    two nodes reads as two unrelated things to a screen reader. */
+/* Five tiles, five equal tracks across the whole column: `auto-fit` packed them
+   to their 150px floor and left the strip bunched against the left edge of a
+   1440px page. `minmax(0, 1fr)` is what lets a long label wrap instead of
+   widening its track. */
 .delivery-reviews__summary {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: var(--sp-2);
   min-inline-size: 0;
 }
 .delivery-reviews__stat {
+  display: grid;
+  gap: 2px;
+  align-content: start;
   min-inline-size: 0;
   padding: var(--sp-3) var(--sp-4);
   border: 1px solid var(--card-border);
   border-radius: var(--r-record);
   background: var(--surface);
   box-shadow: var(--shadow-card);
-  font-size: var(--fs-section);
-  line-height: var(--lh-section);
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
+}
+.delivery-reviews__stat-figure {
+  font-size: var(--fs-page-title);
+  line-height: var(--lh-page-title);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+.delivery-reviews__stat-label {
+  font-size: var(--fs-support);
+  line-height: var(--lh-support);
+  color: var(--secondary);
 }
 .delivery-reviews__stat-note {
   grid-column: 1 / -1;
@@ -47,6 +63,13 @@
   min-inline-size: 0;
 }
 .delivery-reviews__bar-label { font-size: var(--fs-micro); color: var(--secondary); overflow-wrap: anywhere; }
+/* One hue per band, cool to warm as the wait grows: four identical bars make
+   "over 7 days" look no more urgent than "under 1 day". The label is still
+   beside every bar, so the colour adds to the reading rather than carrying it. */
+.delivery-reviews__bar--under_1d .d-track > span { background: var(--series-1); }
+.delivery-reviews__bar--1d_to_3d .d-track > span { background: var(--series-2); }
+.delivery-reviews__bar--3d_to_7d .d-track > span { background: var(--attention); }
+.delivery-reviews__bar--over_7d .d-track > span { background: var(--error); }
 .delivery-reviews__bar-count { font-variant-numeric: tabular-nums; font-weight: 600; }
 
 /* ---- Queue and panel ---------------------------------------------------
@@ -89,6 +112,7 @@
   .delivery-reviews__filters { display: grid; grid-template-columns: 1fr; }
   .delivery-reviews__filters label { display: grid; gap: var(--sp-1); justify-items: stretch; }
   .delivery-reviews__summary { grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); }
+  .delivery-reviews__stat-figure { font-size: var(--fs-section); line-height: var(--lh-section); }
   /* 390px: the label column shrinks before the bar does, never the count. */
   .delivery-reviews__bar { grid-template-columns: minmax(64px, auto) minmax(0, 1fr) auto; gap: var(--sp-2); }
   /* The panel follows the row it belongs to instead of floating beside it. */

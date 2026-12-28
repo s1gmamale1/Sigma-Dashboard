@@ -150,7 +150,7 @@ export function ProjectOverview({ projectId }: ProjectScreenProps) {
                       <li key={rollup.milestone_id} className="delivery-timeline__item">
                         <p className="delivery-timeline__title">
                           {named?.title ?? `Milestone #${rollup.milestone_id}`}
-                          {rollup.complete ? <span className="pill pill--good">Complete</span> : null}
+                          {rollup.complete ? <span className="chip chip--ok">Complete</span> : null}
                         </p>
                         <p className="support">
                           {rollup.accepted_task_count} of {rollup.committed_task_count} committed tasks accepted ·{" "}

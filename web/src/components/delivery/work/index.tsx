@@ -15,8 +15,8 @@
  *   submit/accept/reopen from `allowed_actions`, edits from `editable_fields`.
  *   No control is derived from a role.
  * - **Totals are honest.** The board states what it has loaded against the
- *   server's `total`, and says when the page is capped — it never implies the
- *   page it holds is the project.
+ *   server's `total` and offers the next page while there is one — it never
+ *   implies the page it holds is the project.
  *
  * There is no text search: `/tasks` has none, and a client-side filter would
  * search the page rather than the project.
@@ -35,7 +35,7 @@ import {
   useProjectMembers,
   useProjectMilestones,
   useProjectProgress,
-  useProjectTasks,
+  useProjectTaskPages,
   useTask,
   type DeliveryWrite,
   type MemberList,
@@ -56,6 +56,7 @@ import {
   ActionButton,
   Dialog,
   ReopenDialog,
+  countLabel,
   deliveryMessage,
   resolveAction,
   useMobileReadOnly,
@@ -78,9 +79,11 @@ const STATUS_LABEL: Record<TaskStatus, string> = {
   accepted: "Accepted",
 };
 
-/** One page of the board. The route's own ceiling is 100. */
+/**
+ * One page of the board. `GET /tasks` caps `limit` at 100, so a bigger board is
+ * reached by asking for the next `offset` — never by asking for a bigger page.
+ */
 const BOARD_PAGE = 50;
-const BOARD_MAX = 100;
 
 /** The two statuses `TaskPatch.status` accepts; the rest move through actions. */
 const PATCHABLE = ["todo", "in_progress"] as const;
@@ -186,7 +189,7 @@ function WriteNotice({ write, label }: { write: { error: unknown; retry: () => u
 
 export function WorkBoard({ projectId }: WorkBoardProps) {
   const readOnly = useMobileReadOnly();
-  const [limit, setLimit] = useState(BOARD_PAGE);
+  const [pages, setPages] = useState(1);
   const [milestoneId, setMilestoneId] = useState<number | null>(null);
   const [assigneeId, setAssigneeId] = useState<number | null>(null);
   const [committed, setCommitted] = useState<boolean | null>(null);
@@ -194,21 +197,19 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
   const [accepting, setAccepting] = useState<TaskRefs | null>(null);
   const [reopening, setReopening] = useState<TaskRefs | null>(null);
 
-  const params = useMemo<TaskListParams>(
+  const params = useMemo<Omit<TaskListParams, "limit" | "offset">>(
     () => ({
       // Only filters `/tasks` really has. `status` is deliberately absent: the
       // board *is* the four statuses, so filtering one away would empty a column
       // the screen still draws.
       order: "board",
-      limit,
-      offset: 0,
       milestone_id: milestoneId,
       assignee_user_id: assigneeId,
       committed,
     }),
-    [limit, milestoneId, assigneeId, committed],
+    [milestoneId, assigneeId, committed],
   );
-  const tasks = useProjectTasks(projectId, params);
+  const tasks = useProjectTaskPages(projectId, params, pages, BOARD_PAGE);
   const milestones = useProjectMilestones(projectId);
   const members = useProjectMembers(projectId);
   const project = useProject(projectId);
@@ -218,7 +219,7 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
       not a page of the new one. */
   const refilter = (apply: () => void) => {
     apply();
-    setLimit(BOARD_PAGE);
+    setPages(1);
   };
 
   return (
@@ -250,7 +251,7 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
                     <header className="delivery-board__column-head">
                       <h3 className="delivery-board__column-title">{STATUS_LABEL[status]}</h3>
                       <p className="support">
-                        {whole ? `${items.length} tasks` : `${items.length} shown`} · {weight}w
+                        {whole ? countLabel(items.length, "task") : `${items.length} shown`} · {weight}w
                       </p>
                       {status === "todo" && !readOnly ? (
                         <ActionButton
@@ -285,9 +286,8 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
             <BoardTotals
               shown={data.items.length}
               total={data.total}
-              limit={limit}
               busy={tasks.isFetching}
-              onMore={() => setLimit(Math.min(BOARD_MAX, limit + BOARD_PAGE))}
+              onMore={() => setPages(pages + 1)}
             />
           </>
         )}
@@ -330,30 +330,28 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
 /**
  * What the board loaded, against what the server says exists.
  *
- * The limit is the route's own ceiling, so past it the honest answer is to say
- * the board is capped and point at the filters — not to paginate four columns
- * against each other, where "page 2" would mean four different things.
+ * The board grows a page at a time rather than paginating four columns against
+ * each other, where "page 2" would mean four different things. Each press adds
+ * one `offset` window, so the route's 100-item `limit` ceiling is not the
+ * board's ceiling: the control stays while the server counts more than is here.
  */
 function BoardTotals({
   shown,
   total,
-  limit,
   busy,
   onMore,
 }: {
   shown: number;
   total: number;
-  limit: number;
   busy: boolean;
   onMore: () => void;
 }) {
-  const more = shown < total;
   return (
     <div className="delivery-board__totals">
       <p className="support">
-        Showing {shown} of {total} tasks.
+        Showing {shown} of {countLabel(total, "task")}.
       </p>
-      {more && limit < BOARD_MAX ? (
+      {shown < total ? (
         <button
           type="button"
           className="action action--quiet"
@@ -365,9 +363,6 @@ function BoardTotals({
         >
           Load more tasks
         </button>
-      ) : null}
-      {more && limit >= BOARD_MAX ? (
-        <p className="support">The board shows the first {BOARD_MAX}. Narrow it with the filters above.</p>
       ) : null}
     </div>
   );

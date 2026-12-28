@@ -1,4 +1,6 @@
 /** Explicit test-only fixtures. Never imported by the app or used as fallback data. */
+import { deliveryPayloads, iconPngBase64 } from "./w5-delivery-fixtures.mjs";
+
 const keys = ["home", "team", "performance", "people", "projects", "administration"];
 const areasFor = role => Object.fromEntries(keys.map(area => [area, {
   read: area !== "administration" || role === "admin",
@@ -32,10 +34,17 @@ export async function installMockApi(context, signedIn, { mustChangePassword = f
     "/administration/overview": { users_total: 15, active_users: 14, admins_count: 2, active_sessions_count: 3, role_area_map: Object.fromEntries(["admin", "manager", "viewer"].map(role => [role, areasFor(role)])) },
     "/administration/users": { items: [user], total: 1 },
     "/administration/users/81": user,
+    /* The W5 delivery reads. Keyed by whole pathname like the rest, so
+       `/projects/12` cannot answer for `/projects/12/progress`. */
+    ...deliveryPayloads,
   };
   await context.route("**/api/v1/platform/**", route => {
     const endpoint = new URL(route.request().url()).pathname.replace("/api/v1/platform", "");
     const found = Object.hasOwn(payloads, endpoint);
     return route.fulfill({ status: found ? 200 : 404, contentType: "application/json", body: JSON.stringify({ data: found ? payloads[endpoint] : null, meta: {}, error: found ? null : { code: "not_found", message: "Not found" } }) });
   });
+  /* Registered last on purpose: playwright matches the most recently added
+     handler first, so this takes the icon path back off the JSON catch-all. */
+  await context.route("**/api/v1/platform/projects/*/icon", route =>
+    route.fulfill({ status: 200, contentType: "image/png", body: Buffer.from(iconPngBase64, "base64") }));
 }

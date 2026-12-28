@@ -14,7 +14,7 @@ import { Link } from "react-router-dom";
 
 import { useProjects } from "../../../lib/deliveryApi";
 import type { ProjectList, ProjectSummary } from "../../../lib/deliveryApi";
-import { ActionButton, Pagination, useMobileReadOnly } from "../shared";
+import { ActionButton, countLabel, Pagination, useMobileReadOnly } from "../shared";
 import { CreateProjectDialog } from "./CreateProjectDialog";
 import { ProgressBar, ScreenState } from "./parts";
 
@@ -107,7 +107,7 @@ function PortfolioCard({ project }: { project: ProjectSummary }) {
         <h2 className="delivery-card__title" id={headingId}>
           <Link to={`/projects/${project.id}`}>{project.name}</Link>
         </h2>
-        <span className={`pill ${project.status === "active" ? "pill--good" : "pill--quiet"}`}>
+        <span className={`chip ${project.status === "active" ? "chip--ok" : "chip--open"}`}>
           {project.status === "active" ? "Active" : "Archived"}
         </span>
       </header>
@@ -118,7 +118,8 @@ function PortfolioCard({ project }: { project: ProjectSummary }) {
         label={`Accepted weight on ${project.name}`}
       />
       <p className="support">
-        {project.counts.committed_tasks} of {project.counts.tasks} tasks committed · {project.counts.milestones} milestones · {project.counts.members} members
+        {project.counts.committed_tasks} of {countLabel(project.counts.tasks, "task")} committed ·{" "}
+        {countLabel(project.counts.milestones, "milestone")} · {countLabel(project.counts.members, "member")}
       </p>
       {project.managers.length > 0 ? (
         <p className="support">

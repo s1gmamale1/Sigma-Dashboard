@@ -127,7 +127,7 @@ export function ProgressBar({ ratio, complete, label }: ProgressBarProps) {
       </div>
       <p className="delivery-progress__text">
         <span className="delivery-progress__counts">{ratioText(ratio)} accepted weight</span>
-        {complete ? <span className="pill pill--good">Complete</span> : null}
+        {complete ? <span className="chip chip--ok">Complete</span> : null}
       </p>
     </div>
   );

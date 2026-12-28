@@ -25,7 +25,7 @@ import { AuthProvider } from "../lib/auth";
 import { ReviewsQueue } from "../components/delivery/reviews";
 import reviewsCss from "../components/delivery/reviews/reviews.css?raw";
 import { serverAreas } from "./serverFixtures";
-import { envelope, reviewList, taskActions, taskRefs } from "./deliveryFixtures";
+import { envelope, projectList, reviewList, taskActions, taskRefs } from "./deliveryFixtures";
 
 const ADMIN = {
   username: "synth_admin",
@@ -53,6 +53,10 @@ const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => 
   calls.push({ url, method, headers: new Headers(init?.headers as HeadersInit), body: typeof init?.body === "string" ? init.body : null });
   if (url.includes("/auth/session")) return json(200, envelope(ADMIN));
   if (url.includes("/reviews")) return reviewsResponse(url);
+  /* Stage 5: the project filter is `GET /projects`, not the projects the loaded
+     queue pages happened to name. Left unregistered it answered 404, and a
+     denial on one delivery read conceals the whole area — this queue with it. */
+  if (new URL(url, "http://localhost").pathname.endsWith("/projects")) return json(200, envelope(projectList()));
   if (method !== "GET") return json(200, envelope(taskRefs()), { ETag: '"7"' });
   return json(404, { detail: "Not found" });
 });
@@ -92,10 +96,14 @@ describe("the reviews queue", () => {
     mount();
     expect(await screen.findByText("Weekly summary export")).toBeInTheDocument();
 
+    /* Each KPI tile is now a figure node over its label node rather than one
+       string, so the assertion reads the tile the label belongs to. The tile's
+       own text is still the whole sentence. */
     const summary = screen.getByRole("region", { name: "Queue summary" });
-    expect(within(summary).getByText(/2 in review/)).toBeInTheDocument();
-    expect(within(summary).getByText(/2 projects/)).toBeInTheDocument();
-    expect(within(summary).getByText(/26 weight/)).toBeInTheDocument();
+    const tile = (label: string) => within(summary).getByText(label).closest("p");
+    expect(tile("in review")).toHaveTextContent("2 in review");
+    expect(tile("projects")).toHaveTextContent("2 projects");
+    expect(tile("weight")).toHaveTextContent("26 weight");
 
     // The chart is the four buckets the server sent, each readable as text too.
     const chart = screen.getByRole("img", { name: /Queue age/ });

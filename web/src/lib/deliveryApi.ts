@@ -670,6 +670,54 @@ export function useProjectTasks(projectId: number | null, params: TaskListParams
   );
 }
 
+/**
+ * The board's tasks as every page up to `pages`, concatenated.
+ *
+ * `GET /{project_id}/tasks` caps `limit` at 100, so a project with more than
+ * 100 tasks is only reachable through `offset` — one request per page inside a
+ * single read, so the board stays one loading state and one cache entry. The
+ * key still starts `["tasks", projectId]`, which is what a project write
+ * invalidates.
+ *
+ * `total` and the envelope come from the last page the server answered, and the
+ * walk stops as soon as it holds everything the server counted: a page that
+ * comes back short (or empty) ends it rather than asking past the end.
+ */
+export function useProjectTaskPages(
+  projectId: number | null,
+  params: Omit<TaskListParams, "limit" | "offset">,
+  pages: number,
+  pageSize: number,
+) {
+  const key = useMemo(
+    () => [...deliveryKeys.tasks(projectId ?? -1, params as Record<string, unknown>), "pages", pages, pageSize] as const,
+    [projectId, params, pages, pageSize],
+  );
+  return useDeliveryQuery<TaskList>(
+    key,
+    async (signal) => {
+      const items: TaskList["items"] = [];
+      let last: DeliveryResponse<TaskList> | null = null;
+      for (let page = 0; page < Math.max(1, pages); page += 1) {
+        const response = await deliveryApi.tasks(
+          projectId as number,
+          { ...params, limit: pageSize, offset: page * pageSize },
+          signal,
+        );
+        last = response;
+        for (const task of response.data.items) items.push(task);
+        // An empty page is the end of the list; `total` is the server's own
+        // count of the filtered set, so holding that many is also the end.
+        if (response.data.items.length === 0 || items.length >= response.data.total) break;
+      }
+      // `pages >= 1` always, so the loop ran at least once and answered.
+      const answer = last as DeliveryResponse<TaskList>;
+      return { ...answer, data: { ...answer.data, items } };
+    },
+    projectId !== null,
+  );
+}
+
 export function useTask(projectId: number | null, taskId: number | null, params: PageParams = {}) {
   const key = useMemo(
     () => [...deliveryKeys.task(projectId ?? -1, taskId ?? -1), params] as const,

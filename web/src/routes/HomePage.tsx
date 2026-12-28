@@ -54,23 +54,104 @@ function ChaseBreakdown({ rows }: { rows: AttentionItem[] }) {
   }
   if (!counts.size) return null;
   const groups = [...counts.entries()].sort((a, b) => b[1] - a[1]);
-  const most = groups[0][1];
+  /* Scaled against the total, not against the largest group: a share of the
+     whole is what the reader is after ("most of these are waiting on a chase"),
+     and against the largest the biggest bar is always full, which says nothing.
+     Each group also takes its own series hue so two bars of similar length are
+     still told apart at a glance; the state is named beside every bar, so the
+     colour adds to the reading rather than carrying it. */
+  const total = rows.length || 1;
   return (
     <Section title="Follow-ups by chase state" meta={<span className="chip chip--open">{rows.length} in total</span>}>
       <ul className="w3-bars" aria-label="Follow-ups by chase state">
-        {groups.map(([state, count]) => (
+        {groups.map(([state, count], index) => (
           <li key={state}>
             <span className="w3-bars__label">{readableValue(state)}</span>
             <span className="w3-bars__count num">{count}</span>
             {/* The bar repeats the count beside it; it is drawn, not read. */}
             <span className="w3-bars__rail" aria-hidden="true">
-              <span className="w3-bars__fill" style={{ inlineSize: `${(count / most) * 100}%` }} />
+              <span
+                className="w3-bars__fill"
+                style={{
+                  inlineSize: `${(count / total) * 100}%`,
+                  background: `var(--series-${(index % 5) + 1})`,
+                }}
+              />
             </span>
           </li>
         ))}
       </ul>
     </Section>
   );
+}
+/**
+ * One attendance follow-up, as a row rather than a field list.
+ *
+ * The labelled Type / Shift date / Chase state / Person / Attendance record
+ * stack spent five lines per row restating field names the reader already
+ * knows, and showed the raw `attendance_id` — an internal reference nobody can
+ * act on. The row keeps every fact that is actionable (who, which shift, what
+ * kind, how far along) and drops the id to the React key.
+ *
+ * Nothing here is derived from anything the API did not send: the initials come
+ * from the name the server joined on, and the row falls back to the id
+ * reference when it sent none.
+ */
+function FollowupRow({ row, canOpenPerson }: { row: AttendanceFollowup; canOpenPerson: boolean }) {
+  const id = String(row.person_id);
+  const named = typeof row.person_display_name === "string" && row.person_display_name.trim().length > 0;
+  const name = personLabel(row.person_display_name, id);
+  return (
+    <li className="w3-followup">
+      {/* Decorative: the name is the next thing in the row. Initials are taken
+          from a real name only — `personLabel`'s fallback is a reference, not a
+          name, and its initials ("P#") are not anyone's. */}
+      <span className="w3-followup__avatar" aria-hidden="true">{named ? initials(name) : "?"}</span>
+      <span className="w3-followup__who">
+        <span className="w3-followup__name">
+          {canOpenPerson && isRecordId(id) ? <Link to={`/people/${encodeURIComponent(id)}`}>{name}</Link> : name}
+        </span>
+        {/* The date and the kind are each their own node: a reader looking for
+            one of them should find that value, not the joined sentence. */}
+        <span className="w3-followup__sub">
+          <span>{formatDate(row.shift_date)}</span>
+          {" · "}
+          <span>{readableValue(row.type)}</span>
+        </span>
+      </span>
+      <span className={`chip ${chaseTone(row.chase_state)}`}>{readableValue(row.chase_state)}</span>
+    </li>
+  );
+}
+/**
+ * The chip tone for a chase state. Only the states this build knows are toned;
+ * anything else stays neutral rather than being guessed at a colour.
+ */
+function chaseTone(state: unknown): string {
+  if (state === "needs_chase") return "chip--attn";
+  if (state === "escalated") return "chip--err";
+  if (state === "resolved" || state === "closed") return "chip--ok";
+  return "chip--open";
+}
+/** Up to two initials, from the name the server sent. */
+function initials(name: string): string {
+  const words = name.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return "?";
+  const first = [...words[0]][0];
+  if (words.length === 1) return first.toUpperCase();
+  return `${first}${[...words[words.length - 1]][0]}`.toUpperCase();
+}
+/** A row this build can draw as a person-and-shift row, rather than as fields. */
+function isFollowup(row: AttentionItem): row is AttendanceFollowup {
+  return typeof (row as AttendanceFollowup).attendance_id !== "undefined"
+    && typeof (row as AttendanceFollowup).chase_state === "string";
+}
+/**
+ * Today, in the reader's own clock. Not a record — the date the page is being
+ * read on — so it is formatted locally rather than parsed from a wire value.
+ */
+function todayLabel(): string {
+  return new Date().toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" });
 }
 export default function HomePage() {
   const { user } = useAuth();
@@ -96,6 +177,11 @@ export default function HomePage() {
   const summary = query.data?.summary;
   const showUsers = summary ? typeof summary.users_total === "number" : areas.administration.read;
   const rows = query.data?.needs_attention ?? [];
+  /* The session's own display name. Nothing stands in for it: with no name the
+     greeting is simply not shown rather than addressing a username or an id. */
+  const displayName = typeof user?.displayName === "string" && user.displayName.trim().length
+    ? user.displayName.trim()
+    : null;
   /**
    * The approved Home: a row of figure tiles, then a wide left column (the
    * band the mockup draws a chart in, then "What needs me") beside a narrow
@@ -103,17 +189,42 @@ export default function HomePage() {
    * which the shell's own `.editorial` rule does.
    */
   return <>
-    <PageHead title="Home" description="What needs me. A clear view of the work and access available to you." preview={query.preview} />
+    <PageHead
+      title="Home"
+      overline={displayName ? `Hello, ${displayName}` : "Workspace / Overview"}
+      description={`${todayLabel()} · What needs me, and the work and access available to you.`}
+      preview={query.preview}
+    />
     <Metrics values={summary} labels={{ active_people: "Active people", pending_attendance_followups: "Attendance follow-ups", recent_reports_7d: "Reports · last 7 days", ...(showUsers ? { users_total: "Users" } : {}) }} />
     <div className="editorial"><div className="stack">
       <ChaseBreakdown rows={rows} />
       <Section title="What needs me" meta={query.data ? <span className="chip chip--open">{rows.length} open</span> : undefined}>
         <QueryState query={query} />
-        {query.data && (rows.length ? <Records items={rows} labels={attentionLabels} render={attentionRender} /> : <Empty>Nothing needs attention.</Empty>)}
+        {query.data && (rows.length
+          ? <>
+              {/* A row this build cannot read as a follow-up keeps the field
+                  list: it is still a record, just not one with a shape the
+                  compact row knows. */}
+              {rows.some(isFollowup) && (
+                <ul className="w3-followups" aria-label="Attendance follow-ups">
+                  {rows.filter(isFollowup).map(row => (
+                    <FollowupRow key={String(row.attendance_id)} row={row} canOpenPerson={canOpenPerson} />
+                  ))}
+                </ul>
+              )}
+              {rows.some(row => !isFollowup(row)) && (
+                <Records items={rows.filter(row => !isFollowup(row))} labels={attentionLabels} render={attentionRender} />
+              )}
+            </>
+          : <Empty>Nothing needs attention.</Empty>)}
       </Section>
     </div><div className="rail">
       <Section title="Your access"><p className="support">{query.data?.role ?? user?.role} · access reported for your session</p><dl className="w3-access">{AREA_KEYS.map(area => <div key={area}><dt>{labels[area]}</dt><dd>{areas[area].read ? areas[area].write ? "Read and write" : "Read only" : "No access"}</dd></div>)}</dl></Section>
-      <Section title="Quick links"><div className="w3-links">{AREA_KEYS.filter(area => area !== "home" && canReadArea(user, area) && areas[area].read).map(area => <Link key={area} className="action action--quiet" to={links[area]}>{labels[area]}</Link>)}</div></Section>
+      {/* Reviews is not an area of its own: GET /reviews is gated on `projects`
+          (delivery/reviews.py `require_area("projects")`), which is why it sits
+          beside the Projects link under the same grant rather than in the
+          area-keyed list. */}
+      <Section title="Quick links"><div className="w3-links">{AREA_KEYS.filter(area => area !== "home" && canReadArea(user, area) && areas[area].read).map(area => <Link key={area} className="action action--quiet" to={links[area]}>{labels[area]}</Link>)}{canReadArea(user, "projects") && areas.projects.read && <Link className="action action--quiet" to="/reviews">Reviews</Link>}</div></Section>
     </div></div>
   </>;
 }

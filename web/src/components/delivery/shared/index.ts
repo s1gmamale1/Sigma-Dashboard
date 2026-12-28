@@ -14,4 +14,5 @@ export { MOBILE_QUERY, useMobileReadOnly } from "./useMobileReadOnly";
 export { Pagination } from "./Pagination";
 export type { PaginationProps } from "./Pagination";
 export { AcceptDialog, ReopenDialog, REOPEN_REASON_MAX } from "./TaskDecisionDialogs";
+export { countLabel } from "./text";
 export type { DecisionDialogProps } from "./TaskDecisionDialogs";

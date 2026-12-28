@@ -45,9 +45,16 @@ a { color: var(--link); }
 }
 
 h1, h2, h3 { margin: 0; }
-.page-title { font-size: var(--fs-page-title); line-height: var(--lh-page-title); font-weight: 700; letter-spacing: -0.01em; }
+/* `color` is stated rather than inherited: a heading that only inherits its
+   colour is the one the rendered axe pass caught resolving to the initial
+   black mid-restyle, and a page title is the last thing that may read as
+   unset. The same reason gives .field-label and the counts their own rule. */
+.page-title { font-size: var(--fs-page-title); line-height: var(--lh-page-title); font-weight: 700; letter-spacing: -0.01em; color: var(--ink); }
 .section-title { font-size: var(--fs-section); line-height: var(--lh-section); font-weight: 600; }
 .sub-title { font-size: var(--fs-body); line-height: var(--lh-body); font-weight: 600; }
+/* The label above a field. It was worn by five controls with no rule behind
+   it anywhere, so it drew at body size in the inherited colour. */
+.field-label { display: block; font-size: var(--fs-support); line-height: var(--lh-support); font-weight: 600; color: var(--ink); }
 .overline { display: block; font-size: var(--fs-caption); line-height: var(--lh-caption); font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--secondary); }
 
 /* ---- Frame: one column under a floating pill ---------------------------

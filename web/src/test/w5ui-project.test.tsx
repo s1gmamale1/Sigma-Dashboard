@@ -266,6 +266,10 @@ describe("the workspace shell", () => {
 
   it("uploads an icon as raw bytes guarded by the project version", async () => {
     mountWorkspace();
+    /* The icon controls moved behind a disclosure: a raw file input and a
+       "Remove icon" button stacked under the project name was chrome standing
+       in the header's identity column. The input itself is unchanged. */
+    fireEvent.click(await screen.findByRole("button", { name: /Icon/ }));
     const input = (await screen.findByLabelText("Replace the project icon")) as HTMLInputElement;
 
     route("/projects/12/icon", () => json(200, envelope({ icon: {}, project: { version: 10 } })), "PUT");
@@ -283,6 +287,10 @@ describe("the workspace shell", () => {
 
   it("maps an icon refusal to its own copy", async () => {
     mountWorkspace();
+    /* The icon controls moved behind a disclosure: a raw file input and a
+       "Remove icon" button stacked under the project name was chrome standing
+       in the header's identity column. The input itself is unchanged. */
+    fireEvent.click(await screen.findByRole("button", { name: /Icon/ }));
     const input = (await screen.findByLabelText("Replace the project icon")) as HTMLInputElement;
 
     route("/projects/12/icon", () =>

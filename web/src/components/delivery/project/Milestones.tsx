@@ -138,7 +138,7 @@ function MilestoneCard({
     <article className="delivery-card" aria-labelledby={headingId}>
       <header className="delivery-card__head">
         <h3 className="delivery-card__title" id={headingId}>{milestone.title}</h3>
-        <span className={`pill ${milestone.status === "open" ? "pill--quiet" : "pill--good"}`}>
+        <span className={`chip ${milestone.status === "open" ? "chip--open" : "chip--ok"}`}>
           {milestone.status === "open" ? "Open" : "Closed"}
         </span>
       </header>
