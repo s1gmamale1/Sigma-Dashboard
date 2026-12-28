@@ -12,6 +12,7 @@ import pytest
 from sqlalchemy import select
 
 from backend.app.models import DeliveryTask, User
+from backend.app import routes
 from backend.app.platform.delivery import concurrency
 from backend.tests._w4_helpers import (  # noqa: PLC0414 -- pytest fixture exports
     PREFIX,
@@ -231,21 +232,30 @@ def test_deleting_the_acting_admin_between_attempts_gives_the_controlled_401(env
     client, db, settings = env
     target = user_id(db, "viewer")
     admin_id = user_id(db, "admin2")
-    state = {"attempt": 0}
+    # Counted at `_delete_user_locked`: an attempt is a transaction, and W5 takes the
+    # actor's row and the target's row with one locking statement each (ascending id,
+    # FOR SHARE then FOR UPDATE), so a lock-call count is no longer an attempt count.
+    state = {"attempt": 0, "deleted": False}
     real_lock = concurrency.lock_users
+    real_attempt = routes._delete_user_locked
 
-    def delete_actor_then_retry(session, user_ids, *, mode="share"):
+    def counted(*args, **kwargs):
         state["attempt"] += 1
+        return real_attempt(*args, **kwargs)
+
+    def delete_actor_on_first_attempt(session, user_ids, *, mode="share"):
         result = real_lock(session, user_ids, mode=mode)
-        if state["attempt"] == 1:
+        if not state["deleted"]:
             from backend.app.platform.delivery.cleanup import MembershipSetChanged
 
+            state["deleted"] = True
             session.execute(User.__table__.delete().where(User.id == admin_id))
             session.commit()
             raise MembershipSetChanged()
         return result
 
-    monkeypatch.setattr("backend.app.routes.lock_users", delete_actor_then_retry)
+    monkeypatch.setattr(routes, "_delete_user_locked", counted)
+    monkeypatch.setattr("backend.app.routes.lock_users", delete_actor_on_first_attempt)
     response = client.delete(f"{USERS}/{target}", headers=headers(settings, "admin2"))
     # The controlled refusal, not a 500 from an expired ORM instance.
     assert response.status_code == 401, response.text

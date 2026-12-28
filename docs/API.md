@@ -466,6 +466,15 @@ contract and response shape are unchanged.
 delivery write runner, so they used to decide authentication once — at the dependency — and then
 commit whatever happened in between, and bcrypt alone makes that gap ~600 ms.
 
+- **The acting account is revalidated under the user lock.** The account must still exist, still be
+  `active`, and — for the four `/users` writes — still hold the `admin` role when the write commits.
+  A delete or a deactivation landing inside the handler is **401 `Account is disabled`** (the two are
+  deliberately one refusal) and a demotion is **403 `Admin access required`**: exactly what
+  `DELETE /users/{user_id}` already answered, now applied by every write. `change-password` is not an
+  admin write, so a demoted account may still rotate its own password, but a deleted or deactivated
+  one may not. The credential recheck below cannot cover this — it treats a missing account as the
+  caller's business (the delivery lane answers that with its generic 404) and knows nothing about
+  roles.
 - **The acting credential must still be live when the write commits.** The session or token the
   request authenticated with is re-resolved from live rows before `commit()`: the `auth_sessions`
   row must still exist, be unrevoked and unexpired; the account's password revision must be the one

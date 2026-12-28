@@ -323,18 +323,28 @@ def test_delete_user_locks_both_rows_in_ascending_id(env, monkeypatch):
     client, db, settings = env
     target = user_id(db, "viewer")
     admin_id = user_id(db, "admin")
-    seen: list[list[int]] = []
+    seen: list[tuple[list[int], str]] = []
     real_lock = concurrency.lock_users
 
     def record(session, user_ids, *, mode="share"):
-        seen.append(sorted(int(value) for value in user_ids))
-        assert mode == "update", "delete_user takes the row it is about to remove FOR UPDATE"
+        seen.append((sorted(int(value) for value in user_ids), mode))
         return real_lock(session, user_ids, mode=mode)
 
     monkeypatch.setattr("backend.app.routes.lock_users", record)
     assert client.delete(f"{USERS}/{target}", headers=headers(settings, "admin")).status_code == 200
-    assert seen == [sorted([admin_id, target])]
-    assert seen[0] == sorted(seen[0])
+
+    # Both rows are still locked, still in ascending `id`, and the row being removed is
+    # still taken exclusively. What W5 changed is that they are one locking statement
+    # each rather than one `IN` list, because the acting admin's row now takes
+    # `FOR SHARE` — the mode that does *not* conflict with the `FOR KEY SHARE` a
+    # concurrent delivery write takes on `users` through
+    # `delivery_projects.created_by_user_id`, which is the PG17 deadlock cycle.
+    locked = [ids for ids, _ in seen]
+    assert [uid for ids in locked for uid in ids] == sorted([admin_id, target])
+    assert all(ids == sorted(ids) for ids in locked)
+    modes = {uid: mode for ids, mode in seen for uid in ids}
+    assert modes[target] == "update", "delete_user takes the row it is about to remove FOR UPDATE"
+    assert modes[admin_id] == "share", "the acting admin's row must not be exclusive"
 
 
 # --------------------------------------------------------------------------- #

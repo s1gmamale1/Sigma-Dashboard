@@ -15,6 +15,7 @@ from backend.app.models import (
     DeliveryTask,
     User,
 )
+from backend.app import routes
 from backend.app.platform.delivery import concurrency
 from backend.app.platform.delivery import tasks as delivery_tasks
 from backend.tests._w4_helpers import (  # noqa: PLC0414 -- pytest fixture exports
@@ -396,13 +397,22 @@ def test_a_delete_replay_is_still_refused_once_the_actor_loses_the_project(env):
 def test_delete_user_refuses_when_the_acting_admin_is_demoted_between_attempts(env, monkeypatch):
     client, db, settings = env
     target = user_id(db, "viewer")
-    state = {"attempt": 0}
+    # Attempts are counted at `_delete_user_locked`, the transaction itself. Counting
+    # `lock_users` calls stopped meaning "attempt" once W5 began taking the actor's row
+    # FOR SHARE and the target's FOR UPDATE as one statement each, ascending id — the
+    # same two attempts now make three lock calls.
+    state = {"attempt": 0, "demoted": False}
     real_lock = concurrency.lock_users
+    real_attempt = routes._delete_user_locked
 
-    def demote_on_retry(session, user_ids, *, mode="share"):
+    def counted(*args, **kwargs):
         state["attempt"] += 1
+        return real_attempt(*args, **kwargs)
+
+    def demote_on_first_attempt(session, user_ids, *, mode="share"):
         result = real_lock(session, user_ids, mode=mode)
-        if state["attempt"] == 1:
+        if not state["demoted"]:
+            state["demoted"] = True
             session.execute(User.__table__.update().where(User.username == "admin").values(role="viewer"))
             session.commit()
             raise concurrency_membership_changed()
@@ -413,7 +423,8 @@ def test_delete_user_refuses_when_the_acting_admin_is_demoted_between_attempts(e
 
         return MembershipSetChanged()
 
-    monkeypatch.setattr("backend.app.routes.lock_users", demote_on_retry)
+    monkeypatch.setattr(routes, "_delete_user_locked", counted)
+    monkeypatch.setattr("backend.app.routes.lock_users", demote_on_first_attempt)
     response = client.delete(f"{USERS}/{target}", headers=headers(settings, "admin"))
     assert response.status_code == 403, response.text
     assert response.json()["error"]["message"] == "Admin access required"

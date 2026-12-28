@@ -1026,9 +1026,38 @@ def _lock_user_rows(db: Session, actor_id: int, *, target_id: int | None = None)
         lock_users(db, [user_id], mode="update" if user_id == target_id else "share")
 
 
+def _revalidate_acting_account(db: Session, actor_id: int, *, require_admin_role: bool) -> User:
+    """Re-read the acting account under the user lock and re-apply the dependency's gates.
+
+    `require_admin`/`get_current_user` resolved the account before the route body ran, so
+    a delete, a deactivation or a demotion landing inside the handler was invisible to
+    every write except `delete_user`, which had this check inline — and r1 review probes
+    confirmed `create_user`, `update_user`, `reset_user_password` and both
+    change-password routes answered **200 and committed** for a demoted, disabled or
+    deleted actor. The credential recheck cannot cover it: `recheck_credential`
+    deliberately returns early for a missing account (the delivery lane answers that with
+    its generic 404) and knows nothing about roles.
+
+    The refusals are `delete_user`'s own, unchanged, so the whole lane answers one way: a
+    deleted or deactivated actor is **401 `Account is disabled`** and a demoted one is
+    **403 `Admin access required`**. Returns the live row, which is also what the audit
+    actor name must come from — the caller's copy may be stale.
+    """
+    acting = db.get(User, int(actor_id), populate_existing=True)
+    if acting is None or not acting.active:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Account is disabled")
+    if require_admin_role and acting.role != "admin":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required")
+    return acting
+
+
 def _recheck_acting_credential(
-    db: Session, credential: RequestCredential, *, gate_password: bool = True
-) -> None:
+    db: Session,
+    credential: RequestCredential,
+    *,
+    require_admin_role: bool,
+    gate_password: bool = True,
+) -> User:
     """Position 4 for the admin lane: the acting credential must still be live *here*.
 
     `require_admin` and `get_current_user` decide authentication once, before the route
@@ -1049,9 +1078,16 @@ def _recheck_acting_credential(
     lock taken afterwards would match 0 rows and the write would refuse its own effect.
     (2) `check_credential_expiry` is called **separately**, immediately before the
     commit, because a row lock protects against other writers and never against a clock.
+
+    It also owns `_revalidate_acting_account`, so one call covers the whole of "may this
+    actor still do this": the account, its `active` flag, its role for an admin write,
+    and the credential itself. `require_admin_role` has **no default** so every write has
+    to state it — the four `/users` writes pass `True`, `change-password` `False`.
     """
+    acting = _revalidate_acting_account(db, credential.user_id, require_admin_role=require_admin_role)
     recheck_credential(db, credential, gate_password=gate_password)
     take_credential_lock(db, credential)
+    return acting
 
 
 def _audit(db: Session, actor: str, action: str, resource: str, detail: dict | None = None) -> None:
@@ -1139,7 +1175,9 @@ def apply_password_change(
     # before the write, because the write revokes this credential's own session.
     # `gate_password=False`: this is the one route that is reachable *because*
     # `must_change_password` is set, so rechecking must not refuse it for being set.
-    _recheck_acting_credential(db, credential, gate_password=False)
+    _recheck_acting_credential(
+        db, credential, require_admin_role=False, gate_password=False
+    )
     # Compare-and-swap, not a blind ORM write: a reset that committed while bcrypt ran has
     # already changed `password_hash`, so this matches 0 rows and the self-change loses the
     # race (401) instead of silently reinstating the password the admin just retired. The
@@ -1193,12 +1231,13 @@ def create_user(
     """Create a login account with a temp password (defaults to forcing a change on first login)."""
     credential = request_credential(request)
     # Read before the rollback below expires the ORM instance (see `delete_user`).
-    admin_id, admin_username = admin.id, admin.username
+    # Only the id survives the rollback below; the name comes from the revalidated row.
+    admin_id = admin.id
     # End the read transaction auth opened, then write immediately: on SQLite a read
     # first would make position 1 a lock *upgrade* (SQLITE_BUSY, not a queue).
     db.rollback()
     _lock_user_rows(db, admin_id)
-    _recheck_acting_credential(db, credential)
+    acting = _recheck_acting_credential(db, credential, require_admin_role=True)
     if db.scalar(select(User).where(User.username == payload.username)):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="A user with that username already exists")
     user = User(
@@ -1210,7 +1249,7 @@ def create_user(
         must_change_password=payload.must_change_password,
     )
     db.add(user)
-    _audit(db, admin_username, "create_user", f"user:{payload.username}", {"role": payload.role})
+    _audit(db, acting.username, "create_user", f"user:{payload.username}", {"role": payload.role})
     check_credential_expiry(db, credential)
     db.commit()
     db.refresh(user)
@@ -1234,13 +1273,14 @@ def update_user(
     """Change a user's display name, role, or active flag. Refuses to demote or disable
     the last active admin (so you can never lock everyone out)."""
     credential = request_credential(request)
-    admin_id, admin_username = admin.id, admin.username
+    # Only the id survives the rollback below; the name comes from the revalidated row.
+    admin_id = admin.id
     db.rollback()
     _lock_user_rows(db, admin_id, target_id=user_id)
     # Ahead of the mutations below, not after them: `recheck_credential` re-reads the
     # account with `populate_existing=True`, which with autoflush off (db.py) would
     # overwrite unflushed attribute changes on an admin editing its own row.
-    _recheck_acting_credential(db, credential)
+    acting = _recheck_acting_credential(db, credential, require_admin_role=True)
     user = db.get(User, user_id, populate_existing=True)
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="user not found")
@@ -1256,7 +1296,7 @@ def update_user(
         user.role = payload.role
     if payload.active is not None:
         user.active = payload.active
-    _audit(db, admin_username, "update_user", f"user:{user.username}", payload.model_dump(exclude_none=True))
+    _audit(db, acting.username, "update_user", f"user:{user.username}", payload.model_dump(exclude_none=True))
     check_credential_expiry(db, credential)
     db.commit()
     db.refresh(user)
@@ -1279,7 +1319,8 @@ def reset_user_password(
 ) -> Envelope:
     """Set a new temp password for a user (defaults to forcing a change on next login)."""
     credential = request_credential(request)
-    admin_id, admin_username = admin.id, admin.username
+    # Only the id survives the rollback below; the name comes from the revalidated row.
+    admin_id = admin.id
     db.rollback()
     # Match self-change/delete lock order: users first, then auth_sessions. The target
     # row is the one this write owns, so it takes `FOR UPDATE`; the actor's row only has
@@ -1288,7 +1329,7 @@ def reset_user_password(
     _lock_user_rows(db, admin_id, target_id=user_id)
     # Before the write, because an admin resetting its own password revokes its own
     # sessions and must not be refused by its own effect.
-    _recheck_acting_credential(db, credential)
+    acting = _recheck_acting_credential(db, credential, require_admin_role=True)
     user = db.get(User, user_id, populate_existing=True)
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="user not found")
@@ -1300,7 +1341,7 @@ def reset_user_password(
     # An admin reset is also used to lock out a compromised account, so it must take
     # that user's live sessions down with the old password, in the same transaction.
     revoked = revoke_user_sessions(db, user.id)
-    _audit(db, admin_username, "reset_password", f"user:{user.username}", {"sessions_revoked": revoked})
+    _audit(db, acting.username, "reset_password", f"user:{user.username}", {"sessions_revoked": revoked})
     check_credential_expiry(db, credential)
     db.commit()
     db.refresh(user)
@@ -1420,14 +1461,11 @@ def _delete_user_locked(
     # `require_admin` dependency ran before the locks, and a retry re-runs this body
     # without re-running the dependency — so a demotion, a deactivation or a delete of
     # the actor between attempts would otherwise go unnoticed and the delete would
-    # still commit. The refusals are the ones `require_admin` itself would give.
-    acting = db.get(User, admin_id, populate_existing=True)
-    if acting is None or not acting.active:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED, detail="Account is disabled"
-        )
-    if acting.role != "admin":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required")
+    # still commit. The refusals are the ones `require_admin` itself would give. It runs
+    # here, ahead of the target checks, because authority decides before anything else
+    # does; `_recheck_acting_credential` re-reads the same row under the same lock near
+    # the commit, which cannot disagree and is what keeps every write on one helper.
+    acting = _revalidate_acting_account(db, admin_id, require_admin_role=True)
 
     user = db.get(User, user_id, populate_existing=True)
     if user is None:
@@ -1463,7 +1501,7 @@ def _delete_user_locked(
     # credential's own row is locked here and not up at position 1. This path never
     # deletes the actor (self-delete is refused above), so it cannot refuse its own
     # effect; the target's sessions go next.
-    _recheck_acting_credential(db, credential)
+    _recheck_acting_credential(db, credential, require_admin_role=True)
     # Sessions must not outlive their user: SQLite does not enforce the FK by default,
     # and a reused user id would otherwise let an old cookie resolve to a new account.
     db.execute(delete(AuthSession).where(AuthSession.user_id == user.id))

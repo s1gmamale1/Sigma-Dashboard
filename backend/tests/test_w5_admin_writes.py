@@ -97,7 +97,7 @@ def revoke_at_recheck(monkeypatch, uid: int) -> dict:
     seen = {"calls": 0}
     original = routes._recheck_acting_credential
 
-    def hooked(session, credential, *, gate_password=True):
+    def hooked(session, credential, *, require_admin_role, gate_password=True):
         seen["calls"] += 1
         if seen["calls"] == 1:
             session.execute(
@@ -106,7 +106,9 @@ def revoke_at_recheck(monkeypatch, uid: int) -> dict:
                 .values(revoked_at=utc_now())
             )
             session.commit()
-        return original(session, credential, gate_password=gate_password)
+        return original(
+            session, credential, require_admin_role=require_admin_role, gate_password=gate_password
+        )
 
     monkeypatch.setattr(routes, "_recheck_acting_credential", hooked)
     return seen
@@ -434,9 +436,11 @@ def test_delete_user_rechecks_on_every_attempt(env, monkeypatch):
     attempts = {"n": 0}
     original = routes._recheck_acting_credential
 
-    def counted(session, credential, *, gate_password=True):
+    def counted(session, credential, *, require_admin_role, gate_password=True):
         attempts["n"] += 1
-        return original(session, credential, gate_password=gate_password)
+        return original(
+            session, credential, require_admin_role=require_admin_role, gate_password=gate_password
+        )
 
     monkeypatch.setattr(routes, "_recheck_acting_credential", counted)
 
@@ -653,3 +657,265 @@ def test_the_largest_allowed_offset_is_still_accepted(env):
     )
     assert response.status_code == 200, response.text
     assert data_of(response, 200)["items"] == []
+
+
+# --------------------------------------------------------------------------- #
+# 7. The acting *account* is revalidated under the user lock too (r1 review).
+#
+#    The credential recheck is not enough on its own: `recheck_credential` returns
+#    early for a missing account (the delivery lane answers that with its generic 404)
+#    and knows nothing about roles, so before this the four `/users` writes and both
+#    change-password routes answered 200 and committed for a demoted, disabled or
+#    deleted actor. The statuses are `delete_user`'s own: 401 `Account is disabled`
+#    for gone-or-deactivated, 403 `Admin access required` for demoted.
+# --------------------------------------------------------------------------- #
+
+
+def demote_actor(db, username: str):
+    def effect(session):
+        session.execute(update(User).where(User.username == username).values(role="viewer"))
+    return effect
+
+
+def disable_actor(db, username: str):
+    def effect(session):
+        session.execute(update(User).where(User.username == username).values(active=False))
+    return effect
+
+
+def delete_actor(db, username: str):
+    def effect(session):
+        session.execute(User.__table__.delete().where(User.username == username))
+    return effect
+
+
+#: `(label, effect builder, expected status, expected message)`. Deleted and disabled
+#: are one refusal by design — telling them apart would be a disclosure channel.
+ACTOR_FATES = (
+    ("demoted", demote_actor, 403, "Admin access required"),
+    ("disabled", disable_actor, 401, "Account is disabled"),
+    ("deleted", delete_actor, 401, "Account is disabled"),
+)
+
+
+def change_actor_in_window(monkeypatch, db, effect) -> dict:
+    """Apply `effect` to the acting account inside the handler, before its revalidation.
+
+    Same window and same mechanics as `revoke_in_window`: `_lock_user_rows` is the first
+    statement of the write transaction, so nothing of the handler's own is pending and
+    the commit is faithful to a concurrent admin write.
+    """
+    seen = {"calls": 0}
+    original = routes._lock_user_rows
+
+    def hooked(session, actor_id, *, target_id=None):
+        seen["calls"] += 1
+        if seen["calls"] == 1:
+            effect(session)
+            session.commit()
+        return original(session, actor_id, target_id=target_id)
+
+    monkeypatch.setattr(routes, "_lock_user_rows", hooked)
+    return seen
+
+
+@pytest.mark.parametrize("write", WRITE_NAMES)
+@pytest.mark.parametrize("fate,build,expected,message", ACTOR_FATES, ids=[f[0] for f in ACTOR_FATES])
+def test_an_admin_write_is_refused_when_the_actor_loses_authority_in_the_window(
+    env, monkeypatch, write, fate, build, expected, message
+):
+    client, db, settings = env
+    send, landed = _writes(client, settings, db)[write]
+    seen = change_actor_in_window(monkeypatch, db, build(db, "admin"))
+
+    body = envelope(send(cookie_headers(client, "admin")), expected)
+
+    assert seen["calls"] == 1, "the window was never opened"
+    assert body["error"]["message"] == message
+    assert not landed(), f"{write} committed for a {fate} actor"
+
+
+@pytest.mark.parametrize("fate,build,expected,message", ACTOR_FATES, ids=[f[0] for f in ACTOR_FATES])
+def test_change_password_is_refused_when_the_actor_loses_its_account_in_the_window(
+    env, monkeypatch, fate, build, expected, message
+):
+    """`change-password` keeps the `must_change_password` exception but not this one —
+    except the **role**, which it never required: a demoted actor may still change its
+    own password, so that arm expects success."""
+    client, db, settings = env
+    sent = cookie_headers(client, "admin")
+    before = password_hash_of(db, "admin")
+    original = routes._recheck_acting_credential
+    seen = {"calls": 0}
+
+    def hooked(session, credential, *, require_admin_role, gate_password=True):
+        seen["calls"] += 1
+        if seen["calls"] == 1:
+            build(db, "admin")(session)
+            session.commit()
+        return original(
+            session, credential, require_admin_role=require_admin_role, gate_password=gate_password
+        )
+
+    monkeypatch.setattr(routes, "_recheck_acting_credential", hooked)
+    response = client.post(
+        "/api/v1/auth/change-password",
+        json={"current_password": COOKIE_PASSWORD, "new_password": NEW_PASSWORD},
+        headers=sent,
+    )
+    assert seen["calls"] == 1
+
+    if fate == "demoted":
+        # A password self-change is not an admin write; `require_admin_role=False`.
+        assert response.status_code == 200, response.text
+        assert password_hash_of(db, "admin") != before
+    elif fate == "deleted":
+        # No hash left to compare: the claim is that the write neither resurrected the
+        # row nor committed anything of its own alongside the deletion.
+        assert envelope(response, expected)["error"]["message"] == message
+        assert not user_exists(db, "admin")
+    else:
+        assert envelope(response, expected)["error"]["message"] == message
+        assert password_hash_of(db, "admin") == before
+
+
+def test_every_user_write_states_whether_it_needs_the_admin_role():
+    """`require_admin_role` has no default, so the choice is visible at each call site
+    and a new write cannot inherit the wrong one."""
+    parameter = inspect.signature(routes._recheck_acting_credential).parameters["require_admin_role"]
+    assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameter.default is inspect.Parameter.empty
+    for name in ("create_user", "update_user", "reset_user_password", "_delete_user_locked"):
+        assert "require_admin_role=True" in inspect.getsource(getattr(routes, name)), name
+    assert "require_admin_role=False" in inspect.getsource(routes.apply_password_change)
+    # And the account revalidation is what carries the two refusals.
+    revalidate = inspect.getsource(routes._revalidate_acting_account)
+    assert "Account is disabled" in revalidate and "Admin access required" in revalidate
+    assert "_revalidate_acting_account" in inspect.getsource(routes._recheck_acting_credential)
+
+
+def test_the_acting_account_revalidation_runs_before_the_target_checks_in_delete_user():
+    """Authority decides before anything about the target does — including the 404."""
+    source = inspect.getsource(routes._delete_user_locked)
+    assert source.index("_revalidate_acting_account") < source.index('detail="user not found"')
+
+
+# --------------------------------------------------------------------------- #
+# 8. A write that later updates the actor's own row must not hold it FOR SHARE and
+#    then upgrade — an admin updating or resetting their own account.
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("write", ["update_user", "reset_user_password"])
+def test_a_self_targeted_write_takes_one_exclusive_lock_not_a_share_then_upgrade(env, write):
+    """`FOR SHARE` on a row this transaction is about to `UPDATE` is a lock upgrade, and
+    two such transactions deadlock. `_lock_user_rows` collapses the self case to the one
+    `FOR UPDATE` the write actually needs; the cross-actor case keeps `FOR SHARE` on the
+    actor, which is never updated by these writes."""
+    client, db, settings = env
+    admin_id = user_id(db, "admin")
+    seen: list[tuple[tuple[int, ...], str]] = []
+    original = concurrency.lock_users
+
+    def record(session, user_ids, *, mode="share"):
+        seen.append((tuple(sorted(int(i) for i in user_ids)), mode))
+        return original(session, user_ids, mode=mode)
+
+    routes.lock_users = record
+    try:
+        if write == "update_user":
+            response = client.patch(
+                f"/api/v1/users/{admin_id}",
+                json={"display_name": "Renamed Self"},
+                headers=cookie_headers(client, "admin"),
+            )
+        else:
+            response = client.post(
+                f"/api/v1/users/{admin_id}/reset-password",
+                json={"temp_password": NEW_PASSWORD},
+                headers=cookie_headers(client, "admin"),
+            )
+    finally:
+        routes.lock_users = original
+
+    assert response.status_code == 200, response.text
+    assert seen == [((admin_id,), "update")], seen
+
+
+@requires_pg
+def test_a_self_targeted_write_does_not_deadlock_on_postgresql(file_env):
+    """The same claim against the server that actually has row locks."""
+    client, factory, settings = file_env
+    with factory() as db:
+        admin_id = user_id(db, "admin")
+    before = _deadlocks(factory)
+
+    renamed = client.patch(
+        f"/api/v1/users/{admin_id}",
+        json={"display_name": "Renamed Self"},
+        headers=headers(settings, "admin"),
+    )
+    assert renamed.status_code == 200, renamed.text
+    reset = client.post(
+        f"/api/v1/users/{admin_id}/reset-password",
+        json={"temp_password": NEW_PASSWORD},
+        headers=headers(settings, "admin"),
+    )
+    assert reset.status_code == 200, reset.text
+    assert _deadlocks(factory) == before
+
+
+# --------------------------------------------------------------------------- #
+# 9. The compare-and-swap in `apply_password_change`, which the W4 carry-forward race
+#    test used to reach before the credential recheck started refusing one step earlier.
+# --------------------------------------------------------------------------- #
+
+
+def test_a_reset_landing_between_the_recheck_and_the_write_loses_at_the_compare_and_swap(
+    env, monkeypatch
+):
+    """`UPDATE users SET password_hash=:new WHERE id=:id AND password_hash=:previous`.
+
+    The recheck now catches a reset that commits before it, so the only way to reach the
+    CAS with a moved hash is to land the reset *after* it — the window between that read
+    and the write, which the CAS exists for and no lock closes on SQLite (`FOR UPDATE`
+    compiles away). The refusal is the same 401, and the reset's password survives.
+    """
+    client, db, settings = env
+    rotated = "$2b$12$syntheticrotatedhashsyntheticrotatedhashsyntheticrotatedhash"
+    original = routes._recheck_acting_credential
+    reached = {"cas": 0}
+
+    def reset_after_the_recheck(session, credential, *, require_admin_role, gate_password=True):
+        result = original(
+            session, credential, require_admin_role=require_admin_role, gate_password=gate_password
+        )
+        # Strictly after the recheck returned, so the recheck itself saw a live
+        # credential and the CAS is the only guard left.
+        session.execute(update(User).where(User.username == "admin").values(password_hash=rotated))
+        session.commit()
+        reached["cas"] += 1
+        return result
+
+    monkeypatch.setattr(routes, "_recheck_acting_credential", reset_after_the_recheck)
+    body = envelope(
+        client.post(
+            "/api/v1/auth/change-password",
+            json={"current_password": COOKIE_PASSWORD, "new_password": NEW_PASSWORD},
+            headers=cookie_headers(client, "admin"),
+        ),
+        401,
+    )
+    assert reached["cas"] == 1, "the window was never opened"
+    assert body["error"]["message"] == "Invalid token", body
+    # The admin reset's hash is still in place: the self-change did not reinstate the
+    # password it was retiring.
+    assert password_hash_of(db, "admin") == rotated
+
+
+def test_the_compare_and_swap_predicate_is_still_in_the_password_write():
+    """Structural, so the CAS cannot be replaced by a blind ORM write now that the
+    recheck catches the common case one step earlier."""
+    source = inspect.getsource(routes.apply_password_change)
+    assert "User.password_hash == previous_hash" in source, source
+    assert "result.rowcount != 1" in source
