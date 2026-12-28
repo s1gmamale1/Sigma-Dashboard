@@ -466,6 +466,17 @@ contract and response shape are unchanged.
 delivery write runner, so they used to decide authentication once — at the dependency — and then
 commit whatever happened in between, and bcrypt alone makes that gap ~600 ms.
 
+- **On SQLite the database write lock is taken before anything is read.** SQLite has no row locks —
+  `FOR UPDATE` compiles away — so a revalidating `SELECT` answers from a snapshot nothing is holding,
+  and a second connection could commit a disable between the account check and the commit (the r2
+  probe got 200 with `active=false` and the new password stored). Every user write now takes the
+  engine write lock *first*, with the same two branches `jobs/queue.py` uses: `BEGIN IMMEDIATE` when
+  the driver connection has not begun a transaction, and a no-op `UPDATE … WHERE 0` to upgrade one
+  that has. Nothing can change the acting account between the revalidation and the commit.
+  PostgreSQL keeps its own row modes (`FOR SHARE` on the actor, `FOR UPDATE` on the row the write
+  owns) — an engine-wide lock there would undo the `delete_user` deadlock fix. **bcrypt never runs
+  while the lock is held:** every hash is computed before it, and a deferred 422 keeps the first
+  error a caller sees unchanged (duplicate username `409` and unknown user `404` still come first).
 - **The acting account is revalidated under the user lock.** The account must still exist, still be
   `active`, and — for the four `/users` writes — still hold the `admin` role when the write commits.
   A delete or a deactivation landing inside the handler is **401 `Account is disabled`** (the two are

@@ -988,6 +988,21 @@ def _hash_or_422(password: str) -> str:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
 
+def _deferred_hash(password: str) -> tuple[str | None, HTTPException | None]:
+    """`_hash_or_422` with its refusal held back, so bcrypt can run before the lock.
+
+    The hash must be computed *outside* the SQLite write lock — ~300 ms of bcrypt under
+    it would serialize every other writer — but moving the call earlier would also move
+    its 422 ahead of the duplicate-username 409 and the unknown-user 404, changing which
+    error a caller sees first. Returning the exception instead of raising it keeps the
+    work early and the refusal where it was: exactly one of the two values is `None`.
+    """
+    try:
+        return _hash_or_422(password), None
+    except HTTPException as exc:
+        return None, exc
+
+
 def _active_admin_count(db: Session) -> int:
     return db.scalar(
         select(func.count(User.id)).where(User.role == "admin", User.active.is_(True))
@@ -1014,6 +1029,10 @@ def _lock_user_rows(db: Session, actor_id: int, *, target_id: int | None = None)
     a self password change) the single exclusive lock is all that is taken; both rows
     otherwise go in ascending `id`, which is what §3.0.1 means by one lock order.
     """
+    # Position 0 before position 1: on SQLite the engine write lock has to be held
+    # before anything is read, and `lock_users`' own no-op write would otherwise be a
+    # lock *upgrade* rather than a queue.
+    _take_write_lock(db)
     actor_id = int(actor_id)
     if target_id is None:
         lock_users(db, [actor_id], mode="share")
@@ -1024,6 +1043,43 @@ def _lock_user_rows(db: Session, actor_id: int, *, target_id: int | None = None)
         return
     for user_id in sorted({actor_id, target_id}):
         lock_users(db, [user_id], mode="update" if user_id == target_id else "share")
+
+
+def _take_write_lock(db: Session) -> None:
+    """Position 0 on SQLite: hold the database write lock **before** anything is read.
+
+    SQLite has no row locks — `with_for_update()` compiles away — so a `SELECT` that
+    revalidates the acting account answers from a snapshot nothing is holding, and the r2
+    review probed exactly that: two connections, a disable committed between the account
+    check and the commit, and `change-password` answered **200 with `active=False` and
+    the new password stored**. A row lock is not the fix here; the engine-wide write lock
+    is, and it has to come first, because a lock taken *after* the read cannot make the
+    read true again.
+
+    The pattern is `jobs/queue.py:_lock_job_row`'s, for the same reason and with the same
+    two branches: sqlite3's legacy transaction mode does not `BEGIN` for a `SELECT`, so a
+    session that has only read is still outside a driver transaction and can be started
+    with `BEGIN IMMEDIATE`; one that has already written is inside a deferred transaction,
+    where `BEGIN` would error, so it is upgraded with a no-op `UPDATE ... WHERE 0` that
+    changes no rows and safely retains a write lock already held.
+
+    PostgreSQL is a no-op here and keeps its own modes: `lock_users` takes `FOR SHARE` on
+    the actor and `FOR UPDATE` on the row a write owns (see `_lock_user_rows`), which is
+    what removes the `delete_user` deadlock, and an engine-wide lock would throw that away.
+
+    **No bcrypt may run while this is held.** A ~300 ms hash under the write lock would
+    serialize every other writer behind it, so each caller computes its hashes first and
+    takes the lock immediately before the revalidation.
+    """
+    bind = db.get_bind()
+    if bind.dialect.name != "sqlite":
+        return
+    connection = db.connection()  # The pool checkout, where a wait can start.
+    if not connection.connection.driver_connection.in_transaction:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+    else:
+        # Upgrade a deferred transaction without discarding the caller's work.
+        connection.exec_driver_sql("UPDATE users SET id = id WHERE 0")
 
 
 def _revalidate_acting_account(db: Session, actor_id: int, *, require_admin_role: bool) -> User:
@@ -1084,6 +1140,12 @@ def _recheck_acting_credential(
     and the credential itself. `require_admin_role` has **no default** so every write has
     to state it — the four `/users` writes pass `True`, `change-password` `False`.
     """
+    # The SQLite write lock first, always: every read below — the account row, the
+    # session row, the password revision — is only meaningful while nothing else can
+    # change them, and `apply_password_change` reaches this point with no `lock_users`
+    # call of its own. Already held by the four `/users` writes, where this is the
+    # cheap `WHERE 0` upgrade.
+    _take_write_lock(db)
     acting = _revalidate_acting_account(db, credential.user_id, require_admin_role=require_admin_role)
     recheck_credential(db, credential, gate_password=gate_password)
     take_credential_lock(db, credential)
@@ -1233,6 +1295,10 @@ def create_user(
     # Read before the rollback below expires the ORM instance (see `delete_user`).
     # Only the id survives the rollback below; the name comes from the revalidated row.
     admin_id = admin.id
+    # bcrypt **before** the SQLite write lock: a ~300 ms hash under it would serialize
+    # every other writer. Its 422 is still raised below, after the duplicate check, so
+    # the first error a caller sees is unchanged.
+    new_hash, hash_error = _deferred_hash(payload.temp_password)
     # End the read transaction auth opened, then write immediately: on SQLite a read
     # first would make position 1 a lock *upgrade* (SQLITE_BUSY, not a queue).
     db.rollback()
@@ -1240,11 +1306,13 @@ def create_user(
     acting = _recheck_acting_credential(db, credential, require_admin_role=True)
     if db.scalar(select(User).where(User.username == payload.username)):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="A user with that username already exists")
+    if hash_error is not None:
+        raise hash_error
     user = User(
         username=payload.username,
         display_name=payload.display_name,
         role=payload.role,
-        password_hash=_hash_or_422(payload.temp_password),
+        password_hash=new_hash,
         active=True,
         must_change_password=payload.must_change_password,
     )
@@ -1321,6 +1389,9 @@ def reset_user_password(
     credential = request_credential(request)
     # Only the id survives the rollback below; the name comes from the revalidated row.
     admin_id = admin.id
+    # bcrypt before the write lock (see `create_user`); the 422 is deferred to after the
+    # target lookup so the order a caller sees is unchanged.
+    new_hash, hash_error = _deferred_hash(payload.temp_password)
     db.rollback()
     # Match self-change/delete lock order: users first, then auth_sessions. The target
     # row is the one this write owns, so it takes `FOR UPDATE`; the actor's row only has
@@ -1333,7 +1404,11 @@ def reset_user_password(
     user = db.get(User, user_id, populate_existing=True)
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="user not found")
-    user.password_hash = _hash_or_422(payload.temp_password)
+    if hash_error is not None:
+        # Deferred from before the lock so bcrypt never runs while it is held, and
+        # raised here so an unknown `user_id` is still the 404 it always was.
+        raise hash_error
+    user.password_hash = new_hash
     user.must_change_password = payload.must_change_password
     # Same lock ordering as change_password: UPDATE users must hit the server before
     # UPDATE auth_sessions, and autoflush is off in production (see db.py).

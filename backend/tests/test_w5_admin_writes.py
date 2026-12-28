@@ -32,15 +32,22 @@ synthetic data only.
 
 from __future__ import annotations
 
+import ast
 import inspect
+import pathlib
+import sqlite3
 import threading
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import func, select, text, update
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, func, select, text, update
+from sqlalchemy.orm import Session, sessionmaker
 
-from backend.app import routes
-from backend.app.db import utc_now
+from backend.app import ratelimit, routes
+from backend.app.config import get_settings
+from backend.app.db import Base, get_db, utc_now
+from backend.app.main import create_app
 from backend.app.models import AuthSession, User
 from backend.app.platform.delivery import concurrency
 from backend.app.platform.ids import MAX_PLATFORM_OFFSET
@@ -56,8 +63,10 @@ from backend.tests._w4_helpers import (  # noqa: PLC0414 -- pytest fixture expor
     file_env as file_env,
     headers,
     make_project,
+    seed_accounts,
     user_id,
 )
+from backend.tests._w4_helpers import _settings as w4_settings
 
 NEW_PASSWORD = "SyntheticW5Admin!Changed1"
 
@@ -564,18 +573,23 @@ def test_delete_user_does_not_deadlock_with_a_delivery_write_by_its_target(
         response = client.delete(f"/api/v1/users/{target}", headers=headers(settings, "admin"))
         out["delete"] = response.status_code
 
-    writer = threading.Thread(target=delivery_write, name="delivery-write")
-    writer.start()
-    assert held.wait(timeout=25), "the delivery write never reached position 1"
+    # `daemon=True` and the `finally` below are the hang guard (r3 item 3): a failing
+    # assertion between `start()` and `release.set()` would otherwise leave the writer
+    # parked in `release.wait`, and a non-daemon thread blocks interpreter exit — which
+    # is what a suite that "stopped producing output" looks like from outside.
+    writer = threading.Thread(target=delivery_write, name="delivery-write", daemon=True)
+    deleter = threading.Thread(target=admin_delete, name="delete-user", daemon=True)
+    try:
+        writer.start()
+        assert held.wait(timeout=25), "the delivery write never reached position 1"
 
-    deleter = threading.Thread(target=admin_delete, name="delete-user")
-    deleter.start()
-    # The delete is now blocked on the target's row, which the delivery write holds
-    # FOR SHARE. Nothing has answered yet: that is the cycle's first edge.
-    deleter.join(timeout=1.0)
-    assert out == {}, f"a request finished before the window closed: {out}"
-
-    release.set()
+        deleter.start()
+        # The delete is now blocked on the target's row, which the delivery write holds
+        # FOR SHARE. Nothing has answered yet: that is the cycle's first edge.
+        deleter.join(timeout=1.0)
+        assert out == {}, f"a request finished before the window closed: {out}"
+    finally:
+        release.set()
     writer.join(timeout=30)
     deleter.join(timeout=30)
     assert not writer.is_alive() and not deleter.is_alive(), "a request never returned"
@@ -919,3 +933,260 @@ def test_the_compare_and_swap_predicate_is_still_in_the_password_write():
     source = inspect.getsource(routes.apply_password_change)
     assert "User.password_hash == previous_hash" in source, source
     assert "result.rowcount != 1" in source
+
+
+# --------------------------------------------------------------------------- #
+# 10. The SQLite write lock is held *before* the acting account is revalidated
+#     (r2 review Important).
+#
+#     SQLite has no row locks, so `with_for_update()` compiles away and a revalidating
+#     SELECT answers from a snapshot nothing holds. The r2 probe committed a disable from
+#     a second connection between the account check and the commit and got 200 with
+#     `active=False` and the new password stored. `_take_write_lock` moves the engine
+#     write lock ahead of every such read, following `jobs/queue.py:_lock_job_row`.
+#
+#     These run on a **file-backed** database with a genuinely independent `sqlite3`
+#     connection — in-memory `StaticPool` shares one connection, so it cannot contend —
+#     and every wait is bounded by sqlite3's own `timeout`, so nothing here can hang.
+# --------------------------------------------------------------------------- #
+
+
+#: Every cross-connection wait in this module is bounded by this, in seconds. Small on
+#: purpose: the competing connection is expected to *lose*, so the only cost is latency.
+BUSY_TIMEOUT = 0.25
+
+
+def _independent_write(path: str, sql: str) -> bool:
+    """Run `sql` on a second connection. True if it committed, False if SQLite refused.
+
+    `BEGIN IMMEDIATE` asks for the write lock up front and `timeout` bounds the wait, so
+    this returns within `BUSY_TIMEOUT` whatever the handler is doing. Any error that is
+    not contention is re-raised rather than read as "blocked".
+    """
+    connection = sqlite3.connect(path, timeout=BUSY_TIMEOUT, isolation_level=None)
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute(sql)
+        connection.execute("COMMIT")
+        return True
+    except sqlite3.OperationalError as exc:
+        if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+            raise
+        return False
+    finally:
+        connection.close()
+
+
+#: The three ways another admin can retire this actor mid-request.
+COMPETING_WRITES = {
+    "disable": "UPDATE users SET active = 0 WHERE username = 'admin'",
+    "demote": "UPDATE users SET role = 'viewer' WHERE username = 'admin'",
+    "revoke": (
+        "UPDATE auth_sessions SET revoked_at = '2026-12-28 00:00:00' "
+        "WHERE user_id = (SELECT id FROM users WHERE username = 'admin')"
+    ),
+}
+
+
+@pytest.fixture
+def sqlite_file_env(tmp_path):
+    """`file_env`'s shape, pinned to file-backed SQLite whichever engine the run targets.
+
+    These tests are about SQLite's engine-wide write lock specifically, so they must not
+    silently become PostgreSQL tests when `SIGMA_TEST_PG_URL` is set.
+    """
+    path = tmp_path / "w5_admin_writes.db"
+    engine = create_engine(f"sqlite:///{path}")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    with factory() as db:
+        seed_accounts(db)
+    settings = w4_settings()
+    application = create_app()
+
+    def per_request_session():
+        session = factory()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    application.dependency_overrides[get_db] = per_request_session
+    application.dependency_overrides[get_settings] = lambda: settings
+    ratelimit.reset()
+    client = TestClient(application)
+    try:
+        yield client, factory, settings, str(path)
+    finally:
+        client.close()
+        application.dependency_overrides.clear()
+        engine.dispose()
+
+
+def probe_around_revalidation(monkeypatch, path: str, sql: str) -> dict:
+    """Try the competing write immediately before and immediately after revalidation.
+
+    Before: the write lock must already be held, so the attempt is refused — that is the
+    r2 finding, since the pre-fix order let it commit here. After: nothing may change the
+    actor until this transaction commits. Only the first revalidation of a request is
+    probed, because `delete_user` revalidates twice per attempt.
+    """
+    seen = {"before": None, "after": None, "calls": 0}
+    original = routes._revalidate_acting_account
+
+    def hooked(session, actor_id, *, require_admin_role):
+        seen["calls"] += 1
+        if seen["calls"] == 1:
+            seen["before"] = _independent_write(path, sql)
+        acting = original(session, actor_id, require_admin_role=require_admin_role)
+        if seen["calls"] == 1:
+            seen["after"] = _independent_write(path, sql)
+        return acting
+
+    monkeypatch.setattr(routes, "_revalidate_acting_account", hooked)
+    return seen
+
+
+def _file_writes(client, settings, factory):
+    with factory() as db:
+        target = user_id(db, "viewer2")
+    return {
+        "create_user": lambda: client.post(
+            "/api/v1/users",
+            json={"username": "w5_locked", "display_name": "Locked", "role": "viewer",
+                  "temp_password": NEW_PASSWORD},
+            headers=headers(settings, "admin"),
+        ),
+        "update_user": lambda: client.patch(
+            f"/api/v1/users/{target}", json={"display_name": "Renamed"},
+            headers=headers(settings, "admin"),
+        ),
+        "reset_user_password": lambda: client.post(
+            f"/api/v1/users/{target}/reset-password",
+            json={"temp_password": NEW_PASSWORD}, headers=headers(settings, "admin"),
+        ),
+        "delete_user": lambda: client.delete(
+            f"/api/v1/users/{target}", headers=headers(settings, "admin"),
+        ),
+        "change_password": lambda: client.post(
+            "/api/v1/auth/change-password",
+            json={"current_password": COOKIE_PASSWORD, "new_password": NEW_PASSWORD},
+            headers=headers(settings, "admin"),
+        ),
+    }
+
+
+FILE_WRITE_NAMES = (*WRITE_NAMES, "change_password")
+
+
+@pytest.mark.parametrize("write", FILE_WRITE_NAMES)
+@pytest.mark.parametrize("competitor", sorted(COMPETING_WRITES), ids=sorted(COMPETING_WRITES))
+def test_a_second_connection_cannot_retire_the_actor_around_revalidation(
+    sqlite_file_env, monkeypatch, write, competitor
+):
+    client, factory, settings, path = sqlite_file_env
+    send = _file_writes(client, settings, factory)[write]
+    seen = probe_around_revalidation(monkeypatch, path, COMPETING_WRITES[competitor])
+
+    response = send()
+
+    assert seen["calls"] >= 1, "revalidation never ran"
+    breaches = []
+    if seen["before"] is not False:
+        breaches.append("a second connection committed just BEFORE revalidation")
+    if seen["after"] is not False:
+        breaches.append("a second connection committed AFTER revalidation, before commit")
+    if response.status_code not in (200, 201):
+        breaches.append(f"the write itself answered {response.status_code}: {response.text[:200]}")
+    assert not breaches, breaches
+
+
+def test_the_write_lock_is_taken_before_the_account_is_read_in_every_user_write():
+    """Structural, so a new write cannot read the actor before locking.
+
+    `_recheck_acting_credential` takes the lock as its own first statement and owns the
+    revalidation, so the four `/users` writes and `apply_password_change` all inherit the
+    order; `_lock_user_rows` takes it too, ahead of `lock_users`' own SQLite write.
+    """
+    recheck = inspect.getsource(routes._recheck_acting_credential)
+    # Compare the *calls*, not the prose: the docstring names the helper first.
+    assert recheck.index("_take_write_lock(db)") < recheck.index(
+        "acting = _revalidate_acting_account("
+    ), recheck
+    assert "_take_write_lock(db)" in inspect.getsource(routes._lock_user_rows)
+    lock = inspect.getsource(routes._take_write_lock)
+    # The `jobs/queue.py:_lock_job_row` pattern, both branches.
+    assert "BEGIN IMMEDIATE" in lock and "WHERE 0" in lock, lock
+    assert "in_transaction" in lock, lock
+    # PostgreSQL keeps its own modes — an engine-wide lock would undo the deadlock fix.
+    assert 'dialect.name != "sqlite"' in lock, lock
+
+
+def test_no_bcrypt_call_runs_while_the_sqlite_write_lock_is_held(sqlite_file_env, monkeypatch):
+    """A ~300 ms hash under the engine write lock would serialize every other writer.
+
+    Every write that hashes is driven, and `hash_password`/`check_password` are counted
+    against a flag set for exactly as long as the lock is held.
+    """
+    client, factory, settings, path = sqlite_file_env
+    held = {"depth": 0}
+    under_lock: list[str] = []
+    real_take = routes._take_write_lock
+    real_commit = Session.commit
+    real_rollback = Session.rollback
+
+    def take(session):
+        real_take(session)
+        held["depth"] = 1
+
+    def release_commit(self, *args, **kwargs):
+        held["depth"] = 0
+        return real_commit(self, *args, **kwargs)
+
+    def release_rollback(self, *args, **kwargs):
+        held["depth"] = 0
+        return real_rollback(self, *args, **kwargs)
+
+    for name in ("hash_password", "check_password"):
+        real = getattr(routes, name)
+
+        def counted(*args, _name=name, _real=real, **kwargs):
+            if held["depth"]:
+                under_lock.append(_name)
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(routes, name, counted)
+    monkeypatch.setattr(routes, "_take_write_lock", take)
+    monkeypatch.setattr(Session, "commit", release_commit)
+    monkeypatch.setattr(Session, "rollback", release_rollback)
+
+    sends = _file_writes(client, settings, factory)
+    for write in ("create_user", "reset_user_password", "change_password"):
+        response = sends[write]()
+        assert response.status_code in (200, 201), (write, response.status_code, response.text[:200])
+        held["depth"] = 0
+
+    assert under_lock == [], f"bcrypt ran while the SQLite write lock was held: {under_lock}"
+
+
+def test_every_cross_connection_wait_in_this_module_is_bounded():
+    """r3 item 3: a regression that can block forever turns a suite into a hang.
+
+    Read out of this file's own source — every `Event.wait(...)` and `Thread.join(...)`
+    must name a timeout, and the second-connection helper must pass sqlite3 one.
+    """
+    source = pathlib.Path(__file__).read_text()
+    # Parsed, not grepped: a docstring that *mentions* `.wait(...)` is not a call, and a
+    # line-based check kept matching this test's own source.
+    unbounded = [
+        f"{node.func.attr}() at line {node.lineno}"
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in ("wait", "join")
+        and not isinstance(node.func.value, ast.Constant)  # not str.join
+        and not any(keyword.arg == "timeout" for keyword in node.keywords)
+    ]
+    assert unbounded == [], unbounded
+    # And the second-connection helper hands sqlite3 its own bound.
+    assert "timeout=BUSY_TIMEOUT" in inspect.getsource(_independent_write)

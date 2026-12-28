@@ -1854,9 +1854,16 @@ def test_password_rotation_locks_user_before_verification_and_writes(env, monkey
     # users -> auth_sessions lock order that claim_login and delete_user also take, and
     # in both the W5 credential recheck sits between the lock and the write as an
     # ordinary SELECT, which is why it adds no event here.
+    #
+    # The admin reset hashes **before** its locks (r3): ~300 ms of bcrypt under SQLite's
+    # engine-wide write lock would serialize every other writer, so the new password is
+    # hashed first and its 422 is deferred to after the target lookup, leaving the error
+    # order a caller sees unchanged. The self-change already hashed inside its row lock
+    # and keeps that order, because its `FOR UPDATE` is a plain SELECT on SQLite and the
+    # write lock is taken after both bcrypt calls, immediately before the recheck.
     expected = (
         ["lock", "verify", "hash", "write", "revoke"] if operation == "self-change"
-        else ["lock", "lock", "hash", "flush", "revoke"]
+        else ["hash", "lock", "lock", "flush", "revoke"]
     )
     assert events == expected
 
