@@ -13,6 +13,8 @@ from .auth import (
     RequestCredential,
     check_password,
     create_access_token,
+    credential_password_unmoved,
+    credential_unauthorized,
     get_current_user,
     hash_password,
     recheck_credential,
@@ -1281,6 +1283,18 @@ def apply_password_change(
     # plain SELECT on SQLite, so the ~300ms bcrypt check below is a window in which an admin
     # reset can land; the conditional UPDATE re-asserts this exact hash at write time.
     previous_hash = user.password_hash
+    # The row may have moved between the dependency accepting this credential and this
+    # read: a double-submitted form, a concurrent self-change or an admin reset commits
+    # a new hash, and on PostgreSQL the `FOR UPDATE` above guarantees the loser reads
+    # that new hash. The password it typed was correct when it authenticated, so the
+    # compare below would answer 400 and spend a slot of the shared per-IP login budget
+    # on a client that typed nothing wrong — five double-submits from one address locked
+    # that address out of signing in. This is the same question `recheck_credential`
+    # asks, asked here because it has to be decided *before* bcrypt rather than after
+    # it, and answered with the recheck's own 401, which the platform route refunds.
+    # No lock is taken and no bcrypt runs: a digest compare against the hash in hand.
+    if not credential_password_unmoved(credential, previous_hash):
+        raise credential_unauthorized(credential)
     if not check_password(payload.current_password, previous_hash):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Current password is incorrect")
     new_hash = _hash_or_422(payload.new_password)

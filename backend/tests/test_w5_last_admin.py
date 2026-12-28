@@ -49,7 +49,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, func, select, text, update
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import sessionmaker
 
 from backend.app import auth, ratelimit, routes
 from backend.app.config import get_settings
@@ -61,6 +61,7 @@ from backend.app.platform.delivery import concurrency
 from backend.app.platform.sessions import CSRF_HEADER
 from backend.tests._pg_helper import requires_pg
 from backend.tests._w4_helpers import (
+    _settings as w4_settings,
     env as env,
     envelope,
     file_env as file_env,
@@ -68,7 +69,6 @@ from backend.tests._w4_helpers import (
     seed_accounts,
     user_id,
 )
-from backend.tests._w4_helpers import _settings as w4_settings
 from backend.tests.conftest import COOKIE_PASSWORD, cookie_login
 
 NEW_PASSWORD = "SyntheticW5LastAdmin!1"
@@ -285,24 +285,40 @@ def test_three_admins_retiring_themselves_at_once_leave_one_active_admin(file_en
 
 
 @requires_pg
-def test_a_self_demotion_racing_a_delete_of_the_other_admin_leaves_one(file_env, monkeypatch):
-    """The two lanes meet on one key, so they cannot each read the aggregate as 2.
+def test_a_delete_racing_two_other_admins_demoting_themselves_leaves_one(file_env, monkeypatch):
+    """Three admins, three removals that together cover all three — and one must lose.
 
-    Whichever commits first decides: a delete that lands first leaves the demotion a 409,
-    while a demotion that lands first leaves the delete a 403 (its actor is no longer an
-    admin). Either way exactly one succeeds and one active admin remains.
+    `admin2` deletes `admin3` while the two admins that would be left — `admin` and
+    `admin2` itself — retire themselves. Nothing here is self-targeted twice over: the
+    delete and `admin`'s demotion are issued by **different** admins, which matters,
+    because `_lock_user_rows` locks the acting admin's own row and so serializes two
+    lanes acting as the same admin all by itself. Unserialized, all three read three
+    active admins, all three see a survivor that another lane is about to remove, and the
+    floor reaches **zero** with no account left that could reach this route to undo it.
+
+    Serialized on the one key the outcome is always two successes and one coded refusal,
+    whichever order the three arrive in: the third removal either finds a single admin
+    left (**409**) or finds that its own actor has just been demoted (**403**). The
+    assertion is the floor, which is the invariant, plus "exactly one lane lost".
     """
     client, factory, settings = file_env
+    promote(factory, "manager")
     with factory() as db:
-        ids = {name: user_id(db, name) for name in ("admin", "admin2")}
-    assert active_admins(factory) == 2
+        ids = {name: user_id(db, name) for name in ("admin", "admin2", "manager")}
+    assert active_admins(factory) == 3
 
-    state = gate_at_the_user_lock(monkeypatch, 2)
+    state = gate_at_the_user_lock(monkeypatch, 3)
     before = deadlocks(factory)
     out, alive = run_race(
         [
             (
-                "self-demote",
+                "admin2-deletes-manager",
+                lambda: client.delete(
+                    f"/api/v1/users/{ids['manager']}", headers=headers(settings, "admin2")
+                ),
+            ),
+            (
+                "admin-self-demotes",
                 lambda: client.patch(
                     f"/api/v1/users/{ids['admin']}",
                     json={"role": "viewer"},
@@ -310,9 +326,11 @@ def test_a_self_demotion_racing_a_delete_of_the_other_admin_leaves_one(file_env,
                 ),
             ),
             (
-                "delete-other",
-                lambda: client.delete(
-                    f"/api/v1/users/{ids['admin2']}", headers=headers(settings, "admin")
+                "admin2-self-demotes",
+                lambda: client.patch(
+                    f"/api/v1/users/{ids['admin2']}",
+                    json={"role": "viewer"},
+                    headers=headers(settings, "admin2"),
                 ),
             ),
         ],
@@ -323,14 +341,14 @@ def test_a_self_demotion_racing_a_delete_of_the_other_admin_leaves_one(file_env,
     codes = sorted(status for status, _ in out.values())
     remaining = active_admins(factory)
     breaches = race_breaches(alive, before, after)
-    if codes.count(200) != 1:
-        breaches.append(f"expected exactly one success, got {codes}")
+    if codes.count(200) != 2:
+        breaches.append(f"expected exactly two successes, got {codes}")
     refusals = [code for code in codes if code != 200]
-    if any(code not in (400, 403, 409) for code in refusals):
-        breaches.append(f"the loser answered something other than a coded refusal: {refusals}")
+    if any(code not in (403, 409) for code in refusals):
+        breaches.append(f"a lane answered something other than a coded refusal: {refusals}")
     if remaining != 1:
         breaches.append(f"{remaining} active admin(s) remain, expected 1")
-    assert not breaches, f"{breaches} (responses {out}, both inside at once: {state['together']})"
+    assert not breaches, f"{breaches} (responses {out}, all inside at once: {state['together']})"
 
 
 def test_every_write_that_reads_the_admin_floor_is_serialized_on_one_key():

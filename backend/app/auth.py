@@ -101,6 +101,20 @@ def credential_unauthorized(credential: RequestCredential | None) -> HTTPExcepti
     return HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
 
 
+def credential_password_unmoved(credential: RequestCredential, password_hash: str) -> bool:
+    """Is `password_hash` still the revision `credential` authenticated against?
+
+    The one comparison `recheck_credential` makes on the password column, lifted out so a
+    caller that has already read the row — `apply_password_change` reads it under
+    `FOR UPDATE` before bcrypt — can ask the same question against the hash it holds
+    instead of re-reading the account.
+    """
+    return secrets.compare_digest(
+        hash_token(password_hash).encode("ascii"),
+        credential.password_hash_digest.encode("ascii"),
+    )
+
+
 def recheck_credential(
     db: Session, credential: RequestCredential, *, gate_password: bool = True
 ) -> None:
@@ -129,10 +143,7 @@ def recheck_credential(
     if user is None:
         # The caller's existence check owns this one, and answers it with the 404.
         return
-    if not secrets.compare_digest(
-        hash_token(user.password_hash).encode("ascii"),
-        credential.password_hash_digest.encode("ascii"),
-    ):
+    if not credential_password_unmoved(credential, user.password_hash):
         raise credential_unauthorized(credential)
     if credential.kind == "session":
         if lookup_session_by_hash(db, credential.session_token_hash) is None:

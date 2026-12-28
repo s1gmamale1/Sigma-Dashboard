@@ -153,9 +153,11 @@ def touch_session(db: Session, row: AuthSession) -> None:
     the route body. `delete_user` removes the account's `auth_sessions` rows in the same
     transaction as the account itself, so a request whose own account is deleted in that
     window flushes an `UPDATE` matching 0 rows, which the ORM reports as
-    `StaleDataError` — and with no handler for it that escaped as a bare
-    `Internal Server Error` with no `{data, meta, error}` envelope at all (the W5 QA gate
-    measured 9 of 20 rounds on file-backed SQLite). The row being gone is exactly the
+    `StaleDataError` — and with no handler for it that escaped as a **500**: a bare
+    `Internal Server Error` with no `{data, meta, error}` envelope at all on the legacy
+    `/api/v1` routes, and a 500 *in* the envelope under the platform prefix, which has its
+    own handler (the W5 QA gate measured 9 of 20 rounds on file-backed SQLite). The row
+    being gone is exactly the
     condition `lookup_session` answers with `Invalid session`, so this answers the same
     way, one instant later.
 

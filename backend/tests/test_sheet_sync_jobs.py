@@ -14,7 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from sqlalchemy import create_engine, delete, event, inspect, select
+from sqlalchemy import MetaData, String, create_engine, delete, event, inspect, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -477,6 +477,38 @@ def _is_pre_w4(object_, name, type_, reflected, compare_to):
     return True
 
 
+#: The widths `0001_baseline` gives these two `audit_logs` columns.
+#: `0006_audit_log_widths` widens them to 120 and 125 so a 120-character username can be
+#: audited, which makes the current models describe a schema *later* than the revisions
+#: the roundtrip below stands at.
+_PRE_0006_AUDIT_WIDTHS = {"actor": 80, "resource": 120}
+
+
+def _metadata_before_0006() -> MetaData:
+    """`Base.metadata` with only those two column widths wound back to pre-`0006`.
+
+    A copy, so nothing in this process sees a mutated `Base.metadata`. Everything else —
+    every other table, column, type, server default, index and constraint — is compared
+    exactly as before, and the widths themselves are still compared, against the values
+    the revisions under test actually create.
+
+    The assertion keeps the copy from going stale: if the models ever stop being wider
+    than these widths the copy would hide nothing, and this must fail rather than
+    quietly become a comparison against `Base.metadata` by another name.
+    """
+    metadata = MetaData()
+    for table in Base.metadata.sorted_tables:
+        table.to_metadata(metadata)
+    for name, width in _PRE_0006_AUDIT_WIDTHS.items():
+        live = Base.metadata.tables["audit_logs"].c[name].type
+        assert isinstance(live, String) and (live.length or 0) > width, (
+            f"audit_logs.{name} is no longer wider than varchar({width}), so this copy"
+            " hides nothing — compare against Base.metadata directly again"
+        )
+        metadata.tables["audit_logs"].c[name].type = String(width)
+    return metadata
+
+
 def test_migration_roundtrip_without_sqlite_env_guard(tmp_path):
     # env.py intentionally permits only PostgreSQL. Exercise both migration
     # bodies directly on SQLite, including actual indexes and clean downgrade.
@@ -486,6 +518,9 @@ def test_migration_roundtrip_without_sqlite_env_guard(tmp_path):
     baseline = import_module("backend.migrations.versions.0001_baseline")
     jobs = import_module("backend.migrations.versions.0002_background_jobs")
     assert jobs.down_revision == baseline.revision
+    # These two revisions predate `0006_audit_log_widths`, so the `audit_logs` widths
+    # they create are the pre-0006 ones; everything else is compared against the models.
+    expected_metadata = _metadata_before_0006()
     engine = create_engine(f"sqlite:///{tmp_path / 'migration.db'}")
     try:
         with engine.begin() as conn:
@@ -500,7 +535,7 @@ def test_migration_roundtrip_without_sqlite_env_guard(tmp_path):
             with Operations.context(context):
                 baseline.upgrade()
                 jobs.upgrade()
-                assert compare_metadata(context, Base.metadata) == []
+                assert compare_metadata(context, expected_metadata) == []
                 actual_checks = {c["name"]: c["sqltext"] for c in inspect(conn).get_check_constraints("background_jobs")}
                 from sqlalchemy import CheckConstraint
                 expected_checks = {c.name: str(c.sqltext) for c in BackgroundJob.__table__.constraints if isinstance(c, CheckConstraint)}
@@ -512,7 +547,7 @@ def test_migration_roundtrip_without_sqlite_env_guard(tmp_path):
                 assert "background_jobs" not in inspect(conn).get_table_names()
                 assert "sheet_sync_runs" in inspect(conn).get_table_names()
                 jobs.upgrade()
-                assert compare_metadata(context, Base.metadata) == []
+                assert compare_metadata(context, expected_metadata) == []
                 jobs.downgrade()
                 baseline.downgrade()
                 assert inspect(conn).get_table_names() == []
