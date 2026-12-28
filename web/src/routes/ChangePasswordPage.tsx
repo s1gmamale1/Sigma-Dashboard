@@ -2,7 +2,7 @@
  * Temp-password screen: the one thing a visitor who owes the server a new
  * password can act on.
  *
- * It sits *outside* the app shell, on the same "Paper Desk" record card as the
+ * It sits *outside* the app shell, on the same Glass Console panel as the
  * sign-in screen, because the shell may not be rendered at all while the
  * obligation stands — every W3 read behind it is refused with the same generic
  * 403 a denied area gets, which is exactly the dead end the QA follow-up found
@@ -23,6 +23,7 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 
+import { BubbleField } from "../app/BubbleField";
 import { useAuth } from "../lib/auth";
 import {
   fieldForPasswordChangeError,
@@ -56,19 +57,31 @@ const charLength = (value: string) => [...value].length;
    correct on its own; .record/.field/.action carry the shared geometry. */
 const styles: Record<string, CSSProperties> = {
   page: {
+    position: "relative",
     minBlockSize: "100dvh",
     display: "grid",
     placeItems: "center",
     padding: "var(--sp-5, 20px)",
-    background: "var(--canvas)",
+    /* No background here: `.app-shell::before` paints the aurora at z-index
+       -1, which sits BEHIND this element's own background. The canvas colour
+       is on <body>, where it belongs. */
     color: "var(--ink)",
   },
+  /* The same glass panel the sign-in screen uses: this is chrome standing in
+     for the shell, not a data surface. */
   card: {
+    position: "relative",
+    zIndex: 2,
     inlineSize: "min(420px, 100%)",
     display: "grid",
     gap: "var(--sp-4, 16px)",
+    padding: "var(--sp-6, 32px)",
+    border: "1px solid var(--card-border)",
     borderRadius: "var(--r-record)",
-    background: "var(--surface)",
+    background: "var(--chrome-glass)",
+    backdropFilter: "blur(26px) saturate(170%)",
+    WebkitBackdropFilter: "blur(26px) saturate(170%)",
+    boxShadow: "inset 0 1px 0 var(--chrome-edge), var(--shadow-float)",
   },
   title: {
     margin: 0,
@@ -301,8 +314,9 @@ export default function ChangePasswordPage() {
   const confirmErrorId = `${confirmId}-error`;
 
   return (
-    <main style={styles.page}>
-      <div className="record" style={styles.card}>
+    <main className="app-shell" style={styles.page}>
+      <BubbleField />
+      <div style={styles.card}>
         <header style={{ display: "grid", gap: "var(--sp-1, 4px)" }}>
           <h1 style={styles.title}>Set a new password</h1>
           <p style={styles.lede}>

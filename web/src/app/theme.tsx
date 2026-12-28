@@ -27,7 +27,11 @@ interface ThemeContextValue {
   toggleTheme: () => void;
 }
 
-const ThemeContext = createContext<ThemeContextValue | null>(null);
+/* Exported so a decorative consumer (the bubble field) can read the resolved
+   theme where there is one and fall back to the stylesheet's own "auto"
+   resolution where there is not — the login and not-found screens render
+   outside the shell, and a decoration may not require a provider. */
+export const ThemeContext = createContext<ThemeContextValue | null>(null);
 
 const DARK_QUERY = "(prefers-color-scheme: dark)";
 

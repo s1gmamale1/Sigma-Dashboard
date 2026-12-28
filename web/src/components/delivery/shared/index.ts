@@ -1,4 +1,9 @@
 /** The shared delivery UI, in one import for the screen modules. */
+/* The shared Glass Console delivery styling travels with it, so a screen
+   cannot import the components and miss the sheet they are drawn against. */
+import "./delivery.css";
+import "./shared.css";
+
 export { ActionButton, resolveAction } from "./actions";
 export type { ActionVisibility, ResolvedAction } from "./actions";
 export { deliveryMessage, reasonText } from "./errors";

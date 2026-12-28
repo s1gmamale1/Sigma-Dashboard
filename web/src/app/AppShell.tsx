@@ -18,6 +18,7 @@ import {
 import type { LucideIcon } from "lucide-react";
 
 import { useTheme } from "./theme";
+import { BubbleField } from "./BubbleField";
 import { MobileMenu } from "./MobileMenu";
 import { canReadArea } from "../lib/areas";
 import type { AreaKey } from "../lib/types";
@@ -253,11 +254,10 @@ function PrimaryNav({ onNavigate }: { onNavigate?: () => void }) {
   const { user } = useAuth();
   return (
     <>
-      <span className="overline">Destinations</span>
       {PRIMARY_NAV_ITEMS.filter(item => !item.area || canReadArea(user, item.area)).map(({ to, label, icon: Icon, end }) => (
-        <NavLink key={to} className="navitem" to={to} end={end} onClick={onNavigate}>
-          <Icon size={18} strokeWidth={1.8} aria-hidden="true" />
-          {label}
+        <NavLink key={to} className="segmented__item" to={to} end={end} onClick={onNavigate}>
+          <Icon size={17} strokeWidth={1.9} aria-hidden="true" />
+          <span className="segmented__label">{label}</span>
         </NavLink>
       ))}
     </>
@@ -275,13 +275,10 @@ export interface AppShellProps {
 
 export function AppShell({ mobileMenuTrigger }: AppShellProps) {
   const crumbs = useBreadcrumbs();
-  const { pathname } = useLocation();
-  const isW3Page = pathname === "/" || /^\/(performance|people|administration|admin)(\/|$)/.test(pathname);
   const navigate = useNavigate();
   const { resolvedTheme, toggleTheme } = useTheme();
   const { user, isMocked, logout } = useAuth();
   const isAdmin = canReadArea(user, "administration");
-  const searchHintId = useId();
 
   const handleSignOut = useCallback(async () => {
     try {
@@ -301,94 +298,77 @@ export function AppShell({ mobileMenuTrigger }: AppShellProps) {
         Skip to main content
       </a>
 
-      <div className="frame">
-        <aside className="sidebar">
-          <div className="workspace">
-            <span className="overline">Workspace</span>
-            <strong>Sigma</strong>
-            <span className="support">Viper operations</span>
-          </div>
+      {/* Ambient glass bubbles: gutters and empty bands only, behind every
+          surface, decorative, and absent entirely where WebGL is. */}
+      <BubbleField />
 
-          <nav className="navgroup" aria-label="Primary">
+      <div className="frame app-shell">
+        {/* The floating glass pill. Glass Console puts the brand, the whole
+            primary nav and the account in one piece of chrome; there is no
+            sidebar, and data never sits on glass. */}
+        <header className="topbar glass--liquid">
+          <Link className="brand" to="/">
+            <span className="sigma-orb" aria-hidden="true" />
+            <span className="brand__name">Sigma</span>
+          </Link>
+
+          <nav className="segmented" aria-label="Primary">
             <PrimaryNav />
           </nav>
 
-          <div className="sidebar__foot">
-            <UserMenu onSignOut={handleSignOut} />
-          </div>
-        </aside>
+          <span className="topbar__spacer" />
 
-        <div>
-          <header className="topbar">
-            {mobileMenuTrigger ?? (
-              <MobileMenu
-                items={PRIMARY_NAV_ITEMS.filter(item => !item.area || canReadArea(user, item.area)).map(({ to, label }) => ({ to, label }))}
-                user={user}
-                resolvedTheme={resolvedTheme}
-                onToggleTheme={toggleTheme}
-                onSignOut={handleSignOut}
-                isMocked={isMocked}
-                showAdmin={isAdmin}
-              />
-            )}
+          <ThemeToggle className="iconbtn" />
+          <UserMenu onSignOut={handleSignOut} />
+        </header>
 
-            <nav className="topbar__crumbs" aria-label="Breadcrumb">
-              {crumbs.map((crumb, index) => (
-                <Fragment key={`${crumb.to}-${crumb.label}`}>
-                  {index > 0 ? <span aria-hidden="true">/</span> : null}
-                  {index === crumbs.length - 1 ? (
-                    <span aria-current="page">{crumb.label}</span>
-                  ) : (
-                    <Link to={crumb.to}>{crumb.label}</Link>
-                  )}
-                </Fragment>
-              ))}
-            </nav>
+        <main className="workarea" id="main">
+          <nav className="crumbs" aria-label="Breadcrumb">
+            {crumbs.map((crumb, index) => (
+              <Fragment key={`${crumb.to}-${crumb.label}`}>
+                {index > 0 ? <span aria-hidden="true">/</span> : null}
+                {index === crumbs.length - 1 ? (
+                  <span aria-current="page">{crumb.label}</span>
+                ) : (
+                  <Link to={crumb.to}>{crumb.label}</Link>
+                )}
+              </Fragment>
+            ))}
+          </nav>
 
-            <span className="topbar__spacer" />
+          {/* Auth feedback is not rendered here: a failed sign-out drops to
+              the loading gate while GET /session reconciles, which unmounts
+              this shell, and the reconciliation may land the visitor on the
+              login screen instead. One shared banner inside the auth
+              provider, above both route gates, owns it. */}
+          <Outlet />
+        </main>
 
-            <form
-              className="topbar__search"
-              role="search"
-              onSubmit={(event) => event.preventDefault()}
-            >
-              <label className="sr-only" htmlFor="shell-search">
-                Search records
-              </label>
-              <input
-                className="field"
-                id="shell-search"
-                type="search"
-                placeholder="Search records… (MOCKED)"
-                aria-describedby={searchHintId}
-              />
-              <span className="sr-only" id={searchHintId}>
-                Search is not wired yet. Typing here does nothing until the
-                search API lands in a later wave.
-              </span>
-            </form>
-
-            <ThemeToggle className="action action--quiet action--small" />
-          </header>
-
-          <main className="workarea" id="main">
-            {/* Auth feedback is not rendered here: a failed sign-out drops to
-                the loading gate while GET /session reconciles, which unmounts
-                this shell, and the reconciliation may land the visitor on the
-                login screen instead. One shared banner inside the auth
-                provider, above both route gates, owns it. */}
-            <Outlet />
-          </main>
-        </div>
+        {/* Narrow widths: the floating liquid-glass tab bar replaces the
+            topbar's segmented nav. It carries the same destinations, and its
+            last tab opens the drawer that holds Admin, the theme switch and
+            Sign out. */}
+        {mobileMenuTrigger ?? (
+          <MobileMenu
+            items={PRIMARY_NAV_ITEMS.filter(item => !item.area || canReadArea(user, item.area)).map(({ to, label, icon, end }) => ({ to, label, icon, end }))}
+            user={user}
+            resolvedTheme={resolvedTheme}
+            onToggleTheme={toggleTheme}
+            onSignOut={handleSignOut}
+            isMocked={isMocked}
+            showAdmin={isAdmin}
+          />
+        )}
       </div>
 
-      {/* Label the remaining placeholder surface without calling live W3 records mocked. */}
+      {/* Label the remaining placeholder surface without calling live records
+          mocked. The MOCKED command search is gone from the chrome entirely —
+          an unbuilt area is hidden, not shown disabled. */}
       <div className="mock-badges" data-testid="mock-strip">
         <span className="mock-badge">MOCKED</span>
-        {isW3Page && !isMocked && <span className="mock-scope">Search only</span>}
         <span className="sr-only">
-          Search and legacy project and review sections are MOCKED.
-          W3 records are live only when a server session is confirmed.
+          Legacy project and review sections are MOCKED. Live records are shown
+          only when a server session is confirmed.
         </span>
       </div>
     </>

@@ -1,6 +1,8 @@
 /* Shared delivery chrome: dialog, pagination, action reasons.
-   Stage 1 keeps this to layout and the existing tokens — the Glass Console
-   restyle is a later stage, and glass belongs to chrome, not to data. */
+   The Glass Console look for these lives in ./delivery.css (stage 2); this
+   sheet keeps the stage-1 class names working and now reads the real role
+   tokens instead of its own fallback hexes. A dialog is a sheet, so it may be
+   glass; nothing that carries a field value is. */
 
 .delivery-dialog__backdrop {
   position: fixed;
@@ -19,16 +21,17 @@
   padding: 20px;
   display: grid;
   gap: 12px;
-  background: var(--surface, #fff);
-  color: var(--text, #111);
-  border: 1px solid var(--line, rgba(0, 0, 0, 0.12));
-  border-radius: var(--r-card, 18px);
+  background: var(--chrome-glass);
+  color: var(--ink);
+  border: 1px solid var(--card-border);
+  border-radius: var(--r-record);
+  box-shadow: inset 0 1px 0 var(--chrome-edge), var(--shadow-float);
 }
 
-.delivery-dialog:focus-visible { outline: 2px solid var(--focus, #0062cc); outline-offset: 2px; }
+.delivery-dialog:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 
 .delivery-dialog__title { margin: 0; font-size: 1.125rem; font-weight: 600; }
-.delivery-dialog__description { margin: 0; color: var(--text-dim, #555); }
+.delivery-dialog__description { margin: 0; color: var(--secondary); }
 .delivery-dialog__body { display: grid; gap: 8px; }
 .delivery-dialog__footer { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
 
@@ -48,9 +51,9 @@
   gap: 12px;
   flex-wrap: wrap;
 }
-.delivery-pagination__range { margin: 0; color: var(--text-dim, #555); }
+.delivery-pagination__range { margin: 0; color: var(--secondary); }
 
-.delivery-reason { font-weight: 400; color: var(--text-dim, #555); }
+.delivery-reason { font-weight: 400; color: var(--secondary); }
 
 /* aria-disabled is the pending state for a control that must keep focus, so it
    needs the refused look on its own — a `:hover` rule would otherwise relight

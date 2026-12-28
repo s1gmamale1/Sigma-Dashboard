@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { NavLink } from "react-router-dom";
+import { Menu } from "lucide-react";
+import type { LucideIcon } from "lucide-react";
 
 import type { AuthUser, ResolvedTheme } from "../lib/types";
 import "./mobile-menu.css";
@@ -8,7 +10,14 @@ import "./mobile-menu.css";
 export interface MobileNavItem {
   to: string;
   label: string;
+  /** Drawn in the floating tab bar. Label-only where a slot passes no icon. */
+  icon?: LucideIcon;
+  /** Only "/" needs exact matching, or it stays current everywhere. */
+  end?: boolean;
 }
+
+/** At most five labelled tabs, the fifth being the drawer (skill §8). */
+const MAX_TABS = 4;
 
 export interface MobileMenuProps {
   items: MobileNavItem[];
@@ -122,25 +131,37 @@ export function MobileMenu({
 
   return (
     <>
-      <button
-        ref={triggerRef}
-        type="button"
-        className="menu-button"
-        aria-expanded={open}
-        aria-controls="mobile-nav-drawer"
-        aria-label="Open navigation menu"
-        onClick={() => setOpen(true)}
-      >
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
-          <path
-            d="M4 7h16M4 12h16M4 17h16"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-          />
-        </svg>
-        Menu
-      </button>
+      {/* The approved phone treatment: the view nav moves out of the topbar
+          into a floating liquid-glass tab bar 16px off the bottom edge, with at
+          most five labelled tabs. Every destination the shell gates to this
+          visitor is still reachable — the first four as tabs, the rest (plus
+          Admin, the theme switch and Sign out) inside the drawer the fifth tab
+          opens. Each tab is >= 52px in its short axis.
+
+          It is labelled apart from the topbar's "Primary" nav on purpose: both
+          live in the DOM at every width (CSS hides one of them), and two
+          landmarks with the same name is a worse answer for a screen reader
+          than one that says which it is. */}
+      <nav className="tabbar glass--liquid" aria-label="Primary (compact)">
+        {items.slice(0, MAX_TABS).map(({ to, label, icon: Icon, end }) => (
+          <NavLink key={to} to={to} end={end} className="tabbar__tab">
+            {Icon ? <Icon size={20} strokeWidth={1.9} aria-hidden="true" /> : null}
+            <span className="tabbar__label">{label}</span>
+          </NavLink>
+        ))}
+        <button
+          ref={triggerRef}
+          type="button"
+          className="menu-button tabbar__tab"
+          aria-expanded={open}
+          aria-controls="mobile-nav-drawer"
+          aria-label="Open navigation menu"
+          onClick={() => setOpen(true)}
+        >
+          <Menu size={20} strokeWidth={1.9} aria-hidden="true" />
+          <span className="tabbar__label">Menu</span>
+        </button>
+      </nav>
 
       {open ? createPortal(
         <div className="mobile-menu">
