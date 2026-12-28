@@ -519,8 +519,10 @@ end-to-end proof was never done for the platform UI at all
    rather than a bare percentage (`docs/platform/ARCHITECTURE.md:18`); unbuilt areas are hidden, not
    faked (`docs/platform/ARCHITECTURE.md:31`).
 5. **Raphael** — signed-in E2E for the full project → acceptance path at 1440 px, plus Reviews
-   actions and a readable, read-only Projects at 390 px (decision 8); light and dark, keyboard-only,
-   reduced motion, with a rendered-DOM contrast probe including hover/active at both widths.
+   actions, Home, a readable, read-only Projects and Team Tonight's restyled mobile shell at 390 px
+   (decision 8) — Team Tonight is checked for its responsive layout and honest empty state, **not**
+   for live attendance rows, since it stays Mocked in W5; light and dark, keyboard-only, reduced
+   motion, with a rendered-DOM contrast probe including hover/active at both widths.
 
 ### Findings + recommendation
 
@@ -528,7 +530,12 @@ end-to-end proof was never done for the platform UI at all
   primitives, plain CSS custom-property tokens).
 - Mobile scope is **decided (decision 8, Dec 28, 2026)**: Home, Team Tonight and Reviews are fully
   usable on mobile; Projects is readable and read-only on mobile; anything else on mobile is a
-  WISHLIST item. W5's mobile acceptance criteria follow that line.
+  WISHLIST item. W5's mobile acceptance criteria follow that line, with one product-truth
+  reconciliation: the **Team Tonight** screen (`web/src/components/team/TonightView.tsx`) keeps its
+  **Mocked** data status in W5 — it is restyled and mobile-responsive, with honest empty states and
+  em-dash figures rather than invented numbers, because the live attendance read is out of W5 scope.
+  "Fully usable on mobile" therefore means the restyled mobile shell (filters, columns, empty
+  states), not live attendance rows.
 - Dense-data handling is **decided (decision 4, Dec 28, 2026)**: dense data follows the approved W5
   mockups — glass is for chrome, data sits on solid surfaces, and numbers come with their context,
   with every chart or count tracing to a field the API returns. The Reviews queue and the board are
@@ -550,8 +557,10 @@ end-to-end proof was never done for the platform UI at all
 
 - Full path project → committed scope → work → review → acceptance → progress completes in a real
   signed-in browser, recorded. Because Projects is read-only on mobile (decision 8), the full
-  creation path is proven on **desktop**, and **mobile** proves Reviews actions and a readable
-  Projects.
+  creation path is proven on **desktop**, and **mobile** proves Reviews actions, Home, a readable
+  Projects and Team Tonight's restyled mobile shell. Team Tonight is Mocked in W5, so mobile E2E does
+  **not** expect live attendance rows there; the synthetic seed's attendance rows
+  (`scripts/seed_w5_e2e.py`) feed `/api/v1/platform/home` instead.
 - Icon upload validation closed: malformed and oversized files are rejected server-side with tests.
 - Keyboard-only path through board and review dialogs; reduced-motion substitution verified;
   contrast probe clean.

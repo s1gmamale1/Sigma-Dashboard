@@ -24,8 +24,13 @@ What it writes
 * `e2e_member` (a viewer with `member` authority) owns the `todo` and `in_progress`
   Atlas tasks, so the E2E run has work it is actually authorized to update and submit.
 * One generated PNG icon on "E2E Atlas", stored through the icon route.
-* Four synthetic people with attendance for today and the previous three days, so Home
-  and Team Tonight are not blank.
+* Four synthetic people with attendance for today and the previous three days. Those rows
+  populate `GET /api/v1/platform/home` — `summary.pending_attendance_followups` and the
+  `attendance_followup` entries in `needs_attention`, each carrying its `shift_date` — so
+  Home is not blank. They do **not** reach Team Tonight: that screen
+  (`web/src/components/team/TonightView.tsx`) stays **Mocked** in W5, with no live
+  attendance read wired, so it keeps its honest empty state and em-dash figures whatever
+  this seed writes.
 
 Usage
 -----

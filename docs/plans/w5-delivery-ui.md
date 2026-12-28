@@ -1328,7 +1328,10 @@ Donatello's half is the malformed, oversized, polyglot, decode-bomb and animated
   "mobile" and "desktop" variants — so the same payloads serve both. Mobile read-only Projects is a
   **frontend scope restriction in `web/`**: the API does not distinguish devices, and
   `allowed_actions` (§6) and the write guards behind it keep enforcing the same actor permissions and
-  project authority on every device.
+  project authority on every device. Product-truth reconciliation for W5: **Team Tonight**
+  (`web/src/components/team/TonightView.tsx`) stays **Mocked** — restyled and usable on mobile, but
+  with no live attendance API read in W5 — while the synthetic E2E seed's attendance rows
+  (`scripts/seed_w5_e2e.py`) feed `GET /api/v1/platform/home`, not that screen.
 - **Leo's restyle sign-off.** **Approved Dec 28, 2026**: the liquid-glass redesign with glowing
   bubbles, from the Glass Console design in Tuff Designs. The W5 phase 2 screens and that restyle are
   **Built** in `web/`; this plan still covers the API only, which is why it landed first.
