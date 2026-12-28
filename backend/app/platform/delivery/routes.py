@@ -5,10 +5,10 @@ through `run_write` (§3), which owns the lock order, the idempotency receipt, t
 bounded retry and the commit — a handler body here only decides and mutates.
 """
 
-from typing import Union
+from typing import Protocol, Union
 
 from fastapi import APIRouter, Depends, Query, Request, Response
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import and_, case, func, select
 from sqlalchemy.orm import Session
 
 from ...db import get_db
@@ -599,21 +599,6 @@ def list_members(
     return ok(MemberList(items=items, total=len(items)))
 
 
-#: The `ESCAPE` character for the `q` filter below. `LIKE`/`ILIKE` read `%` and `_` as
-#: wildcards, so a *literal* substring search has to escape them — and the escape
-#: character itself, or a trailing backslash in `q` would leave an orphan escape, which
-#: PostgreSQL rejects outright.
-LIKE_ESCAPE = "\\"
-
-
-def _like_contains(term: str) -> str:
-    """`term` as a `LIKE` pattern matching it as a literal substring."""
-    escaped = term
-    for character in (LIKE_ESCAPE, "%", "_"):
-        escaped = escaped.replace(character, LIKE_ESCAPE + character)
-    return f"%{escaped}%"
-
-
 @router.get(
     "/{project_id}/member-candidates",
     response_model=Envelope[MemberCandidateList],
@@ -642,6 +627,12 @@ def list_member_candidates(
     this project (the two things that make it answer 404 and 409 `ALREADY_MEMBER`). The
     exclusion is by *row*, so a stale `kind='manager'` row held by a `viewer` — which
     grants no authority — still removes its holder, because the write would still refuse.
+
+    `q` is matched **in Python**, not in SQL: `ILIKE` folds case with whatever `lower()`
+    the database happens to ship, which depends on the engine *and* its locale — SQLite's
+    built-in is ASCII-only and PostgreSQL 17 in the `C` locale folds nothing above ASCII,
+    so `élodie` would miss `Élodie Dupont` on both. `str.casefold()` on both sides is the
+    same answer everywhere this app runs, which is what the screen's search box promises.
     """
     project, authority = require_readable_project(db, user, project_id)
     if not authz.authorize_project_write(authz.actor_of(user), authority):
@@ -656,38 +647,40 @@ def list_member_candidates(
         .exists()
     )
     conditions = [User.active.is_(True), ~already_a_member]
-    # Whitespace-only is "no filter": a picker's search box sends the empty string on
-    # every keystroke it undoes, and an empty pattern would match everyone anyway.
-    term = (q or "").strip()
-    if term:
-        # `ilike` folds case with the *engine's* own `lower()`: PostgreSQL 17 is
-        # Unicode-aware, SQLite's built-in is ASCII-only, so a non-ASCII name matches
-        # case-sensitively there. Documented in docs/API.md rather than hidden — the
-        # alternative is a custom SQLite collation on the shared engine, which is not
-        # this route's to install.
-        pattern = _like_contains(term)
-        conditions.append(
-            or_(
-                User.username.ilike(pattern, escape=LIKE_ESCAPE),
-                User.display_name.ilike(pattern, escape=LIKE_ESCAPE),
-            )
-        )
-
-    total = _count(db, User, *conditions)
-    # Whole rows, because `can_manage` is `_eligible_for_manager` — the write's own
-    # predicate, which takes a `User`. Only the allowlisted columns are serialized.
-    rows = db.scalars(
-        select(User)
+    # Only the columns the payload needs, plus `role` for `can_manage` — never
+    # `password_hash` or the rest of the row.
+    eligible = (
+        select(User.id, User.username, User.display_name, User.role)
         .where(*conditions)
         .order_by(User.display_name, User.id)
-        .limit(limit)
-        .offset(offset)
-    ).all()
+    )
+    # Whitespace-only is "no filter": a picker's search box sends the empty string on
+    # every keystroke it undoes, and an empty term would match everyone anyway.
+    term = (q or "").strip()
+    if term:
+        # Case folding happens here rather than in SQL (see the docstring). Both sides
+        # go through `str.casefold()`, and `in` is a literal substring test, so `%`, `_`
+        # and `\` are ordinary characters with no escaping to get wrong. The candidate
+        # set is one project's slice of the account directory, loaded in the same
+        # deterministic order the paged query uses, so the page below is the same list.
+        needle = term.casefold()
+        matches = [
+            row
+            for row in db.execute(eligible).all()
+            if needle in row.username.casefold() or needle in row.display_name.casefold()
+        ]
+        total = len(matches)
+        rows = matches[offset : offset + limit]
+    else:
+        # No term, so the database can count and page it.
+        total = _count(db, User, *conditions)
+        rows = db.execute(eligible.limit(limit).offset(offset)).all()
     items = [
         MemberCandidate(
             user_id=row.id,
             username=row.username,
             display_name=row.display_name,
+            # The write's own predicate, so the flag cannot drift from what it accepts.
             can_manage=_eligible_for_manager(row),
         )
         for row in rows
@@ -856,7 +849,13 @@ def patch_project(
 # --------------------------------------------------------------------------- #
 
 
-def _eligible_for_manager(target: User) -> bool:
+class HasRole(Protocol):
+    """Anything carrying an account tier — a `User`, or a row of selected columns."""
+
+    role: str
+
+
+def _eligible_for_manager(target: HasRole) -> bool:
     """"Only admin/manager accounts may hold manager" — the write-time half (§2.2)."""
     return target.role in ("admin", "manager")
 

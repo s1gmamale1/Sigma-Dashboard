@@ -233,11 +233,18 @@ so a manager holding only `kind='member'`, a non-member and an unknown project a
   `POST /members` with `kind="manager"` would be accepted rather than refused 422
   `MEMBER_ROLE_NOT_ELIGIBLE`.
 - **`q`** (optional, max 160 characters) matches `username` or `display_name` case-insensitively as
-  a **literal** substring: `%`, `_` and `\` are escaped, so a `q` of `_` matches only a real
-  underscore. A blank or whitespace-only `q` filters nothing. Case folding is the **engine's**:
-  PostgreSQL 17 (production) folds Unicode, while SQLite's built-in `lower()` is ASCII-only, so on
-  SQLite a non-ASCII name such as `Élodie` matches only in its own case. Pinned by
-  `test_q_case_folding_is_the_engines_own`.
+  a **literal** substring: `%`, `_` and `\` are ordinary characters, so a `q` of `_` matches only a
+  real underscore. A blank or whitespace-only `q` filters nothing. Case folding is Python's
+  `str.casefold()` applied to both sides in the route, **not** the database's `lower()`, so the
+  answer does not depend on the engine or its locale — `élodie` finds `Élodie Dupont` everywhere.
+  (An `ILIKE` filter would not: SQLite's built-in `lower()` is ASCII-only, and PostgreSQL 17 in the
+  `C` locale folds nothing above ASCII either.) When `q` is present the route therefore reads the
+  eligible candidates — one project's slice of the account directory, in the order below, with only
+  the four published columns plus `role` — and both `total` and the page come from the folded
+  matches; with no `q` the count and the page stay in SQL. Pinned by
+  `test_q_folds_non_ascii_case_on_every_engine` and
+  `test_a_non_ascii_q_totals_and_pages_the_matches`, which assert the same result on both engines
+  with no dialect branch.
 - **Order** is `display_name` then `user_id`; the id tiebreak is what makes paging deterministic on
   both engines when two accounts share a display name.
 - **`total`** is the count after `q` and the membership exclusion and **before** the page, so a

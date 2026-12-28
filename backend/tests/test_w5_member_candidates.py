@@ -309,30 +309,64 @@ def test_q_matches_username_and_display_name_case_insensitively(env):
     assert listed(client, settings, project["id"], q="nobody-at-all") == {"items": [], "total": 0}
 
 
-def test_q_case_folding_is_the_engines_own(env):
-    """`ilike` folds case with whatever `lower()` the engine ships: PostgreSQL 17's is
-    Unicode-aware, SQLite's built-in is ASCII-only. So a non-ASCII name is matched
-    case-*sensitively* on SQLite. Pinned here and stated in `docs/API.md` rather than
-    papered over — the alternative is a custom collation on the shared SQLite engine,
-    which is not this route's to install, and production is PostgreSQL.
+def test_q_folds_non_ascii_case_on_every_engine(env):
+    """Case folding is `str.casefold()` in the route, not the database's `lower()`, so
+    the answer is the same on every engine and locale. The engine's own folding is not:
+    SQLite's built-in `lower()` is ASCII-only, and PostgreSQL 17 in the `C` locale folds
+    nothing above ASCII either, so an `ILIKE` implementation misses both arms below —
+    which is what this used to assert as "the engine's own".
+
+    No dialect branch on purpose: the assertion is unconditional, and the suite runs on
+    both engines through `db_engine`.
     """
     client, db, settings = env
     new_user(db, "elodie", "Élodie Dupont")
+    new_user(db, "goeran", "Göran Ström")
     project = make_project(client, settings)
     pid = project["id"]
 
-    # ASCII folds identically on both engines, in either direction.
+    # ASCII, in either direction.
     assert usernames(listed(client, settings, pid, q="ELODIE")) == ["elodie"]
-    assert usernames(listed(client, settings, pid, q="Dupont")) == ["elodie"]
     assert usernames(listed(client, settings, pid, q="DUPONT")) == ["elodie"]
-    # The non-ASCII character matches in its own case on both engines.
+    # The non-ASCII character in its own case …
     assert usernames(listed(client, settings, pid, q="Élodie")) == ["elodie"]
+    # … and folded, which is the finding this test replaces.
+    assert usernames(listed(client, settings, pid, q="élodie")) == ["elodie"]
+    assert usernames(listed(client, settings, pid, q="ÉLODIE DUPONT")) == ["elodie"]
+    # Folding runs on the stored side too: an upper-case name found by a lower-case `q`.
+    assert usernames(listed(client, settings, pid, q="göran")) == ["goeran"]
+    assert usernames(listed(client, settings, pid, q="STRÖM")) == ["goeran"]
+    # And it is still a filter, not a pass-through.
+    assert listed(client, settings, pid, q="Ström Dupont") == {"items": [], "total": 0}
 
-    folded = usernames(listed(client, settings, pid, q="élodie"))
-    if db.get_bind().dialect.name == "sqlite":
-        assert folded == [], "SQLite's ASCII-only lower() is the documented behaviour"
-    else:
-        assert folded == ["elodie"]
+
+def test_a_non_ascii_q_totals_and_pages_the_matches(env):
+    """`total` counts the folded matches and the page is a slice of exactly those, in the
+    same `display_name` then `id` order — so a non-ASCII search box pages like any other.
+    """
+    client, db, settings = env
+    # Three match `q="ström"` once folded, one does not; `display_name` orders them.
+    new_user(db, "anna", "Anna Ström")
+    new_user(db, "bo", "Bo STRÖM")
+    new_user(db, "cleo", "Cleo Strömberg")
+    new_user(db, "dag", "Dag Stromberg")  # no umlaut: a decoy, not a match
+    project = make_project(client, settings)
+    pid = project["id"]
+
+    everyone = listed(client, settings, pid, q="ström")
+    assert usernames(everyone) == ["anna", "bo", "cleo"]
+    assert everyone["total"] == 3
+    # The decoy is a real candidate, so its absence is the matching and nothing else.
+    assert "dag" in usernames(listed(client, settings, pid, q="Strom"))
+
+    pages = []
+    for offset in (0, 2):
+        page = listed(client, settings, pid, q="STRÖM", limit=2, offset=offset)
+        assert page["total"] == 3  # the count is before pagination, on every page
+        pages.extend(usernames(page))
+
+    assert pages == usernames(everyone)
+    assert listed(client, settings, pid, q="ström", limit=2, offset=3)["items"] == []
 
 
 def test_q_is_a_substring_not_a_prefix(env):
@@ -355,7 +389,8 @@ def test_a_blank_q_filters_nothing(env, blank):
 
 
 def test_a_percent_in_q_is_a_literal_percent(env):
-    """Unescaped, `%Holder` would be the pattern `%%Holder%` and match the decoy."""
+    """As a `LIKE` pattern, `%Holder` would match the decoy; as a Python substring it is
+    four ordinary characters with nothing to escape."""
     client, db, settings = env
     new_user(db, "pct", "Pct %Holder")
     new_user(db, "decoy", "ZHolder Plain")
@@ -370,8 +405,8 @@ def test_a_percent_in_q_is_a_literal_percent(env):
 
 
 def test_an_underscore_in_q_is_a_literal_underscore(env):
-    """Unescaped, `Und_er` would match `Under` too — `_` is LIKE's single-character
-    wildcard."""
+    """As a `LIKE` pattern, `Und_er` would match `Under` too — `_` is its
+    single-character wildcard. Matched literally, only the real underscore qualifies."""
     client, db, settings = env
     new_user(db, "scored", "Und_er Score")
     new_user(db, "plain", "Under Score")
@@ -385,8 +420,8 @@ def test_an_underscore_in_q_is_a_literal_underscore(env):
 
 
 def test_a_backslash_in_q_is_a_literal_backslash(env):
-    """The escape character itself has to be escaped, or `\\` ends the pattern in an
-    orphan escape — an error on PostgreSQL and a silent mismatch elsewhere."""
+    """A backslash is a pattern's escape character, so as `LIKE` this `q` would end in an
+    orphan escape — an error on PostgreSQL. Matched literally, it is just a character."""
     client, db, settings = env
     new_user(db, "slash", "Back\\slash Name")
     new_user(db, "noslash", "Backslash Name")

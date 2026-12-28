@@ -905,6 +905,12 @@ export interface paths {
          *     this project (the two things that make it answer 404 and 409 `ALREADY_MEMBER`). The
          *     exclusion is by *row*, so a stale `kind='manager'` row held by a `viewer` — which
          *     grants no authority — still removes its holder, because the write would still refuse.
+         *
+         *     `q` is matched **in Python**, not in SQL: `ILIKE` folds case with whatever `lower()`
+         *     the database happens to ship, which depends on the engine *and* its locale — SQLite's
+         *     built-in is ASCII-only and PostgreSQL 17 in the `C` locale folds nothing above ASCII,
+         *     so `élodie` would miss `Élodie Dupont` on both. `str.casefold()` on both sides is the
+         *     same answer everywhere this app runs, which is what the screen's search box promises.
          */
         get: operations["list_member_candidates_api_v1_platform_projects__project_id__member_candidates_get"];
         put?: never;
