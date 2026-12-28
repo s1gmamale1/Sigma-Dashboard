@@ -1,11 +1,12 @@
 # W5 — Delivery UI: backend read models, allowed actions and the icon contract
 
-**Status: §3, §4, §5, §6 and §7 are Built. Phase 2 is unlocked — the W5 screens and the approved
-restyle are being built in `web/` — and §8 (`web/` adoption) stays Spec-only until the frontend lane
-is folded in.** This
+**Status: §3 through §8 are Built. The frontend lane is folded into `wave5-ui`, so the W5 screens and
+the approved restyle are Built in `web/` and §8 (`web/` adoption) is Built with them; the signed-in
+E2E QA gate is still pending.** This
 document was written against `main` `5af8858` (W4, PR #14) as a plan for the Leonardo (backend)
-lane of W5; sections 3–7 have since been implemented (§3–§6 on `wave5-leo-reads`, §7 on
-`wave5-leo-icons`) and the section headings below say which parts are Built, with the pre-build
+lane of W5; sections 3–8 have since been implemented (§3–§6 on `wave5-leo-reads`, §7 on
+`wave5-leo-icons`, §8 with the frontend lane on `wave5-ui`) and the section headings below say which
+parts are Built, with the pre-build
 state quoted where the agreed contract still has to be readable. Every route, field and source named below was read in
 the base tree before being written down; where a field has no existing source it is marked
 **requires new schema** and is not claimed as plannable detail.
@@ -19,17 +20,16 @@ What is Built, as of this revision:
 | §5 `/platform/home` names | **Built** | `person_display_name` and `person_slug` |
 | §6 `allowed_actions`, `allowed_status_targets`, `editable_fields` | **Built** | Including `icon.upload` and `icon.delete` |
 | §7 Project icons | **Built** | The three routes, the §3.2 `icon` field, the `IconRejected` → envelope mapping and the `delete_user` guard, on Donatello's `delivery_project_icons`, migration `0004` and `icons.py` |
-| §8 `web/` consumes `contracts/` | **Spec-only** | Phase 2 is unlocked and this is being built in `web/`; stays Spec-only here until the frontend lane is folded in |
+| §8 `web/` consumes `contracts/` | **Built** | `web/src/lib/deliveryApi.ts` imports the generated types via `@contracts/api` (`web/tsconfig.json`) and layers on `web/src/lib/api.ts`, whose cookie/CSRF transport is unchanged (additively: the response headers are exposed so `ETag` can be read back, and a non-string body keeps its own media type for the icon `PUT`); the W3 surfaces stay on their hand-written parsers per §8.0 |
 
 Labels used throughout: **Built** = exists in the tree. **Spec-only** = planned here.
 **Proposed** = planned here *and* needs another lane's agreement before it is contract.
 
 Scope boundary: this file plans the API. Screens are Michelangelo's lane and live in `web/`. Phase 2
-is **unlocked** — Decision 4, Decision 8 and Leo's restyle sign-off all landed on Dec 28, 2026 (§10)
-— so the screens and the approved restyle are being built in `web/`, and unbuilt areas such as
-Documents stay hidden rather than faked. They remain labelled **Spec-only** in this document; their
-status is finalized when the frontend lane is folded in. Storage and image decoding are Donatello's
-lane.
+was unlocked by Decision 4, Decision 8 and Leo's restyle sign-off, all landed on Dec 28, 2026 (§10),
+and the phase 2 screens and the approved Glass Console restyle are now **Built** in `web/`; unbuilt
+areas such as Documents stay hidden rather than faked. The signed-in E2E QA gate is still pending.
+Storage and image decoding are Donatello's lane.
 
 ## 1. Invariants this plan does not get to change
 
@@ -1303,9 +1303,19 @@ Donatello's half is the malformed, oversized, polyglot, decode-bomb and animated
   `allowed_actions` (§6) and the write guards behind it keep enforcing the same actor permissions and
   project authority on every device.
 - **Leo's restyle sign-off.** **Approved Dec 28, 2026**: the liquid-glass redesign with glowing
-  bubbles, from the Glass Console design in Tuff Designs. W5 phase 2 is unlocked and the screens and
-  the restyle are being built in `web/`; this plan still covers the API only, which is why it landed
-  first.
+  bubbles, from the Glass Console design in Tuff Designs. The W5 phase 2 screens and that restyle are
+  **Built** in `web/`; this plan still covers the API only, which is why it landed first.
+- **Per-project member candidates — Built, phase 2.**
+  `GET /api/v1/platform/projects/{project_id}/member-candidates`
+  (`backend/app/platform/delivery/routes.py`, `schemas.py`) returns
+  `{items: [{user_id, username, display_name, can_manage}], total}` for active accounts that hold no
+  membership row on the project, so the "add member" control has a picker. `q` is a case-insensitive
+  **literal** substring match on `username` and `display_name`. The route is gated identically to
+  `member.add` — area write authority, then `admin`/`manager` object authority — with the generic 404
+  for everyone else (`docs/authz-matrix.md`, `backend/tests/test_w5_member_candidates.py`).
+- **Synthetic E2E seed — Built, phase 2, Donatello's lane.** `scripts/seed_w5_e2e.py` and
+  `backend/tests/test_w5_e2e_seed.py` build deterministic synthetic users, projects and tasks for the
+  signed-in E2E verification; every row is fake by construction.
 - **Icon contract — closed and Built.** §7 was agreed with Donatello (storage table, `icons.py`,
   limits, codes and the split) and is now implemented on both halves. The two obligations it created
   for this lane are met: `delete_user` refuses accounts referenced by `uploaded_by_user_id` (§7.1,
