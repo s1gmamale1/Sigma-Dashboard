@@ -269,7 +269,7 @@ describe("the workspace shell", () => {
     /* The icon controls moved behind a disclosure: a raw file input and a
        "Remove icon" button stacked under the project name was chrome standing
        in the header's identity column. The input itself is unchanged. */
-    fireEvent.click(await screen.findByRole("button", { name: /Icon/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Project icon/i }));
     const input = (await screen.findByLabelText("Replace the project icon")) as HTMLInputElement;
 
     route("/projects/12/icon", () => json(200, envelope({ icon: {}, project: { version: 10 } })), "PUT");
@@ -290,7 +290,7 @@ describe("the workspace shell", () => {
     /* The icon controls moved behind a disclosure: a raw file input and a
        "Remove icon" button stacked under the project name was chrome standing
        in the header's identity column. The input itself is unchanged. */
-    fireEvent.click(await screen.findByRole("button", { name: /Icon/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Project icon/i }));
     const input = (await screen.findByLabelText("Replace the project icon")) as HTMLInputElement;
 
     route("/projects/12/icon", () =>
@@ -323,13 +323,15 @@ describe("the overview", () => {
     mountWorkspace(<ProjectOverview projectId={12} />);
 
     expect(await screen.findByText(/120 of 260/)).toBeInTheDocument();
-    // by_status, every row.
-    const breakdown = screen.getByRole("table", { name: "Work by status" });
-    expect(within(breakdown).getByRole("row", { name: /In review/ })).toBeInTheDocument();
+    /* by_status, every row. Stage 6 replaced the four-column table with one
+       coloured bar per status, carrying the same task count and both weights. */
+    const breakdown = screen.getByRole("heading", { name: "Work by status" }).closest("section") as HTMLElement;
+    expect(within(breakdown).getByText("In review")).toBeInTheDocument();
+    expect(within(breakdown).getByText(/4 tasks · 35w · 30w committed/)).toBeInTheDocument();
     // Both baselines, by sequence. Scoped to the panel: the scope history below
     // quotes a baseline reason the activity feed returned, which legitimately
     // names "Baseline 2" as well.
-    const baselines = screen.getByRole("region", { name: "Baseline" });
+    const baselines = screen.getByRole("region", { name: "Baseline and history" });
     expect(within(baselines).getByText(/Baseline 2/)).toBeInTheDocument();
     expect(within(baselines).getByText(/Baseline 1/)).toBeInTheDocument();
     // scope_delta can be zero after offsetting changes, so scope_changes shows too.
@@ -344,9 +346,12 @@ describe("the overview", () => {
       json(200, envelope(progressOut({ scope_delta: { task_count: 0, weight: 0 } }))));
     mountWorkspace(<ProjectOverview projectId={12} />);
 
-    expect(await screen.findByText(/7 scope changes/)).toBeInTheDocument();
-    expect(screen.getByText(/70 added/)).toBeInTheDocument();
-    expect(screen.getByText(/30 removed/)).toBeInTheDocument();
+    /* Scoped to the baseline panel: stage 6 states the same two facts as chips
+       beside the ring as well, so unscoped they now match twice. */
+    const baselines = (await screen.findByRole("region", { name: "Baseline and history" })) as HTMLElement;
+    expect(within(baselines).getByText(/7 scope changes/)).toBeInTheDocument();
+    expect(within(baselines).getByText(/70 added/)).toBeInTheDocument();
+    expect(within(baselines).getByText(/30 removed/)).toBeInTheDocument();
   });
 
   it("says there is no trend rather than drawing an empty chart", async () => {

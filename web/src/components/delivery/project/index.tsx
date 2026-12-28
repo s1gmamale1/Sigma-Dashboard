@@ -14,6 +14,7 @@ import { useState } from "react";
 import { NavLink, Outlet, useOutletContext, useParams } from "react-router-dom";
 
 import NotFoundPage from "../../../routes/NotFoundPage";
+import { useCrumbTitle } from "../../../app/crumbTitles";
 import { parseRecordId, useProject } from "../../../lib/deliveryApi";
 import { ActionButton, countLabel, useCloseWhenReadOnly, useMobileReadOnly } from "../shared";
 import { IconPanel } from "./IconPanel";
@@ -69,6 +70,9 @@ export function ProjectWorkspace() {
   const mobileReadOnly = useMobileReadOnly();
   const [editing, setEditing] = useState(false);
   useCloseWhenReadOnly(mobileReadOnly, () => setEditing(false));
+  // The trail says "Academy Platform", not "12". Published while this shell is
+  // mounted and dropped with it, so no name outlives the record it came from.
+  useCrumbTitle(projectId === null ? null : `/projects/${projectId}`, project.data?.name);
 
   // An id this app cannot turn into a record id is answered here, with no
   // request at all — asking would only get the same generic 404 back.
@@ -96,26 +100,29 @@ export function ProjectWorkspace() {
           />
         ) : null}
         <div className="delivery-workspace__identity">
-          <h1 className="page-title">{record?.name ?? "Project"}</h1>
+          {/* One title row and one meta line — the approved header is two lines
+              tall, and every fact the three-line version carried is still here,
+              joined rather than stacked. */}
+          <div className="delivery-workspace__titlerow">
+            <h1 className="page-title delivery-workspace__title">{record?.name ?? "Project"}</h1>
+            {record ? (
+              <span className={`chip ${record.status === "active" ? "chip--ok" : "chip--open"}`}>
+                {record.status === "active" ? "Active" : "Archived"}
+              </span>
+            ) : null}
+          </div>
           {record ? (
-            <>
-              <p className="support">
-                <span className="delivery-workspace__slug">{record.slug}</span>
-                {record.description ? ` · ${record.description}` : ""}
-              </p>
-              <p className="delivery-workspace__meta">
-                <span className={`chip ${record.status === "active" ? "chip--ok" : "chip--open"}`}>
-                  {record.status === "active" ? "Active" : "Archived"}
+            <p className="delivery-workspace__meta support">
+              <span className="delivery-workspace__slug">{record.slug}</span>
+              <span>{countLabel(record.counts.members, "member")}</span>
+              {record.managers.length > 0 ? (
+                <span>
+                  {record.managers.length === 1 ? "Manager" : "Managers"}:{" "}
+                  {record.managers.map((manager) => manager.display_name).join(", ")}
                 </span>
-                <span className="support">{countLabel(record.counts.members, "member")}</span>
-                {record.managers.length > 0 ? (
-                  <span className="support">
-                    {record.managers.length === 1 ? "Manager" : "Managers"}:{" "}
-                    {record.managers.map((manager) => manager.display_name).join(", ")}
-                  </span>
-                ) : null}
-              </p>
-            </>
+              ) : null}
+              {record.description ? <span>{record.description}</span> : null}
+            </p>
           ) : project.isLoading ? (
             <p className="support" role="status">Loading records…</p>
           ) : (

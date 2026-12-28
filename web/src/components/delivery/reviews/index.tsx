@@ -120,6 +120,24 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
     setSelectedTaskId(null);
   };
 
+  /**
+   * Beside the queue, the detail panel is a column of the screen, so an empty
+   * one is a column of nothing: the first review — the oldest, which the fixed
+   * order puts at the top — is selected as soon as a page answers.
+   *
+   * Only on a wide shell. On a phone the panel is what a press *reveals*, under
+   * the row it belongs to, so selecting one for the visitor would open a
+   * decision nobody asked for. Nothing is selected while the page is empty, and
+   * a selection the page no longer holds (a filter, a decision, a refusal)
+   * falls to the new first row rather than to nothing.
+   */
+  const firstTaskId = items.length > 0 ? items[0].task.id : null;
+  const hasSelection = selectedTaskId !== null && items.some((item) => item.task.id === selectedTaskId);
+  useEffect(() => {
+    if (compact || firstTaskId === null || hasSelection) return;
+    setSelectedTaskId(firstTaskId);
+  }, [compact, firstTaskId, hasSelection]);
+
   const byTaskId = (taskId: number | null) =>
     taskId === null ? null : items.find((item) => item.task.id === taskId) ?? null;
   const selected = byTaskId(selectedTaskId);

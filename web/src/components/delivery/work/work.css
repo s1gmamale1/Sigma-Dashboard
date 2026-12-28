@@ -131,8 +131,111 @@
   text-decoration: underline;
 }
 
+/* Dense, like the approved board: one meta line with the assignee's initials
+   and the milestone, chips on their own line, and compact actions. */
+.delivery-board__weight {
+  font-size: var(--fs-micro);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--secondary);
+  white-space: nowrap;
+}
+.delivery-board__card-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-1) var(--sp-2);
+  min-inline-size: 0;
+  font-size: var(--fs-micro);
+  color: var(--secondary);
+}
+.delivery-board__avatar {
+  display: inline-grid;
+  place-items: center;
+  inline-size: 22px;
+  block-size: 22px;
+  border-radius: 999px;
+  background: var(--surface-wash);
+  color: var(--ink);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  flex: none;
+}
+.delivery-board__assignee { min-inline-size: 0; overflow-wrap: anywhere; }
+/* The milestone is a quiet tag, not a status: a dashed "none" chip beside a
+   committed chip read as a second state the task was in. */
+.delivery-board__milestone {
+  padding: 1px var(--sp-2);
+  border-radius: 999px;
+  background: var(--surface-wash);
+  color: var(--secondary);
+  font-size: var(--fs-micro);
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+.delivery-board__card-chips { gap: var(--sp-1); font-size: var(--fs-micro); }
+.delivery-board__card-chips .chip, .delivery-board__card-chips .d-topic { font-size: var(--fs-micro); }
+.delivery-board__card { gap: var(--sp-2); padding: var(--sp-3) var(--sp-4); }
+/* Compact actions: a card's controls are secondary to the work it names. */
+.delivery-board__card .d-actions { gap: var(--sp-1); }
+.delivery-board__card .d-actions .action {
+  min-block-size: 30px;
+  padding: 0 var(--sp-2);
+  font-size: var(--fs-micro);
+}
+
+/* One toolbar row above the columns, on its own recessed surface. */
+.delivery-board__filters {
+  align-items: end;
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--card-border);
+  border-radius: var(--r-record);
+  background: var(--surface-2);
+}
+
+/* ---- The task record ----------------------------------------------------- */
+
 .delivery-task { display: grid; gap: 12px; min-width: 0; }
+.delivery-task__head { display: grid; gap: var(--sp-2); min-inline-size: 0; }
+.delivery-task__title {
+  font-size: var(--fs-section);
+  line-height: var(--lh-section);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+/* A tidy two-column grid of label-over-value pairs. `dd` carries a 40px
+   indent by default, which is what made every value hang off its own label. */
+.delivery-task__fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+  gap: var(--sp-3) var(--sp-4);
+  margin: 0;
+  min-inline-size: 0;
+}
+.delivery-task__field { display: grid; gap: 2px; min-inline-size: 0; }
+.delivery-task__field dt { font-size: var(--fs-micro); color: var(--secondary); }
+.delivery-task__field dd {
+  margin: 0;
+  font-size: var(--fs-support);
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+/* The description is prose; it gets the full width rather than a 240px cell. */
+.delivery-task__field--wide { grid-column: 1 / -1; }
+.delivery-task__events { display: grid; gap: var(--sp-3); margin: 0; padding: 0; list-style: none; min-inline-size: 0; }
+.delivery-task__event {
+  display: grid;
+  gap: 2px;
+  min-inline-size: 0;
+  padding-block-end: var(--sp-2);
+  border-block-end: 1px solid var(--divider);
+}
+.delivery-task__event:last-child { padding-block-end: 0; border-block-end: 0; }
 
 @media (max-width: 860px) {
   .delivery-board__columns { grid-template-columns: 1fr; overflow-x: visible; }
+  .delivery-task__fields { grid-template-columns: minmax(0, 1fr); }
 }

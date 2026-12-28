@@ -168,7 +168,7 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
             aria-expanded={open}
             onClick={() => setOpen((was) => !was)}
           >
-            Icon…
+            Project icon
           </button>
           {open ? (
             <div className="delivery-icon__controls">

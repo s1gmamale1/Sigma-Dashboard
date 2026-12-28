@@ -155,18 +155,32 @@ describe("MOCKED strip", () => {
 });
 
 describe("Home", () => {
-  it("groups the follow-ups it was sent by chase state", async () => {
-    homeRows = attention;
+  /* Stage 6 replaced the chase-state band with an age band: GET /home only
+     ever returns rows that still need a chase (read_routes.py filters on it),
+     so that chart was one bar every time. The dates are relative to the day
+     this runs, because a bucket is a subtraction against today. */
+  const daysAgo = (days: number) => {
+    const day = new Date();
+    day.setDate(day.getDate() - days);
+    return `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}`;
+  };
+
+  it("groups the follow-ups it was sent by how long they have waited", async () => {
+    homeRows = [
+      { ...attention[0], shift_date: daysAgo(0) },
+      { ...attention[1], shift_date: daysAgo(2) },
+      { ...attention[2], shift_date: daysAgo(12) },
+    ];
     mount("/");
-    const breakdown = await screen.findByRole("list", { name: /chase state/i });
+    const breakdown = await screen.findByRole("list", { name: /Follow-ups by age/i });
     const rows = within(breakdown).getAllByRole("listitem");
-    expect(rows.map((row) => row.textContent)).toEqual(["Needs chase2", "Chased1"]);
+    expect(rows.map((row) => row.textContent)).toEqual(["Today1", "1–3 days1", "8–30 days1"]);
   });
 
   it("draws no breakdown when the server sent no rows to count", async () => {
     mount("/");
     await screen.findByRole("heading", { level: 1, name: "Home" });
-    expect(screen.queryByRole("list", { name: /chase state/i })).toBeNull();
+    expect(screen.queryByRole("list", { name: /Follow-ups by age/i })).toBeNull();
   });
 });
 

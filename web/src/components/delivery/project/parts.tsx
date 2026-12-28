@@ -147,7 +147,15 @@ export function AcceptedTrend({ points }: { points: ProgressOut["accepted_trend"
   const max = Math.max(...points.map((point) => point.accepted_weight), 1);
   const width = 100;
   const gap = 4;
-  const barWidth = (width - gap * (points.length - 1)) / points.length;
+  /* Each week keeps its own slot across the plot, but the mark inside it is
+     capped: two weeks drawn as two half-width blocks read as a pair of panels,
+     not as a trend. The slot, not the bar, is what carries the spacing. */
+  const slot = width / points.length;
+  /* The viewBox is stretched to the panel (`preserveAspectRatio: none`), so a
+     bar's user units are ~7x wider on screen than they are tall: 2.5 units is
+     a ~17px bar at 1440, where half a slot was a 340px block. */
+  const barWidth = Math.min(slot - gap, 2.5);
+  const inset = (slot - barWidth) / 2;
   const summary = points
     .map((point) => `week of ${point.week_start}: ${point.accepted_weight}`)
     .join(", ");
@@ -166,11 +174,11 @@ export function AcceptedTrend({ points }: { points: ProgressOut["accepted_trend"
             <rect
               className="d-chart__bar"
               key={point.week_start}
-              x={index * (barWidth + gap)}
+              x={index * slot + inset}
               y={40 - height}
               width={barWidth}
               height={Math.max(height, 0.5)}
-              rx={1}
+              rx={0.4}
             />
           );
         })}

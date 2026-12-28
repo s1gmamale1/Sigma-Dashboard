@@ -181,9 +181,10 @@ describe("W3 read pages", () => {
     // placeholder standing where the page could not read them. W4 QA 1 reads
     // the wire enums as prose and the bare person_id as a reference, so those
     // three fields are asserted by their rendered form.
-    // Twice over: once as this row's chase state, once as a counted group in
-    // the breakdown beside it.
-    expect(await screen.findAllByText("Needs chase")).toHaveLength(2);
+    /* Once, as this row's own chase state. The band beside it counts follow-up
+       *ages* now: GET /home only ever returns rows that still need a chase, so
+       a chart of that state was one bar saying "all of them". */
+    expect(await screen.findAllByText("Needs chase")).toHaveLength(1);
     /* "What needs me" is one compact row per follow-up now rather than a
        labelled field stack: every actionable fact is still on screen, read as
        prose, and the raw `attendance_id` — an internal reference nobody can act

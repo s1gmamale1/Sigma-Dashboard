@@ -140,7 +140,7 @@ describe("the project icon", () => {
         readOnly={false}
       />,
     );
-    fireEvent.click(await screen.findByRole("button", { name: /Icon/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Project icon/i }));
     const input = await screen.findByLabelText("Replace the project icon");
     expect(input).toHaveAttribute("type", "file");
     // Still reachable by its label (the accessible control is unchanged), but
@@ -160,7 +160,7 @@ describe("the project icon", () => {
         readOnly={false}
       />,
     );
-    const trigger = await screen.findByRole("button", { name: /Icon/ });
+    const trigger = await screen.findByRole("button", { name: /Project icon/i });
     expect(trigger).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(trigger);
     await waitFor(() => expect(trigger).toHaveAttribute("aria-expanded", "true"));

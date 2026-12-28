@@ -18,6 +18,7 @@ import {
 import type { LucideIcon } from "lucide-react";
 
 import { useTheme } from "./theme";
+import { crumbTitle, useCrumbTitlesRevision } from "./crumbTitles";
 import { BubbleField } from "./BubbleField";
 import { MobileMenu } from "./MobileMenu";
 import { canReadArea } from "../lib/areas";
@@ -66,6 +67,22 @@ const CRUMB_LABELS: Record<string, string> = {
   administration: "Administration",
   performance: "Performance",
   people: "People",
+  work: "Work",
+  milestones: "Milestones",
+  activity: "Activity",
+};
+
+/**
+ * What a record segment is called before its own screen has published a name.
+ *
+ * An id is not a label, so the collection it sits under says what kind of
+ * record it is. It is neutral on purpose: the real title replaces it the moment
+ * the read lands, and until then the trail must not claim a name it lacks.
+ */
+const RECORD_LABELS: Record<string, string> = {
+  projects: "Project",
+  work: "Task",
+  people: "Person",
 };
 
 interface Crumb {
@@ -89,14 +106,19 @@ function safeDecodeSegment(segment: string): string {
  */
 function useBreadcrumbs(): Crumb[] {
   const { pathname } = useLocation();
+  // Subscribes the shell to every published title; the values are read by path.
+  useCrumbTitlesRevision();
   const segments = pathname.split("/").filter(Boolean);
   if (segments.length < 2) return [];
   const crumbs: Crumb[] = [{ to: "/", label: "Home" }];
 
   segments.forEach((segment, index) => {
+    const to = `/${segments.slice(0, index + 1).join("/")}`;
+    const published = crumbTitle(to);
+    const neutral = /^\d+$/.test(segment) ? RECORD_LABELS[segments[index - 1] ?? ""] : undefined;
     crumbs.push({
-      to: `/${segments.slice(0, index + 1).join("/")}`,
-      label: CRUMB_LABELS[segment] ?? safeDecodeSegment(segment),
+      to,
+      label: published ?? CRUMB_LABELS[segment] ?? neutral ?? safeDecodeSegment(segment),
     });
   });
   return crumbs;

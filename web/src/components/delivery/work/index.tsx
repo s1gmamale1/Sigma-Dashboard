@@ -25,6 +25,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 
 import NotFoundPage from "../../../routes/NotFoundPage";
+import { useCrumbTitle } from "../../../app/crumbTitles";
 import {
   TASK_STATUSES,
   deliveryApi,
@@ -55,6 +56,7 @@ import {
   AcceptDialog,
   ActionButton,
   Dialog,
+  Pagination,
   ReopenDialog,
   countLabel,
   deliveryMessage,
@@ -85,6 +87,9 @@ const STATUS_LABEL: Record<TaskStatus, string> = {
  * reached by asking for the next `offset` — never by asking for a bigger page.
  */
 const BOARD_PAGE = 50;
+
+/** One window of a task's history; `history_total` says how many there are. */
+const HISTORY_PAGE = 50;
 
 /** The two statuses `TaskPatch.status` accepts; the rest move through actions. */
 const PATCHABLE = ["todo", "in_progress"] as const;
@@ -546,13 +551,21 @@ function BoardCard({
         <h4 className="delivery-board__card-title">
           <Link to={String(task.id)}>{task.title}</Link>
         </h4>
-        <span className="d-topic">{task.weight}w</span>
+        <span className="delivery-board__weight num">{task.weight}w</span>
       </div>
-      <p className="d-row__meta">
-        {task.assignee ? task.assignee.display_name : "Unassigned"}
-        {task.milestone ? ` · ${task.milestone.title}` : ""}
+      {/* One meta line: who it is on, and which milestone it belongs to. The
+          avatar is decorative — the name is the next thing in the row — and its
+          initials come from the name the server sent, never from an id. */}
+      <p className="delivery-board__card-meta">
+        <span className="delivery-board__avatar" aria-hidden="true">
+          {task.assignee ? initials(task.assignee.display_name) : "–"}
+        </span>
+        <span className="delivery-board__assignee">
+          {task.assignee ? task.assignee.display_name : "Unassigned"}
+        </span>
+        {task.milestone ? <span className="delivery-board__milestone">{task.milestone.title}</span> : null}
       </p>
-      <div className="d-chips">
+      <div className="d-chips delivery-board__card-chips">
         <span className={`chip ${task.committed ? "d-chip--ok" : "d-chip--none"}`}>
           {task.committed ? "Committed" : "Uncommitted"}
         </span>
@@ -768,12 +781,26 @@ function CreateTaskDialog({
 /* -------------------------------------------------------------------------- */
 
 export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
-  const task = useTask(projectId, taskId);
+  /**
+   * The history window. `GET /projects/{id}/tasks/{taskId}` pages its history
+   * with the same `limit`/`offset` every list route takes, and the record
+   * reports `history_total` — so a task with more than one page of changes has
+   * to be able to reach them, or the total is an acknowledgement of records the
+   * screen hides.
+   */
+  const [historyOffset, setHistoryOffset] = useState(0);
+  const historyParams = useMemo(
+    () => ({ limit: HISTORY_PAGE, offset: historyOffset }),
+    [historyOffset],
+  );
+  const task = useTask(projectId, taskId, historyParams);
   const progress = useProjectProgress(projectId);
   const milestones = useProjectMilestones(projectId);
   const members = useProjectMembers(projectId);
   const readOnly = useMobileReadOnly();
   const writes = useTaskWrites(projectId);
+  // The trail names the task, not its id, for as long as this record is open.
+  useCrumbTitle(`/projects/${projectId}/work/${taskId}`, task.data?.title);
   const [editing, setEditing] = useState(false);
   const [accepting, setAccepting] = useState(false);
   const [reopening, setReopening] = useState(false);
@@ -853,7 +880,7 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
                 <Field label="Assignee" value={data.assignee?.display_name ?? "Unassigned"} />
                 <Field label="Milestone" value={data.milestone?.title ?? "No milestone"} />
                 <Field label="Weight" value={`${data.weight}w`} />
-                <Field label="Description" value={data.description === "" ? "No description" : data.description} />
+                <Field label="Description" value={data.description === "" ? "No description" : data.description} wide />
                 <Field label="Created" value={formatTimestamp(data.created_at)} />
                 <Field label="Last changed" value={formatTimestamp(data.updated_at)} />
                 <Field
@@ -898,6 +925,14 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
               <p className="support">
                 Showing {data.history.length} of {data.history_total} recorded changes.
               </p>
+              <Pagination
+                label="Task history"
+                offset={historyOffset}
+                limit={HISTORY_PAGE}
+                total={data.history_total}
+                onOffsetChange={setHistoryOffset}
+                busy={task.isFetching}
+              />
             </section>
 
             {editing && !readOnly ? (
@@ -942,6 +977,20 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
   );
 }
 
+/**
+ * Up to two initials from the name the server joined onto the task.
+ *
+ * Only ever from a real display name — there is no initial for "Unassigned",
+ * and an id is not a name, so the card draws a dash instead.
+ */
+function initials(name: string): string {
+  const words = name.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return "–";
+  const first = [...words[0]][0];
+  if (words.length === 1) return first.toUpperCase();
+  return `${first}${[...words[words.length - 1]][0]}`.toUpperCase();
+}
+
 const HISTORY_LABEL: Record<string, string> = {
   baseline_set: "Baseline set",
   task_committed: "Committed to scope",
@@ -951,9 +1000,9 @@ const HISTORY_LABEL: Record<string, string> = {
   reopened: "Reopened",
 };
 
-function Field({ label, value }: { label: string; value: string }) {
+function Field({ label, value, wide = false }: { label: string; value: string; wide?: boolean }) {
   return (
-    <div className="delivery-task__field">
+    <div className={`delivery-task__field${wide ? " delivery-task__field--wide" : ""}`}>
       <dt>{label}</dt>
       <dd>{value}</dd>
     </div>

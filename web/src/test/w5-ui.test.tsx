@@ -738,17 +738,60 @@ describe("Home greets the reader and keeps its rows compact", () => {
     expect(screen.getByText(new RegExp(today.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")))).toBeInTheDocument();
   });
 
-  it("draws each chase-state bar in its own colour, scaled against the total", async () => {
+  it("carries the performance window the route backs, and reads its own totals", async () => {
+    w3Payloads["/performance"] = {
+      items: [
+        { person_id: 71, slug: "one", display_name: "Synthetic One", active: true, evaluation_count: 2, latest_rating: 87, feedback_count: 3 },
+        { person_id: 72, slug: "two", display_name: "Synthetic Two", active: true, evaluation_count: 1, latest_rating: 61, feedback_count: 0 },
+        // No evaluation yet: there is no score to draw, and none is invented.
+        { person_id: 73, slug: "three", display_name: "Synthetic Three", active: true, evaluation_count: 0, latest_rating: null, feedback_count: 1 },
+      ],
+      totals: { people_count: 3, evaluation_count: 3, feedback_count: 4 },
+    };
+    renderAt("/");
+    const scores = await screen.findByRole("list", { name: "Latest composite score per person" });
+    const bars = [...scores.querySelectorAll<HTMLElement>(".w3-bars__fill")];
+    // Only the people the route gave a composite score for, highest first and
+    // drawn against that highest score — no banding, no letter grade.
+    expect(bars).toHaveLength(2);
+    expect(bars[0].style.inlineSize).toBe("100%");
+    expect(bars[1].style.inlineSize).toBe(`${(61 / 87) * 100}%`);
+    /* The totals are the route's own `totals`, read off the panel as a whole:
+       each figure is its own node, so the sentence spans several elements. */
+    const panel = screen.getByRole("region", { name: "Performance" });
+    expect(panel.textContent).toContain("3 evaluations");
+    expect(panel.textContent).toContain("4 feedback entries");
+    expect(panel.textContent).toContain("Last 30 days");
+
+    // The switcher is `days`, which GET /performance?days=N takes (1–365).
+    const windows = screen.getByRole("group", { name: "Performance window" });
+    expect(within(windows).getAllByRole("button").map((button) => button.textContent)).toEqual(["7d", "30d", "90d"]);
+    fireEvent.click(within(windows).getByRole("button", { name: "90d" }));
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/performance?days=90"))).toBe(true),
+    );
+  });
+
+  it("draws each age bar in its own colour, scaled against the total", async () => {
+    /* Stage 6: the band groups follow-ups by how long they have waited, not by
+       `chase_state` — GET /home only ever returns `needs_chase`, so that chart
+       was always one bar. The dates are relative to the day the test runs,
+       because a bucket is a subtraction against today. */
+    const daysAgo = (days: number) => {
+      const day = new Date();
+      day.setDate(day.getDate() - days);
+      return `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}`;
+    };
     w3Payloads["/home"] = {
       ...homeWith(NAMED_ATTENTION),
       needs_attention: [
-        { ...NAMED_ATTENTION, attendance_id: 91 },
-        { ...NAMED_ATTENTION, attendance_id: 92 },
-        { ...NAMED_ATTENTION, attendance_id: 93, chase_state: "escalated" },
+        { ...NAMED_ATTENTION, attendance_id: 91, shift_date: daysAgo(2) },
+        { ...NAMED_ATTENTION, attendance_id: 92, shift_date: daysAgo(3) },
+        { ...NAMED_ATTENTION, attendance_id: 93, shift_date: daysAgo(10) },
       ],
     };
     renderAt("/");
-    const chart = await screen.findByRole("list", { name: "Follow-ups by chase state" });
+    const chart = await screen.findByRole("list", { name: /Follow-ups by age/ });
     const fills = [...chart.querySelectorAll<HTMLElement>(".w3-bars__fill")];
     expect(fills).toHaveLength(2);
     // Two of three, then one of three — a share of the whole, not of the

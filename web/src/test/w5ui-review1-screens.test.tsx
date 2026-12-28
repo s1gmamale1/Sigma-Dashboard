@@ -94,6 +94,19 @@ const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => 
   return json(404, { detail: "Not found" });
 });
 
+/**
+ * A title *in the queue*, not in the detail panel.
+ *
+ * Stage 6 selects the first review on a wide shell, so the selected task's
+ * title is on screen twice — once as its row, once in the panel beside it — and
+ * a bare `findByText` for it is ambiguous.
+ */
+async function queueRow(title: string): Promise<HTMLElement> {
+  const matches = await screen.findAllByText(title);
+  const row = matches.find((node) => node.closest(".delivery-reviews__row") !== null);
+  return (row ?? matches[0]) as HTMLElement;
+}
+
 function writesTo(fragment: string, method: string): Call[] {
   return calls.filter((call) => call.method === method && call.url.includes(fragment));
 }
@@ -183,7 +196,7 @@ function workspace() {
 describe("a concealed record closes the dialog deciding on it (Important 2)", () => {
   it("drops the open accept dialog when the queue is refused", async () => {
     const { client } = mount(<ReviewsQueue />);
-    fireEvent.click(await screen.findByText("Weekly summary export"));
+    fireEvent.click(await queueRow("Weekly summary export"));
     fireEvent.click(await screen.findByRole("button", { name: "Accept" }));
     expect(await screen.findByRole("dialog", { name: "Accept this work" })).toBeInTheDocument();
 
@@ -201,7 +214,7 @@ describe("a concealed record closes the dialog deciding on it (Important 2)", ()
 describe("an open dialog submits the version the record now has (Important 4)", () => {
   it("sends the refreshed task version from the reviews queue", async () => {
     const { client } = mount(<ReviewsQueue />);
-    fireEvent.click(await screen.findByText("Weekly summary export"));
+    fireEvent.click(await queueRow("Weekly summary export"));
     fireEvent.click(await screen.findByRole("button", { name: "Accept" }));
     await screen.findByRole("dialog", { name: "Accept this work" });
 
@@ -406,7 +419,7 @@ describe("the mobile queue shows a decision where the row is (Important 10)", ()
 
   it("keeps the panel beside the queue on a wide screen", async () => {
     mount(<ReviewsQueue />);
-    const row = await screen.findByText("Weekly summary export");
+    const row = await queueRow("Weekly summary export");
     fireEvent.click(row);
 
     const panel = await screen.findByRole("region", { name: "Selected review" });
