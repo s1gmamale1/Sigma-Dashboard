@@ -5,7 +5,7 @@ again under its locks, but that second pass re-resolved the *account* and never 
 **credential**. On every other route the gap is microseconds; on `PUT /icon` the
 uploader controls it, because the body is read after authorization — so an admin could
 reset the uploader's password and revoke their sessions and the upload would still
-commit (`VERDICT.draft.md` I-2, reproduced over a real chunked socket).
+commit (W5 QA gate, reproduced over a real chunked socket).
 
 What is pinned here:
 
@@ -706,13 +706,25 @@ def test_a_cookie_session_that_expires_during_perform_is_refused_too(env, monkey
 
 
 def test_both_credential_kinds_recheck_expiry_at_the_commit_boundary():
-    """Structural: the bearer branch must not be a bare early return again."""
-    source = inspect.getsource(concurrency.lock_credential)
-    bearer_branch = source.split('if credential.kind != "session"', 1)[1].split("result = db.execute")[0]
+    """Structural: the bearer branch must not be a bare early return again.
+
+    `lock_credential` was split for the W5 admin lane — `take_credential_lock` is the
+    row lock, `check_credential_expiry` the clock — so the clock half is read out of the
+    function that now owns it, and `lock_credential` is asserted to call both in that
+    order, which is what keeps a delivery write doing exactly what it did before.
+    """
+    source = inspect.getsource(concurrency.check_credential_expiry)
+    bearer_branch = source.split('if credential.kind != "session"', 1)[1].split("row = db.scalar")[0]
     assert "credential.expires_at" in bearer_branch, bearer_branch
     assert "credential_unauthorized" in bearer_branch, bearer_branch
     # And the session branch still reads `expires_at` back after taking the row lock.
     assert "_expired(row.expires_at)" in source
+    wrapper = inspect.getsource(concurrency.lock_credential)
+    assert wrapper.index("take_credential_lock(db, credential)") < wrapper.index(
+        "check_credential_expiry(db, credential)"
+    ), wrapper
+    lock = inspect.getsource(concurrency.take_credential_lock)
+    assert "revoked_at.is_(None)" in lock and "rowcount == 0" in lock, lock
 
 
 def test_the_merged_icon_route_kept_both_the_deadline_and_the_binary_body():

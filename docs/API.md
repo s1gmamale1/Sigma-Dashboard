@@ -180,6 +180,13 @@ out-of-range **query** filter (`/performance?person_id=`, the task list's `miles
 the caller, so nothing is disclosed by saying the filter is malformed, and a silently empty page
 would hide the caller's bug. An *in-range* id that matches nothing stays an empty page.
 
+**`offset` is bounded too.** Every paginated platform read takes `limit` (1–100) and `offset`
+(0–`2147483647`); an `offset` above that ceiling is **422** `VALIDATION_ERROR`, for the same reason
+and with the same shape as an out-of-range query filter. It used to be unbounded, so a value past
+64 bits reached the driver and came back as a 500 on PostgreSQL and a different error on SQLite.
+Every `offset` parameter in `contracts/openapi.json` carries the bound, and the test that checks it
+is derived from that document rather than from a list, so a new paginated read is covered by it.
+
 **Authentication is re-resolved under the write lock, not just at the door.** Every delivery write
 re-reads the credential it authenticated with from live rows before it commits, and a stored
 idempotency receipt is only ever returned after that same check. So a session revoked by a logout, a
@@ -449,6 +456,98 @@ submitted or accepted one, reserved a repo link, created a scope baseline, or ap
 scope-event actor). Disable the account instead (`PATCH active=false`). It also refuses with
 **409 `LAST_MANAGER`** when deleting it would leave a project without a manager. The success
 contract and response shape are unchanged.
+
+#### The admin user writes recheck the acting credential (W5)
+
+`POST /api/v1/users`, `PATCH /api/v1/users/{user_id}`,
+`POST /api/v1/users/{user_id}/reset-password`, `DELETE /api/v1/users/{user_id}`,
+`POST /api/v1/auth/change-password` and `POST /api/v1/platform/auth/change-password` now apply the
+**same pre-commit credential recheck the delivery writes do**. These routes do not go through the
+delivery write runner, so they used to decide authentication once — at the dependency — and then
+commit whatever happened in between, and bcrypt alone makes that gap ~600 ms.
+
+- **On SQLite the database write lock is taken before anything is read.** SQLite has no row locks —
+  `FOR UPDATE` compiles away — so a revalidating `SELECT` answers from a snapshot nothing is holding,
+  and a second connection could commit a disable between the account check and the commit (the r2
+  probe got 200 with `active=false` and the new password stored). Every user write now takes the
+  engine write lock *first*, with the same two branches `jobs/queue.py` uses: `BEGIN IMMEDIATE` when
+  the driver connection has not begun a transaction, and a no-op `UPDATE … WHERE 0` to upgrade one
+  that has. Nothing can change the acting account between the revalidation and the commit.
+  PostgreSQL keeps its own row modes (`FOR SHARE` on the actor, `FOR UPDATE` on the row the write
+  owns) — an engine-wide lock there would undo the `delete_user` deadlock fix. **bcrypt never runs
+  while the lock is held:** every hash is computed before it, and a deferred 422 keeps the first
+  error a caller sees unchanged (duplicate username `409` and unknown user `404` still come first).
+- **The acting account is revalidated under the user lock.** The account must still exist, still be
+  `active`, and — for the four `/users` writes — still hold the `admin` role when the write commits.
+  A delete or a deactivation landing inside the handler is **401 `Account is disabled`** (the two are
+  deliberately one refusal) and a demotion is **403 `Admin access required`**: exactly what
+  `DELETE /users/{user_id}` already answered, now applied by every write. `change-password` is not an
+  admin write, so a demoted account may still rotate its own password, but a deleted or deactivated
+  one may not. The credential recheck below cannot cover this — it treats a missing account as the
+  caller's business (the delivery lane answers that with its generic 404) and knows nothing about
+  roles.
+- **The acting credential must still be live when the write commits.** The session or token the
+  request authenticated with is re-resolved from live rows before `commit()`: the `auth_sessions`
+  row must still exist, be unrevoked and unexpired; the account's password revision must be the one
+  the request authenticated against; and a bearer `exp` is **re-read at the commit boundary**,
+  because a row lock protects against other writers and never against a clock. A logout, an admin
+  reset of the acting admin, a session expiry and a bearer expiry landing inside the handler are all
+  the **401** the auth dependency itself returns (`Invalid session` / `Invalid token`), and
+  **nothing is stored** — the refusal is raised before the commit, so the whole transaction is
+  discarded. An account put behind the change-password gate mid-request is the ordinary **403**
+  with `X-Sigma-Auth-State: password-change-required`.
+- **A concurrent logout waits for the commit instead of racing it.** The recheck is a read, and a
+  read is no lock, so the session row is also taken with a conditional no-op `UPDATE ... WHERE
+  revoked_at IS NULL`. A logout that already committed matches 0 rows (401); one that has not yet
+  committed blocks on that row until this write commits, and then applies.
+- **`change-password` is the one exception to the gate.** It is reachable *because*
+  `must_change_password` is set, so the recheck deliberately does not re-apply that 403 there. Every
+  other check still applies, and the other four writes keep the gate.
+- **A write never refuses its own effect.** A self password change and an admin resetting its own
+  password both retire the credential they are using. Those routes therefore take and verify the
+  credential **before** applying that effect, and still re-read expiry before the commit, so the
+  write succeeds and the sessions are revoked in the same transaction, exactly as before.
+- **`DELETE /users/{user_id}` rechecks on every attempt.** It retries the whole transaction on
+  contention, and a retry does not re-run the auth dependency.
+- **Lock order is unchanged:** `users` (ascending id) → `delivery_projects` → child delivery rows →
+  `auth_sessions`, with the credential lock last. The one change is the *mode* on the acting admin's
+  own `users` row: `FOR SHARE`, not `FOR UPDATE`. `FOR SHARE` already blocks every write that could
+  move the role, `active` flag or password revision the recheck reads, and it is the difference
+  between deadlocking and not — see below. The row a write *owns* (the account being reset, updated
+  or deleted) still takes `FOR UPDATE`.
+
+#### `delete_user` no longer deadlocks with a concurrent delivery write
+
+A delivery write holds its actor's `users` row `FOR SHARE` and then needs a foreign-key
+`FOR KEY SHARE` on the project creator's `users` row to touch `delivery_projects`. While
+`delete_user` held the acting admin's row `FOR UPDATE` — the one row mode that conflicts with
+`FOR KEY SHARE` — the two could close a cycle: the delete waited on the target's row (held
+`FOR SHARE` by the delivery write) while the delivery write waited on the admin's row. PostgreSQL
+broke it and the bounded retry recovered, so both requests still answered 200, but one of the three
+whole-transaction retries was spent on it. With the admin row at `FOR SHARE` the foreign-key lock is
+granted, the delivery write commits, and the delete proceeds. The retry stays as a backstop for
+genuine contention and for the membership-set re-check. SQLite is unaffected: it has no row locks,
+and position 1 is a single engine-wide write lock either way.
+
+#### …nor with another `delete_user`
+
+Weakening that one lock mode exposed a second cycle, between two deletions. Cleanup deletes the
+membership rows *naming* the account being removed and then nulls `added_by_user_id` on the rows
+that account *added* — rows on projects this transaction never locked. So if one target's
+membership was added by the other target and vice versa, each deletion holds the row the other
+needs and neither can proceed; the two projects have nothing in common, so no per-user or
+per-project lock ordering can prevent it. The exclusive actor lock used to hide this, and only when
+one admin ran both deletions — two different admins never shared that row at all.
+
+`delete_user` therefore takes a **transaction-scoped PostgreSQL advisory lock** before any row lock,
+keyed on the operation rather than on a row, so every deletion queues behind the one in flight
+whoever runs it and the lock is released by the commit or by the retry's rollback. Advisory locks
+live in their own namespace and conflict with nothing the foreign-key machinery takes, so the
+actor's row stays `FOR SHARE` and the fix above is untouched. Ascending-`id` user locking, the
+last-admin and authority checks and the bounded retry are all unchanged. SQLite needs nothing: the
+one engine-wide write lock already serializes deletions. The user-facing contract does not change —
+concurrent deletions were already serialized in effect, by a retry that sometimes spent an attempt
+recovering from a deadlock instead of simply waiting.
 
 #### Reviews queue (W5) — `GET /api/v1/platform/reviews`
 

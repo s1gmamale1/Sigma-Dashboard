@@ -437,10 +437,26 @@ def lock_credential(db: Session, credential: RequestCredential) -> None:
     valid token's expiry and got a stored icon and a 200 while the same token 401-ed on
     the next request. Both kinds therefore re-read expiry at this boundary; only the
     session kind also needs the lock.
+
+    Split into `take_credential_lock` + `check_credential_expiry` because the admin
+    lane needs them apart: a write that revokes the actor's *own* sessions has to take
+    the lock before applying that effect (or its own revocation would refuse it) and
+    still re-read the clock at the commit boundary. A delivery write owns neither
+    effect, so for it the two are one step and this function is unchanged.
+    """
+    take_credential_lock(db, credential)
+    check_credential_expiry(db, credential)
+
+
+def take_credential_lock(db: Session, credential: RequestCredential) -> None:
+    """The lock half of position 4: block a concurrent logout until this commit.
+
+    Cookie sessions only — a bearer token has no row to lock, and does not need one
+    (see `lock_credential`). A logout that already committed leaves `revoked_at` set,
+    so the conditional `UPDATE` matches 0 rows and the write is refused; one that has
+    not committed blocks on this row-exclusive lock until we commit, and then applies.
     """
     if credential.kind != "session" or not credential.session_token_hash:
-        if credential.expires_at is None or credential.expires_at <= utc_now():
-            raise credential_unauthorized(credential)
         return
     result = db.execute(
         update(AuthSession)
@@ -453,9 +469,20 @@ def lock_credential(db: Session, credential: RequestCredential) -> None:
     )
     if result.rowcount == 0:
         raise credential_unauthorized(credential)
-    # Expiry is a clock, not a write, so it cannot be expressed as a predicate another
-    # writer loses on; it is read back here instead — in Python, because SQLite stores
-    # these naive and PostgreSQL stores them aware.
+
+
+def check_credential_expiry(db: Session, credential: RequestCredential) -> None:
+    """The clock half of position 4, for **both** credential kinds.
+
+    A row lock protects against other writers, never against a clock: expiry cannot be
+    expressed as a predicate another writer loses on, so it is read back here instead —
+    in Python, because SQLite stores these naive and PostgreSQL stores them aware. Call
+    it immediately before the commit, after every slow step.
+    """
+    if credential.kind != "session" or not credential.session_token_hash:
+        if credential.expires_at is None or credential.expires_at <= utc_now():
+            raise credential_unauthorized(credential)
+        return
     row = db.scalar(
         select(AuthSession)
         .where(AuthSession.token_hash == credential.session_token_hash)
@@ -1102,10 +1129,12 @@ __all__ = [
     "MAX_WRITE_ATTEMPTS",
     "WriteContext",
     "audit",
+    "check_credential_expiry",
     "count_project_managers",
     "etag",
     "is_write_contention",
     "lock_credential",
+    "take_credential_lock",
     "lock_project",
     "lock_users",
     "not_found",

@@ -4,7 +4,7 @@ The defect: `DateTime(timezone=True)` columns hold UTC on both engines, but only
 PostgreSQL hands the value back with a `tzinfo`. On SQLite the driver returns naive
 datetimes, so the identical row serialized as `...T09:00:00` instead of `...T09:00:00Z`
 and the UI read it as **local time** — a shown time and date that can be hours wrong
-(`VERDICT.md`, Mikey + Leo; `web/src/components/w3/primitives.tsx:224`).
+(W5 QA gate, Mikey + Leo; `web/src/components/w3/primitives.tsx:224`).
 
 This suite is the gate, not a sample: it **walks** the platform reads and writes and
 fails on any offset-less datetime anywhere in the response — at any depth, in any list,

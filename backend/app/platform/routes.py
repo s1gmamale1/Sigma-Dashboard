@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .. import ratelimit
-from ..auth import check_password, get_current_user, hash_password
+from ..auth import check_password, get_current_user, hash_password, request_credential
 from ..config import Settings, get_settings
 from ..db import get_db
 from ..models import User
@@ -162,7 +162,12 @@ def session_change_password(
         )
     try:
         try:
-            apply_password_change(db, user, payload)
+            # The cookie session this request authenticated with, rechecked and locked
+            # inside the shared helper so this route and the legacy one cannot drift on
+            # the guard either.
+            apply_password_change(
+                db, user, payload, credential=request_credential(request)
+            )
         except HTTPException as exc:
             if exc.status_code in (status.HTTP_400_BAD_REQUEST, status.HTTP_401_UNAUTHORIZED):
                 ratelimit.fail(client_key, rate_token)  # a wrong current password, or a lost race

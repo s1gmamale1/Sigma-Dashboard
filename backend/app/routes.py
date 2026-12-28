@@ -3,17 +3,20 @@ import logging
 from datetime import date, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from . import ratelimit
 from .attendance_sheet import import_attendance_sheet
 from .auth import (
+    RequestCredential,
     check_password,
     create_access_token,
     get_current_user,
     hash_password,
+    recheck_credential,
+    request_credential,
     require_admin,
     require_edit,
     require_edit_or_viper,
@@ -28,9 +31,11 @@ from .permissions import permissions_for
 # db and schemas — never `routes` — so this does not close a cycle.
 from .platform.delivery import cleanup as delivery_cleanup
 from .platform.delivery.concurrency import (
+    check_credential_expiry,
     is_write_contention,
     lock_project,
     lock_users,
+    take_credential_lock,
 )
 from .platform.delivery.errors import DeliveryError
 from .platform.sessions import claim_login, revoke_user_sessions
@@ -983,10 +988,203 @@ def _hash_or_422(password: str) -> str:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
 
+def _deferred_hash(password: str) -> tuple[str | None, HTTPException | None]:
+    """`_hash_or_422` with its refusal held back, so bcrypt can run before the lock.
+
+    The hash must be computed *outside* the SQLite write lock — ~300 ms of bcrypt under
+    it would serialize every other writer — but moving the call earlier would also move
+    its 422 ahead of the duplicate-username 409 and the unknown-user 404, changing which
+    error a caller sees first. Returning the exception instead of raising it keeps the
+    work early and the refusal where it was: exactly one of the two values is `None`.
+    """
+    try:
+        return _hash_or_422(password), None
+    except HTTPException as exc:
+        return None, exc
+
+
 def _active_admin_count(db: Session) -> int:
     return db.scalar(
         select(func.count(User.id)).where(User.role == "admin", User.active.is_(True))
     ) or 0
+
+
+def _lock_user_rows(db: Session, actor_id: int, *, target_id: int | None = None) -> None:
+    """Position 1 of the lock order for the admin lane: ascending `id`, actor `FOR SHARE`.
+
+    The acting admin's row is held `FOR SHARE`, never `FOR UPDATE`: the credential
+    recheck below only needs that row's role, `active` flag and password revision to
+    stay put for the duration, and `FOR SHARE` already blocks every write that could
+    move one. `FOR UPDATE` on the *actor's* row is also the PostgreSQL deadlock the W5
+    QA gate recorded: it is the one row mode that conflicts with the
+    `FOR KEY SHARE` a concurrent delivery write takes on `users` through
+    `delivery_projects.created_by_user_id`, so an admin write holding the actor row
+    exclusively while waiting for the target row closed a cycle with a delivery write
+    holding the target (its own actor, `FOR SHARE`) and waiting for the actor's row.
+    `FOR SHARE` does not conflict with `FOR KEY SHARE`, so the delivery write's
+    foreign-key lock is granted, it commits, and the cycle cannot form.
+
+    `target_id` names the row this write *owns* and takes `FOR UPDATE` — a reset, an
+    update or a delete of that account. When it is the actor's own row (a self reset or
+    a self password change) the single exclusive lock is all that is taken; both rows
+    otherwise go in ascending `id`, which is what §3.0.1 means by one lock order.
+    """
+    # Position 0 before position 1: on SQLite the engine write lock has to be held
+    # before anything is read, and `lock_users`' own no-op write would otherwise be a
+    # lock *upgrade* rather than a queue.
+    _take_write_lock(db)
+    actor_id = int(actor_id)
+    if target_id is None:
+        lock_users(db, [actor_id], mode="share")
+        return
+    target_id = int(target_id)
+    if target_id == actor_id:
+        lock_users(db, [actor_id], mode="update")
+        return
+    for user_id in sorted({actor_id, target_id}):
+        lock_users(db, [user_id], mode="update" if user_id == target_id else "share")
+
+
+#: Fixed signed bigint, shared by every `delete_user` transaction. Distinct from the
+#: scheduler's own advisory key; the two namespaces must not collide.
+_USER_DELETE_LOCK_KEY = 0x5349474D41555352
+
+
+def _lock_user_deletions(db: Session) -> None:
+    """Serialize `delete_user` transactions on PostgreSQL, before any row lock.
+
+    `cleanup_user_delivery_rows` touches membership rows this transaction never locked:
+    it deletes the rows *naming* the account and then nulls `added_by_user_id` on the
+    rows the account *added*. Two deletions with crossed ownership — each target's
+    membership added by the other target — therefore each hold the row the other needs
+    and close a cycle, on projects neither transaction has in common, so no amount of
+    per-project or per-user ordering can prevent it. The old exclusive lock on the
+    acting admin's row hid this for one admin only; two different admins never shared
+    that row at all, and restoring an exclusive actor lock would reopen the earlier
+    cycle with a concurrent delivery write.
+
+    A transaction-scoped advisory lock covers both cases, because it is keyed on the
+    *operation* rather than on any row: every `delete_user`, whoever runs it, queues
+    behind the one in flight and releases at commit or rollback. It is also invisible to
+    the foreign-key machinery — advisory locks live in their own namespace and conflict
+    with nothing a delivery write takes — so the actor's row stays `FOR SHARE` and the
+    `delete_user`-versus-delivery-write fix is untouched. The ascending-`id` user lock
+    order, the last-admin and authority checks and the bounded retry all stay exactly as
+    they were; this only removes a cycle the retry used to absorb.
+
+    SQLite needs nothing here: `_take_write_lock` already holds the single engine-wide
+    write lock for the whole transaction, which serializes these deletions outright.
+    """
+    if db.get_bind().dialect.name != "postgresql":
+        return
+    db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _USER_DELETE_LOCK_KEY})
+
+
+def _take_write_lock(db: Session) -> None:
+    """Position 0 on SQLite: hold the database write lock **before** anything is read.
+
+    SQLite has no row locks — `with_for_update()` compiles away — so a `SELECT` that
+    revalidates the acting account answers from a snapshot nothing is holding, and the r2
+    review probed exactly that: two connections, a disable committed between the account
+    check and the commit, and `change-password` answered **200 with `active=False` and
+    the new password stored**. A row lock is not the fix here; the engine-wide write lock
+    is, and it has to come first, because a lock taken *after* the read cannot make the
+    read true again.
+
+    The pattern is `jobs/queue.py:_lock_job_row`'s, for the same reason and with the same
+    two branches: sqlite3's legacy transaction mode does not `BEGIN` for a `SELECT`, so a
+    session that has only read is still outside a driver transaction and can be started
+    with `BEGIN IMMEDIATE`; one that has already written is inside a deferred transaction,
+    where `BEGIN` would error, so it is upgraded with a no-op `UPDATE ... WHERE 0` that
+    changes no rows and safely retains a write lock already held.
+
+    PostgreSQL is a no-op here and keeps its own modes: `lock_users` takes `FOR SHARE` on
+    the actor and `FOR UPDATE` on the row a write owns (see `_lock_user_rows`), which is
+    what removes the `delete_user` deadlock, and an engine-wide lock would throw that away.
+
+    **No bcrypt may run while this is held.** A ~300 ms hash under the write lock would
+    serialize every other writer behind it, so each caller computes its hashes first and
+    takes the lock immediately before the revalidation.
+    """
+    bind = db.get_bind()
+    if bind.dialect.name != "sqlite":
+        return
+    connection = db.connection()  # The pool checkout, where a wait can start.
+    if not connection.connection.driver_connection.in_transaction:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+    else:
+        # Upgrade a deferred transaction without discarding the caller's work.
+        connection.exec_driver_sql("UPDATE users SET id = id WHERE 0")
+
+
+def _revalidate_acting_account(db: Session, actor_id: int, *, require_admin_role: bool) -> User:
+    """Re-read the acting account under the user lock and re-apply the dependency's gates.
+
+    `require_admin`/`get_current_user` resolved the account before the route body ran, so
+    a delete, a deactivation or a demotion landing inside the handler was invisible to
+    every write except `delete_user`, which had this check inline — and r1 review probes
+    confirmed `create_user`, `update_user`, `reset_user_password` and both
+    change-password routes answered **200 and committed** for a demoted, disabled or
+    deleted actor. The credential recheck cannot cover it: `recheck_credential`
+    deliberately returns early for a missing account (the delivery lane answers that with
+    its generic 404) and knows nothing about roles.
+
+    The refusals are `delete_user`'s own, unchanged, so the whole lane answers one way: a
+    deleted or deactivated actor is **401 `Account is disabled`** and a demoted one is
+    **403 `Admin access required`**. Returns the live row, which is also what the audit
+    actor name must come from — the caller's copy may be stale.
+    """
+    acting = db.get(User, int(actor_id), populate_existing=True)
+    if acting is None or not acting.active:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Account is disabled")
+    if require_admin_role and acting.role != "admin":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required")
+    return acting
+
+
+def _recheck_acting_credential(
+    db: Session,
+    credential: RequestCredential,
+    *,
+    require_admin_role: bool,
+    gate_password: bool = True,
+) -> User:
+    """Position 4 for the admin lane: the acting credential must still be live *here*.
+
+    `require_admin` and `get_current_user` decide authentication once, before the route
+    body runs, which is not enough for these writes: bcrypt costs ~300 ms per hash and
+    `delete_user` walks every project the account belongs to, so a logout, a reset of
+    the actor's own password, a session expiry or a bearer `exp` can all land inside the
+    handler — and before this guard all four still committed, as the W5 QA gate found.
+
+    This is the delivery lane's own recheck, reused: `recheck_credential` re-resolves
+    the credential from live rows (session row unrevoked and unexpired, password
+    revision unmoved, bearer `exp` still ahead) and `take_credential_lock` turns the
+    read into a lock, so a concurrent logout must *wait* for this commit rather than
+    race it. Refuses with `credential_unauthorized`, the identical 401 the dependency
+    itself returns, and stores nothing because it runs before `commit()`.
+
+    Two orderings are part of the contract. (1) It is called **before** any effect on
+    the actor's own credential — a password self-change revokes its own sessions, so a
+    lock taken afterwards would match 0 rows and the write would refuse its own effect.
+    (2) `check_credential_expiry` is called **separately**, immediately before the
+    commit, because a row lock protects against other writers and never against a clock.
+
+    It also owns `_revalidate_acting_account`, so one call covers the whole of "may this
+    actor still do this": the account, its `active` flag, its role for an admin write,
+    and the credential itself. `require_admin_role` has **no default** so every write has
+    to state it — the four `/users` writes pass `True`, `change-password` `False`.
+    """
+    # The SQLite write lock first, always: every read below — the account row, the
+    # session row, the password revision — is only meaningful while nothing else can
+    # change them, and `apply_password_change` reaches this point with no `lock_users`
+    # call of its own. Already held by the four `/users` writes, where this is the
+    # cheap `WHERE 0` upgrade.
+    _take_write_lock(db)
+    acting = _revalidate_acting_account(db, credential.user_id, require_admin_role=require_admin_role)
+    recheck_credential(db, credential, gate_password=gate_password)
+    take_credential_lock(db, credential)
+    return acting
 
 
 def _audit(db: Session, actor: str, action: str, resource: str, detail: dict | None = None) -> None:
@@ -1023,20 +1221,37 @@ def auth_me(user: User = Depends(get_current_user)) -> Envelope:
 )
 def change_password(
     payload: ChangePasswordRequest,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> Envelope:
     """Set a new password, clear the temp-password flag, and require a fresh login."""
-    return ok(me_out(apply_password_change(db, user, payload)))
+    return ok(
+        me_out(
+            apply_password_change(
+                db, user, payload, credential=request_credential(request)
+            )
+        )
+    )
 
 
-def apply_password_change(db: Session, user: User, payload: ChangePasswordRequest) -> User:
+def apply_password_change(
+    db: Session,
+    user: User,
+    payload: ChangePasswordRequest,
+    *,
+    credential: RequestCredential,
+) -> User:
     """Verify the current password, write the new one, and revoke every session.
 
     Shared by `POST /api/v1/auth/change-password` (legacy bearer) and
     `POST /api/v1/platform/auth/change-password` (cookie + CSRF) so the two can never
     drift. Returns the refreshed `User`; raises 400 on a wrong current password, 422 on a
     new password bcrypt cannot take, and 401 when the row moved under us.
+
+    `credential` is keyword-only and has **no default** so both routes have to state
+    which credential they authenticated with; it is rechecked under the row lock below,
+    before the password write, and its expiry re-read before the commit.
     """
     # Serialize with resets/deletes before checking the password. Auth may already
     # have loaded this identity, so refresh it after acquiring the row lock.
@@ -1053,6 +1268,13 @@ def apply_password_change(db: Session, user: User, payload: ChangePasswordReques
     if not check_password(payload.current_password, previous_hash):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Current password is incorrect")
     new_hash = _hash_or_422(payload.new_password)
+    # After the two bcrypt calls — the window this closes is exactly their ~600 ms — and
+    # before the write, because the write revokes this credential's own session.
+    # `gate_password=False`: this is the one route that is reachable *because*
+    # `must_change_password` is set, so rechecking must not refuse it for being set.
+    _recheck_acting_credential(
+        db, credential, require_admin_role=False, gate_password=False
+    )
     # Compare-and-swap, not a blind ORM write: a reset that committed while bcrypt ran has
     # already changed `password_hash`, so this matches 0 rows and the self-change loses the
     # race (401) instead of silently reinstating the password the admin just retired. The
@@ -1071,6 +1293,7 @@ def apply_password_change(db: Session, user: User, payload: ChangePasswordReques
     # session issued against the old one usable (this one included — sign in again).
     revoked = revoke_user_sessions(db, user.id)
     _audit(db, user.username, "change_password", f"user:{user.username}", {"sessions_revoked": revoked})
+    check_credential_expiry(db, credential)
     db.commit()
     db.refresh(user)
     return user
@@ -1098,22 +1321,39 @@ def list_users(db: Session = Depends(get_db), _: User = Depends(require_admin)) 
 )
 def create_user(
     payload: UserCreate,
+    request: Request,
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
 ) -> Envelope:
     """Create a login account with a temp password (defaults to forcing a change on first login)."""
+    credential = request_credential(request)
+    # Read before the rollback below expires the ORM instance (see `delete_user`).
+    # Only the id survives the rollback below; the name comes from the revalidated row.
+    admin_id = admin.id
+    # bcrypt **before** the SQLite write lock: a ~300 ms hash under it would serialize
+    # every other writer. Its 422 is still raised below, after the duplicate check, so
+    # the first error a caller sees is unchanged.
+    new_hash, hash_error = _deferred_hash(payload.temp_password)
+    # End the read transaction auth opened, then write immediately: on SQLite a read
+    # first would make position 1 a lock *upgrade* (SQLITE_BUSY, not a queue).
+    db.rollback()
+    _lock_user_rows(db, admin_id)
+    acting = _recheck_acting_credential(db, credential, require_admin_role=True)
     if db.scalar(select(User).where(User.username == payload.username)):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="A user with that username already exists")
+    if hash_error is not None:
+        raise hash_error
     user = User(
         username=payload.username,
         display_name=payload.display_name,
         role=payload.role,
-        password_hash=_hash_or_422(payload.temp_password),
+        password_hash=new_hash,
         active=True,
         must_change_password=payload.must_change_password,
     )
     db.add(user)
-    _audit(db, admin.username, "create_user", f"user:{payload.username}", {"role": payload.role})
+    _audit(db, acting.username, "create_user", f"user:{payload.username}", {"role": payload.role})
+    check_credential_expiry(db, credential)
     db.commit()
     db.refresh(user)
     return ok(user_out(user))
@@ -1129,12 +1369,22 @@ def create_user(
 def update_user(
     user_id: int,
     payload: UserUpdate,
+    request: Request,
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
 ) -> Envelope:
     """Change a user's display name, role, or active flag. Refuses to demote or disable
     the last active admin (so you can never lock everyone out)."""
-    user = db.get(User, user_id)
+    credential = request_credential(request)
+    # Only the id survives the rollback below; the name comes from the revalidated row.
+    admin_id = admin.id
+    db.rollback()
+    _lock_user_rows(db, admin_id, target_id=user_id)
+    # Ahead of the mutations below, not after them: `recheck_credential` re-reads the
+    # account with `populate_existing=True`, which with autoflush off (db.py) would
+    # overwrite unflushed attribute changes on an admin editing its own row.
+    acting = _recheck_acting_credential(db, credential, require_admin_role=True)
+    user = db.get(User, user_id, populate_existing=True)
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="user not found")
     would_remove_admin = (payload.role is not None and payload.role != "admin") or payload.active is False
@@ -1149,7 +1399,8 @@ def update_user(
         user.role = payload.role
     if payload.active is not None:
         user.active = payload.active
-    _audit(db, admin.username, "update_user", f"user:{user.username}", payload.model_dump(exclude_none=True))
+    _audit(db, acting.username, "update_user", f"user:{user.username}", payload.model_dump(exclude_none=True))
+    check_credential_expiry(db, credential)
     db.commit()
     db.refresh(user)
     return ok(user_out(user))
@@ -1165,18 +1416,34 @@ def update_user(
 def reset_user_password(
     user_id: int,
     payload: ResetPasswordRequest,
+    request: Request,
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
 ) -> Envelope:
     """Set a new temp password for a user (defaults to forcing a change on next login)."""
-    # Match self-change/delete lock order: users first, then auth_sessions.
-    user = db.scalar(
-        select(User).where(User.id == user_id).with_for_update()
-        .execution_options(populate_existing=True)
-    )
+    credential = request_credential(request)
+    # Only the id survives the rollback below; the name comes from the revalidated row.
+    admin_id = admin.id
+    # bcrypt before the write lock (see `create_user`); the 422 is deferred to after the
+    # target lookup so the order a caller sees is unchanged.
+    new_hash, hash_error = _deferred_hash(payload.temp_password)
+    db.rollback()
+    # Match self-change/delete lock order: users first, then auth_sessions. The target
+    # row is the one this write owns, so it takes `FOR UPDATE`; the actor's row only has
+    # to stay still, so it takes `FOR SHARE` (see `_lock_user_rows`). An admin resetting
+    # its *own* password is one row and one exclusive lock.
+    _lock_user_rows(db, admin_id, target_id=user_id)
+    # Before the write, because an admin resetting its own password revokes its own
+    # sessions and must not be refused by its own effect.
+    acting = _recheck_acting_credential(db, credential, require_admin_role=True)
+    user = db.get(User, user_id, populate_existing=True)
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="user not found")
-    user.password_hash = _hash_or_422(payload.temp_password)
+    if hash_error is not None:
+        # Deferred from before the lock so bcrypt never runs while it is held, and
+        # raised here so an unknown `user_id` is still the 404 it always was.
+        raise hash_error
+    user.password_hash = new_hash
     user.must_change_password = payload.must_change_password
     # Same lock ordering as change_password: UPDATE users must hit the server before
     # UPDATE auth_sessions, and autoflush is off in production (see db.py).
@@ -1184,7 +1451,8 @@ def reset_user_password(
     # An admin reset is also used to lock out a compromised account, so it must take
     # that user's live sessions down with the old password, in the same transaction.
     revoked = revoke_user_sessions(db, user.id)
-    _audit(db, admin.username, "reset_password", f"user:{user.username}", {"sessions_revoked": revoked})
+    _audit(db, acting.username, "reset_password", f"user:{user.username}", {"sessions_revoked": revoked})
+    check_credential_expiry(db, credential)
     db.commit()
     db.refresh(user)
     return ok(user_out(user))
@@ -1199,6 +1467,7 @@ def reset_user_password(
 )
 def delete_user(
     user_id: int,
+    request: Request,
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
 ) -> Envelope:
@@ -1216,9 +1485,13 @@ def delete_user(
     # actor's username anyway; this value only has to survive the attempt loop.
     admin_id = admin.id
     admin_username = admin.username
+    credential = request_credential(request)
     for attempt in range(1, _DELETE_USER_ATTEMPTS + 1):
         try:
-            return _delete_user_locked(db, admin_id, admin_username, user_id)
+            # Every attempt rechecks: a retry re-runs this body without re-running the
+            # auth dependency, so a logout or expiry between attempts must be caught by
+            # the attempt that commits, not by the one that already rolled back.
+            return _delete_user_locked(db, admin_id, admin_username, user_id, credential)
         except delivery_cleanup.MembershipSetChanged:
             # A membership appeared on a project outside the locked set. A set
             # enumerated before the locks is only safe if a change is detected, so
@@ -1256,7 +1529,13 @@ def _delete_user_contention() -> DeliveryError:
 _DELETE_USER_ATTEMPTS = 3
 
 
-def _delete_user_locked(db: Session, admin_id: int, admin_username: str, user_id: int) -> Envelope:
+def _delete_user_locked(
+    db: Session,
+    admin_id: int,
+    admin_username: str,
+    user_id: int,
+    credential: RequestCredential,
+) -> Envelope:
     """One attempt, acquiring in the shared lock order of §3.0.1.
 
     `users` (ascending id) → `delivery_projects` (ascending id) → child delivery rows
@@ -1271,12 +1550,18 @@ def _delete_user_locked(db: Session, admin_id: int, admin_username: str, user_id
     snapshot behind the membership enumeration below.
 
     The target row is taken **`FOR UPDATE`**, not `FOR SHARE`: unlike a delivery write,
-    this path takes exclusive ownership of the row it is about to remove. Both rows go
-    in ascending `id` when the admin's own row is locked too.
+    this path takes exclusive ownership of the row it is about to remove. The acting
+    admin's row is taken `FOR SHARE` — see `_lock_user_rows` for why that one mode
+    difference is what removes the PG17 deadlock with a concurrent delivery write by the
+    account being deleted. Both rows go in ascending `id`.
     """
     # End the read transaction auth opened, then write *immediately*.
     db.rollback()
-    lock_users(db, sorted({admin_id, user_id}), mode="update")
+    # Position 0 for this path specifically, ahead of the user rows: `cleanup` reaches
+    # membership rows no row lock here covers, so deletions are serialized against each
+    # other as an operation. See `_lock_user_deletions`.
+    _lock_user_deletions(db)
+    _lock_user_rows(db, admin_id, target_id=user_id)
     # Enumerated under the lock. On SQLite the no-op write above already holds the
     # engine-wide write lock, so this cannot race; on PostgreSQL `FOR UPDATE` on the
     # user does not block a membership insert, which is what the re-check below is for.
@@ -1290,14 +1575,11 @@ def _delete_user_locked(db: Session, admin_id: int, admin_username: str, user_id
     # `require_admin` dependency ran before the locks, and a retry re-runs this body
     # without re-running the dependency — so a demotion, a deactivation or a delete of
     # the actor between attempts would otherwise go unnoticed and the delete would
-    # still commit. The refusals are the ones `require_admin` itself would give.
-    acting = db.get(User, admin_id, populate_existing=True)
-    if acting is None or not acting.active:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED, detail="Account is disabled"
-        )
-    if acting.role != "admin":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required")
+    # still commit. The refusals are the ones `require_admin` itself would give. It runs
+    # here, ahead of the target checks, because authority decides before anything else
+    # does; `_recheck_acting_credential` re-reads the same row under the same lock near
+    # the commit, which cannot disagree and is what keeps every write on one helper.
+    acting = _revalidate_acting_account(db, admin_id, require_admin_role=True)
 
     user = db.get(User, user_id, populate_existing=True)
     if user is None:
@@ -1328,11 +1610,18 @@ def _delete_user_locked(db: Session, admin_id: int, admin_username: str, user_id
         )
 
     cleaned = delivery_cleanup.cleanup_user_delivery_rows(db, user_id)
+    # Position 4, after the child delivery rows and before `auth_sessions` is touched at
+    # all — `auth_sessions` is last in the one lock order (§3.0.1), so the acting
+    # credential's own row is locked here and not up at position 1. This path never
+    # deletes the actor (self-delete is refused above), so it cannot refuse its own
+    # effect; the target's sessions go next.
+    _recheck_acting_credential(db, credential, require_admin_role=True)
     # Sessions must not outlive their user: SQLite does not enforce the FK by default,
     # and a reused user id would otherwise let an old cookie resolve to a new account.
     db.execute(delete(AuthSession).where(AuthSession.user_id == user.id))
     db.delete(user)
     # From the revalidated row, not the caller's possibly-stale copy.
     _audit(db, acting.username, "delete_user", f"user:{user.username}", cleaned)
+    check_credential_expiry(db, credential)
     db.commit()
     return ok(UserDeleted(id=user_id))

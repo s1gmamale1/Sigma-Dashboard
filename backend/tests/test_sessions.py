@@ -896,11 +896,13 @@ def test_concurrent_reset_and_delete_of_one_user_do_not_deadlock(deadlock_engine
 
     def reset_worker():
         with factory() as db:
+            admin = db.get(User, admin_id)
             return app_routes.reset_user_password(
                 victim_id,
                 ResetPasswordRequest(temp_password=NEW_PASSWORD),
+                _direct_call_request(admin),
                 db=db,
-                admin=db.get(User, admin_id),
+                admin=admin,
             )
 
     def delete_worker():
@@ -908,7 +910,9 @@ def test_concurrent_reset_and_delete_of_one_user_do_not_deadlock(deadlock_engine
         with factory() as db:
             admin = db.get(User, admin_id)  # plain SELECT: takes no lock, blocks on none
             assert users_locked.wait(timeout=30), "the reset never reached its row lock"
-            return app_routes.delete_user(victim_id, db=db, admin=admin)
+            return app_routes.delete_user(
+                victim_id, _direct_call_request(admin), db=db, admin=admin,
+            )
 
     results: dict[str, object] = {}
 
@@ -1733,6 +1737,35 @@ def test_password_rotation_invalidates_legacy_bearer(env, operation):
     assert client.get("/api/v1/auth/me", headers=fresh_headers).status_code == 200
 
 
+def _direct_call_request(user):
+    """A `Request` for a direct call to a route function.
+
+    These routes read the credential they authenticated with off `request.state`, which
+    FastAPI supplies in a real request. A direct call has to build one — and building it
+    from the account's live hash is what a genuine bearer request would have captured.
+    """
+    from datetime import timedelta
+
+    from starlette.requests import Request
+
+    from backend.app.auth import CREDENTIAL_STATE_ATTRIBUTE, RequestCredential
+    from backend.app.db import utc_now
+    from backend.app.platform.sessions import hash_token
+
+    request = Request({"type": "http", "method": "POST", "path": "/", "headers": []})
+    setattr(
+        request.state,
+        CREDENTIAL_STATE_ATTRIBUTE,
+        RequestCredential(
+            kind="bearer",
+            user_id=user.id,
+            password_hash_digest=hash_token(user.password_hash),
+            expires_at=utc_now() + timedelta(hours=1),
+        ),
+    )
+    return request
+
+
 @pytest.mark.parametrize("operation", ["self-change", "admin-reset"])
 def test_password_rotation_locks_user_before_verification_and_writes(env, monkeypatch, operation):
     """Inspect real ORM statements before SQLite drops FOR UPDATE during compilation."""
@@ -1750,16 +1783,32 @@ def test_password_rotation_locks_user_before_verification_and_writes(env, monkey
     def observe(state):
         statement = state.statement
         if state.is_update and getattr(getattr(statement, "table", None), "name", None) == "users":
-            # The self-change writes with a compare-and-swap on the hash it just verified,
-            # not with an ORM flush, so this Core UPDATE is the password write itself.
-            assert "password_hash" in statement.compile(dialect=postgresql.dialect()).params
-            events.append("write")
+            compiled = statement.compile(dialect=postgresql.dialect())
+            if "password_hash" in compiled.params:
+                # The self-change writes with a compare-and-swap on the hash it just
+                # verified, not an ORM flush, so this Core UPDATE is the password write.
+                events.append("write")
+            else:
+                # SQLite has no row locks, so `lock_users` satisfies position 1 with a
+                # no-op `users` write that takes the engine-wide write lock up front.
+                # Self-assignment, so the only bind is the `id` predicate.
+                assert "SET updated_at=users.updated_at" in str(compiled), str(compiled)
+                events.append("lock")
+            return
         if getattr(statement, "_for_update_arg", None) is not None:
             compiled = statement.compile(dialect=postgresql.dialect())
-            assert "FROM users" in str(compiled)
-            assert "FOR UPDATE" in str(compiled)
-            assert "users.id =" in str(compiled)
-            assert user.id in compiled.params.values()
+            sql = str(compiled)
+            assert "FROM users" in sql
+            # The row a write owns is FOR UPDATE; the acting admin's own row is FOR SHARE
+            # (W5 — the mode that does not conflict with a delivery write's foreign-key
+            # lock). Which row gets which is asserted in `test_w5_admin_writes.py`.
+            assert "FOR UPDATE" in sql or "FOR SHARE" in sql, sql
+            assert "users.id" in sql
+            # `lock_users` binds an `IN` list; the self-change binds a scalar `id`.
+            bound: set[int] = set()
+            for value in compiled.params.values():
+                bound.update(value if isinstance(value, list) else [value])
+            assert bound & {user.id, admin.id}, bound
             events.append("lock")
 
     def flushed(session, context, instances):
@@ -1787,18 +1836,34 @@ def test_password_rotation_locks_user_before_verification_and_writes(env, monkey
     event.listen(db, "before_flush", flushed)
     try:
         if operation == "self-change":
-            routes.change_password(ChangePasswordRequest(current_password=PASSWORD, new_password=NEW_PASSWORD), db, user)
+            routes.change_password(
+                ChangePasswordRequest(current_password=PASSWORD, new_password=NEW_PASSWORD),
+                _direct_call_request(user), db, user,
+            )
         else:
-            routes.reset_user_password(user.id, ResetPasswordRequest(temp_password=NEW_PASSWORD), db, admin)
+            routes.reset_user_password(
+                user.id, ResetPasswordRequest(temp_password=NEW_PASSWORD),
+                _direct_call_request(admin), db, admin,
+            )
     finally:
         event.remove(db, "do_orm_execute", observe)
         event.remove(db, "before_flush", flushed)
     # Self-change: lock, verify the old hash, hash the new one, CAS-write `users`, then
-    # revoke. Admin reset still writes through the ORM flush. Both keep the users ->
-    # auth_sessions lock order that claim_login and delete_user also take.
+    # revoke. Admin reset takes position 1 on *two* rows (the acting admin's and the
+    # target's, ascending id) and still writes through the ORM flush. Both keep the
+    # users -> auth_sessions lock order that claim_login and delete_user also take, and
+    # in both the W5 credential recheck sits between the lock and the write as an
+    # ordinary SELECT, which is why it adds no event here.
+    #
+    # The admin reset hashes **before** its locks (r3): ~300 ms of bcrypt under SQLite's
+    # engine-wide write lock would serialize every other writer, so the new password is
+    # hashed first and its 422 is deferred to after the target lookup, leaving the error
+    # order a caller sees unchanged. The self-change already hashed inside its row lock
+    # and keeps that order, because its `FOR UPDATE` is a plain SELECT on SQLite and the
+    # write lock is taken after both bcrypt calls, immediately before the recheck.
     expected = (
         ["lock", "verify", "hash", "write", "revoke"] if operation == "self-change"
-        else ["lock", "hash", "flush", "revoke"]
+        else ["hash", "lock", "lock", "flush", "revoke"]
     )
     assert events == expected
 
@@ -1817,7 +1882,7 @@ def test_self_change_rechecks_hash_after_concurrent_reset(race_env):
     with pytest.raises(HTTPException) as exc:
         routes.change_password(
             ChangePasswordRequest(current_password=PASSWORD, new_password="synthetic-third-password"),
-            db, cached_user,
+            _direct_call_request(cached_user), db, cached_user,
         )
     assert exc.value.status_code == 400
     db.rollback()
