@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from fastapi import HTTPException, status
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import StaleDataError
 
 from ..config import Settings
 from ..db import utc_now
@@ -146,5 +147,26 @@ def revoke_user_sessions(db: Session, user_id: int) -> int:
 
 
 def touch_session(db: Session, row: AuthSession) -> None:
+    """Stamp `last_used_at`; answer 401 if the session row vanished under us.
+
+    This runs on **every** cookie-authenticated request, between `lookup_session` and
+    the route body. `delete_user` removes the account's `auth_sessions` rows in the same
+    transaction as the account itself, so a request whose own account is deleted in that
+    window flushes an `UPDATE` matching 0 rows, which the ORM reports as
+    `StaleDataError` — and with no handler for it that escaped as a bare
+    `Internal Server Error` with no `{data, meta, error}` envelope at all (the W5 QA gate
+    measured 9 of 20 rounds on file-backed SQLite). The row being gone is exactly the
+    condition `lookup_session` answers with `Invalid session`, so this answers the same
+    way, one instant later.
+
+    Only that one condition is converted: any other database error is left to propagate,
+    because a write that failed for another reason is not a refusal.
+    """
     row.last_used_at = utc_now()
-    db.commit()
+    try:
+        db.commit()
+    except StaleDataError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid session"
+        ) from None
