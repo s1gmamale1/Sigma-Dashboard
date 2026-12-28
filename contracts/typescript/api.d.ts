@@ -882,6 +882,39 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/platform/projects/{project_id}/member-candidates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List accounts this project may still add as members
+         * @description Who `POST /{project_id}/members` would accept — the picker behind that write.
+         *
+         *     A Project Manager may add members but may **not** list accounts (that is admin-only),
+         *     so without this read a manager has nobody to choose from. It is therefore gated
+         *     exactly like `member.add` and not like the other reads on this router: the area's
+         *     *write* authority, then `admin`/`manager` **object** authority, then the generic 404.
+         *     A manager holding only `kind='member'`, a non-member and an unknown project are one
+         *     indistinguishable refusal — a read that answered where the write refuses would
+         *     disclose the project *and* a staff list.
+         *
+         *     The filter mirrors `add_member`'s own checks: `users.active`, and no membership row on
+         *     this project (the two things that make it answer 404 and 409 `ALREADY_MEMBER`). The
+         *     exclusion is by *row*, so a stale `kind='manager'` row held by a `viewer` — which
+         *     grants no authority — still removes its holder, because the write would still refuse.
+         */
+        get: operations["list_member_candidates_api_v1_platform_projects__project_id__member_candidates_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/platform/projects/{project_id}/members": {
         parameters: {
             query?: never;
@@ -1962,6 +1995,15 @@ export interface components {
                 [key: string]: unknown;
             };
         };
+        /** Envelope[MemberCandidateList] */
+        Envelope_MemberCandidateList_: {
+            data?: components["schemas"]["MemberCandidateList"] | null;
+            error?: components["schemas"]["ErrorBody"] | null;
+            /** Meta */
+            meta?: {
+                [key: string]: unknown;
+            };
+        };
         /** Envelope[MemberList] */
         Envelope_MemberList_: {
             data?: components["schemas"]["MemberList"] | null;
@@ -2612,6 +2654,44 @@ export interface components {
         MemberActions: {
             "member.delete": components["schemas"]["ActionState"];
             "member.update": components["schemas"]["ActionState"];
+        };
+        /**
+         * MemberCandidate
+         * @description An account `POST /{project_id}/members` would accept right now.
+         *
+         *     The same `users` allowlist `UserRef` follows, plus the two things the "add member"
+         *     control needs to render: the account tier and whether this account may be given
+         *     `kind='manager'`. Deliberately **not** `active`, `must_change_password` or anything
+         *     else on the row — an inactive account is simply absent from the list.
+         *
+         *     `can_manage` is `_eligible_for_manager` itself, the predicate the write uses, so a
+         *     candidate offered as manageable is one the write accepts as a manager.
+         */
+        MemberCandidate: {
+            /**
+             * Account Role
+             * @enum {string}
+             */
+            account_role: "admin" | "manager" | "viewer";
+            /** Can Manage */
+            can_manage: boolean;
+            /** Display Name */
+            display_name: string;
+            /** User Id */
+            user_id: number;
+            /** Username */
+            username: string;
+        };
+        /**
+         * MemberCandidateList
+         * @description `total` is the count **after** `q` and the membership exclusion, before the page —
+         *     so a picker can show "5 of 120 shown" without a second call.
+         */
+        MemberCandidateList: {
+            /** Items */
+            items: components["schemas"]["MemberCandidate"][];
+            /** Total */
+            total: number;
         };
         /** MemberCreate */
         MemberCreate: {
@@ -4312,6 +4392,7 @@ export type SchemaEnvelopeIconUploaded = components['schemas']['Envelope_IconUpl
 export type SchemaEnvelopeIdResult = components['schemas']['Envelope_IdResult_'];
 export type SchemaEnvelopeLoginResponse = components['schemas']['Envelope_LoginResponse_'];
 export type SchemaEnvelopeMeOut = components['schemas']['Envelope_MeOut_'];
+export type SchemaEnvelopeMemberCandidateList = components['schemas']['Envelope_MemberCandidateList_'];
 export type SchemaEnvelopeMemberList = components['schemas']['Envelope_MemberList_'];
 export type SchemaEnvelopeMemberOut = components['schemas']['Envelope_MemberOut_'];
 export type SchemaEnvelopeMilestoneList = components['schemas']['Envelope_MilestoneList_'];
@@ -4367,6 +4448,8 @@ export type SchemaLoginResponse = components['schemas']['LoginResponse'];
 export type SchemaManagerRef = components['schemas']['ManagerRef'];
 export type SchemaMeOut = components['schemas']['MeOut'];
 export type SchemaMemberActions = components['schemas']['MemberActions'];
+export type SchemaMemberCandidate = components['schemas']['MemberCandidate'];
+export type SchemaMemberCandidateList = components['schemas']['MemberCandidateList'];
 export type SchemaMemberCreate = components['schemas']['MemberCreate'];
 export type SchemaMemberList = components['schemas']['MemberList'];
 export type SchemaMemberListItem = components['schemas']['MemberListItem'];
@@ -6252,6 +6335,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_member_candidates_api_v1_platform_projects__project_id__member_candidates_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+                q?: string | null;
+            };
+            header?: never;
+            path: {
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Envelope_MemberCandidateList_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

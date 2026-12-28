@@ -185,3 +185,37 @@ family that reads a request body which is not JSON. Three rules it adds, all ass
   validator — so the idempotency receipt is resolved **before** the version check, and the
   refusals that remain (`ICON_*`, all 422 except `413 ICON_TOO_LARGE`) fire only on a
   project the actor can already write, so none discloses existence.
+
+## Member candidates (W5)
+
+`GET /{project_id}/member-candidates` is a **read gated like a write**, and the only one.
+It is not a row in the table above because that table's source is `MATRIX` in
+`backend/tests/test_w4_authz_matrix.py`; this section states its cells instead, asserted
+by `backend/tests/test_w5_member_candidates.py`:
+
+| Action | Global Admin | PM (assigned) | PM (as member) | PM (other) | User (assignee) | User (member) | User (non-member) |
+|---|---|---|---|---|---|---|---|
+| `member.candidates` | allow | allow | **404** | **404** | **404** | **404** | **404** |
+
+That row is `member.add`'s, copied deliberately — same `require_area("projects", write=True)`
+dependency, same `authorize_project_write`, same generic 404 — and
+`test_the_read_refuses_exactly_where_the_add_refuses` asserts the two statuses agree actor
+by actor. The reason the read needs write authority at all is that it names **people**: a
+project `member` may list the project's existing members (`member.list` above is
+authority ≠ none) but may not enumerate accounts that are *not* members, which is an
+account-directory read the platform otherwise reserves to `admin`.
+
+Two consequences follow from "the read mirrors the write" and are asserted directly:
+
+- An account the write would refuse is **never offered**. Inactive accounts (the write's
+  generic 404) and anyone already holding a membership row (409 `ALREADY_MEMBER`) are
+  excluded, including a `viewer` holding a stale `kind='manager'` row — excluded by *row*,
+  not by resolved authority, because the write refuses by row too.
+- `can_manage` is `_eligible_for_manager`, the write's own predicate, so it is `true`
+  exactly where `POST /members` with `kind="manager"` returns 201 rather than 422
+  `MEMBER_ROLE_NOT_ELIGIBLE` — rule 6 above (membership and account role are independent)
+  is what makes that a separate field rather than something a client could infer.
+
+No account field beyond `user_id`, `username`, `display_name`, `account_role` and
+`can_manage` is exposed; the candidate payload inherits the `UserRef` allowlist rather than
+widening it.

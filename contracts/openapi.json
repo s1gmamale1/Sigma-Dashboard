@@ -1220,6 +1220,38 @@
         "title": "Envelope[MeOut]",
         "type": "object"
       },
+      "Envelope_MemberCandidateList_": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MemberCandidateList"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorBody"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "meta": {
+            "additionalProperties": true,
+            "title": "Meta",
+            "type": "object"
+          }
+        },
+        "title": "Envelope[MemberCandidateList]",
+        "type": "object"
+      },
       "Envelope_MemberList_": {
         "additionalProperties": false,
         "properties": {
@@ -3203,6 +3235,69 @@
           "member.delete"
         ],
         "title": "MemberActions",
+        "type": "object"
+      },
+      "MemberCandidate": {
+        "additionalProperties": false,
+        "description": "An account `POST /{project_id}/members` would accept right now.\n\nThe same `users` allowlist `UserRef` follows, plus the two things the \"add member\"\ncontrol needs to render: the account tier and whether this account may be given\n`kind='manager'`. Deliberately **not** `active`, `must_change_password` or anything\nelse on the row — an inactive account is simply absent from the list.\n\n`can_manage` is `_eligible_for_manager` itself, the predicate the write uses, so a\ncandidate offered as manageable is one the write accepts as a manager.",
+        "properties": {
+          "account_role": {
+            "enum": [
+              "admin",
+              "manager",
+              "viewer"
+            ],
+            "title": "Account Role",
+            "type": "string"
+          },
+          "can_manage": {
+            "title": "Can Manage",
+            "type": "boolean"
+          },
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "user_id": {
+            "title": "User Id",
+            "type": "integer"
+          },
+          "username": {
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id",
+          "username",
+          "display_name",
+          "account_role",
+          "can_manage"
+        ],
+        "title": "MemberCandidate",
+        "type": "object"
+      },
+      "MemberCandidateList": {
+        "additionalProperties": false,
+        "description": "`total` is the count **after** `q` and the membership exclusion, before the page —\nso a picker can show \"5 of 120 shown\" without a second call.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/MemberCandidate"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total"
+        ],
+        "title": "MemberCandidateList",
         "type": "object"
       },
       "MemberCreate": {
@@ -10504,6 +10599,95 @@
           }
         ],
         "summary": "Upload or replace the project icon",
+        "tags": [
+          "Delivery"
+        ]
+      }
+    },
+    "/api/v1/platform/projects/{project_id}/member-candidates": {
+      "get": {
+        "description": "Who `POST /{project_id}/members` would accept — the picker behind that write.\n\nA Project Manager may add members but may **not** list accounts (that is admin-only),\nso without this read a manager has nobody to choose from. It is therefore gated\nexactly like `member.add` and not like the other reads on this router: the area's\n*write* authority, then `admin`/`manager` **object** authority, then the generic 404.\nA manager holding only `kind='member'`, a non-member and an unknown project are one\nindistinguishable refusal — a read that answered where the write refuses would\ndisclose the project *and* a staff list.\n\nThe filter mirrors `add_member`'s own checks: `users.active`, and no membership row on\nthis project (the two things that make it answer 404 and 409 `ALREADY_MEMBER`). The\nexclusion is by *row*, so a stale `kind='manager'` row held by a `viewer` — which\ngrants no authority — still removes its holder, because the write would still refuse.",
+        "operationId": "list_member_candidates_api_v1_platform_projects__project_id__member_candidates_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "maximum": 2147483647,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 160,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_MemberCandidateList_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List accounts this project may still add as members",
         "tags": [
           "Delivery"
         ]

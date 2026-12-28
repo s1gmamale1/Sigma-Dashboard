@@ -8,7 +8,7 @@ bounded retry and the commit — a handler body here only decides and mutates.
 from typing import Union
 
 from fastapi import APIRouter, Depends, Query, Request, Response
-from sqlalchemy import and_, case, func, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import Session
 
 from ...db import get_db
@@ -52,6 +52,8 @@ from .schemas import (
     IconDetail,
     ManagerRef,
     MemberActions,
+    MemberCandidate,
+    MemberCandidateList,
     MemberCreate,
     MemberList,
     MemberListItem,
@@ -583,6 +585,97 @@ def list_members(
         for member, member_user in rows
     ]
     return ok(MemberList(items=items, total=len(items)))
+
+
+#: The `ESCAPE` character for the `q` filter below. `LIKE`/`ILIKE` read `%` and `_` as
+#: wildcards, so a *literal* substring search has to escape them — and the escape
+#: character itself, or a trailing backslash in `q` would leave an orphan escape, which
+#: PostgreSQL rejects outright.
+LIKE_ESCAPE = "\\"
+
+
+def _like_contains(term: str) -> str:
+    """`term` as a `LIKE` pattern matching it as a literal substring."""
+    escaped = term
+    for character in (LIKE_ESCAPE, "%", "_"):
+        escaped = escaped.replace(character, LIKE_ESCAPE + character)
+    return f"%{escaped}%"
+
+
+@router.get(
+    "/{project_id}/member-candidates",
+    response_model=Envelope[MemberCandidateList],
+    summary="List accounts this project may still add as members",
+)
+def list_member_candidates(
+    project_id: int,
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=MAX_PLATFORM_OFFSET),
+    q: str | None = Query(default=None, max_length=160),
+    user: User = Depends(write_user),
+    db: Session = Depends(get_db),
+) -> Envelope:
+    """Who `POST /{project_id}/members` would accept — the picker behind that write.
+
+    A Project Manager may add members but may **not** list accounts (that is admin-only),
+    so without this read a manager has nobody to choose from. It is therefore gated
+    exactly like `member.add` and not like the other reads on this router: the area's
+    *write* authority, then `admin`/`manager` **object** authority, then the generic 404.
+    A manager holding only `kind='member'`, a non-member and an unknown project are one
+    indistinguishable refusal — a read that answered where the write refuses would
+    disclose the project *and* a staff list.
+
+    The filter mirrors `add_member`'s own checks: `users.active`, and no membership row on
+    this project (the two things that make it answer 404 and 409 `ALREADY_MEMBER`). The
+    exclusion is by *row*, so a stale `kind='manager'` row held by a `viewer` — which
+    grants no authority — still removes its holder, because the write would still refuse.
+    """
+    project, authority = require_readable_project(db, user, project_id)
+    if not authz.authorize_project_write(authz.actor_of(user), authority):
+        raise not_found()
+
+    already_a_member = (
+        select(DeliveryProjectMember.id)
+        .where(
+            DeliveryProjectMember.project_id == project.id,
+            DeliveryProjectMember.user_id == User.id,
+        )
+        .exists()
+    )
+    conditions = [User.active.is_(True), ~already_a_member]
+    # Whitespace-only is "no filter": a picker's search box sends the empty string on
+    # every keystroke it undoes, and an empty pattern would match everyone anyway.
+    term = (q or "").strip()
+    if term:
+        pattern = _like_contains(term)
+        conditions.append(
+            or_(
+                User.username.ilike(pattern, escape=LIKE_ESCAPE),
+                User.display_name.ilike(pattern, escape=LIKE_ESCAPE),
+            )
+        )
+
+    total = _count(db, User, *conditions)
+    # Whole rows, because `can_manage` is `_eligible_for_manager` — the write's own
+    # predicate, which takes a `User`. Only the allowlisted columns are serialized.
+    rows = db.scalars(
+        select(User)
+        .where(*conditions)
+        .order_by(User.display_name, User.id)
+        .limit(limit)
+        .offset(offset)
+    ).all()
+    items = [
+        MemberCandidate(
+            user_id=row.id,
+            username=row.username,
+            display_name=row.display_name,
+            account_role=row.role,
+            can_manage=_eligible_for_manager(row),
+        )
+        for row in rows
+    ]
+    return ok(MemberCandidateList(items=items, total=total))
 
 
 @router.get("/{project_id}/milestones", response_model=Envelope[MilestoneList], summary="List project milestones")
