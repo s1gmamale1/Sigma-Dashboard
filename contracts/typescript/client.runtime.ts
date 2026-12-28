@@ -313,26 +313,65 @@ async function theJsonClientStillServesTheIconDelete() {
 
 // --- 5. A generic PUT gets no automatic Idempotency-Key. ---------------------------
 
+/** A JSON route that does not exist in the snapshot.
+ *
+ *  Deliberately synthetic. The claim under test is that key generation is decided by the
+ *  *operation's* declared idempotency and never by the verb, so the case has to drive a
+ *  `PUT` the client has no special knowledge of — the only `PUT` in the snapshot today is
+ *  the icon's binary upload, and the JSON client refuses that route outright (the case
+ *  above proves it), so reusing it here could only ever exercise the refusal. */
+const SYNTHETIC_JSON_PUT_ROUTE = "/api/v1/platform/synthetic/{thing_id}";
+
 async function aGenericPutDoesNotGenerateAnIdempotencyKey() {
-  const fake = recorder(() => jsonEnvelope({ deleted: true }));
+  const fake = recorder(() => jsonEnvelope({ name: "x" }));
   const client = new PlatformClient("", fake.impl, "csrf");
-  // `putBinary` generates one because `PUT /icon` declares `idempotency="required"`.
+  // `putBinary` generates a key because `PUT /icon` declares `idempotency="required"`.
   // Reading that off the *verb* would hand a key to every future PUT route as well, and
   // a key the caller never chose cannot be reused to retry safely.
   const escaped = client as unknown as {
     request(method: string, path: string, options: unknown): Promise<unknown>;
   };
-  await escaped.request("delete", ICON_ROUTE, { params: { project_id: 7 }, ifMatch: 4 });
+  await escaped.request("put", SYNTHETIC_JSON_PUT_ROUTE, {
+    params: { thing_id: 7 },
+    body: { name: "x" },
+    ifMatch: 4,
+  });
+  // Asserted first: without these the case could pass while sending something else
+  // entirely — which is exactly how it passed while sending a DELETE.
+  equal("a generic PUT really was sent", fake.calls[0]?.method, "PUT");
+  equal("...to the synthetic route", fake.calls[0]?.url, "/api/v1/platform/synthetic/7");
+  equal("...carrying its JSON body", fake.calls[0]?.body, JSON.stringify({ name: "x" }));
+  equal("...and the quoted validator", fake.calls[0]?.headers["If-Match"], '"4"');
   check(
-    "a non-create write sends no generated key",
+    "a generic PUT sends no generated key",
     fake.calls[0]?.headers["Idempotency-Key"] === undefined,
     String(fake.calls[0]?.headers["Idempotency-Key"]),
   );
+
+  // DELETE, the other non-create write, is the same rule through the same branch.
+  const removal = recorder(() => jsonEnvelope({ deleted: true }));
+  const deleter = new PlatformClient("", removal.impl, "csrf");
+  await deleter.remove(ICON_ROUTE, { params: { project_id: 7 }, ifMatch: 4 });
+  equal("the delete was sent", removal.calls[0]?.method, "DELETE");
+  check(
+    "a non-create write sends no generated key either",
+    removal.calls[0]?.headers["Idempotency-Key"] === undefined,
+    String(removal.calls[0]?.headers["Idempotency-Key"]),
+  );
+
   // A caller's own key is still forwarded, on any method.
   const second = recorder(() => jsonEnvelope({ deleted: true }));
   const client2 = new PlatformClient("", second.impl, "csrf");
   await client2.remove(ICON_ROUTE, { params: { project_id: 7 }, ifMatch: 4, idempotencyKey: "k" });
   equal("an explicit key is forwarded", second.calls[0]?.headers["Idempotency-Key"], "k");
+  const third = recorder(() => jsonEnvelope({ name: "x" }));
+  const client3 = new PlatformClient("", third.impl, "csrf");
+  await (client3 as unknown as typeof escaped).request("put", SYNTHETIC_JSON_PUT_ROUTE, {
+    params: { thing_id: 7 },
+    body: { name: "x" },
+    idempotencyKey: "pk",
+  });
+  equal("...on a generic PUT too", third.calls[0]?.headers["Idempotency-Key"], "pk");
 }
 
 const CASES = [

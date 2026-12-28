@@ -425,13 +425,22 @@ def lock_credential(db: Session, credential: RequestCredential) -> None:
     a user or project row — `logout` writes that table alone — so the last position
     cannot be half of a cycle.
 
-    A bearer token has no row to lock, and needs none: its only revocation vectors are
-    the fixed `exp` claim and a password change, and the actor's `users` row is already
-    held `FOR SHARE` (PostgreSQL) or behind the engine write lock (SQLite) from position
-    1, so neither `change_password` nor `reset_user_password` can commit inside this
-    transaction's window.
+    A bearer token has no row to lock, and a *lock* is indeed all it does not need: the
+    actor's `users` row is already held `FOR SHARE` (PostgreSQL) or behind the engine
+    write lock (SQLite) from position 1, so neither `change_password` nor
+    `reset_user_password` can commit inside this transaction's window. **But expiry is
+    not a write, and no lock can hold a clock back** — so the `exp` claim is re-read
+    here, for exactly the reason the session row is: `perform` does real work between
+    `authorize_attempt` and this point (`PUT /icon` hands a PNG decode to the
+    threadpool), and a token that was live at the recheck can be expired by the time the
+    transaction is ready to commit. A review probe delayed icon normalization past a
+    valid token's expiry and got a stored icon and a 200 while the same token 401-ed on
+    the next request. Both kinds therefore re-read expiry at this boundary; only the
+    session kind also needs the lock.
     """
     if credential.kind != "session" or not credential.session_token_hash:
+        if credential.expires_at is None or credential.expires_at <= utc_now():
+            raise credential_unauthorized(credential)
         return
     result = db.execute(
         update(AuthSession)

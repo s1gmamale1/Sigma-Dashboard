@@ -28,12 +28,13 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import time
 from datetime import timedelta
 
 import pytest
 from fastapi import Request
 from fastapi.concurrency import run_in_threadpool
-from sqlalchemy import select, update
+from sqlalchemy import func, select, text, update
 
 from backend.app import icons
 from backend.app.auth import (
@@ -47,6 +48,7 @@ from backend.app.db import utc_now
 from backend.app.models import AuthSession, DeliveryProject, DeliveryProjectIcon, User
 from backend.app.platform.delivery import concurrency, icon_routes
 from backend.app.platform.sessions import CSRF_HEADER, hash_token
+from backend.tests._pg_helper import requires_pg
 from backend.tests.conftest import cookie_login
 from backend.tests.test_w5_icon_routes import ICON_PNG, icon_path
 from backend.tests._w4_helpers import (  # noqa: PLC0414 -- pytest fixture exports
@@ -54,6 +56,7 @@ from backend.tests._w4_helpers import (  # noqa: PLC0414 -- pytest fixture expor
     data_of,
     env as env,
     envelope,
+    file_env as file_env,
     headers,
     make_project,
     user_id,
@@ -613,3 +616,263 @@ def test_an_in_range_but_unknown_query_id_still_reveals_nothing(env):
         200,
     )
     assert unknown["items"] == []
+
+
+# --------------------------------------------------------------------------- #
+# 7. Integration round — expiry at the *final* boundary, for both credential kinds.
+# --------------------------------------------------------------------------- #
+
+
+def expire_during_perform(monkeypatch, effect):
+    """Run `effect` inside `perform`, at the PNG decode.
+
+    The review's probe widened the window by delaying icon normalization: that is the
+    one genuinely slow step a delivery write performs after `authorize_attempt` and
+    before the commit, so it is where "the credential died mid-effect" belongs. Hooking
+    it keeps the effect *inside* the write transaction, which is what distinguishes this
+    from the body-read cases above.
+    """
+    real = icons.normalize_icon
+
+    def normalize_then(raw):
+        normalized = real(raw)
+        effect()
+        return normalized
+
+    monkeypatch.setattr(icons, "normalize_icon", normalize_then)
+
+
+def test_a_bearer_that_expires_during_perform_is_refused_and_stores_nothing(env, monkeypatch):
+    """The review's Important finding: `lock_credential` returned immediately for a
+    bearer, so an `exp` that passed while the effect ran committed anyway (200, icon
+    stored) even though the same token 401-ed on the next request.
+
+    Time is advanced rather than waited out: `exp` is eight hours ahead by default, and a
+    clock moving forward *is* the thing under test. Only `concurrency.utc_now` moves, so
+    the auth dependency already ran against the real clock, exactly as in production.
+    """
+    client, db, settings = env
+    project = make_project(client, settings, slug="bearer-expiry")
+    real_now = concurrency.utc_now
+    expire_during_perform(
+        monkeypatch,
+        lambda: monkeypatch.setattr(
+            concurrency, "utc_now", lambda: real_now() + timedelta(days=7)
+        ),
+    )
+
+    response = client.put(
+        icon_path(project["id"]),
+        content=ICON_PNG,
+        headers={
+            **headers(settings, "admin", key="exp-1", if_match=project["version"]),
+            "Content-Type": "image/png",
+        },
+    )
+    monkeypatch.undo()
+
+    envelope(response, 401)
+    assert response.json()["error"]["message"] == "Invalid token"
+    assert icon_count(db, project["id"]) == 0
+    assert project_version(db, project["id"]) == project["version"]
+
+
+def test_a_cookie_session_that_expires_during_perform_is_refused_too(env, monkeypatch):
+    """The same boundary for the other kind. The session row's `expires_at` is moved into
+    the past, so the conditional `UPDATE` still matches (it is not revoked) and only the
+    read-back can catch it — which is why that read-back exists."""
+    client, db, settings = env
+    project = make_project(client, settings, slug="cookie-expiry")
+    sent = cookie_headers(client, "admin", key="exp-2", if_match=project["version"])
+    uid = user_id(db, "admin")
+
+    def expire_the_session():
+        db.execute(
+            update(AuthSession)
+            .where(AuthSession.user_id == uid)
+            .values(expires_at=utc_now() - timedelta(minutes=1))
+        )
+
+    expire_during_perform(monkeypatch, expire_the_session)
+    response = client.put(
+        icon_path(project["id"]), content=ICON_PNG, headers={**sent, "Content-Type": "image/png"}
+    )
+    monkeypatch.undo()
+
+    envelope(response, 401)
+    assert response.json()["error"]["message"] == "Invalid session"
+    assert icon_count(db, project["id"]) == 0
+    assert project_version(db, project["id"]) == project["version"]
+
+
+def test_both_credential_kinds_recheck_expiry_at_the_commit_boundary():
+    """Structural: the bearer branch must not be a bare early return again."""
+    source = inspect.getsource(concurrency.lock_credential)
+    bearer_branch = source.split('if credential.kind != "session"', 1)[1].split("result = db.execute")[0]
+    assert "credential.expires_at" in bearer_branch, bearer_branch
+    assert "credential_unauthorized" in bearer_branch, bearer_branch
+    # And the session branch still reads `expires_at` back after taking the row lock.
+    assert "_expired(row.expires_at)" in source
+
+
+def test_the_merged_icon_route_kept_both_the_deadline_and_the_binary_body():
+    """Merge guard. Two independently-landed changes touch this one route: the read
+    deadline (this lane) and the declared binary request body (the typed-client lane).
+    A merge that resolved in favour of one side would silently drop the other."""
+    assert icon_routes.ICON_READ_DEADLINE_SECONDS == 15.0
+    assert inspect.signature(icon_routes._read_bounded_body).parameters["deadline_seconds"]
+    body = icon_routes.ICON_REQUEST_BODY["requestBody"]
+    assert body["required"] is True
+    assert set(body["content"]) == {"image/png", "image/jpeg", "image/webp"}
+    for media in body["content"].values():
+        assert media["schema"] == {"type": "string", "format": "binary"}
+
+
+# --------------------------------------------------------------------------- #
+# 8. PostgreSQL 17 only: the lock is real, and it is released.
+# --------------------------------------------------------------------------- #
+
+
+#: How long a competitor may block before the test calls it a hang rather than a wait.
+#: Also installed as `statement_timeout`, so a genuine deadlock surfaces as a driver
+#: error on the competing connection instead of parking the suite forever.
+_COMPETITOR_TIMEOUT_SECONDS = 8
+#: Long enough that "still blocked" is not a scheduling accident, short enough to pay.
+_OBSERVE_SECONDS = 0.6
+
+
+def _competitor(factory, statement, params):
+    """One competing transaction on **its own connection**, with a bounded timeout.
+
+    Returns `(thread, outcome)`; `outcome` is filled in when the statement finally
+    completes or raises. A statement that is still blocked leaves it empty, which is how
+    "it waited" is distinguished from "it went through regardless".
+    """
+    import threading
+
+    outcome: dict = {}
+
+    def run():
+        try:
+            with factory() as session:
+                session.execute(text(f"SET LOCAL statement_timeout = '{_COMPETITOR_TIMEOUT_SECONDS}s'"))
+                result = session.execute(text(statement), params)
+                session.commit()
+                outcome["rowcount"] = result.rowcount
+        except Exception as exc:  # noqa: BLE001 - recorded and asserted on
+            outcome["error"] = f"{type(exc).__name__}: {exc}"
+
+    thread = threading.Thread(target=run, daemon=True)
+    return thread, outcome
+
+
+@requires_pg
+def test_a_held_delivery_write_makes_logout_and_reset_wait_then_complete(file_env, monkeypatch):
+    """The claim the source trace could not prove: on PostgreSQL 17 the credential lock is
+    a **real** lock, held to the commit, and it is **released** rather than deadlocking.
+
+    Everything before this was reasoned from the lock order or driven on one connection.
+    Here a delivery write is stopped dead inside its transaction, immediately after
+    `lock_credential`, and two genuinely concurrent transactions on their own
+    connections are shown to block on it:
+
+    - a **logout** (`UPDATE auth_sessions SET revoked_at`) — the one path positions 1-3
+      do not hold back, and the whole reason this lock exists;
+    - a **password reset** (`UPDATE users SET password_hash`) — blocked by position 1's
+      `FOR SHARE` on the actor's row.
+
+    Both must still be waiting after `_OBSERVE_SECONDS`, and both must complete once the
+    write commits. `statement_timeout` plus a bounded `join` is what makes a deadlock or
+    a lock that is never released a **failure** rather than a hung suite.
+
+    Skipped on SQLite: one in-process engine-wide write lock cannot express two
+    transactions waiting on different rows, and `SET LOCAL statement_timeout` is
+    PostgreSQL's.
+    """
+    import threading
+
+    client, factory, settings = file_env
+    project = make_project(client, settings, slug="held-open")
+    pid = project["id"]
+    csrf = cookie_login(client, "admin")
+    with factory() as probe:
+        assert probe.get_bind().dialect.name == "postgresql"
+        uid = probe.scalar(select(User.id).where(User.username == "admin"))
+        live_sessions = probe.scalar(
+            select(func.count())
+            .select_from(AuthSession)
+            .where(AuthSession.user_id == uid, AuthSession.revoked_at.is_(None))
+        )
+    assert live_sessions == 1, live_sessions
+
+    held = threading.Event()
+    release = threading.Event()
+    real_lock = concurrency.lock_credential
+
+    def hold_after_locking(db, credential):
+        real_lock(db, credential)
+        if not held.is_set():
+            held.set()
+            # Still inside the transaction: every lock taken is held, nothing committed.
+            assert release.wait(timeout=_COMPETITOR_TIMEOUT_SECONDS * 2), "never released"
+
+    monkeypatch.setattr(concurrency, "lock_credential", hold_after_locking)
+
+    write: dict = {}
+
+    def run_write():
+        response = client.patch(
+            f"{PREFIX}/{pid}",
+            json={"name": "Held"},
+            headers={CSRF_HEADER: csrf, "If-Match": f'"{project["version"]}"'},
+        )
+        write["status"] = response.status_code
+        write["body"] = response.text
+
+    writer = threading.Thread(target=run_write, daemon=True)
+    writer.start()
+    assert held.wait(timeout=_COMPETITOR_TIMEOUT_SECONDS), "the write never reached lock_credential"
+
+    logout, logout_outcome = _competitor(
+        factory,
+        "UPDATE auth_sessions SET revoked_at = now() WHERE user_id = :uid AND revoked_at IS NULL",
+        {"uid": uid},
+    )
+    reset, reset_outcome = _competitor(
+        factory,
+        "UPDATE users SET password_hash = :hash, must_change_password = true WHERE id = :uid",
+        {"hash": ROTATED_HASH, "uid": uid},
+    )
+    logout.start()
+    reset.start()
+
+    # The load-bearing observation: both are *waiting*, not winning.
+    time.sleep(_OBSERVE_SECONDS)
+    assert logout_outcome == {}, f"the logout did not wait for the write: {logout_outcome}"
+    assert reset_outcome == {}, f"the reset did not wait for the write: {reset_outcome}"
+    assert write == {}, "the write committed while it was supposed to be held"
+
+    release.set()
+    writer.join(timeout=_COMPETITOR_TIMEOUT_SECONDS)
+    logout.join(timeout=_COMPETITOR_TIMEOUT_SECONDS)
+    reset.join(timeout=_COMPETITOR_TIMEOUT_SECONDS)
+    monkeypatch.undo()
+
+    assert not writer.is_alive() and not logout.is_alive() and not reset.is_alive(), (
+        "a transaction never finished: deadlock or a lock that was never released"
+    )
+    assert write.get("status") == 200, write
+    # Neither competitor was refused, cancelled by `statement_timeout`, or deadlocked.
+    assert logout_outcome.get("error") is None, logout_outcome
+    assert reset_outcome.get("error") is None, reset_outcome
+    assert logout_outcome.get("rowcount") == 1, logout_outcome
+    assert reset_outcome.get("rowcount") == 1, reset_outcome
+
+    with factory() as after:
+        assert after.scalar(select(DeliveryProject.name).where(DeliveryProject.id == pid)) == "Held"
+        assert after.scalar(select(User.password_hash).where(User.id == uid)) == ROTATED_HASH
+        assert after.scalar(
+            select(func.count())
+            .select_from(AuthSession)
+            .where(AuthSession.user_id == uid, AuthSession.revoked_at.is_(None))
+        ) == 0

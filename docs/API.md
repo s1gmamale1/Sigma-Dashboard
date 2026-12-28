@@ -150,7 +150,7 @@ Manager who is not assigned to a project cannot tell it exists.
 | `Idempotency-Replayed: true` | response | Present only when the server replayed a stored response instead of acting again. The body is byte-for-byte the original. |
 | `Retry-After: 1` | response | Only on the **503** `WRITE_CONFLICT_RETRY` that follows exhausted lock-contention retries. |
 | `Cache-Control: no-store` + `Pragma: no-cache` | response | On every `/api/v1/platform` response, reads and errors included. |
-| Timestamps | response | Every datetime in a `/api/v1/platform` response carries an **explicit UTC offset** (`2026-12-28T09:00:00+00:00`), on SQLite as well as on PostgreSQL. Plain **dates** (`due_date`, `shift_date`, `period_start`) have no time of day and carry no offset, by design. |
+| Timestamps | response | Every datetime in a `/api/v1/platform` response carries an **explicit UTC offset** (`2026-12-28T09:00:00+00:00`), on SQLite as well as on PostgreSQL. Plain **dates** (`due_date`, `shift_date`, `period_start`) have no time of day and carry no offset, by design. One exception, below: a **replayed idempotency receipt** stored before this rule existed. |
 | `X-Viper-Token` | request | Never authenticates a platform route — the allowlist confines it to `/api/v1/viper/*`. A request presenting only this header is **401**. |
 
 `ETag`, `Idempotency-Replayed`, `Retry-After` and `X-Sigma-Auth-State` are listed in
@@ -159,6 +159,18 @@ Manager who is not assigned to a project cannot tell it exists.
 **When a create is retried, send the same `Idempotency-Key`.** When an update is retried, send
 the key *and* the original `If-Match`: the key is resolved **first**, so a retry of a request
 that already succeeded replays its stored 200 rather than failing the now-stale `If-Match`.
+
+**A replayed receipt is byte-identical to the original — including its timestamps.** A stored
+`Idempotency-Key` receipt is returned exactly as it was stored, which is the whole point of
+`Idempotency-Replayed: true`: a client that retried must be able to treat the replay as the response
+it missed. That rule outranks the timestamp guarantee above, so a receipt **written before the UTC
+offset rule shipped** replays with its original offset-less timestamps — on SQLite, where that is
+what the row rendered as at the time. This affects stored receipts only, never a fresh response, and
+it is deliberately **not** rewritten on the way out: normalizing a replay would make it disagree with
+the original response the client is reconciling against, and would break the byte-for-byte guarantee
+for every client that checksums it. Receipts are short-lived; a client that re-reads the object (as
+it should after any write, since a write changes capabilities on other objects too) sees the
+normalized form immediately.
 
 **Out-of-range ids.** A `{..._id}` **path** segment past the 32-bit column range is the generic
 **404** — it cannot name a row, and a 422 there would confirm the route and the object exist. An

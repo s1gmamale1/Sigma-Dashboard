@@ -946,7 +946,7 @@ cookie session (`X-CSRF-Token` required on unsafe methods) or the legacy bearer,
 | `Idempotency-Key` | request | **Required on every create.** Missing or blank → **400** `IDEMPOTENCY_KEY_REQUIRED`. Same key + different body → **409** `IDEMPOTENCY_KEY_REUSED`. Max 200 chars → **400** if longer. |
 | `Idempotency-Replayed: true` | response | Present only on a replayed create. |
 | `Retry-After: 1` | response | Present only on the **503** `WRITE_CONFLICT_RETRY` that follows exhausted lock-contention retries (§3.6). |
-| `Cache-Control: no-store` + `Pragma: no-cache` | response | On **every** `/api/v1/platform` response, reads included (W3 carry-forward). The **Built** middleware at `backend/app/main.py:218-248` currently covers only the auth prefix; W4 widens it to the whole `/api/v1/platform` namespace. |
+| `Cache-Control: no-store` + `Pragma: no-cache` | response | On **every** `/api/v1/platform` response, reads included (W3 carry-forward). **Shipped:** the middleware at `backend/app/main.py:218-248` covers the whole `/api/v1/platform` namespace, successes and errors alike. (As planned it covered only the auth prefix; W4 widened it, and this row described the pre-build state until this correction.) |
 | `X-Viper-Token` | request | Never authenticates a platform route — the allowlist confines it to `/api/v1/viper/*`. A request presenting only this header carries no platform credential and is **401**. |
 
 Creates carry `Idempotency-Key` and **no** `If-Match` (there is no prior version). Updates carry
@@ -1012,12 +1012,18 @@ both is `scope/baseline`, because it also bumps the project row.
 
 #### How the stable codes actually reach the client
 
-The **Built** `HTTPException` handler (`backend/app/main.py:164-169`) does two things that make it
-unusable for delivery errors: it hard-codes `code="HTTP_ERROR"` for *every* `HTTPException`, and it
-builds a fresh `JSONResponse` that **drops `exc.headers` entirely**. Raising
+At the time this plan was written, the `HTTPException` handler did two things that made it
+unusable for delivery errors: it hard-coded `code="HTTP_ERROR"` for *every* `HTTPException`, **and**
+it built a fresh `JSONResponse` that dropped `exc.headers` entirely. Raising
 `HTTPException(409, detail="SELF_ACCEPTANCE_FORBIDDEN")` would therefore emit
 `code: "HTTP_ERROR"` with the real code buried in `message`, and the `X-Sigma-Auth-State` header
-(§8.1) would vanish. So:
+(§8.1) would vanish.
+
+**Shipped:** the second half is fixed — the handler at `backend/app/main.py:164-169` now passes
+`exc.headers` through, which is what lets the temp-password gate carry
+`X-Sigma-Auth-State` (§8.1). The first half is unchanged **on purpose**: `code="HTTP_ERROR"` for
+every `HTTPException` is exactly right for 401/403/404, where the code must disclose nothing, which
+is why coded refusals still need their own exception class. So:
 
 - **Delivery errors raise a dedicated exception class**, `DeliveryError(status_code, code, message,
   details)`, with its own handler registered in `backend/app/main.py`. The handler emits
