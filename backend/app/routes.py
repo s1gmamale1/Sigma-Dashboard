@@ -1,5 +1,7 @@
 import json
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import date, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -130,6 +132,9 @@ def _err(description: str) -> dict:
 
 UNAUTHORIZED = {401: _err("Missing or invalid admin bearer token.")}
 VIPER_UNAUTHORIZED = {401: _err("Missing or invalid `X-Viper-Token`.")}
+TOO_MANY_ATTEMPTS = {
+    429: _err("Too many failed attempts from this client; try again in a minute.")
+}
 NOT_FOUND = {404: _err("Resource not found.")}
 INVALID_RANGE = {422: _err("Invalid query parameters (e.g. `to` before `from`).")}
 SHEET_ERROR = {400: _err("Google Sheet could not be read or imported.")}
@@ -1230,12 +1235,67 @@ def auth_me(user: User = Depends(get_current_user)) -> Envelope:
     return ok(me_out(user))
 
 
+@contextmanager
+def password_change_budget(request: Request) -> Iterator[None]:
+    """Hold one slot of `request`'s per-client login budget around a password change.
+
+    Shared by **both** change-password routes — `POST /api/v1/auth/change-password`
+    (legacy bearer or cookie) and `POST /api/v1/platform/auth/change-password` (cookie
+    + CSRF) — exactly as `apply_password_change` is, and for the same reason: two
+    copies of this admission policy drift, and the W5 cleanup gate found that they
+    already had. The legacy route reserved nothing at all, so the budget the platform
+    route spends could be worked around by sending the very same session's cookie to
+    the legacy path, and the 401 refund below could never reach it.
+
+    The policy, in the order it has to happen:
+
+    * **Reserve before the work.** `reserve()` claims the slot ahead of
+      `apply_password_change`, so concurrent attempts share one budget instead of all
+      reaching bcrypt while the first one is still inside it.
+    * **429 when refused.** `None` means confirmed failures alone fill the window, and
+      the caller must be turned away without verifying anything.
+    * **Charge a 400 and nothing else.** A wrong current password is the only outcome
+      that a guesser can produce, so it is the only one that spends budget. Every `401`
+      `apply_password_change` can raise is a *recheck* refusal — the session was
+      revoked or expired, the account was retired, the stored password moved between
+      authentication and the row read, or the compare-and-swap lost to an admin reset.
+      None of those is reachable by trying passwords, because the auth dependency has
+      already accepted the credential before `reserve()` runs; charging them let a
+      concurrent reset or logout storm spend a shared per-IP login budget on somebody
+      who typed nothing wrong, locking every account behind one NAT or proxy address
+      out of signing in.
+    * **Release in `finally`.** Settling is idempotent per token, so this is the refund
+      on success and a no-op after `fail()`. Its real job is the unexpected exception:
+      a reservation that never settles parks every later attempt in `reserve()`'s wait.
+    """
+    client_key = request.client.host if request.client else "unknown"
+    rate_token = ratelimit.reserve(client_key)
+    if rate_token is None:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many attempts — try again in a minute",
+        )
+    try:
+        try:
+            yield
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_400_BAD_REQUEST:
+                ratelimit.fail(client_key, rate_token)  # a wrong current password
+            raise
+    finally:
+        ratelimit.release(client_key, rate_token)
+
+
 @router.post(
     "/auth/change-password",
     response_model=Envelope[MeOut],
     tags=["Auth"],
     summary="Change your own password",
-    responses={**UNAUTHORIZED, 400: _err("Current password is incorrect.")},
+    responses={
+        **UNAUTHORIZED,
+        400: _err("Current password is incorrect."),
+        **TOO_MANY_ATTEMPTS,
+    },
 )
 def change_password(
     payload: ChangePasswordRequest,
@@ -1243,14 +1303,18 @@ def change_password(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> Envelope:
-    """Set a new password, clear the temp-password flag, and require a fresh login."""
-    return ok(
-        me_out(
-            apply_password_change(
-                db, user, payload, credential=request_credential(request)
-            )
+    """Set a new password, clear the temp-password flag, and require a fresh login.
+
+    Failed attempts spend the same per-client budget as failed logins, through the same
+    `password_change_budget` helper the platform route uses, so this route cannot be
+    used to grind a current password and cannot be used to work around the other
+    route's limit. A success costs nothing.
+    """
+    with password_change_budget(request):
+        changed = apply_password_change(
+            db, user, payload, credential=request_credential(request)
         )
-    )
+    return ok(me_out(changed))
 
 
 def apply_password_change(

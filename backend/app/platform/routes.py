@@ -14,7 +14,7 @@ from ..config import Settings, get_settings
 from ..db import get_db
 from ..models import User
 from ..permissions import areas_for_role, permissions_for
-from ..routes import apply_password_change, ok
+from ..routes import apply_password_change, ok, password_change_budget
 from ..schemas import ChangePasswordRequest, Envelope, LoginRequest, ensure_utc
 from .ids import BoundedIdRoute
 from .sessions import (
@@ -141,8 +141,9 @@ def session_change_password(
     password puts an account in. The cookie session plus `X-CSRF-Token` is the only way in
     (CSRF is enforced inside `get_current_user`); a bearer-authenticated caller is refused
     here and uses the legacy `/api/v1/auth/change-password`, so this route can never be
-    driven by a token that the password write is about to invalidate anyway. Shares
-    `apply_password_change` with that legacy route, so the two cannot drift. On success
+    driven by a token that the password write is about to invalidate anyway. Shares both
+    `apply_password_change` and `password_change_budget` with that legacy route, so the
+    two cannot drift on the write or on the rate limit. On success
     every session is revoked — this one included — so the cookies are cleared and the
     caller signs in again.
     """
@@ -151,40 +152,19 @@ def session_change_password(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Session cookie required",
         )
-    client_key = request.client.host if request.client else "unknown"
-    # Failed attempts spend the same per-client budget as failed logins, so this gate cannot
-    # be used to grind a current password. A success costs nothing (release refunds it).
-    rate_token = ratelimit.reserve(client_key)
-    if rate_token is None:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many attempts — try again in a minute",
+    # Failed attempts spend the same per-client budget as failed logins, so this gate
+    # cannot be used to grind a current password. A success costs nothing. The whole
+    # admission policy — reserve before the work, 429 when refused, charge a 400 and
+    # nothing else, release in `finally` — lives in `password_change_budget`, which the
+    # legacy route uses too, so the two cannot drift on the limit any more than they can
+    # drift on the write itself.
+    with password_change_budget(request):
+        # The cookie session this request authenticated with, rechecked and locked
+        # inside the shared helper so this route and the legacy one cannot drift on
+        # the guard either.
+        apply_password_change(
+            db, user, payload, credential=request_credential(request)
         )
-    try:
-        try:
-            # The cookie session this request authenticated with, rechecked and locked
-            # inside the shared helper so this route and the legacy one cannot drift on
-            # the guard either.
-            apply_password_change(
-                db, user, payload, credential=request_credential(request)
-            )
-        except HTTPException as exc:
-            # Only a wrong current password spends budget. Every 401 this helper can
-            # raise is a *recheck* refusal — the session was revoked or expired, the
-            # account was retired, or the compare-and-swap lost to an admin reset — and
-            # charging those let a concurrent reset/logout storm spend a shared per-IP
-            # login budget on somebody who typed nothing wrong, locking every account
-            # behind one NAT or proxy address out of signing in. The guessing gate this
-            # limiter exists for is the 400 alone: a 401 cannot be produced by trying
-            # passwords, because `get_current_user` has already accepted the credential
-            # ahead of `reserve()`.
-            if exc.status_code == status.HTTP_400_BAD_REQUEST:
-                ratelimit.fail(client_key, rate_token)  # a wrong current password
-            raise
-    finally:
-        # Idempotent per token: the refund on success, a no-op after fail(). Its real job is
-        # the unexpected exception — an unsettled reservation parks every later attempt.
-        ratelimit.release(client_key, rate_token)
     _clear_cookies(response, settings)
     return _ok({"password_changed": True})
 
