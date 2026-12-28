@@ -1,12 +1,14 @@
 # W5 — Delivery UI: backend read models, allowed actions and the icon contract
 
-**Status: §3 through §8 are Built. The frontend lane is folded into `wave5-ui`, so the W5 screens and
-the approved restyle are Built in `web/` and §8 (`web/` adoption) is Built with them; the signed-in
-E2E QA gate is still pending.** This
+**Status: §3 through §7 are Built, and §8 is Built except for its typed-path binding. The frontend
+lane is folded into `wave5-ui`, so the W5 screens and the approved restyle are Built in `web/`, and
+`web/` consumes the generated schema types with them; the path/method-keyed `paths` operation
+binding promised in §8.1 is deferred and stays Spec-only, and the signed-in E2E QA gate is still
+pending.** This
 document was written against `main` `5af8858` (W4, PR #14) as a plan for the Leonardo (backend)
-lane of W5; sections 3–8 have since been implemented (§3–§6 on `wave5-leo-reads`, §7 on
-`wave5-leo-icons`, §8 with the frontend lane on `wave5-ui`) and the section headings below say which
-parts are Built, with the pre-build
+lane of W5; sections 3–7 have since been implemented (§3–§6 on `wave5-leo-reads`, §7 on
+`wave5-leo-icons`) and §8 in part with the frontend lane on `wave5-ui`, and the section headings
+below say which parts are Built, with the pre-build
 state quoted where the agreed contract still has to be readable. Every route, field and source named below was read in
 the base tree before being written down; where a field has no existing source it is marked
 **requires new schema** and is not claimed as plannable detail.
@@ -20,7 +22,7 @@ What is Built, as of this revision:
 | §5 `/platform/home` names | **Built** | `person_display_name` and `person_slug` |
 | §6 `allowed_actions`, `allowed_status_targets`, `editable_fields` | **Built** | Including `icon.upload` and `icon.delete` |
 | §7 Project icons | **Built** | The three routes, the §3.2 `icon` field, the `IconRejected` → envelope mapping and the `delete_user` guard, on Donatello's `delivery_project_icons`, migration `0004` and `icons.py` |
-| §8 `web/` consumes `contracts/` | **Built** | `web/src/lib/deliveryApi.ts` imports the generated types via `@contracts/api` (`web/tsconfig.json`) and layers on `web/src/lib/api.ts`, whose cookie/CSRF transport is unchanged (additively: the response headers are exposed so `ETag` can be read back, and a non-string body keeps its own media type for the icon `PUT`); the W3 surfaces stay on their hand-written parsers per §8.0 |
+| §8 `web/` consumes `contracts/` | **Built** (generated schema types), **Spec-only** (typed `paths` binding) | Built: the `@contracts/*` alias in `web/tsconfig.json` and `import type { Schema… } from "@contracts/api"` in `web/src/lib/deliveryApi.ts`, which re-exports those schema types under screen-readable names and layers on `web/src/lib/api.ts`, whose cookie/CSRF transport is unchanged (additively: the response headers are exposed so `ETag` can be read back, and a non-string body keeps its own media type for the icon `PUT`); the W3 surfaces stay on their hand-written parsers per §8.0. Spec-only (deferred): the path/method-keyed `paths` operation binding of §8.1 — `deliveryApi.ts` still calls `call<T>(path: string)` and names the response schema as an explicit generic at each call site, so the route string and method are unchecked and the response type is asserted, not inferred from `keyof paths` (§8.1, §10) |
 
 Labels used throughout: **Built** = exists in the tree. **Spec-only** = planned here.
 **Proposed** = planned here *and* needs another lane's agreement before it is contract.
@@ -1143,6 +1145,28 @@ are not API shapes and are not generated; nothing in this section touches them.
 
 ### 8.1 The adoption
 
+**What landed, and what did not.** Items 1, 4, 5 and 6 are **Built**; the typed-path half of items 2
+and 3 is **Spec-only (deferred)**.
+
+- **Built — generated schema types, by alias.** `web/tsconfig.json` carries
+  `"paths": {"@contracts/*": ["../contracts/typescript/*"]}` and `../contracts/typescript` in
+  `include`, and `web/src/lib/deliveryApi.ts` imports the generated payload schemas
+  (`import type { SchemaProjectList, SchemaTaskDetail, SchemaActionState, … } from "@contracts/api"`)
+  and re-exports them under screen-readable names. The delivery screens therefore compile against the
+  contract, and a delivery field that disappears from it is a frontend type error. `api.ts` keeps the
+  transport and the W3 surfaces keep their hand-written parsers, exactly as §8.0 and item 2 require.
+- **Spec-only — the path/method-keyed `paths` binding.** Phase 1 did narrow
+  `contracts/typescript/client.ts` to `keyof paths` with the method constrained per path
+  (`ApiRoute`, `ApiJsonRoutesWith`, per-operation request and response inference), but the delivery
+  layer does not route through it: `deliveryApi.ts` keeps its own `call<T>(path: string)` over
+  `api.ts` and states the response schema as an explicit generic at each call site — for example
+  `call<ProjectList>` on an interpolated `/projects` path, `call<TaskOut>` on an interpolated task
+  path. So the route string and the method are still unchecked, and the response type is **asserted**
+  by the call site rather than **inferred** from the operation — which is weaker than item 2's "a call
+  site states a path and a method and gets a typed body and a typed response". Binding `call` to
+  `keyof paths`, or moving the delivery layer onto `client.ts`, is deferred past W5 and carried as an
+  open item in §10.
+
 1. **Types come from the generated file, by path alias, with no copy step.** `web/tsconfig.json`
    gains `"paths": {"@contracts/*": ["../contracts/typescript/*"]}` and the directory is added to
    `include`. `api.d.ts` is **types only** (`contracts/README.md`), so every import from it is
@@ -1161,6 +1185,9 @@ are not API shapes and are not generated; nothing in this section touches them.
 3. **Typed paths are a precondition.** `client.ts` takes `path: string` today, so routes are not
    type-checked (QA minor). Phase 1 narrows it to `keyof paths` with the method constrained per
    path; until that lands, `web/` adopting the types buys names but not safety.
+   *(Half Built: phase 1 did narrow `client.ts`, but the delivery layer in `web/` does not consume
+   it — see the Spec-only note above. The adoption in `deliveryApi.ts` is therefore the "names"
+   half, not the route-and-method half.)*
 4. **Drift is caught before the UI compiles — for the delivery surfaces.** `contracts/check_drift.sh`
    stays the local gate, and `web/`'s `npm run typecheck` becomes a *second* consumer of it: a
    delivery field that disappears fails the frontend type-check, not a screen at runtime. Per §8.0
@@ -1330,5 +1357,14 @@ Donatello's half is the malformed, oversized, polyglot, decode-bomb and animated
 - **Explicit backend response models for the W3 read surfaces** (Home, Performance, People,
   Administration) — **deliberately deferred out of W5** (§8.0). Until they exist those payloads
   cannot be covered by generated types, whatever `web/` imports.
+- **Path/method-keyed `paths` binding for the delivery client — Spec-only, deferred out of W5**
+  (§8.1). `web/src/lib/deliveryApi.ts` adopts the generated *schema* types (Built) but still calls
+  `call<T>(path: string)` with an explicit response generic per call site, so route strings and
+  methods are not type-checked and the response type is asserted rather than inferred from the
+  operation. `contracts/typescript/client.ts` already carries the typed binding (`ApiRoute`,
+  `ApiJsonRoutesWith`, per-path method constraints), so the follow-up is to route the delivery layer
+  through it, or lift the same generics onto `call`, without disturbing `api.ts`'s cookie/CSRF
+  transport. Not attempted in W5: it is a frontend data-layer refactor touching every delivery call
+  site, which does not belong in the same change as the first delivery screens.
 - Decision 2 (storage consolidation) and Decision 9 (legacy DB copy) remain open and are untouched
   by this wave.

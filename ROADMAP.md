@@ -474,16 +474,28 @@ and on mobile can act on Reviews and read Projects, without touching an API clie
 ### Deliverables
 
 - Portfolio and project workspace with sub-navigation cut to five: Overview, Work, Milestones,
-  Documents, Activity. The W5 screens live in `web/` (Michelangelo, new, proposed paths under
-  `web/src/`); unbuilt areas such as Documents stay hidden, not faked.
+  Documents, Activity — **Built** in `web/src/components/delivery/project/`, wired through
+  `web/src/app/router.tsx` and `web/src/app/AppShell.tsx` (Michelangelo); unbuilt areas such as
+  Documents stay hidden, not faked.
 - The approved restyle — the liquid-glass redesign with glowing bubbles, from the Glass Console
-  design in Tuff Designs — applied across `web/` (Michelangelo).
-- Board, task detail, review/accept dialogs, scope editor, Reviews queue (Michelangelo).
+  design in Tuff Designs — applied across `web/`: **Built** in `web/src/design/` (tokens and app
+  styles) with `web/src/app/BubbleField.tsx` (Michelangelo).
+- Board, task detail, review/accept dialogs, scope editor, Reviews queue — **Built** in
+  `web/src/components/delivery/work/`, `web/src/components/delivery/reviews/` and
+  `web/src/components/delivery/shared/` (dialogs, action controls, mobile read-only guard), with the
+  scope editor in `web/src/components/delivery/project/ScopeEditor.tsx`, all reading through the
+  delivery data layer `web/src/lib/deliveryApi.ts` (Michelangelo).
 - Project icon upload with validation closed: decode, validate, re-encode server-side, serve only
-  after authorization (Leonardo + Donatello, new, proposed path).
-- Read models shaped for these screens — people, project lead, task summaries (Leonardo, new,
-  proposed path).
-- Signed-in E2E suite, desktop + mobile (Raphael, new, proposed path).
+  after authorization — **Built** in `backend/app/platform/delivery/icon_routes.py` on
+  `backend/app/icons.py` (Leonardo + Donatello).
+- Read models shaped for these screens — people, project lead, task summaries, server-computed
+  `allowed_actions` and the cross-project Reviews queue — **Built** in
+  `backend/app/platform/delivery/` (`routes.py`, `schemas.py`, `hydrate.py`, `authority.py`,
+  `reviews.py`) (Leonardo).
+- Signed-in E2E suite, desktop + mobile (Raphael) — **Spec-only, pending**: the deterministic
+  synthetic fixture it runs against is Built (`scripts/seed_w5_e2e.py`,
+  `backend/tests/test_w5_e2e_seed.py`), but the suite itself is not written and the QA gate has not
+  passed.
 
 ### Why now
 
