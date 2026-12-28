@@ -21,6 +21,14 @@ const MAX_TABS = 4;
 
 export interface MobileMenuProps {
   items: MobileNavItem[];
+  /**
+   * The destinations the tab bar carries, already area-gated. The shell picks
+   * them by path rather than by position: taking the first four put
+   * "Performance" in the bar, where its label was cut to "Perform…" at 390px,
+   * and left Reviews off it entirely. Everything in `items` is still in the
+   * drawer, tabs included.
+   */
+  tabs?: MobileNavItem[];
   user?: AuthUser | null;
   resolvedTheme: ResolvedTheme;
   onToggleTheme: () => void;
@@ -60,6 +68,7 @@ function initialsOf(user: AuthUser): string {
  */
 export function MobileMenu({
   items,
+  tabs,
   user,
   resolvedTheme,
   onToggleTheme,
@@ -134,16 +143,17 @@ export function MobileMenu({
       {/* The approved phone treatment: the view nav moves out of the topbar
           into a floating liquid-glass tab bar 16px off the bottom edge, with at
           most five labelled tabs. Every destination the shell gates to this
-          visitor is still reachable — the first four as tabs, the rest (plus
+          visitor is still reachable — four of them as tabs, all of them (plus
           Admin, the theme switch and Sign out) inside the drawer the fifth tab
-          opens. Each tab is >= 52px in its short axis.
+          opens. Each tab is >= 52px in its short axis, and each label is short
+          enough to draw whole at a fifth of 390px.
 
           It is labelled apart from the topbar's "Primary" nav on purpose: both
           live in the DOM at every width (CSS hides one of them), and two
           landmarks with the same name is a worse answer for a screen reader
           than one that says which it is. */}
       <nav className="tabbar glass--liquid" aria-label="Primary (compact)">
-        {items.slice(0, MAX_TABS).map(({ to, label, icon: Icon, end }) => (
+        {(tabs ?? items).slice(0, MAX_TABS).map(({ to, label, icon: Icon, end }) => (
           <NavLink key={to} to={to} end={end} className="tabbar__tab">
             {Icon ? <Icon size={20} strokeWidth={1.9} aria-hidden="true" /> : null}
             <span className="tabbar__label">{label}</span>

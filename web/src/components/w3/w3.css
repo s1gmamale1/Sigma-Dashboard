@@ -23,6 +23,25 @@
   overflow: hidden;
   outline: none;
 }
+/* The section head: the title, and at most one quiet count beside it. */
+.w3-section__head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--sp-2); }
+
+/* Counts grouped from the rows the page was sent, drawn as bars. The number is
+   written beside its label, so the bar is decoration over a figure that is
+   already readable; it is aria-hidden and carries no text of its own. Every
+   bar is a count of rows on this screen — nothing is averaged or projected. */
+.w3-bars { display: grid; gap: var(--sp-3); margin: 0; padding: 0; list-style: none; }
+.w3-bars li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: var(--sp-1) var(--sp-3); }
+.w3-bars__label { min-width: 0; overflow-wrap: anywhere; font-weight: 600; }
+.w3-bars__count { font-size: var(--fs-section); line-height: var(--lh-section); font-weight: 600; }
+.w3-bars__rail {
+  grid-column: 1 / -1;
+  block-size: 8px; border-radius: 4px;
+  background: var(--fill);
+  overflow: hidden;
+}
+.w3-bars__fill { display: block; block-size: 100%; border-radius: inherit; background: var(--link); }
+
 .w3-table-wrap { min-width: 0; max-width: 100%; display: grid; gap: var(--sp-2); }
 .w3-table { min-width: 0; max-width: 100%; overflow-x: auto; border: 1px solid var(--divider); border-radius: var(--r-record); background: var(--surface); }
 .w3-table:focus-visible { outline: var(--focus-ring); outline-offset: calc(var(--focus-offset) * -1); }

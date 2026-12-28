@@ -469,6 +469,14 @@
   .team-toolbar__row--split {
     justify-content: flex-start;
   }
+  /* 44px in the short axis on a phone (W5 rules): the chase filters are the
+     only control Tonight has, and at 32px they were a thumb's width short.
+     The row already wraps, so the extra height costs no column. */
+  .team-filter,
+  .team-tabs a,
+  .team-tabs button {
+    min-block-size: 44px;
+  }
 }
 @media (max-width: 560px) {
   .team-summary {

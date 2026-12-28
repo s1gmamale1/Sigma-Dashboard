@@ -213,11 +213,17 @@ describe("user menu", () => {
 });
 
 describe("MOCKED status", () => {
-  it.each(DATA_ROUTES)("docks a visible MOCKED strip on %s", async (path) => {
+  /**
+   * The shell's global MOCKED strip is gone (W5 stage 4). It was a standing
+   * claim about every screen, written when projects and reviews were
+   * placeholders; they are real reads now, so on a signed-in page it labelled
+   * live records as mocked. What is still waiting on an API says so where it
+   * is, which is what the next case asserts.
+   */
+  it.each(DATA_ROUTES)("labels no live page as mocked on %s", async (path) => {
     renderRoute(path);
     await screen.findByRole("heading", { level: 1 });
-    const strip = screen.getByTestId("mock-strip");
-    expect(within(strip).getByText("MOCKED")).toBeVisible();
+    expect(screen.queryByTestId("mock-strip")).toBeNull();
   });
 
   it("labels each pending section on screen", async () => {

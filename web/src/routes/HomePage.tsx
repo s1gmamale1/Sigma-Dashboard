@@ -1,7 +1,7 @@
 import { Link } from "react-router-dom";
 import { useAuth } from "../lib/auth";
 import { AREA_KEYS, canReadArea, getUserAreas } from "../lib/areas";
-import { useW3Query, w3Api, type AttendanceFollowup } from "../lib/w3Api";
+import { useW3Query, w3Api, type AttendanceFollowup, type AttentionItem } from "../lib/w3Api";
 import type { AreaKey } from "../lib/types";
 import { Empty, Metrics, PageHead, QueryState, Records, Section, formatDate, isRecordId, personLabel, readableValue, type ValueRenderers } from "../components/w3/primitives";
 import NotFoundPage from "./NotFoundPage";
@@ -37,6 +37,41 @@ function personReference(value: unknown, canOpen: boolean, name: unknown) {
   const text = personLabel(name, id);
   return canOpen && isRecordId(id) ? <Link to={`/people/${encodeURIComponent(id)}`}>{text}</Link> : text;
 }
+/**
+ * The approved Home carries a chart band under the figure tiles. The only
+ * series this API can honestly draw is a count of the rows it just sent:
+ * `needs_attention` grouped by `chase_state`, bars scaled to the largest
+ * group. Nothing is averaged, trended or projected — every bar is "this many
+ * of the rows on this screen" — and with no rows to count there is no band,
+ * rather than an axis with nothing under it. The mockup's 30-day attendance
+ * curve and its grade ring stay out: no API returns a history or a grade.
+ */
+function ChaseBreakdown({ rows }: { rows: AttentionItem[] }) {
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    const state = typeof row.chase_state === "string" ? row.chase_state : "";
+    if (state) counts.set(state, (counts.get(state) ?? 0) + 1);
+  }
+  if (!counts.size) return null;
+  const groups = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+  const most = groups[0][1];
+  return (
+    <Section title="Follow-ups by chase state" meta={<span className="chip chip--open">{rows.length} in total</span>}>
+      <ul className="w3-bars" aria-label="Follow-ups by chase state">
+        {groups.map(([state, count]) => (
+          <li key={state}>
+            <span className="w3-bars__label">{readableValue(state)}</span>
+            <span className="w3-bars__count num">{count}</span>
+            {/* The bar repeats the count beside it; it is drawn, not read. */}
+            <span className="w3-bars__rail" aria-hidden="true">
+              <span className="w3-bars__fill" style={{ inlineSize: `${(count / most) * 100}%` }} />
+            </span>
+          </li>
+        ))}
+      </ul>
+    </Section>
+  );
+}
 export default function HomePage() {
   const { user } = useAuth();
   const query = useW3Query("home", ["summary"], signal => w3Api.home(signal));
@@ -60,15 +95,25 @@ export default function HomePage() {
    */
   const summary = query.data?.summary;
   const showUsers = summary ? typeof summary.users_total === "number" : areas.administration.read;
+  const rows = query.data?.needs_attention ?? [];
+  /**
+   * The approved Home: a row of figure tiles, then a wide left column (the
+   * band the mockup draws a chart in, then "What needs me") beside a narrow
+   * rail (access, then the quick links). Below 860px the two columns stack,
+   * which the shell's own `.editorial` rule does.
+   */
   return <>
     <PageHead title="Home" description="What needs me. A clear view of the work and access available to you." preview={query.preview} />
     <Metrics values={summary} labels={{ active_people: "Active people", pending_attendance_followups: "Attendance follow-ups", recent_reports_7d: "Reports · last 7 days", ...(showUsers ? { users_total: "Users" } : {}) }} />
     <div className="editorial"><div className="stack">
-      <Section title="What needs me">
+      <ChaseBreakdown rows={rows} />
+      <Section title="What needs me" meta={query.data ? <span className="chip chip--open">{rows.length} open</span> : undefined}>
         <QueryState query={query} />
-        {query.data && (query.data.needs_attention.length ? <Records items={query.data.needs_attention} labels={attentionLabels} render={attentionRender} /> : <Empty>Nothing needs attention.</Empty>)}
+        {query.data && (rows.length ? <Records items={rows} labels={attentionLabels} render={attentionRender} /> : <Empty>Nothing needs attention.</Empty>)}
       </Section>
+    </div><div className="rail">
+      <Section title="Your access"><p className="support">{query.data?.role ?? user?.role} · access reported for your session</p><dl className="w3-access">{AREA_KEYS.map(area => <div key={area}><dt>{labels[area]}</dt><dd>{areas[area].read ? areas[area].write ? "Read and write" : "Read only" : "No access"}</dd></div>)}</dl></Section>
       <Section title="Quick links"><div className="w3-links">{AREA_KEYS.filter(area => area !== "home" && canReadArea(user, area) && areas[area].read).map(area => <Link key={area} className="action action--quiet" to={links[area]}>{labels[area]}</Link>)}</div></Section>
-    </div><div className="rail"><Section title="Your access"><p className="support">{query.data?.role ?? user?.role} · access reported for your session</p><dl className="w3-access">{AREA_KEYS.map(area => <div key={area}><dt>{labels[area]}</dt><dd>{areas[area].read ? areas[area].write ? "Read and write" : "Read only" : "No access"}</dd></div>)}</dl></Section></div></div>
+    </div></div>
   </>;
 }

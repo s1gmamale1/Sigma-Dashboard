@@ -43,8 +43,20 @@ export const PRIMARY_NAV_ITEMS: PrimaryNavItem[] = [
   { to: "/performance", label: "Performance", area: "performance", icon: ChartNoAxesCombined },
   { to: "/people", label: "People", area: "people", icon: Contact },
   { to: "/projects", label: "Projects", area: "projects", icon: FolderKanban },
-  { to: "/reviews", label: "Reviews", icon: ClipboardCheck },
+  // GET /api/v1/platform/reviews is gated on the projects area
+  // (`delivery/reviews.py`, `require_area("projects")`) and so is the route, so
+  // the nav item is too — an ungated link only leads to the generic not-found.
+  { to: "/reviews", label: "Reviews", area: "projects", icon: ClipboardCheck },
 ];
+
+/**
+ * The four destinations the phone tab bar carries, in order; everything else
+ * the session may reach stays in the drawer behind Menu. Chosen for the work
+ * that is actually done on a phone — Home, Team Tonight and the two delivery
+ * queues — and for labels that fit a fifth of 390px without truncating, which
+ * "Performance" did not.
+ */
+export const TAB_BAR_PATHS = ["/", "/team", "/projects", "/reviews"] as const;
 
 const CRUMB_LABELS: Record<string, string> = {
   projects: "Projects",
@@ -69,15 +81,17 @@ function safeDecodeSegment(segment: string): string {
   }
 }
 
+/**
+ * The trail, or nothing. On a top-level page ("/", "/team", "/projects") it
+ * said "Sigma / Team" above an h1 that already says Team, which is a line of
+ * chrome that leads nowhere — so those pages get none. It appears the moment
+ * there is somewhere above the current page to go back to.
+ */
 function useBreadcrumbs(): Crumb[] {
   const { pathname } = useLocation();
   const segments = pathname.split("/").filter(Boolean);
-  const crumbs: Crumb[] = [{ to: "/", label: "Sigma" }];
-
-  if (segments.length === 0) {
-    crumbs.push({ to: "/", label: "Home" });
-    return crumbs;
-  }
+  if (segments.length < 2) return [];
+  const crumbs: Crumb[] = [{ to: "/", label: "Home" }];
 
   segments.forEach((segment, index) => {
     crumbs.push({
@@ -279,6 +293,9 @@ export function AppShell({ mobileMenuTrigger }: AppShellProps) {
   const { resolvedTheme, toggleTheme } = useTheme();
   const { user, isMocked, logout } = useAuth();
   const isAdmin = canReadArea(user, "administration");
+  const navItems = PRIMARY_NAV_ITEMS
+    .filter(item => !item.area || canReadArea(user, item.area))
+    .map(({ to, label, icon, end }) => ({ to, label, icon, end }));
 
   const handleSignOut = useCallback(async () => {
     try {
@@ -323,18 +340,20 @@ export function AppShell({ mobileMenuTrigger }: AppShellProps) {
         </header>
 
         <main className="workarea" id="main">
-          <nav className="crumbs" aria-label="Breadcrumb">
-            {crumbs.map((crumb, index) => (
-              <Fragment key={`${crumb.to}-${crumb.label}`}>
-                {index > 0 ? <span aria-hidden="true">/</span> : null}
-                {index === crumbs.length - 1 ? (
-                  <span aria-current="page">{crumb.label}</span>
-                ) : (
-                  <Link to={crumb.to}>{crumb.label}</Link>
-                )}
-              </Fragment>
-            ))}
-          </nav>
+          {crumbs.length ? (
+            <nav className="crumbs" aria-label="Breadcrumb">
+              {crumbs.map((crumb, index) => (
+                <Fragment key={`${crumb.to}-${crumb.label}`}>
+                  {index > 0 ? <span aria-hidden="true">/</span> : null}
+                  {index === crumbs.length - 1 ? (
+                    <span aria-current="page">{crumb.label}</span>
+                  ) : (
+                    <Link to={crumb.to}>{crumb.label}</Link>
+                  )}
+                </Fragment>
+              ))}
+            </nav>
+          ) : null}
 
           {/* Auth feedback is not rendered here: a failed sign-out drops to
               the loading gate while GET /session reconciles, which unmounts
@@ -350,7 +369,8 @@ export function AppShell({ mobileMenuTrigger }: AppShellProps) {
             Sign out. */}
         {mobileMenuTrigger ?? (
           <MobileMenu
-            items={PRIMARY_NAV_ITEMS.filter(item => !item.area || canReadArea(user, item.area)).map(({ to, label, icon, end }) => ({ to, label, icon, end }))}
+            items={navItems}
+            tabs={navItems.filter(item => (TAB_BAR_PATHS as readonly string[]).includes(item.to))}
             user={user}
             resolvedTheme={resolvedTheme}
             onToggleTheme={toggleTheme}
@@ -361,16 +381,12 @@ export function AppShell({ mobileMenuTrigger }: AppShellProps) {
         )}
       </div>
 
-      {/* Label the remaining placeholder surface without calling live records
-          mocked. The MOCKED command search is gone from the chrome entirely —
-          an unbuilt area is hidden, not shown disabled. */}
-      <div className="mock-badges" data-testid="mock-strip">
-        <span className="mock-badge">MOCKED</span>
-        <span className="sr-only">
-          Legacy project and review sections are MOCKED. Live records are shown
-          only when a server session is confirmed.
-        </span>
-      </div>
+      {/* No global MOCKED strip. It was a standing claim about the whole app,
+          made when projects and reviews were placeholders; they are real reads
+          now, so on signed-in records it would have been a false label. What is
+          still waiting on an API says so where it is (the Team sections' own
+          chip), and a MOCKED *preview* viewer is named in the account menu and
+          on each page head, which is the one place it is true. */}
     </>
   );
 }

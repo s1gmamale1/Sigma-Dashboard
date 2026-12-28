@@ -114,8 +114,12 @@ export function QueryState({ query }: { query: { preview: boolean; isLoading: bo
 export function Metrics({ values, labels }: { values?: Record<string, unknown>; labels: Record<string, string> }) {
   return <dl className="w3-metrics">{Object.entries(labels).map(([key, label]) => <div className="record" key={key}><dt className="support">{label}</dt><dd className="w3-number">{typeof values?.[key] === "number" ? String(values[key]) : "—"}</dd></div>)}</dl>;
 }
-export function Section({ title, children }: { title: string; children: ReactNode }) {
-  return <section className="record w3-section" aria-label={title}><h2 className="section-title">{title}</h2>{children}</section>;
+/** `meta` is the approved head-right slot: a count, a chip — never an action. */
+export function Section({ title, meta, children }: { title: string; meta?: ReactNode; children: ReactNode }) {
+  return <section className="record w3-section" aria-label={title}>
+    <div className="w3-section__head"><h2 className="section-title">{title}</h2>{meta}</div>
+    {children}
+  </section>;
 }
 /**
  * A table inside its own scroll region. Narrow viewports cannot fit the wider

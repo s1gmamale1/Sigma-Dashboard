@@ -558,9 +558,9 @@ tbody tr.is-hover > * { background: var(--surface-wash); }
 
   .tabbar {
     position: fixed; z-index: 30;
-    /* 16px off the bottom edge, lifted clear of the docked MOCKED strip so
-       the two pieces of chrome never overlap. */
-    inset-inline: var(--sp-4); inset-block-end: calc(var(--sp-4) + 34px);
+    /* 16px off the bottom edge. Nothing is docked below it any more — the
+       global MOCKED strip that used to sit there is gone. */
+    inset-inline: var(--sp-4); inset-block-end: var(--sp-4);
     display: flex; align-items: stretch; justify-content: space-between; gap: 2px;
     min-block-size: var(--tabbar-h); padding: var(--sp-1);
     border-radius: var(--r-pill);
@@ -582,9 +582,9 @@ tbody tr.is-hover > * { background: var(--surface-wash); }
   .tabbar__tab[aria-current] { color: var(--ink); background: var(--surface); box-shadow: var(--shadow-1); }
   .menu-button { display: inline-flex; }
 
-  /* Tail clearance: the floating tab bar (64 + 16), then the docked MOCKED
-     strip. Content never ends under either. */
-  .workarea { padding: var(--sp-4) var(--sp-4) calc(var(--tabbar-h) + 80px); gap: var(--sp-4); }
+  /* Tail clearance: the floating tab bar plus its 16px inset and a little
+     breathing room. Content never ends under it. */
+  .workarea { padding: var(--sp-4) var(--sp-4) calc(var(--tabbar-h) + 40px); gap: var(--sp-4); }
   .crumbs { font-size: var(--fs-caption); }
   .editorial, .cols-2, .cols-3 { grid-template-columns: minmax(0, 1fr); }
   .record, .panel__head, .panel__body, .needs__item { padding-inline: var(--sp-4); }
@@ -625,37 +625,12 @@ tbody tr.is-hover > * { background: var(--surface-wash); }
   .track > span { background: Highlight; forced-color-adjust: none; }
 }
 
-/* ---- MOCKED label ------------------------------------------------------- */
-/* Docked to the bottom edge as a tab rather than floating in the corner: a
-   corner badge landed on card text (a status chip here, a textarea there).
-   On the edge it only ever covers the sliver the viewport already cuts. */
-.mock-badges { position: fixed; right: 24px; bottom: 0; z-index: 60; pointer-events: none; }
-/* Below 860 the corner badge sat on top of panel text. It docks into a thin
-   opaque strip on the bottom edge; `.workarea` reserves the height above. */
-@media (max-width: 860px) {
-  .mock-badges {
-    left: 0; right: 0; bottom: 0;
-    display: flex; justify-content: flex-end;
-    padding: 5px 12px;
-    background: var(--surface);
-    border-block-start: 1px solid var(--divider);
-  }
-}
-.mock-badge {
-  display: inline-flex; align-items: center; height: 22px; padding: 0 8px;
-  border-radius: var(--r-chip) var(--r-chip) 0 0;
-  background: #3f1d52; color: #ffffff;
-  font-size: var(--fs-micro); font-weight: 700; letter-spacing: 0.06em;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
-}
-@media (max-width: 860px) { .mock-badge { border-radius: var(--r-chip); } }
-
 /* ===========================================================================
    ---- Shell additions ------------------------------------------------------
    Everything above is the ported mockup sheet. Below are the three things the
    static mockup never needed: a focusable skip link, the user-menu popover in
-   the sidebar footer (Admin lives there, not in the primary four), and an
-   inline MOCKED chip for sections that are waiting on a later-wave API.
+   the pill (Admin lives there, not in the primary nav), and an inline MOCKED
+   chip for the sections that are still waiting on a later-wave API.
    =========================================================================== */
 
 /* The mockup's skip link was .sr-only alone, which keeps it hidden even while
@@ -714,7 +689,7 @@ tbody tr.is-hover > * { background: var(--surface-wash); }
 .usermenu__sep { block-size: 1px; margin-block: var(--sp-1); background: var(--divider); }
 
 /* ---- Inline MOCKED chip -------------------------------------------------
-   Same purple as the docked strip so "this is placeholder" reads as one idea.
+   The only MOCKED label left, and it sits on the one section it is true of.
    White on #3f1d52 is 13.92:1 (design/mockups/checks/contrast.py helpers), and
    it is a fixed pair, so it holds in both themes. */
 .chip--mock {
@@ -724,10 +699,6 @@ tbody tr.is-hover > * { background: var(--surface-wash); }
 @media (forced-colors: active) {
   .chip--mock { forced-color-adjust: none; border: 1px solid ButtonText; }
 }
-
-/* The docked strip carries real text for screen readers, so it is not
-   aria-hidden here the way the static mockup's was. */
-.mock-badges .mock-note { color: var(--secondary); }
 
 /* ---- Not found ----------------------------------------------------------
    Rendered outside the shell (a refused project shows it too), so it carries
@@ -778,3 +749,21 @@ tbody tr.is-hover > * { background: var(--surface-wash); }
 
 /* Scope the shell badge when W3 records are live. */
 .mock-scope { display: inline-flex; padding: 2px 8px; background: var(--surface); color: var(--secondary); font-size: var(--fs-micro); border: 1px solid var(--divider); }
+
+/* ---- 390: thumb-sized chrome -------------------------------------------
+   Every control a thumb uses is 44px in its short axis on a phone: the brand
+   link, the theme switch and the account trigger in the pill, the section tabs
+   inside a record, and the small row actions. It sits at the end of the sheet
+   because the shell additions above restate some of these at 36-40px, and a
+   later rule of the same specificity is what wins. */
+@media (max-width: 860px) {
+  .brand, .iconbtn, .usermenu__trigger, .tabs a, .action--small {
+    min-block-size: 44px;
+  }
+  .brand, .iconbtn, .usermenu__trigger { display: inline-flex; align-items: center; }
+  /* Form controls too: a 40px button and a 43px select are a thumb short, and
+     a 13px checkbox is reached through its label, which gets the height. */
+  .field, .action { min-block-size: 44px; }
+  .filters label, .w3-controls label { min-block-size: 44px; }
+  input[type="checkbox"], input[type="radio"] { inline-size: 20px; block-size: 20px; }
+}

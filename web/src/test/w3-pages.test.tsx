@@ -36,9 +36,10 @@ const feedbackRow = { id: 21, person_id: 71, feedback_date: "2026-12-18", note: 
 const performanceSummary = { person_id: 71, slug: person.slug, display_name: person.display_name, active: true, evaluation_count: 1, latest_rating: 87, feedback_count: 1 };
 /** Per page, a record only the successful payload could have put on screen. */
 const marker: Record<string, string> = {
-  // The chase state as the page renders it (W4 QA 1): still a value only the
-  // successful payload could have put on screen.
-  "/": "Needs chase",
+  // The person reference as the page renders it (W4 QA 1): still a value only
+  // the successful payload could have put on screen, and unique on it — the
+  // chase state is now also counted in Home's chase-state breakdown.
+  "/": `Person #${attention.person_id}`,
   "/performance": person.display_name,
   "/people": person.display_name,
   "/administration": platformUser.display_name,
@@ -180,7 +181,9 @@ describe("W3 read pages", () => {
     // placeholder standing where the page could not read them. W4 QA 1 reads
     // the wire enums as prose and the bare person_id as a reference, so those
     // three fields are asserted by their rendered form.
-    expect(await screen.findByText("Needs chase")).toBeInTheDocument();
+    // Twice over: once as this row's chase state, once as a counted group in
+    // the breakdown beside it.
+    expect(await screen.findAllByText("Needs chase")).toHaveLength(2);
     const needsMe = screen.getByRole("region", { name: "What needs me" });
     for (const [label, value] of [["Type", "Attendance follow-up"], ["Shift date", formatDate(attention.shift_date)], ["Chase state", "Needs chase"], ["Person", `Person #${attention.person_id}`], ["Attendance record", String(attention.attendance_id)]]) {
       expect(within(needsMe).getByText(label)).toBeInTheDocument();
