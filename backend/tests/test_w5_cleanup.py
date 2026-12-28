@@ -31,8 +31,8 @@ from collections.abc import Iterator
 import pytest
 from alembic import command as alembic_command
 from alembic.config import Config
-from sqlalchemy import create_engine, select, text, update
-from sqlalchemy.engine import URL
+from sqlalchemy import create_engine, event, select, text, update
+from sqlalchemy.engine import URL, Engine
 
 from backend.app import ratelimit, routes
 from backend.app.db import utc_now
@@ -285,6 +285,138 @@ def _insert_audit_row(engine, actor: str, resource: str) -> None:
             ),
             {"actor": actor, "resource": resource},
         )
+
+
+#: The **last** of the downgrade's two length scans (`_WIDTHS` is ordered actor, resource),
+#: so a listener firing *after* it stands between both scans and both ALTERs — the exact
+#: window a row has to be unable to appear in. Matched on the aggregate rather than the
+#: whole statement so reformatting the migration does not quietly stop the listener; an
+#: assertion below fails if it never fires at all.
+_LAST_SCAN_MARKER = "max(length(resource))"
+#: An `actor` whose *only* excess over varchar(80) is one trailing space. PostgreSQL's
+#: assignment cast discards exactly that, so this is the value a narrowing ALTER shortens
+#: without raising, and the one a scan therefore has to be trusted to see.
+_TRAILING_SPACE_ACTOR = "x" * 80 + " "
+#: Bound on the competing writer's wait for the table lock. It is expected to lose.
+_LOCK_TIMEOUT = "250ms"
+
+
+def _sqlstate(error: BaseException | None) -> str | None:
+    """psycopg 3 exposes SQLSTATE as `sqlstate`, psycopg 2 as `pgcode`."""
+    original = getattr(error, "orig", error)
+    return getattr(original, "sqlstate", None) or getattr(original, "pgcode", None)
+
+
+def _insert_from_a_second_connection(url: URL, actor: str) -> BaseException | None:
+    """Try the competing insert on its own connection; return the error, or None.
+
+    `lock_timeout` bounds the wait, so this returns whatever the migration is doing and
+    cannot hang the suite: either the insert gets the ROW EXCLUSIVE lock it needs (no
+    error, which is the pre-fix outcome) or it waits out the timeout and raises 55P03.
+    """
+    writer = create_engine(url)
+    try:
+        with writer.connect() as conn:
+            conn.execute(text(f"SET lock_timeout = '{_LOCK_TIMEOUT}'"))
+            try:
+                conn.execute(
+                    text(
+                        "INSERT INTO audit_logs (actor, action, resource, detail_json,"
+                        " created_at)"
+                        " VALUES (:actor, 'w5_cleanup_writer', 'user:writer', '{}', now())"
+                    ),
+                    {"actor": actor},
+                )
+                conn.commit()
+                return None
+            except Exception as exc:  # noqa: BLE001 — the error *is* the measurement
+                conn.rollback()
+                return exc
+    finally:
+        writer.dispose()
+
+
+@requires_pg
+def test_pg_the_downgrade_lock_shuts_out_a_writer_between_its_scan_and_its_alters(
+    migration_url: URL,
+) -> None:
+    """The window the lock closes, driven at the one instant it exists.
+
+    The listener fires *after* the second length scan and therefore before any ALTER:
+    both columns have already been measured as empty, so an insert landing here is
+    invisible to the checks and still present for the narrowing. With the lock the writer
+    waits and dies on its own `lock_timeout` (**55P03 `lock_not_available`**). Without it
+    the insert commits, the downgrade *succeeds*, and `'x' * 80 || ' '` comes out the
+    other side as `'x' * 80` — no error raised anywhere, which is the data loss this test
+    exists for; both the 55P03 assertion and the stored-rows assertion below catch it.
+    """
+    config = Config(ALEMBIC_INI)
+    alembic_command.upgrade(config, HEAD_REVISION)
+
+    engine = create_engine(migration_url)
+    attempt: dict[str, object] = {}
+
+    def after_last_scan(conn, cursor, statement, parameters, context, executemany):
+        # Once per downgrade: one wait per migration, not one per statement.
+        if _LAST_SCAN_MARKER in statement and "error" not in attempt:
+            attempt["error"] = _insert_from_a_second_connection(
+                migration_url, _TRAILING_SPACE_ACTOR
+            )
+
+    event.listen(Engine, "after_cursor_execute", after_last_scan)
+    try:
+        alembic_command.downgrade(config, PRIOR_REVISION)
+    finally:
+        event.remove(Engine, "after_cursor_execute", after_last_scan)
+
+    try:
+        assert "error" in attempt, "the listener never saw the second length scan"
+        error = attempt["error"]
+        assert error is not None, (
+            "the competing insert committed inside the scan→ALTER window:"
+            " the downgrade is not holding ACCESS EXCLUSIVE"
+        )
+        assert _sqlstate(error) == "55P03", (type(error).__name__, str(error)[:200])
+
+        # The downgrade still finished, and nothing of the writer's survived — in
+        # particular not a silently shortened 80-character copy of it.
+        assert _widths(engine) == OLD_WIDTHS
+        with engine.connect() as conn:
+            stored = conn.execute(text("SELECT actor FROM audit_logs")).scalars().all()
+        assert stored == [], stored
+    finally:
+        engine.dispose()
+
+
+@requires_pg
+def test_pg_a_value_whose_only_excess_is_a_trailing_space_is_refused(
+    migration_url: URL,
+) -> None:
+    """The case an ALTER would take silently is the case the scan must refuse.
+
+    81 characters, of which the 81st is a space: `StringDataRightTruncation` never fires
+    for it, so only the length scan stands between this row and a silent shortening.
+    """
+    config = Config(ALEMBIC_INI)
+    alembic_command.upgrade(config, HEAD_REVISION)
+
+    engine = create_engine(migration_url)
+    try:
+        _insert_audit_row(engine, _TRAILING_SPACE_ACTOR, "user:trailing-space")
+
+        with pytest.raises(RuntimeError) as refusal:
+            alembic_command.downgrade(config, PRIOR_REVISION)
+        message = str(refusal.value)
+        assert "audit_logs.actor" in message, message
+        assert f"{len(_TRAILING_SPACE_ACTOR)} characters" in message, message
+
+        # Nothing narrowed, and the value still has its trailing space.
+        assert _widths(engine) == NEW_WIDTHS
+        with engine.connect() as conn:
+            kept = conn.execute(text("SELECT actor FROM audit_logs")).scalar_one()
+        assert kept == _TRAILING_SPACE_ACTOR and len(kept) == 81
+    finally:
+        engine.dispose()
 
 
 @requires_pg

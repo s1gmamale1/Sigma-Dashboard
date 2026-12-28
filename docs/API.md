@@ -621,11 +621,17 @@ and a request whose row has moved is refused with the recheck's own **401 `Inval
 `Invalid token` for the legacy bearer route), which refunds its reservation. No lock is taken and no
 bcrypt runs for that check: it is a digest compare against the hash already in hand.
 
-A genuinely wrong current password against an **unchanged** stored password is unaffected: still
-**400**, still charged, still **429** on the fifth attempt — including when the acting session was
-revoked in the meantime, because the revocation does not move the password column. On SQLite the
-same race was already a 401 (its lock-free `SELECT` let the loser read the *old* hash and the
-recheck catch it one step later); the two engines now refuse it in the same place.
+A genuinely wrong current password against an **unchanged** stored password is unaffected: five such
+attempts still answer **400** and are still charged, and the **sixth** is the **429** — including
+when the acting session was revoked in the meantime, because the revocation does not move the
+password column.
+
+The two engines also used to disagree about *when* the race was caught, and only one of the two
+timings was ever a 401. A rotation that committed **after** the row read lost the compare-and-swap
+(PostgreSQL) or was caught by the pre-commit recheck (SQLite), either way a 401. A rotation that
+committed **before** the row read was a charged **400 on both engines**: PostgreSQL's `FOR UPDATE`
+made the loser read the new hash, and on SQLite that lock-free `SELECT` read it too. Both timings are
+now refused in the same place, by the digest compare above.
 
 #### Long usernames can be audited
 
@@ -640,8 +646,12 @@ The columns are now `varchar(120)` and `varchar(125)` — exactly the username a
 username — widened on an existing database by migration `0006_audit_log_widths`. Widening a
 `varchar` is a catalogue-only change: no rewrite, no revalidation, every stored value untouched. Its
 **downgrade refuses** rather than truncating: if any stored `actor` is longer than 80 characters or
-any `resource` longer than 120, it names every breach and alters nothing. `UserCreate.username`
-stays at 120; no request shape, response shape or status changes.
+any `resource` longer than 120, it names every breach and alters nothing. It takes
+`LOCK TABLE audit_logs IN ACCESS EXCLUSIVE MODE` before either length scan and holds it through both
+ALTERs, because narrowing without a `USING` clause silently discards excess **trailing spaces** — so
+a row inserted between an unlocked scan and the ALTER would be shortened with no error. The ALTERs
+take that lock anyway; only the moment it is acquired moves. `UserCreate.username` stays at 120; no
+request shape, response shape or status changes.
 
 #### A session whose account is deleted mid-request answers 401, not 500
 
