@@ -10,11 +10,14 @@ Four findings from the W5 admin-write gate are regressed here.
    `PATCH /users/{id}`**. The fix takes `_lock_user_removals`, the advisory lock
    `delete_user` already used, in `update_user` too whenever the payload could remove an
    admin — so the second transaction reads the count after the first committed and gets
-   the 409 that already existed. The races below hold the window open deterministically
-   by parking every transaction at a barrier in `_lock_user_rows`, which is the first
+   the 409 that already existed. The same-actor races below hold the window open by
+   parking every transaction at a barrier in `_lock_user_rows`, which is the first
    statement of the write transaction on **both** the pre-fix and post-fix code: pre-fix
    they are released together and both commit; post-fix only the advisory-lock winner
-   ever arrives and the barrier simply times out.
+   ever arrives and the barrier simply times out. The three-lane race, where one lane's
+   row is uncontended and so would otherwise commit first by luck, instead *parks* that
+   lane after its aggregate read and releases it last, which is the one order the defect
+   shows in.
 
 2. **`create_user` could commit after its credential expired (I-1).** Production
    sessions are `autoflush=False`, so the INSERT's first arrival at the server was inside
@@ -85,6 +88,17 @@ BUSY_TIMEOUT = 0.25
 
 #: Bound on "is the request blocked yet?" polling, in seconds.
 BLOCK_TIMEOUT = 20.0
+
+#: How long a deliberately parked request may stay parked, in seconds. The test releases
+#: it itself; this is only the backstop that keeps a broken hook from hanging the suite.
+PARK_SECONDS = 20.0
+#: The head start each later lane is given before the parked one is released, in seconds.
+#: Enough for the pre-fix code to commit, and expected to expire unused once the write is
+#: serialized, so it is paid at most twice per race.
+HEAD_START_SECONDS = 2.0
+#: Bound on the final join of every lane, in seconds. Once the hold is released they all
+#: have to finish; this is what turns "still parked" into a failure instead of a hang.
+JOIN_SECONDS = 30.0
 
 
 # --------------------------------------------------------------------------- #
@@ -284,6 +298,55 @@ def test_three_admins_retiring_themselves_at_once_leave_one_active_admin(file_en
     assert not breaches, f"{breaches} (responses {out}, all inside at once: {state['together']})"
 
 
+def park_after_the_admin_count_read(monkeypatch, path: str) -> dict:
+    """Park the request for `path` immediately after its `_active_admin_count` read.
+
+    Releasing three lanes from one barrier and letting the scheduler finish them in
+    whatever order it likes does not reproduce the defect: the lane whose row nobody
+    contends almost always commits *first*, after which the remaining two read the
+    aggregate serially and the floor holds by accident. The hazard needs the opposite
+    order — the lane that read `3` has to be the **last** to commit — so it is forced
+    here rather than hoped for.
+
+    The hook has to tell the lanes apart, and it cannot do that from the thread that
+    called `client.patch`: FastAPI runs a sync endpoint in its own worker thread, so the
+    caller's thread name is not the route body's. `request_credential` is the first thing
+    every one of these routes calls and it *does* run on the worker thread, so the
+    request path is stashed there, in a thread-local the hook then reads. Keying on the
+    path rather than on a header keeps the requests the production client would send.
+
+    Returns the handles: `held` is set once that lane is parked, `release` lets it go,
+    and `order` records each lane's arrival for the failure message.
+    """
+    held = threading.Event()
+    release = threading.Event()
+    lane = threading.local()
+    order: list[str] = []
+    guard = threading.Lock()
+    original_count = routes._active_admin_count
+    original_credential = routes.request_credential
+
+    def credential(request):
+        lane.path = request.url.path
+        return original_credential(request)
+
+    def hooked(db):
+        count = original_count(db)
+        parked = getattr(lane, "path", None) == path
+        with guard:
+            order.append(f"{getattr(lane, 'path', '?')}{' (parked)' if parked else ''}")
+        if parked:
+            held.set()
+            # Bounded: on the fixed code this lane holds the advisory lock and the test
+            # releases it, but a hook that could wait forever is a suite that hangs.
+            release.wait(timeout=PARK_SECONDS)
+        return count
+
+    monkeypatch.setattr(routes, "request_credential", credential)
+    monkeypatch.setattr(routes, "_active_admin_count", hooked)
+    return {"held": held, "release": release, "order": order}
+
+
 @requires_pg
 def test_a_delete_racing_two_other_admins_demoting_themselves_leaves_one(file_env, monkeypatch):
     """Three admins, three removals that together cover all three — and one must lose.
@@ -296,6 +359,17 @@ def test_a_delete_racing_two_other_admins_demoting_themselves_leaves_one(file_en
     active admins, all three see a survivor that another lane is about to remove, and the
     floor reaches **zero** with no account left that could reach this route to undo it.
 
+    The order is forced, because the defect only shows in one of them. `admin`'s
+    self-demotion — the lane whose row nobody else touches — is parked right after it
+    reads the aggregate as 3. The delete runs, then `admin2`'s self-demotion, each given
+    a bounded head start; only then is the parked lane released, so it commits *last*,
+    against a count that two commits have already invalidated. Pre-fix nothing stops it:
+    the delete removes one admin, `admin2` retires itself against the count the delete
+    left, and the released lane retires `admin` against its stale 3 — **zero** active
+    admins. Post-fix `_lock_user_removals` is taken ahead of every row lock, so the
+    parked lane holds the advisory lock, the other two are still queued behind it when
+    their head starts expire, and they run after it in whatever order the lock grants.
+
     Serialized on the one key the outcome is always two successes and one coded refusal,
     whichever order the three arrive in: the third removal either finds a single admin
     left (**409**) or finds that its own actor has just been demoted (**403**). The
@@ -307,35 +381,59 @@ def test_a_delete_racing_two_other_admins_demoting_themselves_leaves_one(file_en
         ids = {name: user_id(db, name) for name in ("admin", "admin2", "manager")}
     assert active_admins(factory) == 3
 
-    state = gate_at_the_user_lock(monkeypatch, 3)
-    before = deadlocks(factory)
-    out, alive = run_race(
-        [
-            (
-                "admin2-deletes-manager",
-                lambda: client.delete(
-                    f"/api/v1/users/{ids['manager']}", headers=headers(settings, "admin2")
-                ),
-            ),
-            (
-                "admin-self-demotes",
-                lambda: client.patch(
-                    f"/api/v1/users/{ids['admin']}",
-                    json={"role": "viewer"},
-                    headers=headers(settings, "admin"),
-                ),
-            ),
-            (
-                "admin2-self-demotes",
-                lambda: client.patch(
-                    f"/api/v1/users/{ids['admin2']}",
-                    json={"role": "viewer"},
-                    headers=headers(settings, "admin2"),
-                ),
-            ),
-        ],
-        state,
+    park = park_after_the_admin_count_read(monkeypatch, f"/api/v1/users/{ids['admin']}")
+    out: dict = {}
+
+    def lane(tag, call):
+        def run() -> None:
+            response = call()
+            out[tag] = (response.status_code, response.text[:200])
+
+        return threading.Thread(target=run, name=f"race-{tag}", daemon=True)
+
+    parked = lane(
+        "admin-self-demotes",
+        lambda: client.patch(
+            f"/api/v1/users/{ids['admin']}",
+            json={"role": "viewer"},
+            headers=headers(settings, "admin"),
+        ),
     )
+    deleting = lane(
+        "admin2-deletes-manager",
+        lambda: client.delete(
+            f"/api/v1/users/{ids['manager']}", headers=headers(settings, "admin2")
+        ),
+    )
+    demoting = lane(
+        "admin2-self-demotes",
+        lambda: client.patch(
+            f"/api/v1/users/{ids['admin2']}",
+            json={"role": "viewer"},
+            headers=headers(settings, "admin2"),
+        ),
+    )
+
+    before = deadlocks(factory)
+    threads = [parked, deleting, demoting]
+    try:
+        parked.start()
+        assert park["held"].wait(timeout=PARK_SECONDS), (
+            "the self-demotion never reached its admin-count read"
+        )
+        # A head start each, in this order, and a join rather than a sleep so the pre-fix
+        # code really does commit both before the parked lane is let go. Post-fix both are
+        # queued behind the advisory lock and these two waits simply expire — joining them
+        # without a bound would deadlock the test against its own hold.
+        for thread in (deleting, demoting):
+            thread.start()
+            thread.join(timeout=HEAD_START_SECONDS)
+    finally:
+        # Nothing may stay parked, whatever happened above.
+        park["release"].set()
+    for thread in threads:
+        thread.join(timeout=JOIN_SECONDS)
+    alive = [thread.name for thread in threads if thread.is_alive()]
     after = deadlocks(factory)
 
     codes = sorted(status for status, _ in out.values())
@@ -348,7 +446,7 @@ def test_a_delete_racing_two_other_admins_demoting_themselves_leaves_one(file_en
         breaches.append(f"a lane answered something other than a coded refusal: {refusals}")
     if remaining != 1:
         breaches.append(f"{remaining} active admin(s) remain, expected 1")
-    assert not breaches, f"{breaches} (responses {out}, all inside at once: {state['together']})"
+    assert not breaches, f"{breaches} (responses {out}, arrivals {park['order']})"
 
 
 def test_every_write_that_reads_the_admin_floor_is_serialized_on_one_key():

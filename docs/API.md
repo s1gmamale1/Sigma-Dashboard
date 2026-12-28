@@ -626,12 +626,34 @@ attempts still answer **400** and are still charged, and the **sixth** is the **
 when the acting session was revoked in the meantime, because the revocation does not move the
 password column.
 
-The two engines also used to disagree about *when* the race was caught, and only one of the two
-timings was ever a 401. A rotation that committed **after** the row read lost the compare-and-swap
-(PostgreSQL) or was caught by the pre-commit recheck (SQLite), either way a 401. A rotation that
-committed **before** the row read was a charged **400 on both engines**: PostgreSQL's `FOR UPDATE`
-made the loser read the new hash, and on SQLite that lock-free `SELECT` read it too. Both timings are
-now refused in the same place, by the digest compare above.
+Which *timing* of the rotation is caught where differs by engine, and only one timing changed. A
+rotation that committed **before** the row read was a charged **400 on both engines** — PostgreSQL's
+`FOR UPDATE` made the loser read the new hash, and on SQLite that lock-free `SELECT` read it too —
+and that is the timing the early digest compare above now refuses, as an unbilled 401. A rotation
+that committed **after** the row read is unchanged: on SQLite it is still caught later, by the
+pre-commit credential recheck or by the conditional `UPDATE`'s own `password_hash` predicate, and on
+PostgreSQL it cannot happen at all, because the row lock the read takes holds until this request
+commits, so a competing rotation waits rather than committing inside the window.
+
+#### The legacy change-password route now spends the same budget
+
+`POST /api/v1/auth/change-password` took **no** rate-limit reservation at all, while
+`POST /api/v1/platform/auth/change-password` took one — so the limit the platform route enforces
+could simply be stepped around. Both routes are reachable with a session cookie (`get_current_user`
+accepts a cookie as well as a bearer token), so the very same session the platform route had just
+answered `429` to could keep guessing its current password through the legacy path, 400 after 400,
+and could still commit a real password change while the platform route stayed throttled. The 401
+refund described above could never reach it either, because there was nothing to refund.
+
+Both routes now share one helper, `password_change_budget`, exactly as they already shared
+`apply_password_change`: it reserves the slot before the write, answers `429` when the reservation is
+refused, charges a slot for a `400` and nothing else, and releases in a `finally`. So on the legacy
+route five wrong current passwords answer **400** and the sixth answers
+**`429 Too many attempts — try again in a minute`**, in the legacy route's own `{data, meta, error}`
+envelope; exhausting either change-password route — or either login — answers `429` on the other; and
+a `401` or a success on the legacy route still spends nothing. Nothing else about the legacy route
+changes: the request body, the `Envelope[MeOut]` success payload, the 400, the 401s, the session
+revocation and the audit entry are all as they were, and the platform route's behaviour is unchanged.
 
 #### Long usernames can be audited
 
@@ -775,3 +797,10 @@ transaction — the caller's own session included on a self-change — so each o
 
 Login rate limit: 5 **failed** attempts per client per 60s; the 6th is `429` (valid credentials
 included, until the window passes). Successful logins never spend the budget.
+
+That is **one** budget per client, not one per route: `POST /auth/login`,
+`POST /platform/auth/login`, `POST /auth/change-password` and
+`POST /platform/auth/change-password` all draw on it, so exhausting any one of them answers `429` on
+all four until the window passes. On either change-password route only a **wrong current password**
+(`400`) spends a slot — a success and every `401` refund theirs — and the `429` comes back in that
+route's usual envelope.

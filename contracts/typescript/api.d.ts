@@ -157,6 +157,11 @@ export interface paths {
         /**
          * Change your own password
          * @description Set a new password, clear the temp-password flag, and require a fresh login.
+         *
+         *     Failed attempts spend the same per-client budget as failed logins, through the same
+         *     `password_change_budget` helper the platform route uses, so this route cannot be
+         *     used to grind a current password and cannot be used to work around the other
+         *     route's limit. A success costs nothing.
          */
         post: operations["change_password_api_v1_auth_change_password_post"];
         delete?: never;
@@ -603,8 +608,9 @@ export interface paths {
          *     password puts an account in. The cookie session plus `X-CSRF-Token` is the only way in
          *     (CSRF is enforced inside `get_current_user`); a bearer-authenticated caller is refused
          *     here and uses the legacy `/api/v1/auth/change-password`, so this route can never be
-         *     driven by a token that the password write is about to invalidate anyway. Shares
-         *     `apply_password_change` with that legacy route, so the two cannot drift. On success
+         *     driven by a token that the password write is about to invalidate anyway. Shares both
+         *     `apply_password_change` and `password_change_budget` with that legacy route, so the
+         *     two cannot drift on the write or on the rate limit. On success
          *     every session is revoked — this one included — so the cookies are cleared and the
          *     caller signs in again.
          */
@@ -4783,6 +4789,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Too many failed attempts from this client; try again in a minute. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Envelope"];
                 };
             };
         };

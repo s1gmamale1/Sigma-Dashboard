@@ -8338,7 +8338,7 @@
     },
     "/api/v1/auth/change-password": {
       "post": {
-        "description": "Set a new password, clear the temp-password flag, and require a fresh login.",
+        "description": "Set a new password, clear the temp-password flag, and require a fresh login.\n\nFailed attempts spend the same per-client budget as failed logins, through the same\n`password_change_budget` helper the platform route uses, so this route cannot be\nused to grind a current password and cannot be used to work around the other\nroute's limit. A success costs nothing.",
         "operationId": "change_password_api_v1_auth_change_password_post",
         "requestBody": {
           "content": {
@@ -8390,6 +8390,16 @@
               }
             },
             "description": "Validation Error"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "Too many failed attempts from this client; try again in a minute."
           }
         },
         "security": [
@@ -9386,7 +9396,7 @@
     },
     "/api/v1/platform/auth/change-password": {
       "post": {
-        "description": "Rotate your own password from the cookie session (temp-password screen included).\n\nDepends on `get_current_user`, not `require_view`: this is the one write that must stay\nreachable while `must_change_password` is set, which is exactly the state a temp\npassword puts an account in. The cookie session plus `X-CSRF-Token` is the only way in\n(CSRF is enforced inside `get_current_user`); a bearer-authenticated caller is refused\nhere and uses the legacy `/api/v1/auth/change-password`, so this route can never be\ndriven by a token that the password write is about to invalidate anyway. Shares\n`apply_password_change` with that legacy route, so the two cannot drift. On success\nevery session is revoked — this one included — so the cookies are cleared and the\ncaller signs in again.",
+        "description": "Rotate your own password from the cookie session (temp-password screen included).\n\nDepends on `get_current_user`, not `require_view`: this is the one write that must stay\nreachable while `must_change_password` is set, which is exactly the state a temp\npassword puts an account in. The cookie session plus `X-CSRF-Token` is the only way in\n(CSRF is enforced inside `get_current_user`); a bearer-authenticated caller is refused\nhere and uses the legacy `/api/v1/auth/change-password`, so this route can never be\ndriven by a token that the password write is about to invalidate anyway. Shares both\n`apply_password_change` and `password_change_budget` with that legacy route, so the\ntwo cannot drift on the write or on the rate limit. On success\nevery session is revoked — this one included — so the cookies are cleared and the\ncaller signs in again.",
         "operationId": "session_change_password_api_v1_platform_auth_change_password_post",
         "requestBody": {
           "content": {
