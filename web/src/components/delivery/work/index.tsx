@@ -6,17 +6,60 @@
  * the router param again. The task record is its own route under the same shell
  * and takes both ids.
  *
- * Board rules fixed here for the later stage: four columns in
- * `TASK_STATUSES` order from `order=board`, the add control on Todo only, and no
- * text search — the API has no task search and a client-side one would filter
- * the page rather than the project.
+ * Three rules shape everything below:
+ *
+ * - **The columns are the server's.** Four columns in `TASK_STATUSES` order
+ *   from `order=board`, and every card sits in the column its own `status`
+ *   names. Nothing is bucketed, counted or ordered by a client-side guess.
+ * - **Authority is the server's.** Moves come from `allowed_status_targets`,
+ *   submit/accept/reopen from `allowed_actions`, edits from `editable_fields`.
+ *   No control is derived from a role.
+ * - **Totals are honest.** The board states what it has loaded against the
+ *   server's `total`, and says when the page is capped — it never implies the
+ *   page it holds is the project.
+ *
+ * There is no text search: `/tasks` has none, and a client-side filter would
+ * search the page rather than the project.
  */
-import { useParams } from "react-router-dom";
+import { useMemo, useState } from "react";
+import { Link, useParams } from "react-router-dom";
 
 import NotFoundPage from "../../../routes/NotFoundPage";
-import { TASK_STATUSES, parseRecordId, useProjectTasks, useTask } from "../../../lib/deliveryApi";
+import {
+  TASK_STATUSES,
+  deliveryApi,
+  parseRecordId,
+  projectReadKeys,
+  useDeliveryWrite,
+  useProject,
+  useProjectMembers,
+  useProjectMilestones,
+  useProjectProgress,
+  useProjectTasks,
+  useTask,
+  type DeliveryWrite,
+  type MemberList,
+  type MilestoneList,
+  type ProgressOut,
+  type TaskCreate,
+  type TaskDetail,
+  type TaskListParams,
+  type TaskOut,
+  type TaskPatch,
+  type TaskRefs,
+  type TaskStatus,
+} from "../../../lib/deliveryApi";
+import { formatTimestamp } from "../../w3/primitives";
 import { ScreenState, useWorkspaceContext } from "../project";
-import { useMobileReadOnly } from "../shared";
+import {
+  AcceptDialog,
+  ActionButton,
+  Dialog,
+  ReopenDialog,
+  deliveryMessage,
+  resolveAction,
+  useMobileReadOnly,
+} from "../shared";
 import "./work.css";
 
 export interface WorkBoardProps {
@@ -28,31 +71,1065 @@ export interface TaskRecordProps {
   taskId: number;
 }
 
-export function WorkBoard({ projectId }: WorkBoardProps) {
-  const tasks = useProjectTasks(projectId, { order: "board", limit: 100 });
-  const readOnly = useMobileReadOnly();
+const STATUS_LABEL: Record<TaskStatus, string> = {
+  todo: "Todo",
+  in_progress: "In progress",
+  in_review: "In review",
+  accepted: "Accepted",
+};
+
+/** One page of the board. The route's own ceiling is 100. */
+const BOARD_PAGE = 50;
+const BOARD_MAX = 100;
+
+/** The two statuses `TaskPatch.status` accepts; the rest move through actions. */
+const PATCHABLE = ["todo", "in_progress"] as const;
+type PatchableStatus = (typeof PATCHABLE)[number];
+
+/** Narrows a status to the pair `TaskPatch.status` will actually take. */
+function isPatchable(status: TaskStatus): status is PatchableStatus {
+  return (PATCHABLE as readonly TaskStatus[]).includes(status);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Writes                                                                      */
+/* -------------------------------------------------------------------------- */
+
+interface TaskWrites {
+  patch: DeliveryWrite<{ task: TaskRefs; body: TaskPatch }, TaskOut>;
+  create: DeliveryWrite<{ body: TaskCreate }, TaskOut>;
+  submit: DeliveryWrite<{ task: TaskRefs; note: string }, TaskOut>;
+  accept: DeliveryWrite<{ task: TaskRefs; note: string }, TaskOut>;
+  reopen: DeliveryWrite<{ task: TaskRefs; reason: string }, TaskOut>;
+  commit: DeliveryWrite<{ task: TaskRefs; reason: string; on: boolean }, TaskOut>;
+}
+
+/**
+ * Every write the two screens make, in one place.
+ *
+ * `If-Match` is always the **task's** own version, because the task row is what
+ * each of these routes guards, and the version comes from the record the screen
+ * is showing — not from a cached copy of something else. Every write invalidates
+ * the whole project's reads: a write response carries no `allowed_actions`, so
+ * the screen's authority has to be read again.
+ */
+function useTaskWrites(projectId: number): TaskWrites {
+  const invalidate = () => projectReadKeys(projectId);
+  return {
+    patch: useDeliveryWrite<{ task: TaskRefs; body: TaskPatch }, TaskOut>({
+      run: (v, ctx) =>
+        deliveryApi.patchTask(projectId, v.task.id, v.body, { ifMatch: v.task.version, idempotencyKey: ctx.idempotencyKey }),
+      invalidate,
+    }),
+    create: useDeliveryWrite<{ body: TaskCreate }, TaskOut>({
+      // A create guards nothing, so it carries no `If-Match`; the key alone is
+      // what makes a retry after a timeout safe.
+      run: (v, ctx) => deliveryApi.createTask(projectId, v.body, { idempotencyKey: ctx.idempotencyKey }),
+      invalidate,
+    }),
+    submit: useDeliveryWrite<{ task: TaskRefs; note: string }, TaskOut>({
+      run: (v, ctx) =>
+        deliveryApi.submitTask(projectId, v.task.id, { note: v.note }, { ifMatch: v.task.version, idempotencyKey: ctx.idempotencyKey }),
+      invalidate,
+    }),
+    accept: useDeliveryWrite<{ task: TaskRefs; note: string }, TaskOut>({
+      run: (v, ctx) =>
+        deliveryApi.acceptTask(projectId, v.task.id, { note: v.note }, { ifMatch: v.task.version, idempotencyKey: ctx.idempotencyKey }),
+      invalidate,
+    }),
+    reopen: useDeliveryWrite<{ task: TaskRefs; reason: string }, TaskOut>({
+      run: (v, ctx) =>
+        deliveryApi.reopenTask(projectId, v.task.id, { reason: v.reason }, { ifMatch: v.task.version, idempotencyKey: ctx.idempotencyKey }),
+      invalidate,
+    }),
+    commit: useDeliveryWrite<{ task: TaskRefs; reason: string; on: boolean }, TaskOut>({
+      run: (v, ctx) => {
+        const headers = { ifMatch: v.task.version, idempotencyKey: ctx.idempotencyKey };
+        return v.on
+          ? deliveryApi.commitTask(projectId, v.task.id, { reason: v.reason }, headers)
+          : deliveryApi.uncommitTask(projectId, v.task.id, { reason: v.reason }, headers);
+      },
+      invalidate,
+    }),
+  };
+}
+
+/**
+ * One write's outcome, as a live region.
+ *
+ * Always mounted so the announcement is reliable, contents conditional, and out
+ * of the layout while empty (`:empty` in the sheet) so no gapped grid parent
+ * pays a track for it.
+ */
+function WriteNotice({ write, label }: { write: { error: unknown; retry: () => unknown }; label: string }) {
+  const detail = deliveryMessage(write.error);
   return (
-    <section className="delivery-board" aria-label="Work board" data-read-only={readOnly ? "true" : undefined}>
-      <ScreenState state={tasks} empty="No tasks on this project." ready={() => (
-        <div className="delivery-board__columns">
-          {/* Stage 3 fills each column from `tasks.data.items`. The columns and
-              their order are fixed here so the board and the task record agree. */}
-          {TASK_STATUSES.map((status) => (
-            <div key={status} className="delivery-board__column" data-status={status} />
+    <div className="delivery-work__notice" role="alert" data-label={label}>
+      {detail ? (
+        <>
+          <p className="delivery-work__notice-text">{detail.message}</p>
+          {detail.hint ? <p className="support">{detail.hint}</p> : null}
+          {detail.retryable ? (
+            <button type="button" className="action action--quiet" onClick={() => void write.retry()}>
+              Try again
+            </button>
+          ) : null}
+        </>
+      ) : null}
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* The board                                                                   */
+/* -------------------------------------------------------------------------- */
+
+export function WorkBoard({ projectId }: WorkBoardProps) {
+  const readOnly = useMobileReadOnly();
+  const [limit, setLimit] = useState(BOARD_PAGE);
+  const [milestoneId, setMilestoneId] = useState<number | null>(null);
+  const [assigneeId, setAssigneeId] = useState<number | null>(null);
+  const [committed, setCommitted] = useState<boolean | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [accepting, setAccepting] = useState<TaskRefs | null>(null);
+  const [reopening, setReopening] = useState<TaskRefs | null>(null);
+
+  const params = useMemo<TaskListParams>(
+    () => ({
+      // Only filters `/tasks` really has. `status` is deliberately absent: the
+      // board *is* the four statuses, so filtering one away would empty a column
+      // the screen still draws.
+      order: "board",
+      limit,
+      offset: 0,
+      milestone_id: milestoneId,
+      assignee_user_id: assigneeId,
+      committed,
+    }),
+    [limit, milestoneId, assigneeId, committed],
+  );
+  const tasks = useProjectTasks(projectId, params);
+  const milestones = useProjectMilestones(projectId);
+  const members = useProjectMembers(projectId);
+  const project = useProject(projectId);
+  const writes = useTaskWrites(projectId);
+
+  /** A filter change starts the board again: a wider page of the old filter is
+      not a page of the new one. */
+  const refilter = (apply: () => void) => {
+    apply();
+    setLimit(BOARD_PAGE);
+  };
+
+  return (
+    <div className="delivery-board" data-read-only={readOnly ? "true" : undefined}>
+      <BoardFilters
+        milestones={milestones.data}
+        members={members.data}
+        milestoneId={milestoneId}
+        assigneeId={assigneeId}
+        committed={committed}
+        onMilestone={(value) => refilter(() => setMilestoneId(value))}
+        onAssignee={(value) => refilter(() => setAssigneeId(value))}
+        onCommitted={(value) => refilter(() => setCommitted(value))}
+      />
+      <WriteNotice write={writes.patch} label="move" />
+      <WriteNotice write={writes.submit} label="submit" />
+      <ScreenState
+        state={tasks}
+        empty="No tasks on this project."
+        ready={(data) => (
+          <>
+            <div className="delivery-board__columns">
+              {TASK_STATUSES.map((status) => {
+                const items = data.items.filter((task) => task.status === status);
+                const weight = items.reduce((sum, task) => sum + task.weight, 0);
+                const whole = data.items.length >= data.total;
+                return (
+                  <section key={status} className="delivery-board__column" data-status={status} aria-label={STATUS_LABEL[status]}>
+                    <header className="delivery-board__column-head">
+                      <h3 className="delivery-board__column-title">{STATUS_LABEL[status]}</h3>
+                      <p className="support">
+                        {whole ? `${items.length} tasks` : `${items.length} shown`} · {weight}w
+                      </p>
+                      {status === "todo" && !readOnly ? (
+                        <ActionButton
+                          action={project.data?.allowed_actions["task.create"]}
+                          className="action action--quiet"
+                          onClick={() => setCreating(true)}
+                        >
+                          Add a task
+                        </ActionButton>
+                      ) : null}
+                    </header>
+                    {items.length === 0 ? (
+                      <p className="support delivery-board__empty">Nothing in this column.</p>
+                    ) : (
+                      <ul className="delivery-board__cards">
+                        {items.map((task) => (
+                          <BoardCard
+                            key={task.id}
+                            task={task}
+                            readOnly={readOnly}
+                            writes={writes}
+                            onAccept={() => setAccepting(task)}
+                            onReopen={() => setReopening(task)}
+                          />
+                        ))}
+                      </ul>
+                    )}
+                  </section>
+                );
+              })}
+            </div>
+            <BoardTotals
+              shown={data.items.length}
+              total={data.total}
+              limit={limit}
+              busy={tasks.isFetching}
+              onMore={() => setLimit(Math.min(BOARD_MAX, limit + BOARD_PAGE))}
+            />
+          </>
+        )}
+      />
+      <CreateTaskDialog
+        open={creating && !readOnly}
+        onClose={() => setCreating(false)}
+        milestones={milestones.data}
+        members={members.data}
+        write={writes.create}
+      />
+      <AcceptDialog
+        open={accepting !== null}
+        taskTitle={accepting?.title ?? ""}
+        onClose={() => setAccepting(null)}
+        pending={writes.accept.pending}
+        error={writes.accept.error}
+        onRetry={() => void writes.accept.retry()}
+        onConfirm={async (note) => {
+          if (!accepting) return false;
+          return (await writes.accept.submit({ task: accepting, note })).ok;
+        }}
+      />
+      <ReopenDialog
+        open={reopening !== null}
+        taskTitle={reopening?.title ?? ""}
+        onClose={() => setReopening(null)}
+        pending={writes.reopen.pending}
+        error={writes.reopen.error}
+        onRetry={() => void writes.reopen.retry()}
+        onConfirm={async (reason) => {
+          if (!reopening) return false;
+          return (await writes.reopen.submit({ task: reopening, reason })).ok;
+        }}
+      />
+    </div>
+  );
+}
+
+/**
+ * What the board loaded, against what the server says exists.
+ *
+ * The limit is the route's own ceiling, so past it the honest answer is to say
+ * the board is capped and point at the filters — not to paginate four columns
+ * against each other, where "page 2" would mean four different things.
+ */
+function BoardTotals({
+  shown,
+  total,
+  limit,
+  busy,
+  onMore,
+}: {
+  shown: number;
+  total: number;
+  limit: number;
+  busy: boolean;
+  onMore: () => void;
+}) {
+  const more = shown < total;
+  return (
+    <div className="delivery-board__totals">
+      <p className="support">
+        Showing {shown} of {total} tasks.
+      </p>
+      {more && limit < BOARD_MAX ? (
+        <button
+          type="button"
+          className="action action--quiet"
+          aria-disabled={busy ? true : undefined}
+          onClick={() => {
+            if (busy) return;
+            onMore();
+          }}
+        >
+          Load more tasks
+        </button>
+      ) : null}
+      {more && limit >= BOARD_MAX ? (
+        <p className="support">The board shows the first {BOARD_MAX}. Narrow it with the filters above.</p>
+      ) : null}
+    </div>
+  );
+}
+
+function BoardFilters({
+  milestones,
+  members,
+  milestoneId,
+  assigneeId,
+  committed,
+  onMilestone,
+  onAssignee,
+  onCommitted,
+}: {
+  milestones: MilestoneList | undefined;
+  members: MemberList | undefined;
+  milestoneId: number | null;
+  assigneeId: number | null;
+  committed: boolean | null;
+  onMilestone: (value: number | null) => void;
+  onAssignee: (value: number | null) => void;
+  onCommitted: (value: boolean | null) => void;
+}) {
+  return (
+    <div className="d-filters delivery-board__filters">
+      <label>
+        Milestone
+        <select
+          className="field"
+          value={milestoneId === null ? "" : String(milestoneId)}
+          onChange={(event) => onMilestone(event.target.value === "" ? null : Number(event.target.value))}
+        >
+          <option value="">All milestones</option>
+          {(milestones?.items ?? []).map((milestone) => (
+            <option key={milestone.id} value={milestone.id}>
+              {milestone.title}
+            </option>
           ))}
+        </select>
+      </label>
+      <label>
+        Assignee
+        <select
+          className="field"
+          value={assigneeId === null ? "" : String(assigneeId)}
+          onChange={(event) => onAssignee(event.target.value === "" ? null : Number(event.target.value))}
+        >
+          <option value="">Everyone</option>
+          {(members?.items ?? []).map((member) => (
+            <option key={member.id} value={member.user_id}>
+              {member.display_name}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label>
+        Commitment
+        <select
+          className="field"
+          value={committed === null ? "" : committed ? "yes" : "no"}
+          onChange={(event) => onCommitted(event.target.value === "" ? null : event.target.value === "yes")}
+        >
+          <option value="">Committed and not</option>
+          <option value="yes">Committed only</option>
+          <option value="no">Uncommitted only</option>
+        </select>
+      </label>
+    </div>
+  );
+}
+
+function BoardCard({
+  task,
+  readOnly,
+  writes,
+  onAccept,
+  onReopen,
+}: {
+  task: TaskRefs;
+  readOnly: boolean;
+  writes: TaskWrites;
+  onAccept: () => void;
+  onReopen: () => void;
+}) {
+  /**
+   * A move is a PATCH of `status`, which the contract allows only into `todo`
+   * or `in_progress` and which `task.update` authorizes. A target outside that
+   * pair is reached through its own action — submit, accept or reopen — so it is
+   * not offered twice.
+   */
+  const canUpdate = resolveAction(task.allowed_actions["task.update"]).visibility === "enabled";
+  const moves: PatchableStatus[] = canUpdate
+    ? task.allowed_status_targets.filter(
+        (target): target is PatchableStatus => isPatchable(target) && isPatchable(task.status),
+      )
+    : [];
+
+  return (
+    <li className="d-card delivery-board__card">
+      <div className="delivery-board__card-head">
+        <h4 className="delivery-board__card-title">
+          <Link to={String(task.id)}>{task.title}</Link>
+        </h4>
+        <span className="d-topic">{task.weight}w</span>
+      </div>
+      <p className="d-row__meta">
+        {task.assignee ? task.assignee.display_name : "Unassigned"}
+        {task.milestone ? ` · ${task.milestone.title}` : ""}
+      </p>
+      <div className="d-chips">
+        <span className={`chip ${task.committed ? "d-chip--ok" : "d-chip--none"}`}>
+          {task.committed ? "Committed" : "Uncommitted"}
+        </span>
+        {task.reopen_count > 0 ? <span className="chip d-chip--attn">Reopened ×{task.reopen_count}</span> : null}
+        {task.submitted_at ? <span className="d-topic">Submitted {formatTimestamp(task.submitted_at)}</span> : null}
+      </div>
+      {readOnly ? null : (
+        <div className="d-actions">
+          {moves.map((target) => (
+            <button
+              key={target}
+              type="button"
+              className="action action--quiet"
+              aria-disabled={writes.patch.pending ? true : undefined}
+              onClick={() => {
+                if (writes.patch.pending) return;
+                void writes.patch.submit({ task, body: { status: target } });
+              }}
+            >
+              Move to {STATUS_LABEL[target]}
+            </button>
+          ))}
+          <ActionButton
+            action={task.allowed_actions["task.submit"]}
+            className="action action--quiet"
+            pending={writes.submit.pending}
+            onClick={() => void writes.submit.submit({ task, note: "" })}
+          >
+            Submit for review
+          </ActionButton>
+          <ActionButton action={task.allowed_actions["task.accept"]} className="action action--quiet" onClick={onAccept}>
+            Accept
+          </ActionButton>
+          <ActionButton action={task.allowed_actions["task.reopen"]} className="action action--quiet" onClick={onReopen}>
+            Reopen
+          </ActionButton>
         </div>
-      )} />
+      )}
+    </li>
+  );
+}
+
+/**
+ * New task, from the Todo column only.
+ *
+ * The milestone and assignee choices are this project's own milestones and
+ * members — never a free-typed id, which is what `ASSIGNEE_NOT_MEMBER` exists
+ * to refuse.
+ */
+function CreateTaskDialog({
+  open,
+  onClose,
+  milestones,
+  members,
+  write,
+}: {
+  open: boolean;
+  onClose: () => void;
+  milestones: MilestoneList | undefined;
+  members: MemberList | undefined;
+  write: TaskWrites["create"];
+}) {
+  const [title, setTitle] = useState("");
+  const [description, setDescription] = useState("");
+  const [weight, setWeight] = useState("1");
+  const [milestoneId, setMilestoneId] = useState("");
+  const [assigneeId, setAssigneeId] = useState("");
+  const detail = deliveryMessage(write.error);
+  const fields = detail?.fields ?? {};
+  const weightNumber = Number(weight);
+  const usable = title.trim().length > 0 && Number.isFinite(weightNumber);
+
+  const send = () => {
+    if (write.pending || !usable) return;
+    void write
+      .submit({
+        body: {
+          title: title.trim(),
+          description,
+          weight: weightNumber,
+          milestone_id: milestoneId === "" ? null : Number(milestoneId),
+          assignee_user_id: assigneeId === "" ? null : Number(assigneeId),
+        },
+      })
+      .then((result) => {
+        if (!result.ok) return;
+        setTitle("");
+        setDescription("");
+        setWeight("1");
+        setMilestoneId("");
+        setAssigneeId("");
+        onClose();
+      });
+  };
+
+  return (
+    <Dialog
+      open={open}
+      busy={write.pending}
+      title="New task"
+      description="It starts in Todo, uncommitted, and is recorded against this project."
+      onClose={onClose}
+      footer={
+        <>
+          <button
+            type="button"
+            className="action action--quiet"
+            aria-disabled={write.pending ? true : undefined}
+            onClick={() => {
+              if (!write.pending) onClose();
+            }}
+          >
+            Cancel
+          </button>
+          <button type="button" className="action" aria-disabled={write.pending || !usable ? true : undefined} onClick={send}>
+            {write.pending ? "Creating…" : "Create task"}
+          </button>
+        </>
+      }
+    >
+      <div className="d-field">
+        <label htmlFor="new-task-title">Title</label>
+        <input
+          id="new-task-title"
+          className="field"
+          value={title}
+          readOnly={write.pending}
+          aria-invalid={fields.title ? true : undefined}
+          onChange={(event) => setTitle(event.target.value)}
+        />
+        {fields.title ? <p className="d-field__error">{fields.title}</p> : null}
+      </div>
+      <div className="d-field">
+        <label htmlFor="new-task-description">Description (optional)</label>
+        <textarea
+          id="new-task-description"
+          className="field"
+          rows={3}
+          value={description}
+          readOnly={write.pending}
+          onChange={(event) => setDescription(event.target.value)}
+        />
+      </div>
+      <div className="d-field">
+        <label htmlFor="new-task-weight">Weight</label>
+        <input
+          id="new-task-weight"
+          className="field"
+          type="number"
+          min={0}
+          value={weight}
+          readOnly={write.pending}
+          aria-invalid={fields.weight ? true : undefined}
+          onChange={(event) => setWeight(event.target.value)}
+        />
+        {fields.weight ? <p className="d-field__error">{fields.weight}</p> : null}
+      </div>
+      <div className="d-field">
+        <label htmlFor="new-task-milestone">Milestone</label>
+        <select
+          id="new-task-milestone"
+          className="field"
+          value={milestoneId}
+          onChange={(event) => setMilestoneId(event.target.value)}
+        >
+          <option value="">No milestone</option>
+          {(milestones?.items ?? []).map((milestone) => (
+            <option key={milestone.id} value={milestone.id}>
+              {milestone.title}
+            </option>
+          ))}
+        </select>
+      </div>
+      <div className="d-field">
+        <label htmlFor="new-task-assignee">Assignee</label>
+        <select
+          id="new-task-assignee"
+          className="field"
+          value={assigneeId}
+          onChange={(event) => setAssigneeId(event.target.value)}
+        >
+          <option value="">Unassigned</option>
+          {(members?.items ?? []).map((member) => (
+            <option key={member.id} value={member.user_id}>
+              {member.display_name}
+            </option>
+          ))}
+        </select>
+        {fields.assignee_user_id ? <p className="d-field__error">{fields.assignee_user_id}</p> : null}
+      </div>
+      <WriteNotice write={write} label="create" />
+    </Dialog>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* The task record                                                             */
+/* -------------------------------------------------------------------------- */
+
+export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
+  const task = useTask(projectId, taskId);
+  const progress = useProjectProgress(projectId);
+  const milestones = useProjectMilestones(projectId);
+  const members = useProjectMembers(projectId);
+  const readOnly = useMobileReadOnly();
+  const writes = useTaskWrites(projectId);
+  const [editing, setEditing] = useState(false);
+  const [accepting, setAccepting] = useState(false);
+  const [reopening, setReopening] = useState(false);
+  const [scoping, setScoping] = useState(false);
+
+  if (task.denied) return <NotFoundPage />;
+
+  return (
+    <article className="delivery-task" aria-label="Task record">
+      <ScreenState
+        state={task}
+        empty="This task is not available."
+        ready={(data) => (
+          <>
+            <header className="delivery-task__head">
+              <h2 className="delivery-task__title">{data.title}</h2>
+              <div className="d-chips">
+                <span className="chip d-chip--status">{STATUS_LABEL[data.status]}</span>
+                <span className="d-topic">{data.weight}w</span>
+                <span className={`chip ${data.committed ? "d-chip--ok" : "d-chip--none"}`}>
+                  {data.committed ? "Committed" : "Uncommitted"}
+                </span>
+                {data.reopen_count > 0 ? <span className="chip d-chip--attn">Reopened ×{data.reopen_count}</span> : null}
+              </div>
+            </header>
+
+            {readOnly ? null : (
+              <div className="d-actions delivery-task__actions">
+                <ActionButton
+                  action={data.allowed_actions["task.update"]}
+                  className="action action--quiet"
+                  onClick={() => setEditing(true)}
+                >
+                  Edit task
+                </ActionButton>
+                <ActionButton
+                  action={data.allowed_actions["task.submit"]}
+                  className="action action--quiet"
+                  pending={writes.submit.pending}
+                  onClick={() => void writes.submit.submit({ task: data, note: "" })}
+                >
+                  Submit for review
+                </ActionButton>
+                <ActionButton action={data.allowed_actions["task.accept"]} className="action" onClick={() => setAccepting(true)}>
+                  Accept
+                </ActionButton>
+                <ActionButton
+                  action={data.allowed_actions["task.reopen"]}
+                  className="action action--quiet"
+                  onClick={() => setReopening(true)}
+                >
+                  Reopen
+                </ActionButton>
+                <ActionButton
+                  action={data.allowed_actions[data.committed ? "task.uncommit" : "task.commit"]}
+                  className="action action--quiet"
+                  onClick={() => setScoping(true)}
+                >
+                  {data.committed ? "Take out of scope" : "Commit to scope"}
+                </ActionButton>
+              </div>
+            )}
+            <WriteNotice write={writes.submit} label="submit" />
+            <WriteNotice write={writes.patch} label="update" />
+            <WriteNotice write={writes.commit} label="scope" />
+
+            <section className="d-card delivery-task__facts" aria-label="Task fields">
+              <dl className="delivery-task__fields">
+                <Field label="Assignee" value={data.assignee?.display_name ?? "Unassigned"} />
+                <Field label="Milestone" value={data.milestone?.title ?? "No milestone"} />
+                <Field label="Weight" value={`${data.weight}w`} />
+                <Field label="Description" value={data.description === "" ? "No description" : data.description} />
+                <Field label="Created" value={formatTimestamp(data.created_at)} />
+                <Field label="Last changed" value={formatTimestamp(data.updated_at)} />
+                <Field
+                  label="Submitted"
+                  value={
+                    data.submitted_at
+                      ? `${formatTimestamp(data.submitted_at)}${data.submitted_by ? ` by ${data.submitted_by.display_name}` : ""}`
+                      : "Not submitted"
+                  }
+                />
+                <Field
+                  label="Accepted"
+                  value={
+                    data.accepted_at
+                      ? `${formatTimestamp(data.accepted_at)}${data.accepted_by ? ` by ${data.accepted_by.display_name}` : ""}`
+                      : "Not accepted"
+                  }
+                />
+              </dl>
+            </section>
+
+            <BaselineContext progress={progress.data} />
+
+            <section className="d-card delivery-task__history" aria-label="Task history">
+              <h3 className="d-card__title">History</h3>
+              {data.history.length === 0 ? (
+                <p className="support">Nothing has changed on this task yet.</p>
+              ) : (
+                <ul className="delivery-task__events">
+                  {data.history.map((event) => (
+                    <li key={event.id} className="delivery-task__event">
+                      <p className="d-row__title">{HISTORY_LABEL[event.kind] ?? event.kind}</p>
+                      <p className="d-row__meta">
+                        {event.actor ? event.actor.display_name : `User ${event.actor_user_id}`} ·{" "}
+                        {formatTimestamp(event.created_at)}
+                      </p>
+                      {event.reason ? <p className="support">{event.reason}</p> : null}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <p className="support">
+                Showing {data.history.length} of {data.history_total} recorded changes.
+              </p>
+            </section>
+
+            {editing && !readOnly ? (
+              <EditTaskDialog
+                task={data}
+                milestones={milestones.data}
+                members={members.data}
+                write={writes.patch}
+                onClose={() => setEditing(false)}
+              />
+            ) : null}
+
+            <AcceptDialog
+              open={accepting}
+              taskTitle={data.title}
+              onClose={() => setAccepting(false)}
+              pending={writes.accept.pending}
+              error={writes.accept.error}
+              onRetry={() => void writes.accept.retry()}
+              onConfirm={async (note) => (await writes.accept.submit({ task: data, note })).ok}
+            />
+            <ReopenDialog
+              open={reopening}
+              taskTitle={data.title}
+              onClose={() => setReopening(false)}
+              pending={writes.reopen.pending}
+              error={writes.reopen.error}
+              onRetry={() => void writes.reopen.retry()}
+              onConfirm={async (reason) => (await writes.reopen.submit({ task: data, reason })).ok}
+            />
+            <ScopeDialog
+              open={scoping}
+              committed={data.committed}
+              onClose={() => setScoping(false)}
+              write={writes.commit}
+              task={data}
+            />
+          </>
+        )}
+      />
+    </article>
+  );
+}
+
+const HISTORY_LABEL: Record<string, string> = {
+  baseline_set: "Baseline set",
+  task_committed: "Committed to scope",
+  task_uncommitted: "Taken out of scope",
+  weight_changed: "Weight changed",
+  task_removed: "Removed from scope",
+  reopened: "Reopened",
+};
+
+function Field({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="delivery-task__field">
+      <dt>{label}</dt>
+      <dd>{value}</dd>
+    </div>
+  );
+}
+
+/**
+ * The project's scope context behind this task.
+ *
+ * Completion is keyed on `complete`, never on a rounded ratio, and the screen
+ * shows `scope_changes` next to `scope_delta` because offsetting changes can
+ * leave the delta at zero while scope really did move.
+ */
+function BaselineContext({ progress }: { progress: ProgressOut | undefined }) {
+  if (!progress) return null;
+  const baseline = progress.baseline;
+  return (
+    <section className="d-card delivery-task__scope" aria-label="Scope and baseline">
+      <h3 className="d-card__title">Scope and baseline</h3>
+      <p>
+        {progress.complete ? "Complete" : "Not complete"} — {progress.ratio.numerator} of {progress.ratio.denominator}{" "}
+        committed weight accepted.
+      </p>
+      {baseline ? (
+        <p className="support">
+          Baseline {baseline.sequence}: {baseline.committed_weight}w over {baseline.committed_task_count} tasks, set{" "}
+          {formatTimestamp(baseline.created_at)}
+          {baseline.created_by ? ` by ${baseline.created_by.display_name}` : ""}.
+        </p>
+      ) : (
+        <p className="support">No baseline has been set on this project.</p>
+      )}
+      <p className="support">
+        {progress.scope_changes.total} scope changes since the baseline:{" "}
+        {progress.scope_changes.committed_weight_added}w added, {progress.scope_changes.committed_weight_removed}w removed,{" "}
+        {progress.scope_changes.weight_changed_count} re-weighted.
+        {progress.scope_delta ? ` Net ${progress.scope_delta.weight}w over ${progress.scope_delta.task_count} tasks.` : ""}
+      </p>
+      <p className="support">
+        {progress.reopens.total} reopen{progress.reopens.total === 1 ? "" : "s"} recorded on this project.
+      </p>
     </section>
   );
 }
 
-export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
-  const task = useTask(projectId, taskId);
-  if (task.denied) return <NotFoundPage />;
+/** The editable fields are exactly `editable_fields`, and nothing else. */
+const EDITABLE_LABEL: Record<string, string> = {
+  title: "Title",
+  description: "Description",
+  weight: "Weight",
+  milestone_id: "Milestone",
+  assignee_user_id: "Assignee",
+};
+
+function EditTaskDialog({
+  task,
+  milestones,
+  members,
+  write,
+  onClose,
+}: {
+  task: TaskDetail;
+  milestones: MilestoneList | undefined;
+  members: MemberList | undefined;
+  write: TaskWrites["patch"];
+  onClose: () => void;
+}) {
+  const [title, setTitle] = useState(task.title);
+  const [description, setDescription] = useState(task.description);
+  const [weight, setWeight] = useState(String(task.weight));
+  const [milestoneId, setMilestoneId] = useState(task.milestone_id === null ? "" : String(task.milestone_id));
+  const [assigneeId, setAssigneeId] = useState(task.assignee_user_id === null ? "" : String(task.assignee_user_id));
+  const editable = new Set(task.editable_fields.filter((field) => field in EDITABLE_LABEL));
+  const detail = deliveryMessage(write.error);
+  const fields = detail?.fields ?? {};
+
+  const send = () => {
+    if (write.pending) return;
+    const body: TaskPatch = {};
+    if (editable.has("title")) body.title = title;
+    if (editable.has("description")) body.description = description;
+    if (editable.has("weight")) body.weight = Number(weight);
+    if (editable.has("milestone_id")) body.milestone_id = milestoneId === "" ? null : Number(milestoneId);
+    if (editable.has("assignee_user_id")) body.assignee_user_id = assigneeId === "" ? null : Number(assigneeId);
+    void write.submit({ task, body }).then((result) => {
+      if (result.ok) onClose();
+    });
+  };
+
   return (
-    <article className="delivery-task" aria-label="Task record">
-      <ScreenState state={task} empty="This task is not available." ready={() => null} />
-    </article>
+    <Dialog
+      open
+      busy={write.pending}
+      title="Edit task"
+      description="Only the fields the server says you may change are shown."
+      onClose={onClose}
+      footer={
+        <>
+          <button
+            type="button"
+            className="action action--quiet"
+            aria-disabled={write.pending ? true : undefined}
+            onClick={() => {
+              if (!write.pending) onClose();
+            }}
+          >
+            Cancel
+          </button>
+          <button type="button" className="action" aria-disabled={write.pending ? true : undefined} onClick={send}>
+            {write.pending ? "Saving…" : "Save changes"}
+          </button>
+        </>
+      }
+    >
+      <form className="d-form" aria-label="Edit task" onSubmit={(event) => event.preventDefault()}>
+        {editable.has("title") ? (
+          <div className="d-field">
+            <label htmlFor="edit-task-title">Title</label>
+            <input
+              id="edit-task-title"
+              className="field"
+              value={title}
+              readOnly={write.pending}
+              onChange={(event) => setTitle(event.target.value)}
+            />
+            {fields.title ? <p className="d-field__error">{fields.title}</p> : null}
+          </div>
+        ) : null}
+        {editable.has("description") ? (
+          <div className="d-field">
+            <label htmlFor="edit-task-description">Description</label>
+            <textarea
+              id="edit-task-description"
+              className="field"
+              rows={3}
+              value={description}
+              readOnly={write.pending}
+              onChange={(event) => setDescription(event.target.value)}
+            />
+          </div>
+        ) : null}
+        {editable.has("weight") ? (
+          <div className="d-field">
+            <label htmlFor="edit-task-weight">Weight</label>
+            <input
+              id="edit-task-weight"
+              className="field"
+              type="number"
+              min={0}
+              value={weight}
+              readOnly={write.pending}
+              onChange={(event) => setWeight(event.target.value)}
+            />
+            {fields.weight ? <p className="d-field__error">{fields.weight}</p> : null}
+          </div>
+        ) : null}
+        {editable.has("milestone_id") ? (
+          <div className="d-field">
+            <label htmlFor="edit-task-milestone">Milestone</label>
+            <select
+              id="edit-task-milestone"
+              className="field"
+              value={milestoneId}
+              onChange={(event) => setMilestoneId(event.target.value)}
+            >
+              <option value="">No milestone</option>
+              {(milestones?.items ?? []).map((milestone) => (
+                <option key={milestone.id} value={milestone.id}>
+                  {milestone.title}
+                </option>
+              ))}
+            </select>
+          </div>
+        ) : null}
+        {editable.has("assignee_user_id") ? (
+          <div className="d-field">
+            <label htmlFor="edit-task-assignee">Assignee</label>
+            <select
+              id="edit-task-assignee"
+              className="field"
+              value={assigneeId}
+              onChange={(event) => setAssigneeId(event.target.value)}
+            >
+              <option value="">Unassigned</option>
+              {(members?.items ?? []).map((member) => (
+                <option key={member.id} value={member.user_id}>
+                  {member.display_name}
+                </option>
+              ))}
+            </select>
+            {fields.assignee_user_id ? <p className="d-field__error">{fields.assignee_user_id}</p> : null}
+          </div>
+        ) : null}
+        {editable.size === 0 ? <p className="support">There is nothing on this task you may change.</p> : null}
+      </form>
+      <WriteNotice write={write} label="update" />
+    </Dialog>
+  );
+}
+
+/** Commit and uncommit: one route each, one required reason, one dialog. */
+function ScopeDialog({
+  open,
+  committed,
+  onClose,
+  write,
+  task,
+}: {
+  open: boolean;
+  committed: boolean;
+  onClose: () => void;
+  write: TaskWrites["commit"];
+  task: TaskDetail;
+}) {
+  const [reason, setReason] = useState("");
+  const label = committed ? "Take out of scope" : "Commit to scope";
+  const empty = reason.trim().length === 0;
+
+  return (
+    <Dialog
+      open={open}
+      busy={write.pending}
+      title={label}
+      description={
+        committed
+          ? "Taking work out of scope is recorded against the project's baseline."
+          : "Committing work adds its weight to the project's committed scope."
+      }
+      onClose={onClose}
+      footer={
+        <>
+          <button
+            type="button"
+            className="action action--quiet"
+            aria-disabled={write.pending ? true : undefined}
+            onClick={() => {
+              if (!write.pending) onClose();
+            }}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="action"
+            aria-disabled={write.pending || empty ? true : undefined}
+            onClick={() => {
+              if (write.pending || empty) return;
+              void write.submit({ task, reason, on: !committed }).then((result) => {
+                if (result.ok) {
+                  setReason("");
+                  onClose();
+                }
+              });
+            }}
+          >
+            {write.pending ? "Saving…" : label}
+          </button>
+        </>
+      }
+    >
+      <div className="d-field">
+        <label htmlFor="scope-reason">Reason</label>
+        <textarea
+          id="scope-reason"
+          className="field"
+          rows={3}
+          value={reason}
+          readOnly={write.pending}
+          onChange={(event) => setReason(event.target.value)}
+        />
+      </div>
+      <WriteNotice write={write} label="scope" />
+    </Dialog>
   );
 }
 
