@@ -12,7 +12,11 @@ suite's runtime.
 What is proved here:
 
 - every refusal path exits nonzero and writes nothing at all — including an occupied
-  SQLite file with a partial schema, whose table list must survive the refusal;
+  SQLite file with a partial schema, whose table list must survive the refusal, and a
+  `dashboard.db` reached through a symlink;
+- the freshness guard covers *every* mapped table, not a hand-written subset: a row in
+  `background_jobs` or `reports` refuses, `audit_logs` refuses over anything but
+  bootstrap's own single row, and a bootstrap-only database is still seedable;
 - `SIGMA_E2E_PASSWORD` appears in neither stdout nor stderr;
 - all six accounts sign in through the real platform login;
 - the manifest's project and task ids are the ids the API serves;
@@ -29,20 +33,30 @@ What is proved here:
 import importlib.util
 import json
 from collections.abc import Iterator
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import create_engine, func, inspect, select, text
 from sqlalchemy.orm import Session
 
 from backend.app import ratelimit
 from backend.app.auth import create_access_token
+from backend.app.bootstrap import seed_db
 from backend.app.config import Settings, get_settings
-from backend.app.db import get_db
+from backend.app.db import Base, get_db
 from backend.app.main import create_app
-from backend.app.models import AttendanceRecord, AuthSession, DeliveryProject, Person, User
+from backend.app.models import (
+    AttendanceRecord,
+    AuditLog,
+    AuthSession,
+    BackgroundJob,
+    DeliveryProject,
+    Person,
+    Report,
+    User,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 PREFIX = "/api/v1/platform/projects"
@@ -232,8 +246,6 @@ def test_an_occupied_sqlite_file_is_refused_before_any_schema_is_created(
     `users` exists here, so a guard that checks the whole model list blindly would also
     have to survive the other tables being absent.
     """
-    from sqlalchemy import inspect
-
     path = tmp_path / "occupied.db"
     engine = create_engine(f"sqlite:///{path}")
     try:
@@ -273,6 +285,319 @@ def test_an_occupied_sqlite_file_is_refused_before_any_schema_is_created(
         with Session(engine) as db:
             kept = db.scalars(select(User.username)).all()
             assert kept == ["pre_existing_account"]
+    finally:
+        engine.dispose()
+
+
+# --------------------------------------------------------------------------- #
+# `dashboard.db` behind a symlink. The name the URL spells and the file pysqlite
+# opens are only the same thing when no link is involved, so both are checked.
+# --------------------------------------------------------------------------- #
+
+
+def _refuse(monkeypatch, capsys, url: str) -> str:
+    """Run the script against `url`, assert it refused, and return its stderr."""
+    monkeypatch.setenv(SCRIPT.URL_ENV, url)
+    monkeypatch.setenv(SCRIPT.PASSWORD_ENV, PASSWORD)
+    with pytest.raises(SystemExit) as excinfo:
+        SCRIPT.main()
+    assert excinfo.value.code != 0
+    captured = capsys.readouterr()
+    assert captured.out == ""  # no manifest on a refusal
+    assert PASSWORD not in captured.err
+    assert "seed_w5_e2e:" in captured.err
+    return captured.err
+
+
+def test_a_symlink_to_dashboard_db_is_refused_and_leaves_it_byte_identical(
+    tmp_path, monkeypatch, capsys
+):
+    """`e2e.db -> dashboard.db` passes a check on the spelled name and opens the app's
+    own database anyway, so the resolved name is checked too.
+
+    The target here is a real `dashboard.db` carrying the app's schema — what a developer
+    running the app locally has — and it must come out of the refusal byte for byte.
+    """
+    real = tmp_path / "dashboard.db"
+    engine = create_engine(f"sqlite:///{real}")
+    try:
+        Base.metadata.create_all(bind=engine)
+    finally:
+        engine.dispose()
+    before = real.read_bytes()
+    assert before  # a real file, not a zero-byte placeholder
+
+    link = tmp_path / "e2e.db"
+    link.symlink_to(real)
+
+    err = _refuse(monkeypatch, capsys, f"sqlite:///{link}")
+    assert "dashboard.db" in err
+    # The refusal names the forbidden *basename* and nothing else: a SQLite URL is still
+    # a URL and may carry a query, so the path it was given is never echoed.
+    assert str(link) not in err
+    assert real.read_bytes() == before
+
+
+def test_a_dangling_symlink_to_dashboard_db_is_refused_without_creating_it(
+    tmp_path, monkeypatch, capsys
+):
+    """The same link, with nothing on the other end yet.
+
+    This is the case that would otherwise *create* `dashboard.db`: pysqlite's default
+    `mode=rwc` follows the link and makes the target. `Path.resolve(strict=False)` reads
+    the link without requiring the target to exist, so the refusal still lands first.
+    """
+    link = tmp_path / "e2e.db"
+    link.symlink_to(tmp_path / "dashboard.db")
+    assert not (tmp_path / "dashboard.db").exists()
+
+    err = _refuse(monkeypatch, capsys, f"sqlite:///{link}")
+    assert "dashboard.db" in err
+    assert not (tmp_path / "dashboard.db").exists()
+    # Nothing but the link itself: no database file was created on either name.
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["e2e.db"]
+
+
+# --------------------------------------------------------------------------- #
+# The freshness guard covers every mapped table.
+# --------------------------------------------------------------------------- #
+
+
+def _audit_row(**overrides) -> AuditLog:
+    """An `audit_logs` row; bootstrap's own unless `overrides` say otherwise."""
+    fields = {
+        "actor": "system",
+        "action": "bootstrap",
+        "resource": "database",
+        "detail_json": '{"seeded": true}',
+        "created_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
+    }
+    return AuditLog(**{**fields, **overrides})
+
+
+def _occupied_db(path: Path, *rows) -> None:
+    """A SQLite file with the whole current schema and `rows` already committed to it."""
+    engine = create_engine(f"sqlite:///{path}")
+    try:
+        Base.metadata.create_all(bind=engine)
+        with Session(engine) as db:
+            db.add_all(rows)
+            db.commit()
+    finally:
+        engine.dispose()
+
+
+def test_every_mapped_table_is_guarded():
+    """The guard list is `Base.metadata.sorted_tables` minus the pure-bootstrap pair, so
+    a model added later is guarded the day it is declared.
+
+    The hand-written list this replaces covered 13 of the 26 mapped tables, and the
+    thirteen it missed included `audit_logs`, `background_jobs` and `reports` — a
+    database holding any of those was seeded on top of. The explicit names below are the
+    regression: they must stay guarded whatever else the schema grows.
+    """
+    guarded = {table.name for table in SCRIPT._guarded_tables()}
+    allowed = set(SCRIPT._PURE_BOOTSTRAP_TABLES)
+
+    # Exactly two tables are exempt, and they are the two `bootstrap.seed_db` fills
+    # wholesale. `audit_logs` is bootstrap's third and is *not* exempt — see below.
+    assert allowed == {"attendance_policy", "project_topics"}
+    assert guarded | allowed == set(Base.metadata.tables)
+    assert guarded & allowed == set()
+    assert SCRIPT._AUDIT_TABLE == "audit_logs"
+    assert SCRIPT._AUDIT_TABLE in guarded
+
+    # The tables the old hand-written list forgot.
+    assert {
+        "assignments", "audit_logs", "background_jobs", "evaluations", "feedback",
+        "goal_logs", "goals", "project_conditions", "project_logs", "reports",
+        "sheet_sync_runs",
+    } <= guarded
+    # …and the ones it had, still there.
+    assert {
+        "users", "people", "attendance_records", "auth_sessions",
+        "platform_idempotency_keys", "delivery_projects", "delivery_project_members",
+        "delivery_milestones", "delivery_tasks", "delivery_scope_baselines",
+        "delivery_scope_events", "delivery_repo_links", "delivery_project_icons",
+    } <= guarded
+
+
+def test_audit_logs_is_guarded_except_for_bootstraps_single_row(
+    tmp_path, monkeypatch, capsys
+):
+    """`audit_logs` holds a real deployment's history, so it is guarded — but bootstrap's
+    own row has to stay allowed, or no database the API ever started against is seedable.
+
+    One row, and that row: a trail with no bootstrap row at all, a bootstrap row with
+    history beside it, and two bootstrap-shaped rows are all refusals.
+    """
+    cases = {
+        # Somebody's audit trail, with no bootstrap row in it at all.
+        "non_bootstrap": [
+            _audit_row(
+                actor="real.admin", action="user.create", resource="user:someone",
+                detail_json='{"role": "admin"}',
+            )
+        ],
+        # Bootstrap's row is there and is not alone; the second row is history.
+        "second_row": [
+            _audit_row(),
+            _audit_row(actor="real.admin", action="auth.login", resource="session"),
+        ],
+        # Two copies of bootstrap's own row are still more than the one allowed.
+        "two_bootstrap_rows": [_audit_row(), _audit_row()],
+    }
+    for label, rows in cases.items():
+        path = tmp_path / f"{label}.db"
+        _occupied_db(path, *rows)
+        err = _refuse(monkeypatch, capsys, f"sqlite:///{path}")
+        assert "refusing to seed" in err, label
+        # Named precisely and alone: `audit_logs` is the only occupied table here.
+        assert "rows in audit_logs." in err, label
+
+
+def test_a_row_in_a_table_the_seed_never_writes_is_still_a_refusal(
+    tmp_path, monkeypatch, capsys
+):
+    """`background_jobs` and `reports` are nothing to do with the E2E fixture, which is
+    exactly why a row in either one means the target is somebody's database rather than a
+    throwaway. Both were missing from the hand-written guard list."""
+    cases = {
+        "background_jobs": BackgroundJob(job_type="sheet_sync", payload_json="{}"),
+        # `person_id` points at no `people` row on purpose — SQLite leaves foreign keys
+        # off here — so `reports` is the only occupied table and the message says so.
+        "reports": Report(
+            person_id=1, report_date=date(2026, 1, 2), summary="pre-existing (not seeded)"
+        ),
+    }
+    for table_name, row in cases.items():
+        path = tmp_path / f"{table_name}.db"
+        _occupied_db(path, row)
+        err = _refuse(monkeypatch, capsys, f"sqlite:///{path}")
+        assert "refusing to seed" in err, table_name
+        assert f"rows in {table_name}." in err, table_name
+
+
+def test_a_partial_schema_holding_only_unseeded_tables_is_refused_before_any_ddl(
+    tmp_path, monkeypatch, capsys
+):
+    """The ordering bug and the coverage bug in one file.
+
+    `audit_logs`, `background_jobs` and `reports` exist and `audit_logs` holds history;
+    the other 23 tables do not exist at all. The guard has to notice through a partial
+    schema *and* fire before `create_all` adds the missing two dozen tables, or the
+    refusal's own "Nothing was written" is false.
+    """
+    path = tmp_path / "partial.db"
+    engine = create_engine(f"sqlite:///{path}")
+    try:
+        for table in (AuditLog.__table__, BackgroundJob.__table__, Report.__table__):
+            table.create(bind=engine)
+        with Session(engine) as db:
+            db.add(
+                _audit_row(
+                    actor="real.admin", action="user.delete", resource="user:someone",
+                    detail_json='{"kept": "for the trail"}',
+                )
+            )
+            db.commit()
+        before = sorted(inspect(engine).get_table_names())
+    finally:
+        engine.dispose()
+    assert before == ["audit_logs", "background_jobs", "reports"]
+
+    err = _refuse(monkeypatch, capsys, f"sqlite:///{path}")
+    assert "refusing to seed" in err
+    assert "rows in audit_logs." in err
+
+    engine = create_engine(f"sqlite:///{path}")
+    try:
+        # Zero DDL: the file still has exactly the three tables it came with.
+        assert sorted(inspect(engine).get_table_names()) == before
+        with Session(engine) as db:
+            kept = db.scalars(select(AuditLog.action)).all()
+            assert kept == ["user.delete"]  # and zero writes
+    finally:
+        engine.dispose()
+
+
+def test_an_audit_logs_too_old_to_identify_is_treated_as_occupied(
+    tmp_path, monkeypatch, capsys
+):
+    """A pre-W4 `audit_logs` missing the columns that tell bootstrap's row apart.
+
+    The single-row allowance is a comparison against four columns; when the table on disk
+    does not carry them the comparison cannot be made, and a row that cannot be
+    identified as bootstrap's is not assumed to be bootstrap's.
+    """
+    path = tmp_path / "legacy-audit.db"
+    engine = create_engine(f"sqlite:///{path}")
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "CREATE TABLE audit_logs ("
+                    " id INTEGER PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL,"
+                    " created_at TEXT NOT NULL)"
+                )
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO audit_logs (actor, action, created_at)"
+                    " VALUES ('system', 'bootstrap', '2020-01-01T00:00:00Z')"
+                )
+            )
+        before = sorted(inspect(engine).get_table_names())
+    finally:
+        engine.dispose()
+    assert before == ["audit_logs"]
+
+    err = _refuse(monkeypatch, capsys, f"sqlite:///{path}")
+    # The occupancy refusal, not the "pre-W4 schema" one: the guard runs first and the
+    # table is occupied as far as it can tell.
+    assert "rows in audit_logs." in err
+
+    engine = create_engine(f"sqlite:///{path}")
+    try:
+        assert sorted(inspect(engine).get_table_names()) == before
+    finally:
+        engine.dispose()
+
+
+def test_a_bootstrap_only_database_is_still_seedable(tmp_path, monkeypatch, capsys):
+    """`bootstrap.seed_db` has already run and the seed must still accept the result.
+
+    This is the half of the guard that is easy to break while widening it: `audit_logs` is
+    guarded now, and a guard that simply required it empty would refuse every database the
+    API has ever started against. The run here goes all the way through, so the
+    acceptance is the real thing and not just the guard's opinion.
+    """
+    path = tmp_path / "bootstrapped.db"
+    engine = create_engine(f"sqlite:///{path}")
+    try:
+        Base.metadata.create_all(bind=engine)
+        with Session(engine) as db:
+            seed_db(db)
+            db.commit()
+            # Exactly what the allowance is for: the policy row, the LMS topics and one
+            # audit row.
+            assert db.scalar(select(func.count()).select_from(AuditLog)) == 1
+            topics = Base.metadata.tables["project_topics"]
+            assert db.scalar(select(func.count()).select_from(topics)) > 0
+    finally:
+        engine.dispose()
+
+    manifest = _run_seed(monkeypatch, capsys, f"sqlite:///{path}")
+    assert sorted(manifest["users"]) == [
+        "e2e_admin", "e2e_manager", "e2e_manager2", "e2e_member", "e2e_member2",
+        "e2e_outsider",
+    ]
+    assert "e2e-atlas" in manifest["projects"]
+
+    engine = create_engine(f"sqlite:///{path}")
+    try:
+        with Session(engine) as db:
+            assert db.scalar(select(func.count()).select_from(User)) == len(manifest["users"])
     finally:
         engine.dispose()
 

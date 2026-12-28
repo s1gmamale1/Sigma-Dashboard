@@ -52,19 +52,25 @@ Two target shapes are accepted and nothing else:
   (checked with `bootstrap.require_alembic_applied`; this script never migrates).
 * **File-backed SQLite**, whose schema is created with `Base.metadata.create_all`.
   In-memory SQLite is refused (there would be nothing left to run against), and so is
-  any file named `dashboard.db` — that is the app's own default database. SQLite URI
-  mode (`?uri=true`) is refused outright, because it hands the path to SQLite's own
-  grammar and both of those checks would then be reading a name that is not the database
-  opened.
+  any file named `dashboard.db` — that is the app's own default database. The name is
+  checked both as the URL spells it and as it resolves on disk, so an `e2e.db` symlink
+  pointing at `dashboard.db` is refused too. SQLite URI mode (`?uri=true`) is refused
+  outright, because it hands the path to SQLite's own grammar and both of those checks
+  would then be reading a name that is not the database opened.
 
 No error here ever contains the URL, a database password or the account password: a
 connection string carries a credential and this output lands in CI logs. See `_fail`.
 
 One run seeds a fresh database; a second run refuses. The guard is emptiness, not
-provenance: the database must hold no users, people, attendance records or delivery
-rows at all. Bootstrap-only rows (the attendance policy, the seeded LMS topics and the
-bootstrap audit row) are allowed, because `bootstrap.seed_db` is applied here too so the
-API starts cleanly against the result. Nothing existing is ever modified or deleted.
+provenance, and it covers **every** table `backend.app.models` maps — read off
+`Base.metadata.sorted_tables` rather than listed by hand, so a model added later is
+guarded the day it is declared. Bootstrap-only rows are the single exception, because
+`bootstrap.seed_db` is applied here too so the API starts cleanly against the result:
+the attendance policy and the seeded LMS topics (`attendance_policy`, `project_topics`)
+are allowed outright, and `audit_logs` is allowed exactly the one `actor="system"` /
+`action="bootstrap"` row that bootstrap writes — a second row, a different row, or an
+`audit_logs` too old to tell them apart counts as occupied. Nothing existing is ever
+modified or deleted.
 
 Spec-free of the test suite: `backend/tests` is never imported, so this script cannot
 drift into depending on a fixture.
@@ -94,7 +100,8 @@ _PG_DRIVER = "postgresql+psycopg://"
 _PG_ALIASES = ("postgresql://", "postgres://")
 
 #: The app's own default database. Seeding it would stamp synthetic accounts onto a
-#: developer's real local deployment.
+#: developer's real local deployment. Matched against the path as written *and* against
+#: the path with its symlinks resolved — see `resolve_target`.
 _FORBIDDEN_SQLITE_NAMES = ("dashboard.db",)
 
 #: Every secret seen while resolving the run, in both its decoded form and exactly as
@@ -297,12 +304,42 @@ def resolve_target() -> tuple[str, str]:
                 f" ?{'/'.join(memory_query)}=memory. The seeded data has to outlive this"
                 " process — name a file instead."
             )
-        if Path(database).name in _FORBIDDEN_SQLITE_NAMES:
+        # Both spellings of the name, because the path this script reads and the file
+        # pysqlite ends up opening are only the same thing when no symlink is involved:
+        # `e2e.db -> dashboard.db` passes a check on `Path(database).name` and opens the
+        # app's own database anyway. `resolve(strict=False)` follows the link without
+        # requiring the target to exist, so a *dangling* `e2e.db -> dashboard.db` — the
+        # case that would otherwise create `dashboard.db` on the spot — is refused too.
+        # Relative paths resolve against the working directory, which is also what
+        # pysqlite's own `os.path.abspath` does, so the two agree.
+        try:
+            resolved_name = Path(database).resolve(strict=False).name
+        except OSError:
+            # Defence in depth: CPython 3.13's non-strict `resolve` returns the link
+            # itself for a symlink loop rather than raising, but a path can still be
+            # unresolvable (ELOOP on other versions, ENAMETOOLONG, a vanished cwd). The
+            # path is never echoed — a SQLite URL is still a URL and may carry a query.
             _fail(
-                f"{URL_ENV} points at a SQLite file named {Path(database).name}, which"
-                " is the app's own default database. Seeding it would stamp synthetic"
-                " E2E accounts and projects onto a real local deployment — name a"
-                " separate file (sqlite:///./e2e.db)."
+                f"{URL_ENV} names a SQLite path that cannot be resolved on this"
+                " filesystem (a symlink loop, for example), so the dashboard.db refusal"
+                " below could not be checked against the file that would actually be"
+                " opened. Its value is withheld from this message; point it at a plain"
+                " file (sqlite:///./e2e.db)."
+            )
+        forbidden = sorted(
+            {
+                name
+                for name in (Path(database).name, resolved_name)
+                if name in _FORBIDDEN_SQLITE_NAMES
+            }
+        )
+        if forbidden:
+            _fail(
+                f"{URL_ENV} points at a SQLite file named {', '.join(forbidden)} — as"
+                " written, or as the path resolves once its symlinks are followed —"
+                " which is the app's own default database. Seeding it would stamp"
+                " synthetic E2E accounts and projects onto a real local deployment —"
+                " name a separate file (sqlite:///./e2e.db)."
             )
         return url, "sqlite"
 
@@ -408,37 +445,82 @@ class SeedRefusal(RuntimeError):
     """The target is not a fresh database. Raised before the first write."""
 
 
-def _guarded_models() -> tuple[Any, ...]:
+#: The tables `bootstrap.seed_db` fills on purpose, and that therefore never make a
+#: database "not fresh": the attendance policy row and the seeded LMS topics. A database
+#: the API has merely *started* against holds these, and this script applies the same
+#: bootstrap itself, so refusing over them would make such a database unseedable.
+#: `audit_logs` is bootstrap's third table and is deliberately **not** listed here — it is
+#: guarded, with only bootstrap's own single row allowed. See `_audit_logs_occupied`.
+_PURE_BOOTSTRAP_TABLES = frozenset({"attendance_policy", "project_topics"})
+
+#: The table whose one bootstrap row is tolerated.
+_AUDIT_TABLE = "audit_logs"
+
+#: That row, column for column, exactly as `bootstrap.seed_db` writes it. Anything else
+#: in `audit_logs` is a real deployment's history, which is precisely what this guard
+#: exists to protect.
+_BOOTSTRAP_AUDIT_ROW: dict[str, str] = {
+    "actor": "system",
+    "action": "bootstrap",
+    "resource": "database",
+    "detail_json": '{"seeded": true}',
+}
+
+
+def _guarded_tables() -> tuple[Any, ...]:
     """Every table whose emptiness makes the target "a fresh database".
+
+    Read off the mapped metadata rather than listed by hand: a hand-written list silently
+    stops covering the schema the moment a model is added, which is how `assignments`,
+    `audit_logs`, `background_jobs`, `reports` and nine others went unguarded. Importing
+    `backend.app.models` is what registers them on `Base.metadata` — `backend.app.db`
+    alone yields an empty `sorted_tables` — so the import is for its side effect as much
+    as for the symbol.
 
     Imported lazily and returned from one place because two callers need it at different
     times: `_prepare_schema` checks the tables a SQLite file *already* has before it
     creates the missing ones, and `seed` re-checks all of them once the schema is whole.
     """
-    from backend.app.models import (
-        AttendanceRecord,
-        AuthSession,
-        DeliveryMilestone,
-        DeliveryProject,
-        DeliveryProjectIcon,
-        DeliveryProjectMember,
-        DeliveryRepoLink,
-        DeliveryScopeBaseline,
-        DeliveryScopeEvent,
-        DeliveryTask,
-        IdempotencyRecord,
-        Person,
-        User,
-    )
+    import backend.app.models  # noqa: F401 — registers every model on Base.metadata
+    from backend.app.db import Base
 
-    return (
-        User, Person, AttendanceRecord, AuthSession, IdempotencyRecord,
-        DeliveryProject, DeliveryProjectMember, DeliveryMilestone, DeliveryTask,
-        DeliveryScopeBaseline, DeliveryScopeEvent, DeliveryRepoLink, DeliveryProjectIcon,
+    return tuple(
+        table
+        for table in Base.metadata.sorted_tables
+        if table.name not in _PURE_BOOTSTRAP_TABLES
     )
 
 
-def _occupancy(db, models) -> list[str]:
+def _audit_logs_occupied(db, table) -> bool:
+    """Whether `audit_logs` holds anything beyond bootstrap's own single row.
+
+    One row is allowed and only one: the `actor="system"` / `action="bootstrap"` entry
+    `bootstrap.seed_db` writes. More than one row, a single row that is not that one, or
+    an `audit_logs` whose schema is too old to carry the columns that tell them apart
+    while still holding a row — all occupied. The last case matters because this check
+    also runs against a partial-schema SQLite file, where `audit_logs` may predate the
+    columns compared here; a row that cannot be identified as bootstrap's is not treated
+    as bootstrap's.
+
+    `SELECT count(*)` names no column, so it answers even on that older schema.
+    """
+    from sqlalchemy import func, inspect, literal, select
+
+    rows = db.scalar(select(func.count()).select_from(table))
+    if not rows:
+        return False
+    if rows > 1:
+        return True
+    present = {column["name"] for column in inspect(db.get_bind()).get_columns(table.name)}
+    if not set(_BOOTSTRAP_AUDIT_ROW) <= present:
+        return True
+    statement = select(literal(1)).select_from(table).limit(1)
+    for column, value in _BOOTSTRAP_AUDIT_ROW.items():
+        statement = statement.where(table.c[column] == value)
+    return db.execute(statement).first() is None
+
+
+def _occupancy(db, tables) -> list[str]:
     """Which of the guarded tables already hold a row, by table name only.
 
     Names, never values: the rows may belong to a real deployment and this message goes
@@ -447,35 +529,42 @@ def _occupancy(db, models) -> list[str]:
     from sqlalchemy import literal, select
 
     occupied = []
-    for model in models:
+    for table in tables:
+        if table.name == _AUDIT_TABLE:
+            if _audit_logs_occupied(db, table):
+                occupied.append(table.name)
+            continue
         # `SELECT 1 FROM <table> LIMIT 1` — no column is named at all. Selecting the whole
-        # `__table__` would break on a pre-upgrade file that is missing a column the
-        # models now declare, turning "is this database occupied?" into a driver error;
-        # and no single named column exists across these models anyway
-        # (`DeliveryProjectIcon` is keyed by `project_id`).
-        statement = select(literal(1)).select_from(model.__table__).limit(1)
+        # table would break on a pre-upgrade file that is missing a column the models now
+        # declare, turning "is this database occupied?" into a driver error; and no single
+        # named column exists across every mapped table anyway (`delivery_project_icons`
+        # is keyed by `project_id`, `project_topics` by `topic_id`).
+        statement = select(literal(1)).select_from(table).limit(1)
         if db.execute(statement).first() is not None:
-            occupied.append(model.__tablename__)
+            occupied.append(table.name)
     return occupied
 
 
-def require_empty(db, models) -> None:
+def require_empty(db, tables) -> None:
     """Refuse — without writing anything — unless the database is fresh.
 
-    "Fresh" is emptiness of everything this script or the API it drives would create:
-    users, people, attendance records and every delivery table, plus the idempotency
-    receipts and auth sessions the write path leaves behind. Bootstrap-only rows are
-    deliberately *not* checked: the attendance policy, the seeded LMS topics and the
-    bootstrap audit row are what `bootstrap.seed_db` writes, this script applies it too,
-    and refusing over them would make a database the API has merely *started* against
-    unseedable.
+    "Fresh" is emptiness of every table `backend.app.models` maps, not of a hand-picked
+    subset: the users, people, attendance records and delivery rows this script writes,
+    the idempotency receipts and auth sessions the write path leaves behind, and equally
+    the tables it never touches — `assignments`, `background_jobs`, `evaluations`,
+    `feedback`, `goals`, `goal_logs`, `project_conditions`, `project_logs`, `reports`,
+    `sheet_sync_runs` — because a row in any of them means the target is somebody's
+    database rather than a throwaway. The only tolerated rows are bootstrap's own: the
+    attendance policy and LMS topics (`_PURE_BOOTSTRAP_TABLES`, excluded by
+    `_guarded_tables`) and the single `audit_logs` entry checked by
+    `_audit_logs_occupied`.
 
     Emptiness rather than provenance is the right guard here precisely because this
     script's rows are not deterministic — ids, timestamps and idempotency receipts all
     move — so "these are the rows I wrote" is not a claim it could ever prove. A second
     run therefore refuses instead of reconciling, and nothing existing is touched.
     """
-    occupied = _occupancy(db, models)
+    occupied = _occupancy(db, tables)
     if occupied:
         raise SeedRefusal(
             f"refusing to seed: the database already holds rows in {', '.join(occupied)}."
@@ -880,16 +969,19 @@ def _require_present_tables_empty(engine) -> None:
     that exists first costs one `SELECT 1` per present table and moves the refusal back
     in front of the first DDL. The post-`create_all` `require_empty` in `seed` still runs
     and is still the complete check; this one only has to fire before any write.
+
+    Every present guarded table is checked, `audit_logs` included, so a file holding only
+    `audit_logs`, `background_jobs` and `reports` is refused with zero tables created.
     """
     from sqlalchemy import inspect
     from sqlalchemy.orm import Session
 
     present = set(inspect(engine).get_table_names())
-    models = [model for model in _guarded_models() if model.__tablename__ in present]
-    if not models:
+    tables = [table for table in _guarded_tables() if table.name in present]
+    if not tables:
         return
     with Session(engine) as db:
-        require_empty(db, models)
+        require_empty(db, tables)
 
 
 def _prepare_schema(engine, backend: str) -> None:
@@ -941,7 +1033,7 @@ def seed(engine, backend: str, password: str, *, today: date | None = None) -> d
     from backend.app.config import get_settings
     from backend.app.models import AuthSession, User
 
-    guarded = _guarded_models()
+    guarded = _guarded_tables()
     run_date = today or date.today()
     settings = _settings()
 
@@ -987,7 +1079,7 @@ def seed(engine, backend: str, password: str, *, today: date | None = None) -> d
         db.commit()
 
         # Bearer-only by design, so there must be nothing in `auth_sessions`.
-        leftover = _occupancy(db, (AuthSession,))
+        leftover = _occupancy(db, (AuthSession.__table__,))
         if leftover:
             raise SeedRefusal(
                 "internal error: the seed left auth sessions behind, which it must not —"
