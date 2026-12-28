@@ -379,6 +379,34 @@ class MemberList(PlatformModel):
     total: int
 
 
+class MemberCandidate(PlatformModel):
+    """An account `POST /{project_id}/members` would accept right now.
+
+    Exactly four fields: who the account is, plus the one thing the "add member" control
+    has to decide — whether this account may be given `kind='manager'`. Deliberately
+    **not** `account_role`, and never `active` or `must_change_password`: an inactive
+    account is simply absent from the list, and the account tier is a directory fact the
+    platform otherwise reserves to `admin`, so this read publishes only the single
+    question about it a project manager may ask.
+
+    `can_manage` is `_eligible_for_manager` itself, the predicate the write uses, so a
+    candidate offered as manageable is one the write accepts as a manager.
+    """
+
+    user_id: int
+    username: str
+    display_name: str
+    can_manage: bool
+
+
+class MemberCandidateList(PlatformModel):
+    """`total` is the count **after** `q` and the membership exclusion, before the page —
+    so a picker can show "5 of 120 shown" without a second call."""
+
+    items: list[MemberCandidate]
+    total: int
+
+
 class MilestoneOut(PlatformModel):
     id: int
     project_id: int

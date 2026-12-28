@@ -39,6 +39,7 @@ missing, outside the actor's authority, or in a denied area.
 | `member.update` | allow | allow | **404** | **404** | **404** | **404** | **404** |
 | `member.remove` | allow | allow | **404** | **404** | **404** | **404** | **404** |
 | `member.list` | allow | allow | allow | **404** | allow | allow | **404** |
+| `member.candidates` | allow | allow | **404** | **404** | **404** | **404** | **404** |
 | `milestone.create` | allow | allow | **404** | **404** | **404** | **404** | **404** |
 | `milestone.update` | allow | allow | **404** | **404** | **404** | **404** | **404** |
 | `milestone.delete` | allow | allow | **404** | **404** | **404** | **404** | **404** |
@@ -185,3 +186,31 @@ family that reads a request body which is not JSON. Three rules it adds, all ass
   validator — so the idempotency receipt is resolved **before** the version check, and the
   refusals that remain (`ICON_*`, all 422 except `413 ICON_TOO_LARGE`) fire only on a
   project the actor can already write, so none discloses existence.
+
+## Member candidates (W5)
+
+`GET /{project_id}/member-candidates` is a **read gated like a write**, and the only one.
+Its `member.candidates` row in the table above is `member.add`'s, deliberately — same
+`require_area("projects", write=True)` dependency, same `authorize_project_write`, same
+generic 404 — and `test_the_read_refuses_exactly_where_the_add_refuses` in
+`backend/tests/test_w5_member_candidates.py` asserts the two statuses agree actor by actor.
+The reason the read needs write authority at all is that it names **people**: a project
+`member` may list the project's existing members (`member.list`, authority ≠ none) but may
+not enumerate accounts that are *not* members, which is an account-directory read the
+platform otherwise reserves to `admin`.
+
+Two consequences follow from "the read mirrors the write" and are asserted directly:
+
+- An account the write would refuse is **never offered**. Inactive accounts (the write's
+  generic 404) and anyone already holding a membership row (409 `ALREADY_MEMBER`) are
+  excluded, including a `viewer` holding a stale `kind='manager'` row — excluded by *row*,
+  not by resolved authority, because the write refuses by row too.
+- `can_manage` is `_eligible_for_manager`, the write's own predicate, so it is `true`
+  exactly where `POST /members` with `kind="manager"` returns 201 rather than 422
+  `MEMBER_ROLE_NOT_ELIGIBLE` — rule 6 above (membership and account role are independent)
+  is what makes that a separate field rather than something a client could infer.
+
+A candidate carries exactly four fields — `user_id`, `username`, `display_name` and
+`can_manage` — and no more. `account_role` is **not** among them: the account tier is a
+directory fact reserved to `admin`, and `can_manage` already answers the only question
+about it a project manager may ask.
