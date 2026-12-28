@@ -11,9 +11,9 @@
  */
 import { useRef } from "react";
 
-import { deliveryApi, projectReadKeys, useDeliveryWrite } from "../../../lib/deliveryApi";
+import { deliveryApi, guardKeys, projectReadKeys, useDeliveryWrite, useVersionFloor } from "../../../lib/deliveryApi";
 import type { ProjectDetail, ProjectOut, ProjectPatch } from "../../../lib/deliveryApi";
-import { Dialog, DraftConflict, isActionLive, useMobileReadOnly, usePinnedDraft } from "../shared";
+import { Dialog, DraftConflict, DraftWaiting, isActionLive, useMobileReadOnly, usePinnedDraft } from "../shared";
 import { WriteNotice } from "./parts";
 
 /** What this dialog holds: the two fields `PATCH /projects/{id}` takes here. */
@@ -56,6 +56,10 @@ export function ProjectEditDialog({ open, project, version, onClose }: ProjectEd
     record: open ? project : null,
     seed: (record) => ({ name: record?.name ?? "", description: record?.description ?? "" }),
     versionOf: () => versionRef.current,
+    /* Reopened straight after its own save, while the refetch that save set off
+       is still out, this dialog would pin the version that save replaced — and
+       be refused with a 412 of its own making. It waits for the refetch. */
+    floor: useVersionFloor(guardKeys.project(project.id)),
   });
   const { name, description } = draft.fields;
   const set = (patch: Partial<ProjectDraft>) => draft.setFields((prev) => ({ ...prev, ...patch }));
@@ -71,6 +75,9 @@ export function ProjectEditDialog({ open, project, version, onClose }: ProjectEd
     // as the last refetch left it — a manager demoted mid-edit loses the write
     // and its retry together, not just the buttons.
     authority: () => project.allowed_actions?.["project.update"],
+    // The project row — the same object this draft's `If-Match` names, so the
+    // version this save creates is the floor the next draft opens above.
+    guards: () => guardKeys.project(project.id),
     /* The workspace unmounts this dialog at the compact breakpoint; declared
        here anyway so the refusal belongs to the write rather than to a parent
        remembering to take the dialog away. */
@@ -89,7 +96,10 @@ export function ProjectEditDialog({ open, project, version, onClose }: ProjectEd
    * so a press that raced the refetch cannot get a PATCH out either.
    */
   const authorized = isActionLive(project.allowed_actions?.["project.update"]);
-  const blocked = patch.pending || !authorized;
+  /* `draft.waiting`: a save of this visitor's own has moved the record and the
+     refetch has not answered yet, so there is no version for `If-Match` to name
+     — and archiving is this same guarded write, not a press of its own. */
+  const blocked = patch.pending || !authorized || draft.waiting;
 
   return (
     <Dialog
@@ -102,7 +112,7 @@ export function ProjectEditDialog({ open, project, version, onClose }: ProjectEd
           <button
             type="button"
             className="action action--quiet"
-            aria-disabled={patch.pending ? true : undefined}
+            aria-disabled={patch.pending || draft.waiting ? true : undefined}
             onClick={() => { if (!blocked) void patch.submit({ status: archived ? "active" : "archived" }); }}
           >
             {archived ? "Restore project" : "Archive project"}
@@ -110,7 +120,7 @@ export function ProjectEditDialog({ open, project, version, onClose }: ProjectEd
           <button
             type="button"
             className="action"
-            aria-disabled={patch.pending ? true : undefined}
+            aria-disabled={patch.pending || draft.waiting ? true : undefined}
             onClick={() => { if (!blocked) void patch.submit({ name: name.trim(), description: description.trim() }); }}
           >
             Save changes
@@ -119,23 +129,31 @@ export function ProjectEditDialog({ open, project, version, onClose }: ProjectEd
       }
     >
       <form className="delivery-form" onSubmit={(event) => event.preventDefault()}>
-        <label className="field-label" htmlFor="project-name">Project name</label>
-        <input
-          id="project-name"
-          className="field"
-          value={name}
-          readOnly={patch.pending}
-          onChange={(event) => set({ name: event.target.value })}
-        />
-        <label className="field-label" htmlFor="project-description">Project description</label>
-        <textarea
-          id="project-description"
-          className="field"
-          rows={3}
-          value={description}
-          readOnly={patch.pending}
-          onChange={(event) => set({ description: event.target.value })}
-        />
+        {/* Fields and version are one fact about one moment, and in this window
+            there is no moment: a save of this visitor's own has moved the record
+            and the refetch has not answered yet, so the dialog says so rather
+            than offering the values that save replaced. */}
+        {draft.waiting ? <DraftWaiting /> : (
+          <>
+            <label className="field-label" htmlFor="project-name">Project name</label>
+            <input
+              id="project-name"
+              className="field"
+              value={name}
+              readOnly={patch.pending}
+              onChange={(event) => set({ name: event.target.value })}
+            />
+            <label className="field-label" htmlFor="project-description">Project description</label>
+            <textarea
+              id="project-description"
+              className="field"
+              rows={3}
+              value={description}
+              readOnly={patch.pending}
+              onChange={(event) => set({ description: event.target.value })}
+            />
+          </>
+        )}
         {/* The short name is not editable: no field on the patch accepts it. */}
         <p className="support">Short name: {project.slug}</p>
         {/* The record moved while this draft was open. Reloading re-seeds these

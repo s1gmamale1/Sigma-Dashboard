@@ -15,6 +15,7 @@ import { useMemo, useState } from "react";
 
 import {
   deliveryApi,
+  guardKeys,
   projectReadKeys,
   useDeliveryWrite,
   useProject,
@@ -92,6 +93,8 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
     invalidate: () => projectReadKeys(projectId),
     projectId,
     authority: () => project.data?.allowed_actions?.["scope.baseline_set"],
+    // Guarded on the project row, like the project's own patch.
+    guards: () => guardKeys.project(projectId),
     blocked: readOnly,
     onSuccess: () => closeDialog(),
   });
@@ -106,6 +109,7 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
     invalidate: () => projectReadKeys(projectId),
     projectId,
     authority: ({ task, commit }) => liveActions(task.id)?.[commit ? "task.commit" : "task.uncommit"],
+    guards: ({ task }) => guardKeys.task(projectId, task.id),
     blocked: readOnly,
     onSuccess: () => closeDialog(),
   });

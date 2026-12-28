@@ -29,6 +29,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import {
   deliveryApi,
+  guardKeys,
   projectReadKeys,
   useDeliveryWrite,
   useProjects,
@@ -193,6 +194,9 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
     // comes from the latest read. A decided or refused row has left the queue,
     // which answers `undefined` — closed.
     authority: (v) => liveActions(v.item.task.id)?.["task.accept"],
+    // The task row this queue is deciding — its version is what `If-Match`
+    // names, and what an edit draft opened on that task has to be above.
+    guards: (v) => guardKeys.task(v.item.project.id, v.item.task.id),
   });
   const reopen = useDeliveryWrite<{ item: ReviewItem; reason: string }, TaskOut>({
     run: (v, ctx) =>
@@ -205,6 +209,7 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
     invalidate: (v) => projectReadKeys(v.item.project.id),
     projectId: (v) => v.item.project.id,
     authority: (v) => liveActions(v.item.task.id)?.["task.reopen"],
+    guards: (v) => guardKeys.task(v.item.project.id, v.item.task.id),
   });
 
   /**

@@ -113,6 +113,7 @@ function ListAndWrite({ version = 9 }: { version?: number }) {
     // These cases are about concealment, not authority: the action stays
     // offered so the write reaches the transport and its refusal is handled.
     authority: () => ({ authorized: true, eligible: null, reason: null }),
+    guards: () => ["project", 12],
   });
   return (
     <>

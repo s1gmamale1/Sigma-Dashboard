@@ -242,7 +242,7 @@ describe("useDeliveryWrite refuses a write the server no longer offers", () => {
   function mountWrite(run: (vars: null, ctx: { idempotencyKey: string }) => Promise<DeliveryResponse<unknown>>) {
     return renderHook(
       ({ action, blocked }: { action: ActionState | undefined; blocked: boolean }) =>
-        useDeliveryWrite<null, unknown>({ run, authority: () => action, blocked }),
+        useDeliveryWrite<null, unknown>({ run, authority: () => action, guards: () => null, blocked }),
       { wrapper, initialProps: { action: allowed(null) as ActionState | undefined, blocked: false } },
     );
   }

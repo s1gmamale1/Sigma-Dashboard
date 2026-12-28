@@ -16,7 +16,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { ApiError, isPasswordChangeRequired } from "../../../lib/api";
-import { deliveryApi, projectReadKeys, useDeliveryRefusal, useDeliveryWrite } from "../../../lib/deliveryApi";
+import { deliveryApi, guardKeys, projectReadKeys, useDeliveryRefusal, useDeliveryWrite } from "../../../lib/deliveryApi";
 import type { DeletedOut, IconDetail, IconUploaded } from "../../../lib/deliveryApi";
 import { ActionButton, isActionLive } from "../shared";
 import { WriteNotice } from "./parts";
@@ -107,6 +107,8 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
     projectId,
     // Both props are the live record as the header re-reads it each render.
     authority: () => uploadAction,
+    // The icon routes are guarded on the **project's** version, not the icon's.
+    guards: () => guardKeys.project(projectId),
     blocked: readOnly,
   });
 
@@ -116,6 +118,7 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
     invalidate: () => projectReadKeys(projectId),
     projectId,
     authority: () => icon?.allowed_actions?.["icon.delete"],
+    guards: () => guardKeys.project(projectId),
     blocked: readOnly,
   });
 

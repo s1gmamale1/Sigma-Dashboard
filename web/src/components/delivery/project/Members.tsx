@@ -11,7 +11,7 @@
  * already excludes everyone holding a membership row.
  */
 import { useProjectMembers } from "../../../lib/deliveryApi";
-import { deliveryApi, projectReadKeys, useDeliveryWrite } from "../../../lib/deliveryApi";
+import { deliveryApi, guardKeys, projectReadKeys, useDeliveryWrite } from "../../../lib/deliveryApi";
 import type { ActionState, DeletedOut, MemberList, MemberOut } from "../../../lib/deliveryApi";
 import { ActionButton, useMobileReadOnly } from "../shared";
 import { AddMemberForm } from "./AddMemberForm";
@@ -52,6 +52,7 @@ export function MembersPanel({ projectId, addAction }: MembersPanelProps) {
     invalidate: () => projectReadKeys(projectId),
     projectId,
     authority: ({ member }) => liveActions(member.id)?.["member.update"],
+    guards: ({ member }) => guardKeys.member(projectId, member.id),
     blocked: readOnly,
   });
 
@@ -64,6 +65,7 @@ export function MembersPanel({ projectId, addAction }: MembersPanelProps) {
     invalidate: () => projectReadKeys(projectId),
     projectId,
     authority: (member) => liveActions(member.id)?.["member.delete"],
+    guards: (member) => guardKeys.member(projectId, member.id),
     blocked: readOnly,
   });
 

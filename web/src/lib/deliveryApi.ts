@@ -18,8 +18,9 @@
  * delivery read, a 403/404 buries the projects area, a pending password change
  * routes away, and a session change clears the cache exactly as it does for W3.
  */
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import type { QueryClient } from "@tanstack/react-query";
 
 import type {
   SchemaActionState,
@@ -942,6 +943,117 @@ export function useReviews(params: ReviewListParams = {}, enabled = true) {
 }
 
 /* -------------------------------------------------------------------------- */
+/* The version floor: what this app has already written                        */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The object a guarded write names — what its `If-Match` is about.
+ *
+ * Deliberately not `deliveryKeys`: those name *reads*, and a read is not the
+ * unit a version guards. One milestone row is guarded on its own version while
+ * the list it lives in is one cache entry, and the project's icon routes are
+ * guarded on the **project's** version rather than on the icon's. So the
+ * guarded object gets its own names.
+ */
+export const guardKeys = {
+  project: (projectId: number) => ["project", projectId] as const,
+  task: (projectId: number, taskId: number) => ["task", projectId, taskId] as const,
+  milestone: (projectId: number, milestoneId: number) => ["milestone", projectId, milestoneId] as const,
+  member: (projectId: number, memberId: number) => ["member", projectId, memberId] as const,
+};
+
+/**
+ * The newest version each guarded object has been seen at, per `QueryClient`.
+ *
+ * A successful write answers with the row it just created — a new version — but
+ * the cache is not patched from a write response (it carries no
+ * `allowed_actions`, so the screen's authority has to be read again), it is
+ * *invalidated*, and the refetch takes a round trip. For the length of that
+ * trip the cached record is one version behind what the server holds, and a
+ * draft opened in that window would pin the superseded version and be refused
+ * with a 412 its own save had caused. This is the one fact kept from the write
+ * response so that cannot happen: the version, and nothing else.
+ *
+ * Per `QueryClient` because the floors are about one visitor's session — the
+ * key below carries the read scope on top, so a session change cannot serve a
+ * floor read under the old one. Nothing but integers is held, and only for
+ * objects this app has actually written to.
+ */
+interface VersionFloors {
+  held: Map<string, number>;
+  listeners: Set<() => void>;
+}
+
+const FLOORS = new WeakMap<QueryClient, VersionFloors>();
+
+function floorsOf(client: QueryClient): VersionFloors {
+  let found = FLOORS.get(client);
+  if (found === undefined) {
+    found = { held: new Map<string, number>(), listeners: new Set<() => void>() };
+    FLOORS.set(client, found);
+  }
+  return found;
+}
+
+function floorKey(scope: readonly unknown[], object: readonly unknown[]): string {
+  return JSON.stringify([...scope, ...object]);
+}
+
+/**
+ * Raise the floor to the version a write answered with — the **max** of what is
+ * already known and what came back, never a step down. An `ETag`-stripping
+ * proxy is covered by the body's own `version`, exactly as the reads are.
+ */
+function raiseVersionFloor(
+  floors: VersionFloors,
+  scope: readonly unknown[],
+  object: readonly unknown[],
+  version: number | null,
+) {
+  if (version === null) return;
+  const key = floorKey(scope, object);
+  const held = floors.held.get(key);
+  if (held !== undefined && held >= version) return;
+  floors.held.set(key, version);
+  for (const listener of Array.from(floors.listeners)) listener();
+}
+
+/** The `version` a write response body carries, when it carries one. */
+function bodyVersion(data: unknown): number | null {
+  const value = (data as { version?: unknown } | null | undefined)?.version;
+  return typeof value === "number" ? value : null;
+}
+
+/**
+ * The newest version this app knows the named object has reached, or `null`.
+ *
+ * What a draft compares the record it would seed from against: a record older
+ * than this is one a write of our own has already superseded, so there is no
+ * single moment for fields and version to be read from yet — see
+ * `usePinnedDraft`. It is only ever raised by a write that *landed*, so a
+ * record the refetch brings back always catches up with it.
+ */
+export function useVersionFloor(object: readonly unknown[] | null): number | null {
+  const client = useQueryClient();
+  const { user, isMocked } = useAuth();
+  const preview = isMocked || user?.isMocked === true;
+  const scope = readScope(DELIVERY_NAMESPACE, user, preview, "projects");
+  const key = object === null ? null : floorKey(scope, object);
+  const floors = floorsOf(client);
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      floors.listeners.add(listener);
+      return () => {
+        floors.listeners.delete(listener);
+      };
+    },
+    [floors],
+  );
+  const snapshot = useCallback(() => (key === null ? null : floors.held.get(key) ?? null), [floors, key]);
+  return useSyncExternalStore(subscribe, snapshot, snapshot);
+}
+
+/* -------------------------------------------------------------------------- */
 /* The write hook                                                              */
 /* -------------------------------------------------------------------------- */
 
@@ -1009,6 +1121,22 @@ export interface UseDeliveryWriteOptions<V, T> {
    */
   authority: (vars: V) => ActionState | undefined | null;
   /**
+   * The object this write's `If-Match` guards — `guardKeys.task(…)` and
+   * friends — or `null` for a write that guards nothing (a create).
+   *
+   * Required, and for the same reason `authority` is: a landed write moves the
+   * guarded row's version, the cache does not learn that until the refetch
+   * answers, and a draft opened in between would pin the version the write
+   * replaced. Answering here is what publishes the new version as a floor, so
+   * the next draft on that object cannot open behind it. A surface that forgot
+   * would hand its own visitors a 412 they caused themselves, which is exactly
+   * the kind of per-surface omission this codebase has paid for before.
+   *
+   * It names the *guarded* object, not the one the response describes: the icon
+   * routes return an icon and are guarded on the project.
+   */
+  guards: (vars: V) => readonly unknown[] | null;
+  /**
    * This surface renders no write control at all — the compact shell, where the
    * projects screens are read-only.
    *
@@ -1069,7 +1197,7 @@ export interface DeliveryWrite<V, T> {
  *   with `aria-disabled` cannot double-submit.
  */
 export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): DeliveryWrite<V, T> {
-  const { run, invalidate, onSuccess, projectId, authority, blocked = false } = options;
+  const { run, invalidate, onSuccess, projectId, authority, guards, blocked = false } = options;
   const client = useQueryClient();
   const { user, isMocked } = useAuth();
   const preview = isMocked || user?.isMocked === true;
@@ -1115,8 +1243,11 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
   authorityRef.current = authority;
   const blockedRef = useRef(blocked);
   blockedRef.current = blocked;
+  const guardsRef = useRef(guards);
+  guardsRef.current = guards;
 
   const scope = readScope(DELIVERY_NAMESPACE, user, preview, "projects");
+  const floors = floorsOf(client);
 
   const refetch = useCallback(
     (keys: readonly (readonly unknown[])[]) => {
@@ -1161,6 +1292,17 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
       try {
         const response = await send(vars, { idempotencyKey: key });
         const result: WriteSuccess<T> = { ok: true, ...response };
+        /**
+         * The row has moved, and this is the first — for a while, the only —
+         * place that knows it. Published *before* anything below, because
+         * `onSuccess` is what closes an edit dialog, and the person may reopen
+         * it in the same breath: the floor has to be standing by the time the
+         * next draft asks what version this object is at.
+         */
+        const object = guardsRef.current(vars);
+        if (object) {
+          raiseVersionFloor(floors, scope, object, response.version ?? bodyVersion(response.data));
+        }
         setData(response.data);
         setStatus("success");
         refetch(invalidateRef.current?.(vars, response.data) ?? []);
@@ -1201,7 +1343,11 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
         pendingRef.current = false;
       }
     },
-    [refetch],
+    // `scope` is spread for the same reason `refetch` spreads it: the members
+    // are the visitor identity, and a session change has to rewrite the key a
+    // floor is published under.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [refetch, floors, ...scope],
   );
 
   // A new press is a new intent, so it takes a fresh key and the call as the

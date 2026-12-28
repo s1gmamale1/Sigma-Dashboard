@@ -15,10 +15,12 @@ import { useState } from "react";
 
 import {
   deliveryApi,
+  guardKeys,
   projectReadKeys,
   useDeliveryWrite,
   useProject,
   useProjectMilestones,
+  useVersionFloor,
 } from "../../../lib/deliveryApi";
 import type { ActionState, DeletedOut, MilestoneList, MilestoneOut, MilestonePatch } from "../../../lib/deliveryApi";
 import { formatDate } from "../../w3/primitives";
@@ -26,6 +28,7 @@ import {
   ActionButton,
   Dialog,
   DraftConflict,
+  DraftWaiting,
   isActionLive,
   useCloseWhenReadOnly,
   useMobileReadOnly,
@@ -108,6 +111,7 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
     invalidate: () => projectReadKeys(projectId),
     projectId,
     authority: ({ milestone }) => liveActions(milestone.id)?.["milestone.update"],
+    guards: ({ milestone }) => guardKeys.milestone(projectId, milestone.id),
     blocked: readOnly,
     onSuccess: () => setEditingId(null),
   });
@@ -121,6 +125,7 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
     invalidate: () => projectReadKeys(projectId),
     projectId,
     authority: (milestone) => liveActions(milestone.id)?.["milestone.delete"],
+    guards: (milestone) => guardKeys.milestone(projectId, milestone.id),
     blocked: readOnly,
   });
 
@@ -299,6 +304,11 @@ function MilestoneDialog({
       dueDate: row?.due_date ?? "",
     }),
     versionOf: (row) => row.version,
+    /* Reopened straight after its own save, while the list refetch that save
+       set off is still out, this dialog would pin the version that save
+       replaced — and be refused with a 412 of its own making. A create guards
+       nothing, so it has no floor to be behind. */
+    floor: useVersionFloor(existing === null ? null : guardKeys.milestone(projectId, existing.id)),
   });
   const { title, description, dueDate } = draft.fields;
   const set = (patch: Partial<MilestoneDraft>) => draft.setFields((prev) => ({ ...prev, ...patch }));
@@ -311,6 +321,8 @@ function MilestoneDialog({
     // read left it — the caller re-reads it on every render, so a withdrawal
     // refuses the create *and* its retry here, not only the button above.
     authority: () => createAction,
+    // A create guards nothing: there is no row yet for an `If-Match` to name.
+    guards: () => null,
     blocked: readOnly,
     onSuccess: () => onClose(),
   });
@@ -319,7 +331,9 @@ function MilestoneDialog({
   const pending = creating ? create.pending : patchPending;
 
   const submit = () => {
-    if (pending) return;
+    // Nothing goes out while the draft waits for the row this app has already
+    // moved past: there are no fields to send and no version to name.
+    if (pending || draft.waiting) return;
     if (creating) {
       if (!canCreate) return;
       void create.submit({
@@ -351,19 +365,32 @@ function MilestoneDialog({
           <button type="button" className="action action--quiet" aria-disabled={pending ? true : undefined} onClick={() => { if (!pending) { create.reset(); onClose(); } }}>
             Cancel
           </button>
-          <button type="button" className="action" aria-disabled={pending ? true : undefined} onClick={submit}>
+          <button
+            type="button"
+            className="action"
+            aria-disabled={pending || draft.waiting ? true : undefined}
+            onClick={submit}
+          >
             {creating ? "Create milestone" : "Save milestone"}
           </button>
         </>
       }
     >
       <form className="delivery-form" onSubmit={(event) => { event.preventDefault(); submit(); }}>
-        <label className="field-label" htmlFor="milestone-title">Title</label>
-        <input id="milestone-title" className="field" value={title} readOnly={pending} onChange={(event) => set({ title: event.target.value })} />
-        <label className="field-label" htmlFor="milestone-description">Description</label>
-        <textarea id="milestone-description" className="field" rows={3} value={description} readOnly={pending} onChange={(event) => set({ description: event.target.value })} />
-        <label className="field-label" htmlFor="milestone-due">Due date</label>
-        <input id="milestone-due" className="field" type="date" value={dueDate} readOnly={pending} onChange={(event) => set({ dueDate: event.target.value })} />
+        {/* Fields and version are one fact about one moment, and in this window
+            there is no moment: a save of this visitor's own has moved the row
+            and the refetch has not answered yet, so the dialog says so rather
+            than offering the values that save replaced. */}
+        {draft.waiting ? <DraftWaiting /> : (
+          <>
+            <label className="field-label" htmlFor="milestone-title">Title</label>
+            <input id="milestone-title" className="field" value={title} readOnly={pending} onChange={(event) => set({ title: event.target.value })} />
+            <label className="field-label" htmlFor="milestone-description">Description</label>
+            <textarea id="milestone-description" className="field" rows={3} value={description} readOnly={pending} onChange={(event) => set({ description: event.target.value })} />
+            <label className="field-label" htmlFor="milestone-due">Due date</label>
+            <input id="milestone-due" className="field" type="date" value={dueDate} readOnly={pending} onChange={(event) => set({ dueDate: event.target.value })} />
+          </>
+        )}
         {/* The row moved while this draft was open. Reloading re-seeds these
             fields *and* re-pins the version, together — which is what makes a
             save possible again after the 412 a stale draft now gets. */}

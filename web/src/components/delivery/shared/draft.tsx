@@ -21,6 +21,16 @@
  * use this: they hold no copy of a server field, only new text, so there is
  * nothing for a newer version to overwrite, and reading the live version is what
  * lets a second press after a 412 succeed.
+ *
+ * One version is *not* somebody else's: the one this app wrote itself, a moment
+ * ago. A landed save invalidates the read rather than patching it, so for the
+ * length of the refetch the cached record is one version behind the server — and
+ * a draft opened in that window used to pin the version its own save had
+ * replaced, then be refused with a 412 nobody else caused. `floor` is the newest
+ * version the app knows the record reached (`useVersionFloor`): a record older
+ * than that is one there is no honest moment to read, so the draft **waits** for
+ * the refetch rather than seeding from it. Which keeps the rule intact — fields
+ * and version come from one record, or the draft has neither yet.
  */
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 
@@ -35,6 +45,13 @@ export interface PinnedDraft<S> {
   version: number | null;
   /** The live record has moved past the version this draft is pinned to. */
   behind: boolean;
+  /**
+   * There is nothing to edit yet: the record this app holds has been superseded
+   * by a write it performed itself, and the refetch that will bring the new one
+   * has not answered. `fields` are empty and `version` is `null` until it does,
+   * so a surface showing this must state it and send nothing.
+   */
+  waiting: boolean;
   /** Where the record is now, when the draft is behind it. */
   liveVersion: number | null;
   /** Re-seed the fields from the live record and re-pin the version to it. */
@@ -53,6 +70,16 @@ export interface PinnedDraftOptions<S, R> {
   seed: (record: R | null) => S;
   /** The version the route this draft writes to guards. */
   versionOf: (record: R) => number | null;
+  /**
+   * The newest version this app knows the record has reached — `null` when it
+   * has written nothing. From `useVersionFloor(guardKeys.…)`, whose key names
+   * the object this draft's `If-Match` guards.
+   *
+   * Required rather than optional: every draft is reopenable right after its
+   * own save, so every draft has this window, and an option a surface can
+   * forget is one some surface will.
+   */
+  floor: number | null;
 }
 
 interface Pin<S> {
@@ -65,32 +92,52 @@ interface Pin<S> {
   version: number | null;
 }
 
-export function usePinnedDraft<S, R>({ identity, record, seed, versionOf }: PinnedDraftOptions<S, R>): PinnedDraft<S> {
+export function usePinnedDraft<S, R>({
+  identity,
+  record,
+  seed,
+  versionOf,
+  floor,
+}: PinnedDraftOptions<S, R>): PinnedDraft<S> {
+  /**
+   * The record this app holds is older than a write this app has landed: its
+   * fields are the ones that save replaced and its version is the one the
+   * server moved past, so there is no moment here for a draft to be read from.
+   * Treated exactly like a record that has not arrived yet, because that is
+   * what it is — the refetch is out, and this copy is already history.
+   */
+  const superseded = record !== null && floor !== null && (versionOf(record) ?? 0) < floor;
+  const usable = record !== null && !superseded;
   const open = (): Pin<S> => ({
     key: identity,
-    seeded: record !== null,
-    fields: seed(record),
-    version: record === null ? null : versionOf(record),
+    seeded: usable,
+    fields: seed(usable ? record : null),
+    version: usable ? versionOf(record) : null,
   });
   const [pin, setPin] = useState<Pin<S>>(open);
   // A render-phase update, the way the screens already seed a dialog from the
   // row it was opened on: the value below is the new draft, so nothing renders
   // from the previous one even for a frame.
-  const fresh = pin.key !== identity || (!pin.seeded && record !== null);
+  const fresh = pin.key !== identity || (!pin.seeded && usable);
   const current = fresh ? open() : pin;
   if (fresh) setPin(current);
 
   /* `reload` is stable — a dialog's control must not be re-created mid-press —
      so what it reloads *from* is read through a ref at the moment it runs. */
-  const latest = useRef({ identity, record, seed, versionOf });
-  latest.current = { identity, record, seed, versionOf };
+  const latest = useRef({ identity, record, seed, versionOf, floor });
+  latest.current = { identity, record, seed, versionOf, floor };
   const reload = useCallback(() => {
     const now = latest.current;
+    // A superseded copy is no more loadable than an absent one: reloading from
+    // it would pin a version the server has moved past under fields that are
+    // not the ones it holds.
+    const ready =
+      now.record !== null && (now.floor === null || (now.versionOf(now.record) ?? 0) >= now.floor);
     setPin({
       key: now.identity,
-      seeded: now.record !== null,
-      fields: now.seed(now.record),
-      version: now.record === null ? null : now.versionOf(now.record),
+      seeded: ready,
+      fields: now.seed(ready ? now.record : null),
+      version: ready ? now.versionOf(now.record as R) : null,
     });
   }, []);
 
@@ -105,8 +152,30 @@ export function usePinnedDraft<S, R>({ identity, record, seed, versionOf }: Pinn
   /* Not `>`: a version that is merely *different* from the pinned one is not the
      version this draft was authorized against either. */
   const behind = current.version !== null && liveVersion !== null && liveVersion !== current.version;
+  /* Only ever while this draft has *no* fields: a seeded draft is never
+     re-seeded — that is the whole pin — so a write landing elsewhere cannot
+     blank a form somebody is typing into. */
+  const waiting = !current.seeded && superseded;
 
-  return { fields: current.fields, setFields, version: current.version, behind, liveVersion, reload };
+  return { fields: current.fields, setFields, version: current.version, behind, waiting, liveVersion, reload };
+}
+
+/**
+ * "This record has moved on, and we are fetching where it moved to."
+ *
+ * What an edit surface shows in place of its fields while `PinnedDraft.waiting`
+ * — one line of copy in one place, because all three dialogs are waiting for
+ * the same thing for the same reason. Conditionally mounted and so not a live
+ * region: it is the same kind of loading line the screens already render over a
+ * read in flight, and the announcement that matters is the one the refusal or
+ * the conflict notice makes.
+ */
+export function DraftWaiting() {
+  return (
+    <p className="support" role="status">
+      Loading the latest version of this record…
+    </p>
+  );
 }
 
 export interface DraftConflictProps {

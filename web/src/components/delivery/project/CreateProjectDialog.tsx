@@ -45,6 +45,8 @@ export function CreateProjectDialog({ open, action, onClose }: CreateProjectDial
     // render: the create and its retry are refused the moment the server stops
     // offering it, not only when the portfolio gets round to closing this.
     authority: () => action,
+    // A create guards nothing: there is no project row yet.
+    guards: () => null,
     /* The portfolio unmounts this dialog at the compact breakpoint, where the
        projects screens are read-only, so this gate is never the one a person
        meets. It is declared anyway: every write in the area answers the same

@@ -76,6 +76,8 @@ export function AddMemberForm({ projectId, action }: AddMemberFormProps) {
     // that raced the refetch, or a retry pressed in the same frame, sends
     // nothing.
     authority: () => action,
+    // A create guards nothing: there is no membership row yet.
+    guards: () => null,
     /* The Members panel renders this form only at wide widths, where the
        projects screens may be written to; the write declares the same gate so
        it does not depend on that. */

@@ -10,7 +10,7 @@ export { deliveryMessage, reasonText } from "./errors";
 export type { DeliveryErrorKind, DeliveryMessage } from "./errors";
 export { Dialog } from "./Dialog";
 export type { DialogProps } from "./Dialog";
-export { DraftConflict, usePinnedDraft } from "./draft";
+export { DraftConflict, DraftWaiting, usePinnedDraft } from "./draft";
 export type { DraftConflictProps, PinnedDraft, PinnedDraftOptions } from "./draft";
 export { MOBILE_QUERY, useCloseWhenReadOnly, useCompactShell, useMobileReadOnly } from "./useMobileReadOnly";
 export { Pagination, lastPageOffset, useLastValidPage } from "./Pagination";

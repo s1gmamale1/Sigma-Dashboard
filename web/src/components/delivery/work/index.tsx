@@ -29,9 +29,11 @@ import { useCrumbTitle } from "../../../app/crumbTitles";
 import {
   TASK_STATUSES,
   deliveryApi,
+  guardKeys,
   parseRecordId,
   projectReadKeys,
   useDeliveryWrite,
+  useVersionFloor,
   useProject,
   useProjectMembers,
   useProjectMilestones,
@@ -58,6 +60,7 @@ import {
   ActionButton,
   Dialog,
   DraftConflict,
+  DraftWaiting,
   Pagination,
   ReopenDialog,
   countLabel,
@@ -182,12 +185,15 @@ function useTaskWrites(projectId: number, live: TaskAuthority): TaskWrites {
         deliveryApi.patchTask(projectId, v.task.id, v.body, { ifMatch: v.version, idempotencyKey: ctx.idempotencyKey }),
       ...options,
       authority: (v) => taskAction(v.task.id, "task.update"),
+      guards: (v) => guardKeys.task(projectId, v.task.id),
     }),
     create: useDeliveryWrite<{ body: TaskCreate }, TaskOut>({
       // A create guards nothing, so it carries no `If-Match`; the key alone is
       // what makes a retry after a timeout safe.
       run: (v, ctx) => deliveryApi.createTask(projectId, v.body, { idempotencyKey: ctx.idempotencyKey }),
       ...options,
+      // A create guards nothing: there is no task row yet.
+      guards: () => null,
       authority: () => live.create,
     }),
     submit: useDeliveryWrite<{ task: TaskRefs; note: string }, TaskOut>({
@@ -195,18 +201,21 @@ function useTaskWrites(projectId: number, live: TaskAuthority): TaskWrites {
         deliveryApi.submitTask(projectId, v.task.id, { note: v.note }, { ifMatch: v.task.version, idempotencyKey: ctx.idempotencyKey }),
       ...options,
       authority: (v) => taskAction(v.task.id, "task.submit"),
+      guards: (v) => guardKeys.task(projectId, v.task.id),
     }),
     accept: useDeliveryWrite<{ task: TaskRefs; note: string }, TaskOut>({
       run: (v, ctx) =>
         deliveryApi.acceptTask(projectId, v.task.id, { note: v.note }, { ifMatch: v.task.version, idempotencyKey: ctx.idempotencyKey }),
       ...options,
       authority: (v) => taskAction(v.task.id, "task.accept"),
+      guards: (v) => guardKeys.task(projectId, v.task.id),
     }),
     reopen: useDeliveryWrite<{ task: TaskRefs; reason: string }, TaskOut>({
       run: (v, ctx) =>
         deliveryApi.reopenTask(projectId, v.task.id, { reason: v.reason }, { ifMatch: v.task.version, idempotencyKey: ctx.idempotencyKey }),
       ...options,
       authority: (v) => taskAction(v.task.id, "task.reopen"),
+      guards: (v) => guardKeys.task(projectId, v.task.id),
     }),
     commit: useDeliveryWrite<{ task: TaskRefs; reason: string; on: boolean }, TaskOut>({
       run: (v, ctx) => {
@@ -219,6 +228,7 @@ function useTaskWrites(projectId: number, live: TaskAuthority): TaskWrites {
       // Commit and uncommit are one write with two directions, so the intent's
       // own direction picks the action it is authorized by.
       authority: (v) => taskAction(v.task.id, v.on ? "task.commit" : "task.uncommit"),
+      guards: (v) => guardKeys.task(projectId, v.task.id),
     }),
   };
 }
@@ -1317,12 +1327,18 @@ function EditTaskDialog({
    * version used to be read off `task` as the request went out, so a tab switch
    * — `revalidateFront` runs a refetch — advanced it under these very fields and
    * a Save answered `200 OK` over a concurrent editor's change instead of 412.
+   *
+   * `floor` is the other half of the same fact: reopened straight after its own
+   * save, while the refetch that save set off is still out, this dialog would
+   * pin the version that save *replaced* — and be refused with a 412 of its own
+   * making. It waits for the refetch instead.
    */
   const draft = usePinnedDraft<TaskDraft, TaskDetail>({
     identity: task.id,
     record: task,
     seed: seedTaskDraft,
     versionOf: (record) => record.version,
+    floor: useVersionFloor(guardKeys.task(task.project_id, task.id)),
   });
   const { title, description, weight, milestoneId, assigneeId } = draft.fields;
   const set = (patch: Partial<TaskDraft>) => draft.setFields((prev) => ({ ...prev, ...patch }));
@@ -1337,7 +1353,9 @@ function EditTaskDialog({
   };
 
   const send = () => {
-    if (write.pending || !authorized) return;
+    // Nothing goes out while the draft is waiting for the record this app has
+    // already moved past: there are no fields to send and no version to name.
+    if (write.pending || !authorized || draft.waiting) return;
     const body: TaskPatch = {};
     if (editable.has("title")) body.title = title;
     if (editable.has("description")) body.description = description;
@@ -1368,13 +1386,24 @@ function EditTaskDialog({
           >
             Cancel
           </button>
-          <button type="button" className="action" aria-disabled={write.pending ? true : undefined} onClick={send}>
+          <button
+            type="button"
+            className="action"
+            aria-disabled={write.pending || draft.waiting ? true : undefined}
+            onClick={send}
+          >
             {write.pending ? "Saving…" : "Save changes"}
           </button>
         </>
       }
     >
       <form className="d-form" aria-label="Edit task" onSubmit={(event) => event.preventDefault()}>
+        {/* Fields and version are one fact about one moment, and in this window
+            there is no moment: a save of this visitor's own has moved the row
+            and the refetch has not answered yet, so the dialog says so rather
+            than offering the values that save replaced. */}
+        {draft.waiting ? <DraftWaiting /> : (
+        <>
         {editable.has("title") ? (
           <div className="d-field">
             <label htmlFor="edit-task-title">Title</label>
@@ -1454,6 +1483,8 @@ function EditTaskDialog({
           </div>
         ) : null}
         {editable.size === 0 ? <p className="support">There is nothing on this task you may change.</p> : null}
+        </>
+        )}
         {/* The record moved while this draft was open. Reloading re-seeds these
             fields *and* re-pins the version, together — which is also what makes
             a save possible again after the 412 a stale draft now gets. */}
