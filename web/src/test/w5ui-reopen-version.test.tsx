@@ -389,15 +389,25 @@ describe("the version floor", () => {
     title: string;
   }
 
-  function draftOf(initialProps: { record: Row | null; floor: number | null }) {
+  interface DraftProps {
+    record: Row | null;
+    floor: number | null;
+    /** Is the read that would answer the floor still out? Defaults to yes. */
+    refreshing?: boolean;
+  }
+
+  function draftOf(initialProps: DraftProps) {
     return renderHook(
-      ({ record, floor }: { record: Row | null; floor: number | null }) =>
+      ({ record, floor, refreshing = true }: DraftProps) =>
         usePinnedDraft<{ title: string }, Row>({
           identity: 1,
           record,
           seed: (row) => ({ title: row?.title ?? "" }),
           versionOf: (row) => row.version,
           floor,
+          /* No read is mounted here, so `pending` is the whole bound: a read
+             that fails or never answers is `w5ui-floor-navigation`'s subject. */
+          refresh: { pending: refreshing, failed: false, retry: () => {} },
         }),
       { initialProps },
     );

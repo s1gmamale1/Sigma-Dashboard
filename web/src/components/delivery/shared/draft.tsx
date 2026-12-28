@@ -31,8 +31,35 @@
  * than that is one there is no honest moment to read, so the draft **waits** for
  * the refetch rather than seeding from it. Which keeps the rule intact — fields
  * and version come from one record, or the draft has neither yet.
+ *
+ * That wait is bounded, and has to be: a form that never opens is a worse answer
+ * than any version. `refresh` is the bound — what the read that would end the
+ * wait is doing — and it ends the wait three ways:
+ *
+ * - **It answered, and the record is still behind the floor.** There is nothing
+ *   left to wait for: a replica answering behind the write it is meant to
+ *   reflect, a proxy's `ETag`, or a floor published under the wrong object's
+ *   name would all wait for good. The draft opens on the newest record there
+ *   is; if the server really has moved on it answers 412, and the conflict
+ *   notice offers a reload — the person is told, and can act.
+ * - **It failed.** Nothing is coming, and falling back to a record this app
+ *   knows is stale would hide that. The draft says so and offers Try again.
+ * - **It never came back at all.** `DRAFT_WAIT_LIMIT_MS` bounds the spinner
+ *   whatever the read is doing, and ends in the same Try again.
  */
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
+
+/**
+ * How long a draft waits for a record its own write moved past before it says
+ * something has gone wrong.
+ *
+ * Shorter than the read's own 15s deadline on purpose: a spinner in a dialog
+ * that cannot be closed into anything useful is the one place in this app where
+ * waiting costs the person the most, and the fallback — Try again — loses
+ * nothing. A read that answers inside the window is the normal case, which is a
+ * single round trip.
+ */
+export const DRAFT_WAIT_LIMIT_MS = 4_000;
 
 export interface PinnedDraft<S> {
   /** The field values being edited. */
@@ -52,6 +79,13 @@ export interface PinnedDraft<S> {
    * so a surface showing this must state it and send nothing.
    */
   waiting: boolean;
+  /**
+   * And it is not coming on its own: the read that would have ended the wait
+   * failed, or never answered inside `DRAFT_WAIT_LIMIT_MS`. Still `waiting` —
+   * there are no fields and no version — but the surface owes the person an
+   * error and a Try again rather than a spinner. `DraftWaiting` renders both.
+   */
+  stalled: boolean;
   /** Where the record is now, when the draft is behind it. */
   liveVersion: number | null;
   /** Re-seed the fields from the live record and re-pin the version to it. */
@@ -80,6 +114,79 @@ export interface PinnedDraftOptions<S, R> {
    * forget is one some surface will.
    */
   floor: number | null;
+  /**
+   * What the read that would end the wait above is doing — from
+   * `draftRefresh(query)` on the query `record` comes out of.
+   *
+   * Required for the same reason `floor` is: a surface that forgot would be one
+   * that can hang. The hook reads `pending` and `failed`; `retry` is for the
+   * `DraftWaiting` the surface renders.
+   */
+  refresh: DraftRefresh;
+}
+
+/**
+ * The read a draft's wait is bounded by, as one value.
+ *
+ * One option rather than three, and built by `draftRefresh` rather than by hand,
+ * because half of it is no bound at all: a surface that passed `pending` and
+ * forgot `failed` would spin through a failed refetch, and one that forgot
+ * `retry` would leave the person nothing to press.
+ */
+export interface DraftRefresh {
+  /** A read that could answer with the newer record is in flight. */
+  pending: boolean;
+  /** The last read failed, and nothing newer has answered since. */
+  failed: boolean;
+  /** Ask again — what Try again does. */
+  retry: () => void;
+}
+
+/** `DraftRefresh` from a delivery read: the three facts, off the one query. */
+export function draftRefresh(query: {
+  isFetching: boolean;
+  error: unknown;
+  refetch: () => unknown;
+}): DraftRefresh {
+  return {
+    pending: query.isFetching,
+    failed: query.error !== null && query.error !== undefined,
+    retry: () => void query.refetch(),
+  };
+}
+
+/** Is there a record here for a draft to be read from, and if not, why not? */
+type WaitState = "ready" | "waiting" | "stalled";
+
+/**
+ * `record` is behind a write this app has landed, or it is not.
+ *
+ * Split out of the hook because `reload()` asks the same question at the moment
+ * it runs, off a ref, and the two answers have to be the same answer.
+ */
+function waitStateOf<R>(
+  record: R | null,
+  floor: number | null,
+  versionOf: (record: R) => number | null,
+  refresh: { pending: boolean; failed: boolean },
+  expired: boolean,
+): WaitState {
+  const behind = record !== null && floor !== null && (versionOf(record) ?? 0) < floor;
+  if (!behind) return "ready";
+  /* The read failed, and nothing newer has answered: nothing is coming unless
+     somebody asks again. Checked before `pending` so the message and its Try
+     again are *held* while the retry they started is out — that button is the
+     element the keyboard is on, and taking it away mid-press drops focus out of
+     an open dialog. React Query keeps `error` beside the data it already has,
+     which is what makes the hold possible. */
+  if (refresh.failed) return "stalled";
+  // An answer is on its way, and this copy is history until it lands — unless it
+  // has been on its way for longer than any answer takes.
+  if (refresh.pending) return expired ? "stalled" : "waiting";
+  // It answered, and the record is *still* behind the floor. Then this is the
+  // newest record there is, and offering it — 412 and all — beats an editor
+  // that never opens.
+  return "ready";
 }
 
 interface Pin<S> {
@@ -98,15 +205,39 @@ export function usePinnedDraft<S, R>({
   seed,
   versionOf,
   floor,
+  refresh,
 }: PinnedDraftOptions<S, R>): PinnedDraft<S> {
+  /**
+   * The wait has been running long enough that something has gone wrong.
+   *
+   * Armed only while there is a wait to bound — the record is behind a write of
+   * ours *and* a read is out — and reset whenever that stops being true, so the
+   * next wait starts from zero. A read that fails and is then asked again
+   * re-arms it, which is what makes Try again mean something.
+   */
+  const [expired, setExpired] = useState(false);
+  const behindFloor = record !== null && floor !== null && (versionOf(record) ?? 0) < floor;
+  const armed = behindFloor && refresh.pending;
+  useEffect(() => {
+    if (!armed) {
+      setExpired(false);
+      return;
+    }
+    setExpired(false);
+    const timer = setTimeout(() => setExpired(true), DRAFT_WAIT_LIMIT_MS);
+    return () => clearTimeout(timer);
+  }, [armed]);
+
   /**
    * The record this app holds is older than a write this app has landed: its
    * fields are the ones that save replaced and its version is the one the
    * server moved past, so there is no moment here for a draft to be read from.
    * Treated exactly like a record that has not arrived yet, because that is
-   * what it is — the refetch is out, and this copy is already history.
+   * what it is — the refetch is out, and this copy is already history. See
+   * `waitStateOf` for the three ways that wait ends.
    */
-  const superseded = record !== null && floor !== null && (versionOf(record) ?? 0) < floor;
+  const wait = waitStateOf(record, floor, versionOf, refresh, expired);
+  const superseded = wait !== "ready";
   const usable = record !== null && !superseded;
   const open = (): Pin<S> => ({
     key: identity,
@@ -124,15 +255,17 @@ export function usePinnedDraft<S, R>({
 
   /* `reload` is stable — a dialog's control must not be re-created mid-press —
      so what it reloads *from* is read through a ref at the moment it runs. */
-  const latest = useRef({ identity, record, seed, versionOf, floor });
-  latest.current = { identity, record, seed, versionOf, floor };
+  const latest = useRef({ identity, record, seed, versionOf, floor, refresh, expired });
+  latest.current = { identity, record, seed, versionOf, floor, refresh, expired };
   const reload = useCallback(() => {
     const now = latest.current;
     // A superseded copy is no more loadable than an absent one: reloading from
     // it would pin a version the server has moved past under fields that are
-    // not the ones it holds.
+    // not the ones it holds. Unless the wait is over — then it is simply the
+    // record, by exactly the same reasoning the seeding above uses.
     const ready =
-      now.record !== null && (now.floor === null || (now.versionOf(now.record) ?? 0) >= now.floor);
+      now.record !== null &&
+      waitStateOf(now.record, now.floor, now.versionOf, now.refresh, now.expired) === "ready";
     setPin({
       key: now.identity,
       seeded: ready,
@@ -157,24 +290,86 @@ export function usePinnedDraft<S, R>({
      blank a form somebody is typing into. */
   const waiting = !current.seeded && superseded;
 
-  return { fields: current.fields, setFields, version: current.version, behind, waiting, liveVersion, reload };
+  return {
+    fields: current.fields,
+    setFields,
+    version: current.version,
+    behind,
+    waiting,
+    stalled: waiting && wait === "stalled",
+    liveVersion,
+    reload,
+  };
+}
+
+export interface DraftWaitingProps {
+  /** `PinnedDraft.waiting`. */
+  waiting: boolean;
+  /** `PinnedDraft.stalled` — the wait ended with no newer record. */
+  stalled: boolean;
+  /** `DraftRefresh.retry`. */
+  onRetry: () => void;
+  /** A read is already out, so Try again has nothing to add. */
+  pending: boolean;
 }
 
 /**
- * "This record has moved on, and we are fetching where it moved to."
+ * "This record has moved on, and we are fetching where it moved to" — and, when
+ * that fetch does not come back, what the person can do about it.
  *
- * What an edit surface shows in place of its fields while `PinnedDraft.waiting`
- * — one line of copy in one place, because all three dialogs are waiting for
- * the same thing for the same reason. Conditionally mounted and so not a live
- * region: it is the same kind of loading line the screens already render over a
- * read in flight, and the announcement that matters is the one the refusal or
- * the conflict notice makes.
+ * What an edit surface shows in place of its fields while `PinnedDraft.waiting`:
+ * one line of copy in one place, because all three dialogs are waiting for the
+ * same thing for the same reason, and one Try again, because all three stall for
+ * the same reason too.
+ *
+ * Always mounted, contents conditional, for the reason `DraftConflict` is: a
+ * `role="status"` that arrives with its text is not reliably announced, and the
+ * Try again button is the element the keyboard is on when the record finally
+ * lands — so this host catches the focus that would otherwise fall to `<body>`,
+ * outside an open dialog's trap. The sheet takes it out of flow while empty so
+ * no gapped grid parent pays a track for it.
  */
-export function DraftWaiting() {
+export function DraftWaiting({ waiting, stalled, onRetry, pending }: DraftWaitingProps) {
+  const host = useRef<HTMLDivElement | null>(null);
+  const wasShowing = useRef(false);
+  const showing = waiting;
+  useEffect(() => {
+    const went = wasShowing.current && !showing;
+    wasShowing.current = showing;
+    if (!went) return;
+    if (document.activeElement !== document.body) return;
+    host.current?.focus();
+  }, [showing]);
+
   return (
-    <p className="support" role="status">
-      Loading the latest version of this record…
-    </p>
+    <div
+      className="delivery-draft-wait"
+      role="status"
+      data-empty={showing ? undefined : "true"}
+      ref={host}
+      tabIndex={-1}
+    >
+      {!showing ? null : stalled ? (
+        <>
+          <p className="delivery-draft-wait__text">
+            The latest version of this record could not be loaded, so there is nothing to edit here yet.
+          </p>
+          {/* Kept mounted while the read it started is out — pressing it is
+              what makes it the focused element, and taking it away mid-press
+              drops the keyboard out of the dialog. */}
+          <button
+            type="button"
+            className="action action--quiet"
+            aria-disabled={pending ? true : undefined}
+            onClick={() => { if (!pending) onRetry(); }}
+          >
+            Try again
+          </button>
+        </>
+      ) : (
+        <p className="support">Loading the latest version of this record…</p>
+      )}
+    </div>
   );
 }
 

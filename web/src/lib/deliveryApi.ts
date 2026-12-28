@@ -1059,6 +1059,49 @@ export function useVersionFloor(object: readonly unknown[] | null): number | nul
 
 export type WriteStatus = "idle" | "pending" | "error" | "success";
 
+/**
+ * One request, as it was when it **started** — and for as long as it lives,
+ * retries included.
+ *
+ * Its variables, its one `Idempotency-Key`, the very function that performs it,
+ * and the objects it is *about*: which object's version it guards, which project
+ * a refusal of it refuses, and which reads it moved. Every one of those is read
+ * synchronously as the request goes out and carried with it; none is looked up
+ * again after the `await`.
+ *
+ * Navigation is the reason. These screens are one mounted component per route
+ * pattern, so walking from project A to an already-cached project B re-renders
+ * the same hook with B's callbacks while A's write is still in flight — and a
+ * callback read after the response lands answers for B. That is how A's landed
+ * version became *B's* version floor: B's editor then waited for a refetch that
+ * was never coming, with Save blocked, on a record the server had never moved.
+ * A refusal of A's write would have buried B's records for the same reason.
+ *
+ * `authority` and `blocked` are deliberately **not** here: "is the server still
+ * offering this?" and "may this surface write at all?" are questions about the
+ * moment the request goes out, not about the moment it was pressed, and they are
+ * asked before anything is sent rather than after.
+ */
+interface WriteIntent<V, T> {
+  vars: V;
+  key: string;
+  run: UseDeliveryWriteOptions<V, T>["run"];
+  /** The object whose `If-Match` this write names, and whose floor it raises. */
+  guarded: readonly unknown[] | null;
+  /** The project a refusal of this write is scoped to; `null` for the area. */
+  project: number | null;
+  /** The reads this write affects, called with the answer once there is one. */
+  invalidate: UseDeliveryWriteOptions<V, T>["invalidate"];
+}
+
+/** `projectId` as the options allow it — a value, a function of the variables, or unset. */
+function projectOfWrite<V>(
+  subject: number | null | undefined | ((vars: V) => number | null),
+  vars: V,
+): number | null {
+  return typeof subject === "function" ? subject(vars) : subject ?? null;
+}
+
 export interface WriteContext {
   /** The key to send. The same value comes back on a retry of the same intent. */
   idempotencyKey: string;
@@ -1085,6 +1128,10 @@ export interface UseDeliveryWriteOptions<V, T> {
    * The reads this write affects, relative to the visitor scope. Every write
    * response lacks `allowed_actions`, so a screen may never patch its cache from
    * one: it refetches.
+   *
+   * Captured as the request starts and called with the answer when it lands, so
+   * the reads refetched are the ones this write moved — not the ones belonging
+   * to a project the screen navigated to in the meantime.
    */
   invalidate?: (vars: V, data: T) => readonly (readonly unknown[])[];
   onSuccess?: (result: WriteSuccess<T>, vars: V) => void;
@@ -1096,6 +1143,9 @@ export interface UseDeliveryWriteOptions<V, T> {
    * buries project 12's cached reads and leaves every other project alone. A
    * write with no project — `POST /projects` — leaves it unset, and a refusal
    * there is the area's.
+   *
+   * Resolved as the request starts and carried with it, like `guards`: the
+   * project a refusal refuses is the one the request was sent for.
    */
   projectId?: number | null | ((vars: V) => number | null);
   /**
@@ -1134,6 +1184,12 @@ export interface UseDeliveryWriteOptions<V, T> {
    *
    * It names the *guarded* object, not the one the response describes: the icon
    * routes return an icon and are guarded on the project.
+   *
+   * Asked once, as the request starts, and the answer travels with the request
+   * to the end — including through a retry, which is the same request about the
+   * same row. Unlike `authority` this is deliberately *not* re-read afterwards:
+   * it says what this write is about, and that cannot change while it is in
+   * flight, however far the screen around it has navigated. See `WriteIntent`.
    */
   guards: (vars: V) => readonly unknown[] | null;
   /**
@@ -1206,14 +1262,15 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
   const [data, setData] = useState<T | null>(null);
   const pendingRef = useRef(false);
   /**
-   * The intent in flight or last settled: its variables, its one key, and the
-   * very function that performed it. The function matters as much as the key:
-   * a screen closes over the version it was holding when the person pressed,
-   * so re-running the *current* one would send a newer `If-Match` under a key
-   * minted for the older request — and if the first attempt did commit, that
-   * second request would overwrite whatever landed in between.
+   * The intent in flight or last settled — see `WriteIntent`. The function it
+   * holds matters as much as the key: a screen closes over the version it was
+   * holding when the person pressed, so re-running the *current* one would send
+   * a newer `If-Match` under a key minted for the older request — and if the
+   * first attempt did commit, that second request would overwrite whatever
+   * landed in between. The objects it holds travel for the same reason: a retry
+   * is the same request once more, about the same row of the same project.
    */
-  const intentRef = useRef<{ vars: V; key: string; run: UseDeliveryWriteOptions<V, T>["run"] } | null>(null);
+  const intentRef = useRef<WriteIntent<V, T> | null>(null);
   // Read through refs so `submit` stays stable across renders: a control that
   // holds focus while pending must not be re-created mid-press.
   const runRef = useRef(run);
@@ -1262,7 +1319,8 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
   );
 
   const perform = useCallback(
-    async (vars: V, key: string, send: UseDeliveryWriteOptions<V, T>["run"]): Promise<WriteResult<T>> => {
+    async (intent: WriteIntent<V, T>): Promise<WriteResult<T>> => {
+      const { vars, key, run: send, guarded, project, invalidate: affected } = intent;
       // A control that keeps focus while pending stays clickable on purpose
       // (aria-disabled, not disabled), so the refusal lives here.
       if (pendingRef.current) return { ok: false, error: inFlight(), unknown: false };
@@ -1286,7 +1344,7 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
         return { ok: false, error: stop, unknown: false };
       }
       pendingRef.current = true;
-      intentRef.current = { vars, key, run: send };
+      intentRef.current = intent;
       setStatus("pending");
       setError(null);
       try {
@@ -1298,14 +1356,17 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
          * `onSuccess` is what closes an edit dialog, and the person may reopen
          * it in the same breath: the floor has to be standing by the time the
          * next draft asks what version this object is at.
+         *
+         * `guarded` is the object this request named when it *started*, not the
+         * one this hook's props name now — the two differ for exactly as long as
+         * a write outlives the screen it was pressed on. See `WriteIntent`.
          */
-        const object = guardsRef.current(vars);
-        if (object) {
-          raiseVersionFloor(floors, scope, object, response.version ?? bodyVersion(response.data));
+        if (guarded) {
+          raiseVersionFloor(floors, scope, guarded, response.version ?? bodyVersion(response.data));
         }
         setData(response.data);
         setStatus("success");
-        refetch(invalidateRef.current?.(vars, response.data) ?? []);
+        refetch(affected?.(vars, response.data) ?? []);
         onSuccessRef.current?.(result, vars);
         return result;
       } catch (cause) {
@@ -1322,21 +1383,19 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
         // does — otherwise the records the server just refused stay on screen
         // behind the error, and nobody asks who is still signed in. Nothing is
         // invalidated afterwards: a refetch would re-ask for what was refused.
-        const subject = projectIdRef.current;
+        // `project` is the one this request was sent for, read when it started:
+        // a refusal must bury the records of the project that was refused, not
+        // of whichever project the screen has since moved to.
         // `aggregates`: a refused write is also refused in the cross-project
         // queue, where the same task record sits with its own Accept.
-        if (
-          refusalRef.current(apiError, typeof subject === "function" ? subject(vars) : subject, {
-            aggregates: true,
-          })
-        ) {
+        if (refusalRef.current(apiError, project, { aggregates: true })) {
           return { ok: false, error: apiError, unknown: false };
         }
         // 412/428 mean the record moved on: refetch so the screen stops showing
         // the version the write was refused for. A refusal the server answered
         // changed nothing else, so nothing else is invalidated.
         if (isVersionConflict(apiError) || isIfMatchRequired(apiError) || outcomeUnknown(apiError)) {
-          refetch(invalidateRef.current?.(vars, undefined as unknown as T) ?? []);
+          refetch(affected?.(vars, undefined as unknown as T) ?? []);
         }
         return { ok: false, error: apiError, unknown: outcomeUnknown(apiError) };
       } finally {
@@ -1350,14 +1409,31 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
     [refetch, floors, ...scope],
   );
 
-  // A new press is a new intent, so it takes a fresh key and the call as the
-  // screen means it *now*.
-  const submit = useCallback((vars: V) => perform(vars, newIdempotencyKey(), runRef.current), [perform]);
+  /**
+   * A new press is a new intent, so it takes a fresh key and the call as the
+   * screen means it *now* — along with the objects the screen means now, read
+   * here rather than after the response, because by then this hook may belong to
+   * another project entirely. See `WriteIntent`.
+   */
+  const submit = useCallback(
+    (vars: V) =>
+      perform({
+        vars,
+        key: newIdempotencyKey(),
+        run: runRef.current,
+        guarded: guardsRef.current(vars),
+        project: projectOfWrite(projectIdRef.current, vars),
+        invalidate: invalidateRef.current,
+      }),
+    [perform],
+  );
 
+  // The same request once more: the same key, the same call, and the same
+  // objects it was always about.
   const retry = useCallback(() => {
     const intent = intentRef.current;
     if (!intent) return Promise.resolve<WriteResult<T>>({ ok: false, error: nothingToRetry(), unknown: false });
-    return perform(intent.vars, intent.key, intent.run);
+    return perform(intent);
   }, [perform]);
 
   const reset = useCallback(() => {

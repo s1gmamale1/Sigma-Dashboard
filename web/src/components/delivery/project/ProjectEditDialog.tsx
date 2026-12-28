@@ -14,6 +14,7 @@ import { useRef } from "react";
 import { deliveryApi, guardKeys, projectReadKeys, useDeliveryWrite, useVersionFloor } from "../../../lib/deliveryApi";
 import type { ProjectDetail, ProjectOut, ProjectPatch } from "../../../lib/deliveryApi";
 import { Dialog, DraftConflict, DraftWaiting, isActionLive, useMobileReadOnly, usePinnedDraft } from "../shared";
+import type { DraftRefresh } from "../shared";
 import { WriteNotice } from "./parts";
 
 /** What this dialog holds: the two fields `PATCH /projects/{id}` takes here. */
@@ -30,10 +31,12 @@ export interface ProjectEditDialogProps {
   project: ProjectDetail;
   /** The project row's version, from its `ETag`. */
   version: number | null;
+  /** The project read, as `draftRefresh()` — what bounds this draft's wait. */
+  refresh: DraftRefresh;
   onClose: () => void;
 }
 
-export function ProjectEditDialog({ open, project, version, onClose }: ProjectEditDialogProps) {
+export function ProjectEditDialog({ open, project, version, refresh, onClose }: ProjectEditDialogProps) {
   const readOnly = useMobileReadOnly();
   /* The project row's version comes from its `ETag`, which `ProjectDetail` does
      not carry — so the pin below reads it from the prop the shell holds, through
@@ -60,6 +63,10 @@ export function ProjectEditDialog({ open, project, version, onClose }: ProjectEd
        is still out, this dialog would pin the version that save replaced — and
        be refused with a 412 of its own making. It waits for the refetch. */
     floor: useVersionFloor(guardKeys.project(project.id)),
+    /* And only for as long as there is a refetch to wait for, and only until it
+       has taken too long: a floor this record never reaches must not leave the
+       editor loading for good. */
+    refresh,
   });
   const { name, description } = draft.fields;
   const set = (patch: Partial<ProjectDraft>) => draft.setFields((prev) => ({ ...prev, ...patch }));
@@ -133,7 +140,13 @@ export function ProjectEditDialog({ open, project, version, onClose }: ProjectEd
             there is no moment: a save of this visitor's own has moved the record
             and the refetch has not answered yet, so the dialog says so rather
             than offering the values that save replaced. */}
-        {draft.waiting ? <DraftWaiting /> : (
+        <DraftWaiting
+          waiting={draft.waiting}
+          stalled={draft.stalled}
+          onRetry={refresh.retry}
+          pending={refresh.pending}
+        />
+        {draft.waiting ? null : (
           <>
             <label className="field-label" htmlFor="project-name">Project name</label>
             <input

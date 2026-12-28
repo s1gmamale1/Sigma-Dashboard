@@ -29,11 +29,13 @@ import {
   Dialog,
   DraftConflict,
   DraftWaiting,
+  draftRefresh,
   isActionLive,
   useCloseWhenReadOnly,
   useMobileReadOnly,
   usePinnedDraft,
 } from "../shared";
+import type { DraftRefresh } from "../shared";
 import { Panel, ScreenState, WriteNotice } from "./parts";
 
 type Milestone = MilestoneList["items"][number];
@@ -199,6 +201,10 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
         target={readOnly ? null : editing}
         createAction={createAction}
         readOnly={readOnly}
+        // The list is where the edited row comes from, so the list's own read
+        // answers both "is there still a refetch to wait for?" and "did it ever
+        // come back?".
+        refresh={draftRefresh(milestones)}
         onClose={() => setEditingId(null)}
         onPatch={(body, version) => {
           // The row may have been refused, deleted, or had this edit withdrawn
@@ -262,7 +268,7 @@ function MilestoneCard({
 
 /** One dialog for both create and edit: the same fields, two different writes. */
 function MilestoneDialog({
-  projectId, target, createAction, readOnly, onClose, onPatch, patchPending, patchError, onPatchRetry,
+  projectId, target, createAction, readOnly, refresh, onClose, onPatch, patchPending, patchError, onPatchRetry,
 }: {
   projectId: number;
   target: Milestone | "new" | null;
@@ -274,6 +280,8 @@ function MilestoneDialog({
   createAction: ActionState | undefined;
   /** The compact shell renders no write control, and a retry is a write. */
   readOnly: boolean;
+  /** The milestone list read, as `draftRefresh()` — what bounds this wait. */
+  refresh: DraftRefresh;
   onClose: () => void;
   /** `version` is the draft's pinned version, which is what `If-Match` names. */
   onPatch: (body: MilestonePatch, version: number | null) => void;
@@ -309,6 +317,10 @@ function MilestoneDialog({
        replaced — and be refused with a 412 of its own making. A create guards
        nothing, so it has no floor to be behind. */
     floor: useVersionFloor(existing === null ? null : guardKeys.milestone(projectId, existing.id)),
+    /* And only while there is a refetch to wait for, and only until it has
+       taken too long: a floor this row never reaches must not leave the dialog
+       loading for good. */
+    refresh,
   });
   const { title, description, dueDate } = draft.fields;
   const set = (patch: Partial<MilestoneDraft>) => draft.setFields((prev) => ({ ...prev, ...patch }));
@@ -381,7 +393,13 @@ function MilestoneDialog({
             there is no moment: a save of this visitor's own has moved the row
             and the refetch has not answered yet, so the dialog says so rather
             than offering the values that save replaced. */}
-        {draft.waiting ? <DraftWaiting /> : (
+        <DraftWaiting
+          waiting={draft.waiting}
+          stalled={draft.stalled}
+          onRetry={refresh.retry}
+          pending={refresh.pending}
+        />
+        {draft.waiting ? null : (
           <>
             <label className="field-label" htmlFor="milestone-title">Title</label>
             <input id="milestone-title" className="field" value={title} readOnly={pending} onChange={(event) => set({ title: event.target.value })} />

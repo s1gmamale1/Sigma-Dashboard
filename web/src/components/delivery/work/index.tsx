@@ -65,11 +65,13 @@ import {
   ReopenDialog,
   countLabel,
   deliveryMessage,
+  draftRefresh,
   isActionLive,
   useCloseWhenReadOnly,
   useMobileReadOnly,
   usePinnedDraft,
 } from "../shared";
+import type { DraftRefresh } from "../shared";
 import "./work.css";
 
 export interface WorkBoardProps {
@@ -1161,6 +1163,10 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
                 milestones={milestones.data}
                 members={members.data}
                 write={writes.patch}
+                // The record comes out of this read, so this read answers both
+                // "is there still a refetch to wait for?" and "did it ever come
+                // back?" — see `shared/draft.tsx`.
+                refresh={draftRefresh(task)}
                 onClose={() => setEditing(false)}
               />
             ) : null}
@@ -1309,6 +1315,7 @@ function EditTaskDialog({
   milestones,
   members,
   write,
+  refresh,
   onClose,
 }: {
   task: TaskDetail;
@@ -1318,6 +1325,8 @@ function EditTaskDialog({
   milestones: MilestoneList | undefined;
   members: MemberList | undefined;
   write: TaskWrites["patch"];
+  /** The task read, as `draftRefresh()` — what bounds this draft's wait. */
+  refresh: DraftRefresh;
   onClose: () => void;
 }) {
   /**
@@ -1331,7 +1340,9 @@ function EditTaskDialog({
    * `floor` is the other half of the same fact: reopened straight after its own
    * save, while the refetch that save set off is still out, this dialog would
    * pin the version that save *replaced* — and be refused with a 412 of its own
-   * making. It waits for the refetch instead.
+   * making. It waits for the refetch instead — and only for as long as there is
+   * one out and it is answering, so a floor this record never reaches cannot
+   * leave it waiting for good.
    */
   const draft = usePinnedDraft<TaskDraft, TaskDetail>({
     identity: task.id,
@@ -1339,6 +1350,7 @@ function EditTaskDialog({
     seed: seedTaskDraft,
     versionOf: (record) => record.version,
     floor: useVersionFloor(guardKeys.task(task.project_id, task.id)),
+    refresh,
   });
   const { title, description, weight, milestoneId, assigneeId } = draft.fields;
   const set = (patch: Partial<TaskDraft>) => draft.setFields((prev) => ({ ...prev, ...patch }));
@@ -1402,7 +1414,13 @@ function EditTaskDialog({
             there is no moment: a save of this visitor's own has moved the row
             and the refetch has not answered yet, so the dialog says so rather
             than offering the values that save replaced. */}
-        {draft.waiting ? <DraftWaiting /> : (
+        <DraftWaiting
+          waiting={draft.waiting}
+          stalled={draft.stalled}
+          onRetry={refresh.retry}
+          pending={refresh.pending}
+        />
+        {draft.waiting ? null : (
         <>
         {editable.has("title") ? (
           <div className="d-field">

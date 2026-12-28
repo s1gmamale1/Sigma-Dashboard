@@ -62,6 +62,10 @@ const ADMIN = {
   areas: serverAreas("admin"),
 };
 
+/** A read with nothing in flight and nothing wrong — what bounds a draft's
+    wait, where this file mounts a dialog with no read behind it at all. */
+const SETTLED = { pending: false, failed: false, retry: () => {} };
+
 function json(status: number, body: unknown, headers: Record<string, string> = {}) {
   return new Response(JSON.stringify(body), {
     status,
@@ -321,7 +325,8 @@ describe("an edit draft writes under the version it opened on (QA Important 1)",
       <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
         <AuthProvider>
           <MemoryRouter initialEntries={["/projects/12"]}>
-            <ProjectEditDialog open project={detail} version={9} onClose={() => {}} />
+            {/* No read is mounted here, so there is nothing in flight to wait on. */}
+            <ProjectEditDialog open project={detail} version={9} refresh={SETTLED} onClose={() => {}} />
           </MemoryRouter>
         </AuthProvider>
       </QueryClientProvider>,
@@ -336,7 +341,7 @@ describe("an edit draft writes under the version it opened on (QA Important 1)",
       <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
         <AuthProvider>
           <MemoryRouter initialEntries={["/projects/12"]}>
-            <ProjectEditDialog open project={moved} version={11} onClose={() => {}} />
+            <ProjectEditDialog open project={moved} version={11} refresh={SETTLED} onClose={() => {}} />
           </MemoryRouter>
         </AuthProvider>
       </QueryClientProvider>,

@@ -71,6 +71,26 @@
 .delivery-draft-conflict__text { margin: 0; font-weight: 600; color: var(--attention); }
 .delivery-draft-conflict > .action { justify-self: start; }
 
+/* The same always-mounted live region, for the wait a draft does over a record
+   its own write moved past — and for the Try again that ends a wait nothing
+   answered. Clipped rather than hidden while empty for the same three reasons. */
+.delivery-draft-wait {
+  display: grid;
+  gap: 6px;
+  min-inline-size: 0;
+  font-size: var(--fs-support);
+}
+.delivery-draft-wait[data-empty="true"] {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.delivery-draft-wait:focus { outline: none; }
+.delivery-draft-wait__text { margin: 0; font-weight: 600; color: var(--attention); }
+.delivery-draft-wait > .action { justify-self: start; }
+
 .delivery-pagination {
   display: flex;
   align-items: center;

@@ -16,7 +16,7 @@ import { NavLink, Outlet, useOutletContext, useParams } from "react-router-dom";
 import NotFoundPage from "../../../routes/NotFoundPage";
 import { useCrumbTitle } from "../../../app/crumbTitles";
 import { parseRecordId, useProject } from "../../../lib/deliveryApi";
-import { ActionButton, countLabel, isActionLive, useCloseWhenReadOnly, useMobileReadOnly } from "../shared";
+import { ActionButton, countLabel, draftRefresh, isActionLive, useCloseWhenReadOnly, useMobileReadOnly } from "../shared";
 import { IconPanel } from "./IconPanel";
 import { ProjectEditDialog } from "./ProjectEditDialog";
 import "./project.css";
@@ -156,6 +156,11 @@ export function ProjectWorkspace() {
           open={editing && !mobileReadOnly && isActionLive(record.allowed_actions?.["project.update"])}
           project={record}
           version={version}
+          // What bounds the dialog's wait for a record its own save moved on:
+          // while this read is out there is an answer coming, once it is not the
+          // newest record this app holds is the newest there is, and if it never
+          // answers the dialog offers to ask again rather than spinning.
+          refresh={draftRefresh(project)}
           onClose={() => setEditing(false)}
         />
       ) : null}
