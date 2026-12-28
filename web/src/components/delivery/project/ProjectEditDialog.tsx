@@ -11,12 +11,15 @@
 import { useEffect, useState } from "react";
 
 import { deliveryApi, projectReadKeys, useDeliveryWrite } from "../../../lib/deliveryApi";
-import type { ProjectDetail, ProjectPatch } from "../../../lib/deliveryApi";
+import type { ProjectDetail, ProjectOut, ProjectPatch } from "../../../lib/deliveryApi";
 import { Dialog, isActionLive, useMobileReadOnly } from "../shared";
 import { WriteNotice } from "./parts";
 
 export interface ProjectEditDialogProps {
   open: boolean;
+  /** The live detail record the shell re-reads — `GET /projects/{id}`. The
+   *  PATCH below answers the narrower `ProjectOut`, which is why the write's
+   *  result type and this prop are not the same thing. */
   project: ProjectDetail;
   /** The project row's version, from its `ETag`. */
   version: number | null;
@@ -36,7 +39,7 @@ export function ProjectEditDialog({ open, project, version, onClose }: ProjectEd
     setDescription(project.description);
   }, [open, project.name, project.description]);
 
-  const patch = useDeliveryWrite<ProjectPatch, ProjectDetail>({
+  const patch = useDeliveryWrite<ProjectPatch, ProjectOut>({
     run: (body, ctx) =>
       deliveryApi.patchProject(project.id, body, { ifMatch: version, idempotencyKey: ctx.idempotencyKey }),
     invalidate: () => projectReadKeys(project.id),

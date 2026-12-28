@@ -27,7 +27,7 @@ import {
   useDeliveryWrite,
   useProject,
   useProjects,
-  type ProjectDetail,
+  type ProjectOut,
 } from "../lib/deliveryApi";
 import { PASSWORD_CHANGE_REQUIRED_STATE } from "../lib/api";
 import { serverAreas } from "./serverFixtures";
@@ -106,7 +106,7 @@ function mount(ui: React.ReactElement) {
 /** The portfolio list beside one write against project 12. */
 function ListAndWrite({ version = 9 }: { version?: number }) {
   const projects = useProjects();
-  const write = useDeliveryWrite<{ name: string }, ProjectDetail>({
+  const write = useDeliveryWrite<{ name: string }, ProjectOut>({
     run: (body, ctx) =>
       deliveryApi.patchProject(12, body, { ifMatch: version, idempotencyKey: ctx.idempotencyKey }),
     projectId: 12,

@@ -232,6 +232,49 @@ describe("delivery writes", () => {
     const keys = new Set(Array.from({ length: 20 }, () => newIdempotencyKey()));
     expect(keys.size).toBe(20);
   });
+
+  /**
+   * The 422 a form actually receives, end to end: the exact envelope
+   * `backend/app/main.py`'s `RequestValidationError` handler answers —
+   * `error.code = "VALIDATION_ERROR"` and `error.details.errors`, each row
+   * trimmed by `safe_validation_errors` to `{type, loc, msg}`.
+   *
+   * This goes through the transport rather than a hand-built `ApiError`
+   * because that is where the shape is decided: `parseError` keeps
+   * `error.details` whole, so `fieldErrors` has to read the key the API sends.
+   * It read `details.detail` instead, so every field message the backend sent
+   * was dropped and a form showed a bare "could not be saved" with nothing
+   * marked.
+   */
+  it("keys a 422's field messages off the envelope the API answers", async () => {
+    handler = () =>
+      json(422, {
+        data: null,
+        meta: {},
+        error: {
+          code: "VALIDATION_ERROR",
+          message: "Request validation failed",
+          details: {
+            errors: [
+              { type: "string_too_short", loc: ["body", "name"], msg: "String should have at least 1 character" },
+              { type: "missing", loc: ["body", "description"], msg: "Field required" },
+            ],
+          },
+        },
+      });
+
+    const caught = await deliveryApi
+      .patchProject(12, { name: "" }, { ifMatch: 9, idempotencyKey: "k" })
+      .catch((error: unknown) => error);
+
+    expect(caught).toBeInstanceOf(ApiError);
+    expect((caught as ApiError).status).toBe(422);
+    expect((caught as ApiError).code).toBe("VALIDATION_ERROR");
+    expect(fieldErrors(caught)).toEqual({
+      name: "String should have at least 1 character",
+      description: "Field required",
+    });
+  });
 });
 
 describe("error classification", () => {
@@ -257,10 +300,23 @@ describe("error classification", () => {
     expect(currentVersionOf(error(412, "VERSION_CONFLICT"))).toBeNull();
   });
 
-  it("reads 422 field errors from both shapes the platform emits", () => {
+  it("reads 422 field errors from every shape the platform emits", () => {
+    // What the API answers: `details.errors`, rows of {type, loc, msg}.
+    expect(
+      fieldErrors(
+        error(422, "VALIDATION_ERROR", {
+          errors: [
+            { type: "missing", loc: ["body", "title"], msg: "Field required" },
+            { type: "greater_than", loc: ["body", "weight"], msg: "Input should be greater than 0" },
+          ],
+        }),
+      ),
+    ).toEqual({ title: "Field required", weight: "Input should be greater than 0" });
+    // A delivery refusal naming its own fields: a flat map.
     expect(fieldErrors(error(422, "unprocessable_entity", { weight: "must be positive" }))).toEqual({
       weight: "must be positive",
     });
+    // FastAPI's raw array, as `api.ts` wraps a bare top-level `{detail: [...]}`.
     expect(
       fieldErrors(
         error(422, "unprocessable_entity", {
@@ -268,6 +324,23 @@ describe("error classification", () => {
         }),
       ),
     ).toEqual({ title: "field required" });
+    // Both keys present: `errors` is the one the envelope handler writes.
+    expect(
+      fieldErrors(
+        error(422, "VALIDATION_ERROR", {
+          errors: [{ loc: ["body", "title"], msg: "from errors" }],
+          detail: [{ loc: ["body", "title"], msg: "from detail" }],
+        }),
+      ),
+    ).toEqual({ title: "from errors" });
+    // A row that names no field, or carries no message, marks nothing.
+    expect(
+      fieldErrors(
+        error(422, "VALIDATION_ERROR", {
+          errors: [{ loc: [], msg: "nowhere" }, { loc: ["body", "title"] }, "junk", null],
+        }),
+      ),
+    ).toEqual({});
     expect(fieldErrors(error(409, "LAST_MANAGER"))).toEqual({});
   });
 

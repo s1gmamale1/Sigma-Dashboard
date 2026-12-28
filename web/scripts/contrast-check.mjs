@@ -41,7 +41,10 @@ const CHROME_PATH = "/usr/bin/google-chrome";
 const PREVIEW_PORT = Number(process.env.SIGMA_VISUAL_PORT ?? 4175);
 const PREVIEW_URL = `http://127.0.0.1:${PREVIEW_PORT}`;
 const THEME_STORAGE_KEY = "sigma-ui-theme";
-const DEFAULT_OUT = "/workspace/qa-receipts/sigma-w1-fe";
+/* Receipts land inside the checkout by default (gitignored), so the script is
+   runnable on any machine. A QA box that files them elsewhere passes `--out`
+   or sets SIGMA_VISUAL_OUT rather than having its own path baked in here. */
+const DEFAULT_OUT = process.env.SIGMA_VISUAL_OUT || path.join(WEB_ROOT, "qa-out");
 
 /* Each Team section is its own case: the four tabs are deep-linkable through
    ?tab=, they render different column strips, and only one panel is mounted at

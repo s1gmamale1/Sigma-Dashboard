@@ -4,7 +4,12 @@
    Source of truth:
      tuff-designs-glass-console/assets/tokens.css          (palette, type, geometry)
      tuff-designs-glass-console/references/tokens-and-components.md  (§4 a11y)
-     /workspace/agents/michelangelo/redesign-mockups/exports/*.png   (approved look)
+     the approved Glass Console redesign mockups, W5 stage 2  (approved look)
+     design/mockups/screenshots/  (the rendered checks of this sheet, in-repo)
+
+   The mockup exports are rendered from the design source and filed with that
+   stage's receipts rather than committed here, so they are named rather than
+   linked: a path into one machine's workspace means nothing in a checkout.
 
    Three layers are kept from the previous sheet: primitive ramp -> semantic
    role -> component value, and every *role name* is unchanged, so the W2/W3/W5

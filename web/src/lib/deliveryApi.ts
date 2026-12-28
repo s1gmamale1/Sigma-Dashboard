@@ -449,8 +449,13 @@ export const deliveryApi = {
      project row to guard yet, which is §3.0.3's one lock-order exemption. */
   createProject: (body: ProjectCreate, ctx: WriteHeaders) =>
     call<ProjectOut>(`/projects`, { method: "POST", json: body, ...ctx }),
+  /* `ProjectOut`, not `ProjectDetail`: the write answers the bare row (no
+     `allowed_actions`, `counts`, `managers` or `icon`) — see
+     `patch_project`'s `write_envelope(ProjectOut)` and
+     `Envelope_ProjectOut_` in the generated contract. A caller that needs the
+     detail record reads it back through `projectReadKeys`. */
   patchProject: (projectId: number, body: ProjectPatch, ctx: WriteHeaders) =>
-    call<ProjectDetail>(`/projects/${projectId}`, { method: "PATCH", json: body, ...ctx }),
+    call<ProjectOut>(`/projects/${projectId}`, { method: "PATCH", json: body, ...ctx }),
   setBaseline: (projectId: number, body: { reason: string }, ctx: WriteHeaders) =>
     call<unknown>(`/projects/${projectId}/scope/baseline`, { method: "POST", json: body, ...ctx }),
 
@@ -548,18 +553,30 @@ export function currentVersionOf(error: unknown): number | null {
 }
 
 /**
- * The 422 field errors, keyed by field name. Covers both shapes the platform
- * emits: a delivery `details` map and FastAPI's `detail` array of
- * `{loc, msg}` — a screen should not have to know which one arrived.
+ * The 422 field errors, keyed by field name. Covers every shape the platform
+ * emits, because a screen should not have to know which one arrived:
+ *
+ * - `details.errors` — what the API actually answers. The envelope handler in
+ *   `backend/app/main.py` turns a `RequestValidationError` into
+ *   `{error: {code: "VALIDATION_ERROR", details: {errors: [{type, loc, msg}]}}}`
+ *   (`safe_validation_errors` keeps exactly those three keys, dropping
+ *   pydantic's `input`/`ctx`/`url` so a 422 cannot echo the submitted value
+ *   back). This is the shape every delivery and platform route produces.
+ * - `details.detail` — FastAPI's own raw array, for anything answering outside
+ *   that handler. `api.ts`'s `parseError` wraps a bare top-level
+ *   `{detail: [...]}` body as `details.detail`, so it arrives here under that
+ *   key; kept as a fallback rather than removed.
+ * - a flat `details` map of field -> message, which a delivery refusal raises
+ *   for the fields it names itself.
  */
 export function fieldErrors(error: unknown): Record<string, string> {
   if (!(error instanceof ApiError) || error.status !== 422) return {};
   const out: Record<string, string> = {};
   const details = error.details;
   if (!details) return out;
-  const detail = details.detail;
-  if (Array.isArray(detail)) {
-    for (const entry of detail) {
+  const rows = Array.isArray(details.errors) ? details.errors : details.detail;
+  if (Array.isArray(rows)) {
+    for (const entry of rows) {
       if (typeof entry !== "object" || entry === null) continue;
       const row = entry as { loc?: unknown; msg?: unknown };
       const loc = Array.isArray(row.loc) ? row.loc.filter((part) => typeof part === "string") : [];
