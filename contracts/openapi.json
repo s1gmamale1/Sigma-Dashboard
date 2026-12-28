@@ -112,6 +112,7 @@
                   "ICON_INVALID_IMAGE",
                   "ICON_DIMENSIONS_EXCEEDED",
                   "ICON_ANIMATED",
+                  "ICON_UPLOAD_TIMEOUT",
                   "USER_HAS_DELIVERY_HISTORY",
                   "WRITE_CONFLICT_RETRY"
                 ],
@@ -692,6 +693,7 @@
               "ICON_INVALID_IMAGE",
               "ICON_DIMENSIONS_EXCEEDED",
               "ICON_ANIMATED",
+              "ICON_UPLOAD_TIMEOUT",
               "USER_HAS_DELIVERY_HISTORY",
               "WRITE_CONFLICT_RETRY"
             ],
@@ -9657,6 +9659,8 @@
             "schema": {
               "anyOf": [
                 {
+                  "maximum": 2147483647,
+                  "minimum": -2147483648,
                   "type": "integer"
                 },
                 {
@@ -10358,6 +10362,30 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "image/jpeg": {
+              "schema": {
+                "format": "binary",
+                "type": "string"
+              }
+            },
+            "image/png": {
+              "schema": {
+                "format": "binary",
+                "type": "string"
+              }
+            },
+            "image/webp": {
+              "schema": {
+                "format": "binary",
+                "type": "string"
+              }
+            }
+          },
+          "description": "The raw image bytes — **not** `multipart/form-data` and not JSON. At most 2097152 bytes; the server decodes, validates and re-encodes to PNG.",
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
@@ -10378,6 +10406,16 @@
               }
             },
             "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`ICON_UPLOAD_TIMEOUT` — the body did not finish arriving within the read deadline."
           },
           "409": {
             "content": {
@@ -11666,6 +11704,8 @@
             "schema": {
               "anyOf": [
                 {
+                  "maximum": 2147483647,
+                  "minimum": -2147483648,
                   "type": "integer"
                 },
                 {
@@ -11699,6 +11739,8 @@
             "schema": {
               "anyOf": [
                 {
+                  "maximum": 2147483647,
+                  "minimum": -2147483648,
                   "type": "integer"
                 },
                 {

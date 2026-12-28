@@ -189,6 +189,38 @@ const DATE_ONLY = /^(\d{4})-(\d{2})-(\d{2})$/;
 /** An instant: a date followed by a time, with or without an offset. */
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/;
 /**
+ * An instant that names no zone: no trailing `Z` and no `±HH:MM`. The platform
+ * API serializes an offset on PostgreSQL but not on SQLite, and those bytes mean
+ * the same instant either way — UTC, which is what the server stores.
+ */
+const NAIVE_INSTANT = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.(\d+))?$/;
+/**
+ * The instant a timestamp string names. A value carrying its own zone is the
+ * server's own conversion and is parsed as it arrived; one with no zone is read
+ * as UTC rather than as the reader's clock — `new Date("2026-12-28T01:30:00")`
+ * is 1:30 AM *locally*, which in `Asia/Riyadh` is three hours off and in
+ * `America/Los_Angeles` is the previous day. A value whose numbers are not a
+ * real instant (`2026-02-31T10:00`, hour 25) is nobody's day and is refused
+ * here, exactly as `formatDate` refuses February 31st.
+ */
+function instantFrom(text: string): Date | null {
+  const parts = NAIVE_INSTANT.exec(text);
+  if (!parts) {
+    const dated = new Date(text);
+    return Number.isNaN(dated.getTime()) ? null : dated;
+  }
+  const [, year, month, day, hour, minute, second = "0"] = parts;
+  // Fractional seconds are as long as the server cares to send (Python writes
+  // six digits); milliseconds is the finest thing a `Date` holds.
+  const fraction = (parts[7] ?? "").padEnd(3, "0").slice(0, 3);
+  const date = new Date(Date.UTC(+year, +month - 1, +day, +hour, +minute, +second, +fraction));
+  if (Number.isNaN(date.getTime())) return null;
+  // `Date.UTC` rolls every out-of-range number forward instead of refusing it.
+  const rolled = date.getUTCFullYear() !== +year || date.getUTCMonth() !== +month - 1 || date.getUTCDate() !== +day
+    || date.getUTCHours() !== +hour || date.getUTCMinutes() !== +minute || date.getUTCSeconds() !== +second;
+  return rolled ? null : date;
+}
+/**
  * A date the reader can read, with no clock attached.
  *
  * Formatted **in UTC from its own three numbers**, never through the local
@@ -211,18 +243,20 @@ export function formatDate(value: unknown): string {
 }
 /**
  * An instant the reader can read, in their own clock. The platform API
- * serializes these with an offset (`2026-12-20T20:26:47.620615+03:00`), so the
- * conversion is the server's own, not an assumption. A date-only value reaching
- * a timestamp field keeps the no-shift rule above; anything unparseable is
- * handed back as it arrived.
+ * serializes these with an offset on PostgreSQL (`2026-12-20T20:26:47.620615
+ * +03:00`), where the conversion is the server's own; on SQLite the same column
+ * arrives with **no** offset, and those bytes are UTC — read through the local
+ * clock instead they are off by the reader's own offset, which also moves the
+ * day. A date-only value reaching a timestamp field keeps the no-shift rule
+ * above; anything unparseable is handed back as it arrived.
  */
 export function formatTimestamp(value: unknown): string {
   if (typeof value !== "string") return valueText(value);
   const text = value.trim();
   if (DATE_ONLY.test(text)) return formatDate(text);
   if (!TIMESTAMP.test(text)) return valueText(value);
-  const date = new Date(text);
-  if (Number.isNaN(date.getTime())) return valueText(value);
+  const date = instantFrom(text);
+  if (!date) return valueText(value);
   return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
 }
 /**
@@ -241,6 +275,16 @@ export function isRecordId(value: string): boolean {
  */
 export function isUnusableId(error: unknown): boolean {
   return error instanceof ApiError && error.status === 422;
+}
+/**
+ * What a link to a person is called. A name the server really sent is the
+ * label; a blank one is no name, so the id reference stands in — the same one
+ * Home's follow-up uses, which is where a visitor arriving in the directory has
+ * just read it. Never blank: an unnamed link has no text to click and reads as
+ * an empty entry in a screen reader's link list.
+ */
+export function personLabel(name: unknown, id: string | number): string {
+  return typeof name === "string" && name.trim().length ? name.trim() : `Person #${id}`;
 }
 /**
  * A value rendered by the field's own renderer, or as plain text. The row the

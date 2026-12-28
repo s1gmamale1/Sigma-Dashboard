@@ -46,7 +46,6 @@ from .errors import DeliveryError
 from .hydrate import user_refs
 from .schemas import (
     ValidationErrorEnvelope,
-    ActionState,
     DeletedOut,
     DeliveryErrorEnvelope,
     IconActions,

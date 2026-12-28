@@ -1605,7 +1605,7 @@ export interface components {
             /** Eligible */
             eligible: boolean | null;
             /** Reason */
-            reason: ("IF_MATCH_REQUIRED" | "IF_MATCH_INVALID" | "IDEMPOTENCY_KEY_REQUIRED" | "IDEMPOTENCY_KEY_INVALID" | "IDEMPOTENCY_KEY_REUSED" | "IDEMPOTENCY_IN_PROGRESS" | "VERSION_CONFLICT" | "SLUG_TAKEN" | "INVALID_TRANSITION" | "ALREADY_MEMBER" | "MEMBER_ROLE_NOT_ELIGIBLE" | "LAST_MANAGER" | "MEMBER_HAS_TASKS" | "MILESTONE_TITLE_TAKEN" | "MILESTONE_NOT_EMPTY" | "ASSIGNEE_NOT_MEMBER" | "FIELD_NOT_PERMITTED" | "WEIGHT_INVALID" | "WEIGHT_IMMUTABLE" | "SCOPE_UNCHANGED" | "CANNOT_UNCOMMIT_ACCEPTED" | "BASELINE_UNCHANGED" | "SELF_ACCEPTANCE_FORBIDDEN" | "TASK_NOT_IN_REVIEW" | "PROJECT_ALREADY_LINKED" | "REPO_ALREADY_LINKED" | "ICON_EMPTY" | "ICON_TOO_LARGE" | "ICON_UNSUPPORTED_FORMAT" | "ICON_INVALID_IMAGE" | "ICON_DIMENSIONS_EXCEEDED" | "ICON_ANIMATED" | "USER_HAS_DELIVERY_HISTORY" | "WRITE_CONFLICT_RETRY") | null;
+            reason: ("IF_MATCH_REQUIRED" | "IF_MATCH_INVALID" | "IDEMPOTENCY_KEY_REQUIRED" | "IDEMPOTENCY_KEY_INVALID" | "IDEMPOTENCY_KEY_REUSED" | "IDEMPOTENCY_IN_PROGRESS" | "VERSION_CONFLICT" | "SLUG_TAKEN" | "INVALID_TRANSITION" | "ALREADY_MEMBER" | "MEMBER_ROLE_NOT_ELIGIBLE" | "LAST_MANAGER" | "MEMBER_HAS_TASKS" | "MILESTONE_TITLE_TAKEN" | "MILESTONE_NOT_EMPTY" | "ASSIGNEE_NOT_MEMBER" | "FIELD_NOT_PERMITTED" | "WEIGHT_INVALID" | "WEIGHT_IMMUTABLE" | "SCOPE_UNCHANGED" | "CANNOT_UNCOMMIT_ACCEPTED" | "BASELINE_UNCHANGED" | "SELF_ACCEPTANCE_FORBIDDEN" | "TASK_NOT_IN_REVIEW" | "PROJECT_ALREADY_LINKED" | "REPO_ALREADY_LINKED" | "ICON_EMPTY" | "ICON_TOO_LARGE" | "ICON_UNSUPPORTED_FORMAT" | "ICON_INVALID_IMAGE" | "ICON_DIMENSIONS_EXCEEDED" | "ICON_ANIMATED" | "ICON_UPLOAD_TIMEOUT" | "USER_HAS_DELIVERY_HISTORY" | "WRITE_CONFLICT_RETRY") | null;
         };
         /** ActivityList */
         ActivityList: {
@@ -1789,7 +1789,7 @@ export interface components {
              * Code
              * @enum {string}
              */
-            code: "IF_MATCH_REQUIRED" | "IF_MATCH_INVALID" | "IDEMPOTENCY_KEY_REQUIRED" | "IDEMPOTENCY_KEY_INVALID" | "IDEMPOTENCY_KEY_REUSED" | "IDEMPOTENCY_IN_PROGRESS" | "VERSION_CONFLICT" | "SLUG_TAKEN" | "INVALID_TRANSITION" | "ALREADY_MEMBER" | "MEMBER_ROLE_NOT_ELIGIBLE" | "LAST_MANAGER" | "MEMBER_HAS_TASKS" | "MILESTONE_TITLE_TAKEN" | "MILESTONE_NOT_EMPTY" | "ASSIGNEE_NOT_MEMBER" | "FIELD_NOT_PERMITTED" | "WEIGHT_INVALID" | "WEIGHT_IMMUTABLE" | "SCOPE_UNCHANGED" | "CANNOT_UNCOMMIT_ACCEPTED" | "BASELINE_UNCHANGED" | "SELF_ACCEPTANCE_FORBIDDEN" | "TASK_NOT_IN_REVIEW" | "PROJECT_ALREADY_LINKED" | "REPO_ALREADY_LINKED" | "ICON_EMPTY" | "ICON_TOO_LARGE" | "ICON_UNSUPPORTED_FORMAT" | "ICON_INVALID_IMAGE" | "ICON_DIMENSIONS_EXCEEDED" | "ICON_ANIMATED" | "USER_HAS_DELIVERY_HISTORY" | "WRITE_CONFLICT_RETRY";
+            code: "IF_MATCH_REQUIRED" | "IF_MATCH_INVALID" | "IDEMPOTENCY_KEY_REQUIRED" | "IDEMPOTENCY_KEY_INVALID" | "IDEMPOTENCY_KEY_REUSED" | "IDEMPOTENCY_IN_PROGRESS" | "VERSION_CONFLICT" | "SLUG_TAKEN" | "INVALID_TRANSITION" | "ALREADY_MEMBER" | "MEMBER_ROLE_NOT_ELIGIBLE" | "LAST_MANAGER" | "MEMBER_HAS_TASKS" | "MILESTONE_TITLE_TAKEN" | "MILESTONE_NOT_EMPTY" | "ASSIGNEE_NOT_MEMBER" | "FIELD_NOT_PERMITTED" | "WEIGHT_INVALID" | "WEIGHT_IMMUTABLE" | "SCOPE_UNCHANGED" | "CANNOT_UNCOMMIT_ACCEPTED" | "BASELINE_UNCHANGED" | "SELF_ACCEPTANCE_FORBIDDEN" | "TASK_NOT_IN_REVIEW" | "PROJECT_ALREADY_LINKED" | "REPO_ALREADY_LINKED" | "ICON_EMPTY" | "ICON_TOO_LARGE" | "ICON_UNSUPPORTED_FORMAT" | "ICON_INVALID_IMAGE" | "ICON_DIMENSIONS_EXCEEDED" | "ICON_ANIMATED" | "ICON_UPLOAD_TIMEOUT" | "USER_HAS_DELIVERY_HISTORY" | "WRITE_CONFLICT_RETRY";
             /** Details */
             details?: {
                 [key: string]: unknown;
@@ -6073,7 +6073,14 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        /** @description The raw image bytes — **not** `multipart/form-data` and not JSON. At most 2097152 bytes; the server decodes, validates and re-encodes to PNG. */
+        requestBody: {
+            content: {
+                "image/jpeg": string;
+                "image/png": string;
+                "image/webp": string;
+            };
+        };
         responses: {
             /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
             200: {
@@ -6086,6 +6093,15 @@ export interface operations {
             };
             /** @description Malformed `If-Match` or `Idempotency-Key`. */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `ICON_UPLOAD_TIMEOUT` — the body did not finish arriving within the read deadline. */
+            408: {
                 headers: {
                     [name: string]: unknown;
                 };

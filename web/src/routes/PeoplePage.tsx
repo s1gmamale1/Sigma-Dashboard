@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { useW3Query, w3Api, type Person, type PersonActivity } from "../lib/w3Api";
-import { Empty, Facts, Metrics, PageHead, QueryState, Section, Table, formatTimestamp, isRecordId, isUnusableId } from "../components/w3/primitives";
+import { Empty, Facts, Metrics, PageHead, QueryState, Section, Table, formatTimestamp, isRecordId, isUnusableId, personLabel } from "../components/w3/primitives";
 import NotFoundPage from "./NotFoundPage";
 
 /**
@@ -27,7 +27,7 @@ export default function PeoplePage() {
     <div className="w3-controls"><label>Search people<input className="field" type="search" value={search} onChange={e => setSearch(e.target.value)} placeholder="Name or handle" /></label><label><input type="checkbox" checked={activeOnly} onChange={e => setActiveOnly(e.target.checked)} />Active only</label></div>
     <Metrics values={query.data ? { total: query.data.total } : undefined} labels={{ total: "People in directory" }} />
     <QueryState query={query} />
-    {items && (items.length ? <Table caption="People directory" headings={["Person", "Handle", "Status", "Created"]}>{items.map(p => <tr key={p.id}><th scope="row"><Link to={`/people/${encodeURIComponent(p.id)}`}>{p.display_name}</Link></th><td>{p.slug}</td><td>{p.active ? "Active" : "Inactive"}</td><td>{formatTimestamp(p.created_at)}</td></tr>)}</Table> : <Empty>{search ? "No people match your search." : "No people to show."}</Empty>)}
+    {items && (items.length ? <Table caption="People directory" headings={["Person", "Handle", "Status", "Created"]}>{items.map(p => <tr key={p.id}><th scope="row"><Link to={`/people/${encodeURIComponent(p.id)}`}>{personLabel(p.display_name, p.id)}</Link></th><td>{p.slug}</td><td>{p.active ? "Active" : "Inactive"}</td><td>{formatTimestamp(p.created_at)}</td></tr>)}</Table> : <Empty>{search ? "No people match your search." : "No people to show."}</Empty>)}
   </>;
 }
 export function PersonPage() {

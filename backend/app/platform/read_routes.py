@@ -19,8 +19,8 @@ from ..db import get_db, utc_now
 from ..models import AttendanceRecord, AuthSession, Evaluation, Feedback, Person, Report, User
 from ..permissions import areas_for_role, can_access_area, require_area
 from ..routes import ok
-from .ids import BoundedIdRoute
-from ..schemas import Envelope
+from .ids import MAX_PLATFORM_ID, MIN_PLATFORM_ID, BoundedIdRoute
+from ..schemas import Envelope, ensure_utc
 
 router = APIRouter(prefix="/api/v1/platform", tags=["Platform reads"], route_class=BoundedIdRoute)
 
@@ -36,6 +36,16 @@ _EVALUATION_FIELDS = (
 _FEEDBACK_FIELDS = (
     "id", "person_id", "feedback_date", "note", "source", "grade_adjustment", "created_at",
 )
+
+
+def _ok(payload):
+    """`ok`, with every datetime in a handwritten payload carrying its UTC offset.
+
+    These reads build plain dicts straight off the rows (`_fields`), so they have no
+    response model to hang the rule on — `PlatformModel` covers the typed delivery
+    surface, and this covers the rest. Plain dates pass through untouched.
+    """
+    return ok(ensure_utc(payload))
 
 
 def business_today(settings: Settings) -> date:
@@ -104,7 +114,7 @@ def home(
             )
         ).all()
     }
-    return ok({
+    return _ok({
         "role": user.role,
         "areas": areas_for_role(user.role),
         "summary": {
@@ -127,7 +137,10 @@ def home(
 
 @router.get("/performance", response_model=Envelope)
 def performance(
-    person_id: int | None = None,
+    # Bounded like every other platform filter (`GET /platform/reviews`): past the 32-bit
+    # column range this is a driver cast failure and a 500, not a lookup miss. 422 rather
+    # than the generic 404 because a query filter is not a path id — see `list_tasks`.
+    person_id: int | None = Query(default=None, ge=MIN_PLATFORM_ID, le=MAX_PLATFORM_ID),
     days: int = Query(default=30, ge=1, le=365),
     _: User = Depends(require_area("performance")),
     db: Session = Depends(get_db),
@@ -168,7 +181,7 @@ def performance(
                 person, evaluation.evaluation_count if evaluation else 0,
                 evaluation.composite_score if evaluation else None, feedback_counts.get(person.id, 0),
             ))
-    return ok({"items": items, "totals": {
+    return _ok({"items": items, "totals": {
         "people_count": len(items),
         "evaluation_count": sum(item["evaluation_count"] for item in items),
         "feedback_count": sum(item["feedback_count"] for item in items),
@@ -188,7 +201,7 @@ def person_performance(
         select(Feedback).where(Feedback.person_id == person_id)
         .order_by(Feedback.feedback_date.desc(), Feedback.id.desc())
     ).all()
-    return ok({
+    return _ok({
         **_performance_summary(
             person, len(evaluations), evaluations[0].composite_score if evaluations else None, len(feedback),
         ),
@@ -205,7 +218,7 @@ def people(
     if active_only:
         query = query.where(Person.active.is_(True))
     items = [_fields(person, _PERSON_FIELDS) for person in db.scalars(query)]
-    return ok({"items": items, "total": len(items)})
+    return _ok({"items": items, "total": len(items)})
 
 
 @router.get("/people/{person_id}", response_model=Envelope)
@@ -213,7 +226,7 @@ def person_profile(
     person_id: int, _: User = Depends(require_area("people")), db: Session = Depends(get_db),
 ) -> Envelope:
     person = _get_or_404(db, Person, person_id)
-    return ok({
+    return _ok({
         **_fields(person, _PERSON_FIELDS),
         "activity_counts": {
             "evaluations": _count(db, Evaluation, Evaluation.person_id == person_id),
@@ -233,7 +246,7 @@ def administration_overview(
             AuthSession.revoked_at.is_(None), AuthSession.expires_at > utc_now(), User.active.is_(True),
         )
     ) or 0
-    return ok({
+    return _ok({
         "users_total": _count(db, User),
         "active_users": _count(db, User, User.active.is_(True)),
         "admins_count": _count(db, User, User.role == "admin"),
@@ -247,11 +260,11 @@ def administration_users(
     _: User = Depends(require_area("administration")), db: Session = Depends(get_db),
 ) -> Envelope:
     items = [_fields(user, _USER_FIELDS) for user in db.scalars(select(User).order_by(User.id))]
-    return ok({"items": items, "total": len(items)})
+    return _ok({"items": items, "total": len(items)})
 
 
 @router.get("/administration/users/{user_id}", response_model=Envelope)
 def administration_user(
     user_id: int, _: User = Depends(require_area("administration")), db: Session = Depends(get_db),
 ) -> Envelope:
-    return ok(_fields(_get_or_404(db, User, user_id), _USER_FIELDS))
+    return _ok(_fields(_get_or_404(db, User, user_id), _USER_FIELDS))

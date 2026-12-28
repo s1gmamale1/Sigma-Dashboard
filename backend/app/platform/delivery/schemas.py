@@ -1,8 +1,10 @@
 """Typed request and response models for the delivery API.
 
-Requests subclass the Built `StrictModel` (`extra="forbid"`), so an unknown field
-is a 422 and never silently ignored. `write_seq` appears nowhere: it is a lock,
-not a concurrency token, and is never serialized or accepted (§2.1).
+Everything here subclasses `PlatformModel` — the Built `StrictModel` (`extra="forbid"`,
+so an unknown field is a 422 and never silently ignored) plus the rule that every
+datetime leaves the API carrying an explicit UTC offset on SQLite as well as on
+PostgreSQL. `write_seq` appears nowhere: it is a lock, not a concurrency token, and is
+never serialized or accepted (§2.1).
 """
 
 from datetime import date, datetime
@@ -10,7 +12,7 @@ from typing import Any, ClassVar, Literal
 
 from pydantic import ConfigDict, Field, field_validator, model_validator
 
-from ...schemas import DeliveryErrorCode, StrictModel, UserRole
+from ...schemas import DeliveryErrorCode, PlatformModel, UserRole
 
 ProjectStatus = Literal["active", "archived"]
 MemberKind = Literal["manager", "member"]
@@ -27,7 +29,7 @@ def _blank_to_error(value: str) -> str:
     return value.strip()
 
 
-class DeliveryErrorBody(StrictModel):
+class DeliveryErrorBody(PlatformModel):
     """`error` on a coded delivery refusal. The legacy `ErrorBody` is untouched: its
     `code` stays a plain string, because generic 401/403/404 responses deliberately
     carry `HTTP_ERROR` and legacy routes emit codes that are not in this union."""
@@ -38,7 +40,7 @@ class DeliveryErrorBody(StrictModel):
     details: dict[str, Any] = Field(default_factory=dict)
 
 
-class DeliveryErrorEnvelope(StrictModel):
+class DeliveryErrorEnvelope(PlatformModel):
     """The `{data, meta, error}` envelope as a coded delivery refusal renders it.
 
     Declared for OpenAPI only — nothing constructs it at runtime, so no response body
@@ -50,7 +52,7 @@ class DeliveryErrorEnvelope(StrictModel):
     error: DeliveryErrorBody
 
 
-class ValidationErrorBody(StrictModel):
+class ValidationErrorBody(PlatformModel):
     """`error` on an ordinary request-validation 422, which is not a delivery code."""
 
     code: Literal["VALIDATION_ERROR"]
@@ -58,7 +60,7 @@ class ValidationErrorBody(StrictModel):
     details: dict[str, Any] = Field(default_factory=dict)
 
 
-class ValidationErrorEnvelope(StrictModel):
+class ValidationErrorEnvelope(PlatformModel):
     """The envelope `main.validation_exception_handler` returns. OpenAPI only."""
 
     data: None = None
@@ -66,7 +68,7 @@ class ValidationErrorEnvelope(StrictModel):
     error: ValidationErrorBody
 
 
-class NullRejectingPatch(StrictModel):
+class NullRejectingPatch(PlatformModel):
     """A PATCH body where `None` means *omitted*, never "set this column to null".
 
     Every optional PATCH field has to be `T | None` so it can default to "not sent",
@@ -96,7 +98,7 @@ class NullRejectingPatch(StrictModel):
 # --------------------------------------------------------------------------- #
 
 
-class Ratio(StrictModel):
+class Ratio(PlatformModel):
     """Two integers, never a float and never a percentage. The client formats it."""
 
     numerator: int
@@ -115,7 +117,7 @@ class Ratio(StrictModel):
 # --------------------------------------------------------------------------- #
 
 
-class ActionState(StrictModel):
+class ActionState(PlatformModel):
     """One capability.
 
     - `authorized` — may this actor perform this action on this object: role, area,
@@ -140,7 +142,7 @@ def _capability(alias: str) -> Any:
     return Field(alias=alias, serialization_alias=alias)
 
 
-class CapabilityModel(StrictModel):
+class CapabilityModel(PlatformModel):
     """Aliased by the dotted key, but still constructible by field name in Python."""
 
     model_config = ConfigDict(extra="forbid", from_attributes=True, populate_by_name=True)
@@ -202,7 +204,7 @@ class IconActions(CapabilityModel):
     icon_delete: ActionState = _capability("icon.delete")
 
 
-class UserRef(StrictModel):
+class UserRef(PlatformModel):
     """A person named on a read, from `users.username` / `users.display_name` only.
 
     Never a password, a session or an account flag: the W5 reads inherit the existing
@@ -226,12 +228,12 @@ class ManagerRef(UserRef):
     member_version: int
 
 
-class MilestoneRef(StrictModel):
+class MilestoneRef(PlatformModel):
     id: int
     title: str
 
 
-class ProjectOut(StrictModel):
+class ProjectOut(PlatformModel):
     id: int
     slug: str
     name: str
@@ -244,14 +246,14 @@ class ProjectOut(StrictModel):
     updated_at: datetime
 
 
-class ProjectCounts(StrictModel):
+class ProjectCounts(PlatformModel):
     milestones: int
     tasks: int
     committed_tasks: int
     members: int
 
 
-class RepoLinkOut(StrictModel):
+class RepoLinkOut(PlatformModel):
     id: int
     provider: str
     provider_repo_id: str
@@ -270,7 +272,7 @@ class RepoLinkDetail(RepoLinkOut):
     allowed_actions: RepoLinkActions
 
 
-class IconOut(StrictModel):
+class IconOut(PlatformModel):
     """The icon's **metadata**, never its bytes (plan §7.3).
 
     `version` is the icon row's own replacement counter — 1 on the first upload, +1 per
@@ -295,7 +297,7 @@ class IconDetail(IconOut):
     allowed_actions: IconActions
 
 
-class IconUploaded(StrictModel):
+class IconUploaded(PlatformModel):
     """`PUT /icon`'s payload: the stored icon plus the project whose `version` the same
     write bumped, which is the `If-Match` a client's next write must carry."""
 
@@ -303,7 +305,7 @@ class IconUploaded(StrictModel):
     project: ProjectOut
 
 
-class ProjectProgress(StrictModel):
+class ProjectProgress(PlatformModel):
     """The portfolio's per-project progress, derived exactly as `/progress` derives it.
 
     Screens key completion on `complete`, **never** on the ratio: 60000/60001 rounds to
@@ -342,7 +344,7 @@ class ProjectSummary(ProjectOut):
     allowed_actions: ProjectActions
 
 
-class ProjectList(StrictModel):
+class ProjectList(PlatformModel):
     items: list[ProjectSummary]
     total: int
     #: **Required**, so every return path builds it — explicitly including the empty-list
@@ -353,7 +355,7 @@ class ProjectList(StrictModel):
     allowed_actions: PortfolioActions
 
 
-class MemberOut(StrictModel):
+class MemberOut(PlatformModel):
     id: int
     user_id: int
     username: str
@@ -372,12 +374,12 @@ class MemberListItem(MemberOut):
     allowed_actions: MemberActions
 
 
-class MemberList(StrictModel):
+class MemberList(PlatformModel):
     items: list[MemberListItem]
     total: int
 
 
-class MilestoneOut(StrictModel):
+class MilestoneOut(PlatformModel):
     id: int
     project_id: int
     title: str
@@ -390,7 +392,7 @@ class MilestoneOut(StrictModel):
     updated_at: datetime
 
 
-class MilestoneRollup(StrictModel):
+class MilestoneRollup(PlatformModel):
     """The same numbers `/progress` derives per milestone, over the committed set.
 
     A milestone with no committed task reports zeros and `complete: false`, matching the
@@ -412,12 +414,12 @@ class MilestoneListItem(MilestoneOut):
     allowed_actions: MilestoneActions
 
 
-class MilestoneList(StrictModel):
+class MilestoneList(PlatformModel):
     items: list[MilestoneListItem]
     total: int
 
 
-class DeletedOut(StrictModel):
+class DeletedOut(PlatformModel):
     deleted: bool
 
 
@@ -426,7 +428,7 @@ class DeletedOut(StrictModel):
 # --------------------------------------------------------------------------- #
 
 
-class ProjectCreate(StrictModel):
+class ProjectCreate(PlatformModel):
     slug: str = Field(pattern=SLUG_PATTERN, max_length=80)
     name: str = Field(min_length=1, max_length=180)
     description: str = Field(default="", max_length=20000)
@@ -446,16 +448,16 @@ class ProjectPatch(NullRejectingPatch):
     _name_not_blank = field_validator("name")(lambda value: value if value is None else _blank_to_error(value))
 
 
-class MemberCreate(StrictModel):
+class MemberCreate(PlatformModel):
     user_id: int = Field(gt=0)
     kind: MemberKind = "member"
 
 
-class MemberPatch(StrictModel):
+class MemberPatch(PlatformModel):
     kind: MemberKind
 
 
-class MilestoneCreate(StrictModel):
+class MilestoneCreate(PlatformModel):
     title: str = Field(min_length=1, max_length=180)
     description: str = Field(default="", max_length=20000)
     due_date: date | None = None
@@ -493,7 +495,7 @@ RepoProvider = Literal["github"]
 MAX_TASK_WEIGHT = 1000
 
 
-class TaskOut(StrictModel):
+class TaskOut(PlatformModel):
     id: int
     project_id: int
     milestone_id: int | None
@@ -529,7 +531,7 @@ class TaskRefs(TaskOut):
     editable_fields: list[str]
 
 
-class TaskList(StrictModel):
+class TaskList(PlatformModel):
     items: list[TaskRefs]
     total: int
 
@@ -539,7 +541,7 @@ class TaskList(StrictModel):
 TaskOrder = Literal["id", "board", "review_age"]
 
 
-class TaskCreate(StrictModel):
+class TaskCreate(PlatformModel):
     title: str = Field(min_length=1, max_length=240)
     description: str = Field(default="", max_length=20000)
     #: Out-of-range weight is 422 `WEIGHT_INVALID`, raised by the handler rather than
@@ -574,11 +576,11 @@ class TaskPatch(NullRejectingPatch):
 MANAGER_ONLY_TASK_FIELDS = ("title", "weight", "milestone_id", "assignee_user_id")
 
 
-class NoteBody(StrictModel):
+class NoteBody(PlatformModel):
     note: str = Field(default="", max_length=2000)
 
 
-class ReasonBody(StrictModel):
+class ReasonBody(PlatformModel):
     """`reopen` and `uncommit` demand a reason: scope history has to stay honest."""
 
     reason: str = Field(min_length=1, max_length=2000)
@@ -586,11 +588,11 @@ class ReasonBody(StrictModel):
     _reason_not_blank = field_validator("reason")(_blank_to_error)
 
 
-class OptionalReasonBody(StrictModel):
+class OptionalReasonBody(PlatformModel):
     reason: str = Field(default="", max_length=2000)
 
 
-class ScopeEventOut(StrictModel):
+class ScopeEventOut(PlatformModel):
     id: int
     project_id: int
     task_id: int | None
@@ -614,7 +616,7 @@ class ScopeEventItem(ScopeEventOut):
     actor: UserRef | None
 
 
-class ActivityList(StrictModel):
+class ActivityList(PlatformModel):
     items: list[ScopeEventItem]
     total: int
 
@@ -635,7 +637,7 @@ class TaskDetail(TaskRefs):
     history_total: int
 
 
-class BaselineOut(StrictModel):
+class BaselineOut(PlatformModel):
     id: int
     project_id: int
     sequence: int
@@ -647,12 +649,12 @@ class BaselineOut(StrictModel):
     created_at: datetime
 
 
-class BaselineCreated(StrictModel):
+class BaselineCreated(PlatformModel):
     baseline: BaselineOut
     project: ProjectOut
 
 
-class RepoLinkCreate(StrictModel):
+class RepoLinkCreate(PlatformModel):
     provider: RepoProvider
     #: The provider's *immutable* id, as text. GitHub node ids are strings, not ints.
     provider_repo_id: str = Field(min_length=1, max_length=64)
@@ -661,7 +663,7 @@ class RepoLinkCreate(StrictModel):
     _id_not_blank = field_validator("provider_repo_id")(_blank_to_error)
 
 
-class ProgressBaseline(StrictModel):
+class ProgressBaseline(PlatformModel):
     sequence: int
     committed_weight: int
     committed_task_count: int
@@ -670,12 +672,12 @@ class ProgressBaseline(StrictModel):
     created_by: UserRef | None
 
 
-class ScopeDelta(StrictModel):
+class ScopeDelta(PlatformModel):
     weight: int
     task_count: int
 
 
-class ScopeChanges(StrictModel):
+class ScopeChanges(PlatformModel):
     total: int
     committed_weight_added: int
     committed_weight_removed: int
@@ -683,7 +685,7 @@ class ScopeChanges(StrictModel):
     last_at: datetime | None
 
 
-class ReopenedTask(StrictModel):
+class ReopenedTask(PlatformModel):
     task_id: int
     count: int
     last_at: datetime
@@ -692,17 +694,17 @@ class ReopenedTask(StrictModel):
     task_title: str | None
 
 
-class Reopens(StrictModel):
+class Reopens(PlatformModel):
     total: int
     tasks: list[ReopenedTask]
 
 
-class UncommittedScope(StrictModel):
+class UncommittedScope(PlatformModel):
     task_count: int
     weight: int
 
 
-class MilestoneProgress(StrictModel):
+class MilestoneProgress(PlatformModel):
     milestone_id: int
     committed_weight: int
     accepted_weight: int
@@ -711,7 +713,7 @@ class MilestoneProgress(StrictModel):
     complete: bool
 
 
-class StatusBreakdown(StrictModel):
+class StatusBreakdown(PlatformModel):
     """One row of `by_status`. Always present for every status, including zeros."""
 
     status: TaskStatus
@@ -722,12 +724,12 @@ class StatusBreakdown(StrictModel):
     committed_weight: int
 
 
-class AcceptedTrendPoint(StrictModel):
+class AcceptedTrendPoint(PlatformModel):
     week_start: date
     accepted_weight: int
 
 
-class ProgressOut(StrictModel):
+class ProgressOut(PlatformModel):
     """Derived at read time. Nothing stored, nothing cached, nothing settable."""
 
     project_id: int
@@ -764,7 +766,7 @@ class ProgressOut(StrictModel):
 # --------------------------------------------------------------------------- #
 
 
-class ProjectRef(StrictModel):
+class ProjectRef(PlatformModel):
     """The owning project of a queue row, from the page query's own join."""
 
     id: int
@@ -772,7 +774,7 @@ class ProjectRef(StrictModel):
     name: str
 
 
-class ReviewItem(StrictModel):
+class ReviewItem(PlatformModel):
     task: TaskRefs
     project: ProjectRef
     #: `delivery_tasks.submitted_at` — the same column, named for the screen. No new
@@ -780,7 +782,7 @@ class ReviewItem(StrictModel):
     waiting_since: datetime
 
 
-class AgeBucket(StrictModel):
+class AgeBucket(PlatformModel):
     """Lower bound inclusive, upper bound exclusive; the last `max_seconds` is `null`."""
 
     key: Literal["under_1d", "1d_to_3d", "3d_to_7d", "over_7d"]
@@ -789,7 +791,7 @@ class AgeBucket(StrictModel):
     count: int
 
 
-class ReviewSummary(StrictModel):
+class ReviewSummary(PlatformModel):
     """Aggregates over **the same filtered, authorized set as `total`** — independent of
     `limit` and `offset`, so paging never changes a number on the screen.
 
@@ -813,7 +815,7 @@ class SubmitterRef(UserRef):
     count: int
 
 
-class ReviewList(StrictModel):
+class ReviewList(PlatformModel):
     items: list[ReviewItem]
     total: int
     summary: ReviewSummary

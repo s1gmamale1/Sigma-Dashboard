@@ -15,7 +15,7 @@ import hashlib
 import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import HTTPException, Request
@@ -26,9 +26,15 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
+from ...auth import (
+    RequestCredential,
+    credential_unauthorized,
+    recheck_credential,
+    request_credential,
+)
 from ...db import utc_now
 from ...permissions import can_access_area
-from ...models import AuditLog, DeliveryProject, DeliveryProjectMember, IdempotencyRecord, User
+from ...models import AuditLog, AuthSession, DeliveryProject, DeliveryProjectMember, IdempotencyRecord, User
 from ...schemas import Envelope
 from .errors import DeliveryError
 
@@ -398,6 +404,73 @@ def lock_project(db: Session, project_id: int, *, missing_ok: bool = False) -> b
     return True
 
 
+def lock_credential(db: Session, credential: RequestCredential) -> None:
+    """Position 4 — the **last** lock, taken immediately before the commit.
+
+    `authorize_attempt` re-reads the credential under the project lock, but a read is
+    not a lock: on PostgreSQL a `POST /platform/auth/logout` writes only
+    `auth_sessions`, so nothing in positions 1-3 holds it back and it can commit in the
+    window between that recheck and this transaction's commit — the write would then
+    land on a session that no longer exists. A conditional no-op `UPDATE` on the row
+    closes it with the module's own primitives (§3): a logout that already committed
+    leaves `revoked_at` set, so this matches 0 rows and the write is refused; one that
+    has *not* committed blocks on this row-exclusive lock until we do, and then applies.
+    The self-assignment keeps `last_used_at` from moving, exactly as `lock_project`
+    keeps `updated_at` from moving.
+
+    **Taken last, after the child rows**, which is what keeps the one application-wide
+    lock order (§3.0.1) intact: `delete_user` walks users → projects → children →
+    `auth_sessions`, so taking `auth_sessions` before the children would be the reverse
+    order of a live path and a genuine deadlock. Nothing takes `auth_sessions` and then
+    a user or project row — `logout` writes that table alone — so the last position
+    cannot be half of a cycle.
+
+    A bearer token has no row to lock, and a *lock* is indeed all it does not need: the
+    actor's `users` row is already held `FOR SHARE` (PostgreSQL) or behind the engine
+    write lock (SQLite) from position 1, so neither `change_password` nor
+    `reset_user_password` can commit inside this transaction's window. **But expiry is
+    not a write, and no lock can hold a clock back** — so the `exp` claim is re-read
+    here, for exactly the reason the session row is: `perform` does real work between
+    `authorize_attempt` and this point (`PUT /icon` hands a PNG decode to the
+    threadpool), and a token that was live at the recheck can be expired by the time the
+    transaction is ready to commit. A review probe delayed icon normalization past a
+    valid token's expiry and got a stored icon and a 200 while the same token 401-ed on
+    the next request. Both kinds therefore re-read expiry at this boundary; only the
+    session kind also needs the lock.
+    """
+    if credential.kind != "session" or not credential.session_token_hash:
+        if credential.expires_at is None or credential.expires_at <= utc_now():
+            raise credential_unauthorized(credential)
+        return
+    result = db.execute(
+        update(AuthSession)
+        .where(
+            AuthSession.token_hash == credential.session_token_hash,
+            AuthSession.revoked_at.is_(None),
+        )
+        .values(last_used_at=AuthSession.__table__.c.last_used_at)
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount == 0:
+        raise credential_unauthorized(credential)
+    # Expiry is a clock, not a write, so it cannot be expressed as a predicate another
+    # writer loses on; it is read back here instead — in Python, because SQLite stores
+    # these naive and PostgreSQL stores them aware.
+    row = db.scalar(
+        select(AuthSession)
+        .where(AuthSession.token_hash == credential.session_token_hash)
+        .execution_options(populate_existing=True)
+    )
+    if row is None or _expired(row.expires_at):
+        raise credential_unauthorized(credential)
+
+
+def _expired(expires_at: datetime) -> bool:
+    """SQLite hands back naive datetimes; they are stored as UTC."""
+    aware = expires_at if expires_at.tzinfo is not None else expires_at.replace(tzinfo=timezone.utc)
+    return aware <= utc_now()
+
+
 # --------------------------------------------------------------------------- #
 # Conditional version update (§3.1)
 # --------------------------------------------------------------------------- #
@@ -606,6 +679,7 @@ def authorize_attempt(
     db: Session,
     actor_id: int,
     *,
+    credential: RequestCredential,
     project_id: int | None,
     require_authority: Sequence[str],
     area_write: bool,
@@ -617,11 +691,21 @@ def authorize_attempt(
     is returned** — a replay must not be a hole in authorization. A demoted manager
     retrying yesterday's create would otherwise get its 201 back, receipt and all.
 
-    What it re-checks: the account still exists and is active, its *live* `role` still
-    satisfies the route's area requirement, and its object authority on this project
-    still satisfies the route's. What it deliberately does **not** check: version or
-    state preconditions — those belong to the effect, and a replay has no effect.
+    What it re-checks: **the credential the request authenticated with is still live**,
+    the account still exists and is active, its *live* `role` still satisfies the
+    route's area requirement, and its object authority on this project still satisfies
+    the route's. What it deliberately does **not** check: version or state
+    preconditions — those belong to the effect, and a replay has no effect.
+
+    `credential` is first and required. Authentication was decided by a dependency,
+    before the locks and — on `PUT /icon` — before a body the *client* controls the
+    duration of; a revoked session, an expired token or a password reset that lands in
+    that window has to refuse the write, and this is the one function every delivery
+    write and every replay exit already goes through. Making it a required argument is
+    what stops a caller from quietly dropping the check: the same hole in
+    `route_authorize` reopened twice while that argument was optional.
     """
+    recheck_credential(db, credential)
     actor = db.get(User, actor_id, populate_existing=True)
     if actor is None or not actor.active:
         raise not_found()
@@ -667,6 +751,7 @@ def authorized_replay(
     db: Session,
     actor_id: int,
     *,
+    credential: RequestCredential,
     project_id: int | None,
     require_authority: Sequence[str],
     area_write: bool,
@@ -681,10 +766,16 @@ def authorized_replay(
     the `IntegrityError` rollback — call this one function, so a new exit cannot be
     added that forgets to authorize. An authorization refusal propagates as itself and
     is never converted into a replay.
+
+    That includes the credential: a receipt is a response, and a request whose session
+    was revoked or whose password was reset must not receive one. No lock is needed on
+    a replay — it commits nothing — so the recheck inside `authorize_attempt` is the
+    whole guard here.
     """
     actor, _, _ = authorize_attempt(
         db,
         actor_id,
+        credential=credential,
         project_id=project_id,
         require_authority=require_authority,
         area_write=area_write,
@@ -752,6 +843,10 @@ def run_write(
     it receipts has already happened.
     """
     actor_id = actor.id
+    # Resolved from the request rather than passed per route, so the 20 call sites cannot
+    # disagree and none can omit it; `request_credential` fails closed when the auth
+    # dependency recorded nothing.
+    credential = request_credential(request)
     referenced_ids = [int(user_id) for user_id in user_ids]
     key = None if idempotency == "none" else _idempotency_key(request, required=idempotency == "required")
     fingerprint = request_fingerprint(request, body) if key is not None else ""
@@ -763,6 +858,7 @@ def run_write(
         replay = authorized_replay(
             db,
             actor_id,
+            credential=credential,
             project_id=project_id,
             require_authority=tuple(require_authority),
             area_write=area_write,
@@ -780,6 +876,7 @@ def run_write(
                 request=request,
                 db=db,
                 actor_id=actor_id,
+                credential=credential,
                 referenced_ids=referenced_ids,
                 project_id=project_id,
                 require_authority=tuple(require_authority),
@@ -807,6 +904,7 @@ def run_write(
                 replay = authorized_replay(
                     db,
                     actor_id,
+                    credential=credential,
                     project_id=project_id,
                     require_authority=tuple(require_authority),
                     area_write=area_write,
@@ -830,6 +928,7 @@ def run_write(
                 replay = authorized_replay(
                     db,
                     actor_id,
+                    credential=credential,
                     project_id=project_id,
                     require_authority=tuple(require_authority),
                     area_write=area_write,
@@ -884,6 +983,7 @@ def _attempt_write(
     request: Request,
     db: Session,
     actor_id: int,
+    credential: RequestCredential,
     referenced_ids: Sequence[int],
     project_id: int | None,
     require_authority: tuple[str, ...],
@@ -913,6 +1013,7 @@ def _attempt_write(
     actor, project, authority = authorize_attempt(
         db,
         actor_id,
+        credential=credential,
         project_id=project_id,
         require_authority=require_authority,
         area_write=area_write,
@@ -927,6 +1028,7 @@ def _attempt_write(
         replay = authorized_replay(
             db,
             actor.id,
+            credential=credential,
             project_id=project_id,
             require_authority=require_authority,
             area_write=area_write,
@@ -940,6 +1042,11 @@ def _attempt_write(
 
     now = utc_now()
     status_code, data = perform(WriteContext(db=db, actor=actor, project=project, authority=authority, now=now))
+
+    # Position 4 of the lock order, after `perform` has taken every child row it needs:
+    # the credential must still be live at the instant this transaction *commits*, not
+    # merely when it was authorized above. See `lock_credential` for why it is last.
+    lock_credential(db, credential)
 
     # The stored body must be the final body, so it is built before the commit.
     envelope = jsonable_encoder(Envelope(data=data, meta={}, error=None))
@@ -985,6 +1092,7 @@ __all__ = [
     "ETAG_HEADER",
     "MAPPED_UNIQUE_CONSTRAINTS",
     "MAX_VERSION",
+    "RequestCredential",
     "RouteAuthorize",
     "authorize_attempt",
     "authorized_replay",
@@ -997,6 +1105,7 @@ __all__ = [
     "count_project_managers",
     "etag",
     "is_write_contention",
+    "lock_credential",
     "lock_project",
     "lock_users",
     "not_found",

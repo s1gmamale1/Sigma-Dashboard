@@ -28,7 +28,7 @@ from ...models import (
     User,
 )
 from ...permissions import require_area
-from ..ids import BoundedIdRoute
+from ..ids import MAX_PLATFORM_ID, MIN_PLATFORM_ID, BoundedIdRoute
 from ...routes import ok
 from ...schemas import Envelope
 from .routes import write_envelope
@@ -452,9 +452,15 @@ def _check_assignee(ctx: WriteContext, assignee_user_id: int | None) -> None:
 @router.get("/{project_id}/tasks", response_model=Envelope[TaskList], summary="List project tasks")
 def list_tasks(
     project_id: int,
-    milestone_id: int | None = Query(default=None),
+    # Bounded exactly like `GET /platform/reviews` bounds its own filters: a 32-bit
+    # column cannot hold a larger id, and handed to the driver it is a cast failure
+    # (`NumericValueOutOfRange` -> `DataError` -> 500), not a lookup miss. A *query*
+    # filter is not a path id, so the answer is 422 and not the generic 404: the route
+    # and the project are already readable, so nothing is disclosed by saying the filter
+    # is malformed, and a silent empty page would hide the client's bug.
+    milestone_id: int | None = Query(default=None, ge=MIN_PLATFORM_ID, le=MAX_PLATFORM_ID),
     status: str | None = Query(default=None, pattern="^(todo|in_progress|in_review|accepted)$"),
-    assignee_user_id: int | None = Query(default=None),
+    assignee_user_id: int | None = Query(default=None, ge=MIN_PLATFORM_ID, le=MAX_PLATFORM_ID),
     committed: bool | None = Query(default=None),
     order: TaskOrder = Query(default="id"),
     limit: int = Query(default=50, ge=1, le=100),

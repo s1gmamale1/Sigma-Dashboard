@@ -103,7 +103,11 @@ describe("an aria-disabled action", () => {
   });
 
   it("is what a pressed Retry wears", () => {
-    render(<QueryState query={{ ...QUIET, error: new ApiError("timed out", { status: 408, code: "timeout" }), refetch: () => undefined }} />);
+    // The read the press started is still out. A `refetch` that settles at once
+    // clears `retrying` from a microtask after `act` has returned — a React
+    // state update outside `act`, warned about and beside the point: what this
+    // asserts is how the control looks *while* the read it started runs.
+    render(<QueryState query={{ ...QUIET, error: new ApiError("timed out", { status: 408, code: "timeout" }), refetch: () => new Promise<void>(() => undefined) }} />);
     const retry = screen.getByRole("button", { name: /retry/i });
     act(() => { retry.click(); });
     expect(retry.getAttribute("aria-disabled")).toBe("true");

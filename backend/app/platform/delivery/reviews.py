@@ -31,7 +31,7 @@ from ...routes import ok
 from ...schemas import Envelope
 from ..ids import MAX_PLATFORM_ID, MIN_PLATFORM_ID, BoundedIdRoute
 from . import authority as authz
-from .hydrate import task_refs, user_refs
+from .hydrate import task_refs
 from .routes import DELIVERY_ERROR_RESPONSES
 from .schemas import (
     AgeBucket,

@@ -388,7 +388,13 @@ tbody tr.is-selected th { box-shadow: inset 3px 0 0 var(--link); }
 .field:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); border-color: var(--focus); }
 .field.is-invalid,
 .field[aria-invalid="true"] { border-color: var(--error); border-width: 2px; padding: 7px 11px; }
+/* `[readonly]` is styled with `[disabled]` for the same reason `aria-disabled`
+   is on `.action`: a field the visitor may be standing in while the request it
+   submitted is out cannot take the real attribute, because disabling the
+   focused element blurs it. It keeps its focus and its place in the tab order,
+   cannot be typed into, and has to look refused too. */
 .field[disabled],
+.field[readonly],
 .field.is-disabled { background: var(--surface-wash); color: var(--secondary); border-color: var(--divider); cursor: not-allowed; }
 .field-row { display: grid; gap: var(--sp-1); }
 .field-row > label { font-size: var(--fs-support); font-weight: 600; }

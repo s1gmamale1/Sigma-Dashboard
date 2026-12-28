@@ -20,13 +20,13 @@ squash-merged to `main` as **`5af8858` "Wave 4: Delivery core (#14)"**. Nothing 
 on code. The gate's four Important findings were carried into W5 and are fixed there, on `wave5`.
 
 **The opt-in SQLite `audit_logs` upgrade (§2.9) is Built, not pending.** It is
-`upgrade_sqlite_audit_columns` in `backend/app/db.py:199`, with the CLI
-`python -m backend.app.db upgrade-sqlite <path-to-sqlite-file>` at `backend/app/db.py:297`: it adds
+`upgrade_sqlite_audit_columns` in `backend/app/db.py:370`, with the CLI
+`python -m backend.app.db upgrade-sqlite <path-to-sqlite-file>` at `backend/app/db.py:507`: it adds
 both delivery columns and `ix_audit_logs_project_created`, is idempotent, preserves existing audit
 rows, and refuses the application's default database, a missing path, a non-SQLite file and a
-directory — covered by fourteen tests in `backend/tests/test_w4_delivery_schema.py:1159-1495`. It is
+directory — covered by fourteen tests in `backend/tests/test_w4_delivery_schema.py:1169-1526`. It is
 deliberately **never** a boot step: `init_db` refuses an un-upgraded existing file instead
-(`backend/app/bootstrap.py:205-215`). **What is still pending is only the operational act** — running
+(`backend/app/bootstrap.py:213-233`). **What is still pending is only the operational act** — running
 that command against the real legacy `:8001` database, which needs the coordinator's go-ahead and a
 backup, and which no test in scope needs.
 
@@ -62,7 +62,7 @@ real legacy database, which is an operational step, not an implementation one.
   the connection itself is W7.
 - Delivery UI screens (W5, Michelangelo) and read models shaped for specific screens (W5).
 - Legacy project topics: dropped, per owner Decision 6. No import, no migration, no read path.
-  `project_topics` / `project_conditions` / `project_logs` (**Built**, `backend/app/models.py:161-186`)
+  `project_topics` / `project_conditions` / `project_logs` (**Built**, `backend/app/models.py:204-229`)
   are not touched, not read and not deleted in W4. The `delivery_` prefix exists precisely so the
   new tables cannot be confused with them.
 - Full platform user CRUD, role assignment and global config writes (W4+ per
@@ -80,7 +80,7 @@ real legacy database, which is an operational step, not an implementation one.
   "fixed leaf-task weights" needs no tree walk. If nesting is ever added, weight must stay on
   leaves only and the aggregate in §6 must be re-derived — flagged here so a later wave does not
   quietly double-count.
-- **No machine acceptance.** The **Built** allowlist (`backend/app/auth.py:186-191`) confines
+- **No machine acceptance.** The **Built** allowlist (`backend/app/auth.py:315-320`) confines
   `X-Viper-Token` to the legacy `/api/v1/viper/*` surfaces, so it never authenticates a
   `/api/v1/platform` route at all. A request carrying only that header presents no platform
   credential and is **401**. W4 adds assertions, not code.
@@ -100,18 +100,18 @@ Conventions for every table below:
   `backend/migrations/versions/0003_delivery_core.py`, `down_revision = "0002_background_jobs"`.
 - `id` is `Integer` primary key, autoincrement, not null.
 - `created_at` / `updated_at` are `DateTime(timezone=True)`, not null, from the **Built**
-  `TimestampMixin` in `backend/app/db.py:18-20`. Immutable (append-only) tables carry `created_at`
-  only and inherit from `Base`, like the **Built** `AuditLog` (`backend/app/models.py:230-238`).
+  `TimestampMixin` in `backend/app/db.py:26-28`. Immutable (append-only) tables carry `created_at`
+  only and inherit from `Base`, like the **Built** `AuditLog` (`backend/app/models.py:273-288`).
 - **`version`**: `Integer`, not null, `default=1`, `server_default="1"`, `CHECK version >= 1`, on
   every *mutable* row. Immutable rows have no `version`: `delivery_scope_baselines`,
   `delivery_scope_events`, `platform_idempotency_keys`, `audit_logs`.
-- People are the existing **Built** `users` table (`backend/app/models.py:16-31`). No new person
+- People are the existing **Built** `users` table (`backend/app/models.py:59-74`). No new person
   table; `Person` (never logs in) stays out of delivery entirely.
 - **Defaults: every non-timestamp default is declared twice — a Python `default=` *and* a matching
   `server_default=`** — identically in the model and in the migration, because the repo's parity
   test compares server defaults. **Timestamps are the single exception: Python-only**, matching
   `TimestampMixin`, which supplies `default=utc_now` / `onupdate=utc_now` and no server default
-  (`backend/app/db.py:18-20`). So `version` is `default=1, server_default="1"`; `write_seq` is
+  (`backend/app/db.py:26-28`). So `version` is `default=1, server_default="1"`; `write_seq` is
   `default=0, server_default="0"`; `committed` is `default=False, server_default=false()`;
   `reopen_count` is `default=0, server_default="0"`; every `''` text default and every status
   default carries its literal server default too.
@@ -133,14 +133,14 @@ Conventions for every table below:
 ### 2.0 Two facts about this codebase that shape every FK decision below
 
 **(a) Users are hard-deleted.** `DELETE /api/v1/users/{user_id}` (**Built**,
-`backend/app/routes.py:1168-1194`) permanently removes the row. It refuses self-deletion and the
+`backend/app/routes.py:1200-1242`) permanently removes the row. It refuses self-deletion and the
 last active admin, but every other account can genuinely disappear. Delivery cannot assume
 "accounts are only ever deactivated".
 
 **(b) SQLite does not enforce foreign keys here.** The existing code already knows it: `delete_user`
 deletes `auth_sessions` rows by hand with the comment that SQLite does not enforce the FK and "a
 reused user id would otherwise let an old cookie resolve to a new account"
-(`backend/app/routes.py:1188-1190`). Delivery inherits exactly that hazard.
+(`backend/app/routes.py:1333`). Delivery inherits exactly that hazard.
 
 Consequences, decided:
 
@@ -416,10 +416,10 @@ delivery (ADR 0003 decision 12). It cannot clash with any legacy table (§10 dec
 
 ### 2.9 Audit extension (existing table, not a new one)
 
-The **Built** `audit_logs` table (`backend/app/models.py:230-238`: `actor` String(80), `action`
+The **Built** `audit_logs` table (`backend/app/models.py:273-288`: `actor` String(80), `action`
 String(120), `resource` String(120), `detail_json` Text, `created_at`) is extended, not replaced —
 the brief and ROADMAP both say extend. The **Built** writer `_audit()`
-(`backend/app/routes.py:981-990`) keeps working unchanged.
+(`backend/app/routes.py:992-1001`) keeps working unchanged.
 
 **Exactly two nullable columns are added, plus one index:**
 
@@ -442,7 +442,7 @@ is PostgreSQL-only; refusing to migrate it" (`backend/migrations/env.py:244-249`
   Alembic's `render_as_batch=True` (`backend/migrations/env.py:315`) guides *generated* migrations
   and does not wrap handwritten operations, so the ordering above is written out explicitly.
 - **SQLite:** the schema comes from `Base.metadata.create_all()` at startup, not from Alembic
-  (`backend/app/bootstrap.py:205-211`). A fresh SQLite file therefore gets all eight delivery tables
+  (`backend/app/bootstrap.py:213-224`). A fresh SQLite file therefore gets all eight delivery tables
   and both audit columns automatically. **An existing SQLite file does not** — `create_all` never
   adds a column to a table that already exists, which is exactly why the two legacy rebuilds
   (`migrate_off_day`, `migrate_report_rating`) sit beside it.
@@ -545,7 +545,7 @@ UPDATE delivery_projects
   It is a lock, not a concurrency token. The client-facing optimistic token stays `version`.
 - **The lock update must preserve `updated_at`**: write it as
   `SET write_seq = write_seq + 1, updated_at = updated_at`. `TimestampMixin.updated_at` carries
-  `onupdate=utc_now` (`backend/app/db.py:20`), so without the explicit self-assignment every
+  `onupdate=utc_now` (`backend/app/db.py:28`), so without the explicit self-assignment every
   lock acquisition would bump a client-visible timestamp without changing `version` — a project
   that looks edited because somebody renamed a task in it.
 
@@ -553,7 +553,7 @@ UPDATE delivery_projects
 
 Mixed lock order between two code paths is how deadlocks happen on PG17. The existing code already
 cares about this — `delete_user` takes the `users` row before touching `auth_sessions` specifically
-to mirror `change_password` (`backend/app/routes.py:1175-1181`). W4 makes that discipline explicit
+to mirror `change_password` (`backend/app/routes.py:1172-1178`). W4 makes that discipline explicit
 and global. **Every write path in the application, delivery and legacy alike, acquires in this
 order and never the reverse:**
 
@@ -596,7 +596,7 @@ Consequences, spelled out:
    flight). See §3.2.
 2. **Take the `users` locks, then the project lock**, per §3.0.1.
 3. **Refresh every ORM object loaded before the lock.** The session is configured
-   `expire_on_commit=False` (`backend/app/db.py:26`), so a repeated `SELECT` returns the *cached*
+   `expire_on_commit=False` (`backend/app/db.py:34`), so a repeated `SELECT` returns the *cached*
    instance and a pre-lock read can silently survive into the post-lock decision. After acquiring
    the locks, `session.expire_all()` (or `populate_existing=True` on each re-read) — **including the
    actor's own `User` object**, whose `role` and `active` the authorization decision depends on.
@@ -826,9 +826,9 @@ at the top of each attempt means a retry that races a duplicate still resolves t
 | unknown | denied | none |
 
 `areas_for_role()` picks the new area up automatically, so login/session payloads and
-Michelangelo's nav gate on the same data (`backend/app/platform/routes.py:34-42`, **Built**). Every
+Michelangelo's nav gate on the same data (`backend/app/platform/routes.py:45-53`, **Built**). Every
 delivery route depends on `require_area("projects")` or `require_area("projects", write=True)`,
-which already raises generic **404** on a denied area (`backend/app/permissions.py:74-84`, **Built**).
+which already raises generic **404** on a denied area (`backend/app/permissions.py:83-93`, **Built**).
 
 **The one deliberate asymmetry, spelled out:** a `viewer` has no `write` on `projects`, yet must be
 able to update and submit tasks assigned to them. Those two routes therefore gate on
@@ -855,7 +855,7 @@ project_authority(user, project) -> "admin" | "manager" | "member" | "none"
 
 Resolved once per request from the live `users` row plus one membership lookup; never cached
 across requests, so a demotion takes effect on the next call, exactly as role changes already do
-(`backend/app/auth.py:80-85`, **Built**).
+(`backend/app/auth.py:179-184`, **Built**).
 
 ### 4.3 Role × action × object matrix
 
@@ -905,7 +905,7 @@ only to `viewer` accounts.
 Rules that the table encodes and that the fixture asserts separately:
 
 1. **Acceptance is human and never self.** No service or machine caller can accept: the allowlist
-   (`backend/app/auth.py:186-191`, **Built**) means `X-Viper-Token` does not authenticate a platform
+   (`backend/app/auth.py:315-320`, **Built**) means `X-Viper-Token` does not authenticate a platform
    route at all, so a request presenting only that header is **401** — it never reaches
    authorization. Acceptance needs a *different* Project Manager of that project or a *different*
    Global Admin.
@@ -932,7 +932,7 @@ Rules that the table encodes and that the fixture asserts separately:
 ## 5. Endpoints
 
 All under `/api/v1/platform/projects`. Envelope is exactly `{data, meta, error}`
-(`backend/app/schemas.py:26-36`, **Built**); `error` is `{code, message, details}`. Auth is the
+(`backend/app/schemas.py:79-89`, **Built**); `error` is `{code, message, details}`. Auth is the
 cookie session (`X-CSRF-Token` required on unsafe methods) or the legacy bearer, per
 `get_current_user` (**Built**). Pydantic request models subclass the **Built** `StrictModel`
 (`extra="forbid"`), so an unknown field is **422**, never ignored.
@@ -946,7 +946,7 @@ cookie session (`X-CSRF-Token` required on unsafe methods) or the legacy bearer,
 | `Idempotency-Key` | request | **Required on every create.** Missing or blank → **400** `IDEMPOTENCY_KEY_REQUIRED`. Same key + different body → **409** `IDEMPOTENCY_KEY_REUSED`. Max 200 chars → **400** if longer. |
 | `Idempotency-Replayed: true` | response | Present only on a replayed create. |
 | `Retry-After: 1` | response | Present only on the **503** `WRITE_CONFLICT_RETRY` that follows exhausted lock-contention retries (§3.6). |
-| `Cache-Control: no-store` + `Pragma: no-cache` | response | On **every** `/api/v1/platform` response, reads included (W3 carry-forward). The **Built** middleware at `backend/app/main.py:155-163` currently covers only the auth prefix; W4 widens it to the whole `/api/v1/platform` namespace. |
+| `Cache-Control: no-store` + `Pragma: no-cache` | response | On **every** `/api/v1/platform` response, reads included (W3 carry-forward). **Shipped:** the middleware at `backend/app/main.py:218-248` covers the whole `/api/v1/platform` namespace, successes and errors alike. (As planned it covered only the auth prefix; W4 widened it, and this row described the pre-build state until this correction.) |
 | `X-Viper-Token` | request | Never authenticates a platform route — the allowlist confines it to `/api/v1/viper/*`. A request presenting only this header carries no platform credential and is **401**. |
 
 Creates carry `Idempotency-Key` and **no** `If-Match` (there is no prior version). Updates carry
@@ -1005,19 +1005,25 @@ both is `scope/baseline`, because it also bumps the project row.
 | 404 | denied area, authority `none`, or genuinely missing — one indistinguishable response |
 | 409 | business conflict on an object the actor **can** see (codes above) |
 | 412 | `VERSION_CONFLICT` — `If-Match` present but stale |
-| 422 | request-body validation (`VALIDATION_ERROR` via the **Built** handler at `backend/app/main.py:123-128`, which already strips the echoed input) |
+| 422 | request-body validation (`VALIDATION_ERROR` via the **Built** handler at `backend/app/main.py:171-175`, which already strips the echoed input) |
 | 428 | `IF_MATCH_REQUIRED` |
 | 429 | rate limit (existing limiter) |
 | 503 | `WRITE_CONFLICT_RETRY` — lock contention survived 3 attempts (§3.6); carries `Retry-After: 1` |
 
 #### How the stable codes actually reach the client
 
-The **Built** `HTTPException` handler (`backend/app/main.py:119-121`) does two things that make it
-unusable for delivery errors: it hard-codes `code="HTTP_ERROR"` for *every* `HTTPException`, and it
-builds a fresh `JSONResponse` that **drops `exc.headers` entirely**. Raising
+At the time this plan was written, the `HTTPException` handler did two things that made it
+unusable for delivery errors: it hard-coded `code="HTTP_ERROR"` for *every* `HTTPException`, **and**
+it built a fresh `JSONResponse` that dropped `exc.headers` entirely. Raising
 `HTTPException(409, detail="SELF_ACCEPTANCE_FORBIDDEN")` would therefore emit
 `code: "HTTP_ERROR"` with the real code buried in `message`, and the `X-Sigma-Auth-State` header
-(§8.1) would vanish. So:
+(§8.1) would vanish.
+
+**Shipped:** the second half is fixed — the handler at `backend/app/main.py:164-169` now passes
+`exc.headers` through, which is what lets the temp-password gate carry
+`X-Sigma-Auth-State` (§8.1). The first half is unchanged **on purpose**: `code="HTTP_ERROR"` for
+every `HTTPException` is exactly right for 401/403/404, where the code must disclose nothing, which
+is why coded refusals still need their own exception class. So:
 
 - **Delivery errors raise a dedicated exception class**, `DeliveryError(status_code, code, message,
   details)`, with its own handler registered in `backend/app/main.py`. The handler emits
@@ -1157,8 +1163,8 @@ Assigned to the Leonardo lane for this wave, each landing inside Leonardo-owned 
    read: a plain `with_for_update()` can still be served a stale `password_hash` from the identity
    map when auth has already loaded that `User` in the same session.
 3. **`Cache-Control: no-store` on platform reads** — widen the **Built** middleware at
-   `backend/app/main.py:155-163` from the auth prefix to all of `/api/v1/platform` (§5.1).
-4. **"Today" in the configured business timezone** — `backend/app/platform/read_routes.py:66,97`
+   `backend/app/main.py:218-248` from the auth prefix to all of `/api/v1/platform` (§5.1).
+4. **"Today" in the configured business timezone** — `backend/app/platform/read_routes.py:51,98`
    (**Built**) uses `utc_now().date()`; replace with the configured business timezone so a late-shift
    team's "today" matches the shift calendar. Legacy `/api/v1` date semantics unchanged.
 5. **GoalLog dedupe only against the latest log for that goal** — the W3 implementation compares
@@ -1178,11 +1184,11 @@ lanes build against in this wave.
 
 - **Request:** `{current_password, new_password}`.
 - **`new_password`:** minimum **6 characters**, maximum **72 UTF-8 bytes** (bcrypt's hard limit,
-  already enforced by `MAX_BCRYPT_PASSWORD_BYTES` at `backend/app/auth.py:27,34-39`, **Built**).
+  already enforced by `MAX_BCRYPT_PASSWORD_BYTES` at `backend/app/auth.py:38,139-144`, **Built**).
   Measured in bytes, not characters, so a multi-byte password cannot sneak past.
 - **Auth:** session cookie **+ `X-CSRF-Token`**. Not a bearer-only endpoint.
 - **Reachable while a change is pending** — it depends on `get_current_user`, which deliberately
-  does not apply the temp-password gate (`backend/app/auth.py:80-85`, **Built**), not on
+  does not apply the temp-password gate (`backend/app/auth.py:179-184`, **Built**), not on
   `require_view`.
 - **Exempt from `If-Match`**: it is an auth endpoint, not a versioned resource.
 - **Success:** 200, `data` = `{"password_changed": true}`. Nothing else — no token, no user object.
@@ -1192,7 +1198,7 @@ lanes build against in this wave.
 - **Errors:** **400** on a wrong `current_password`; **422** on an invalid `new_password` (too
   short, too long, missing, wrong type).
 - **The `PASSWORD_CHANGE_REQUIRED` 403 also carries `X-Sigma-Auth-State: password-change-required`.**
-  The existing detail marker (`backend/app/auth.py:29-31,134-139`, **Built**) stays for
+  The existing detail marker (`backend/app/auth.py:40-46,262-268`, **Built**) stays for
   compatibility; the header is what Michelangelo's screen keys on, since it survives the generic
   error envelope. Emitted on every 403 raised by `_gate_password`, and on no other response. This is
   the concrete reason the generic `HTTPException` handler must stop dropping `exc.headers` (§5.4) —
@@ -1222,7 +1228,7 @@ an opt-in command plus a refuse-to-start boot check.
 **Donatello** — `backend/tests/test_w4_delivery_schema.py`. **Migration up/down is a PostgreSQL-only
 test**, because Alembic is PostgreSQL-only here (`backend/migrations/env.py:244-249`); the SQLite
 schema is tested through `create_all`, which is how SQLite actually gets it
-(`backend/app/bootstrap.py:205-211`). Concretely:
+(`backend/app/bootstrap.py:213-224`). Concretely:
 
 - **PG17 (disposable cluster, per ADR 0002 decision 3):** `alembic upgrade head` then `downgrade`
   back to `0002_background_jobs`, with an **existing `audit_logs` row present before the upgrade**
@@ -1375,7 +1381,7 @@ agreed; nothing in it is open.
    excluded. SQLite fixtures likewise build current metadata automatically — which is precisely why
    they do not test upgrades.
 10. **`PG_ONLY_TABLES` is not in the test helpers — it is in the reconciliation script.** It lives
-    at `scripts/reconcile_legacy.py:300` (today `("auth_sessions", "background_jobs")`), where it
+    at `scripts/reconcile_legacy.py:303` (today `("auth_sessions", "background_jobs")`), where it
     means "absent from the **legacy snapshot**", not "unsupported by SQLite". **Donatello adds all
     eight delivery tables to that existing script list** — no new backend list. Excluding the tables
     is necessary but not sufficient: reconciliation selects every current model column and follows

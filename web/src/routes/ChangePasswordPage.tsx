@@ -13,7 +13,14 @@
  * provider state, no query cache, no URL. They are arguments to one POST and go
  * away with the component.
  */
-import { useId, useRef, useState, type CSSProperties, type FormEvent } from "react";
+import {
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FormEvent,
+} from "react";
 import { flushSync } from "react-dom";
 
 import { useAuth } from "../lib/auth";
@@ -185,6 +192,13 @@ export default function ChangePasswordPage() {
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    // The one refusal of a second send. Nothing in this form takes the real
+    // `disabled` attribute while the POST is out, because disabling the focused
+    // element blurs it — and the element the visitor pressed is the submit
+    // button on a click but one of the *fields* on Enter. Both stay focusable
+    // (`aria-disabled` on the button, `readOnly` on the fields), so a second
+    // press and a second Enter both arrive here, which is where they are
+    // refused — exactly as Retry is handled in `components/w3/primitives.tsx`.
     if (pending || signingOut) return;
     setSubmitted(true);
     const found = validate(current, next, confirm);
@@ -216,9 +230,9 @@ export default function ChangePasswordPage() {
         setPending(false);
         return;
       }
-      // Commit the message and re-enable the fields *before* moving focus, for
-      // the same reason the validation path does: the target has to exist, and
-      // an input is not focusable while it is disabled.
+      // Commit the message and let the fields be edited again *before* moving
+      // focus, for the same reason the validation path does: the target has to
+      // exist, and a field the visitor is sent to must accept the correction.
       flushSync(() => {
         setServerMessage(messageForPasswordChangeError(error));
         setPending(false);
@@ -255,6 +269,32 @@ export default function ChangePasswordPage() {
      session check settled, and the only one that survives the gate remounting
      this form. A new attempt clears both before anything is sent. */
   const shownMessage = passwordChangeMessage ?? serverMessage;
+
+  /* Where the keyboard stands after the gate remounts this form.
+   *
+   * The deadline — and any other *unverified* outcome — drops session knowledge
+   * to unknown, which closes the auth gate: this form is unmounted while one
+   * `GET /session` settles and remounted when the answer is "still signed in,
+   * still owes a password". The focus the submit's `catch` put on the message
+   * went with the old tree, so the keyboard is left on `<body>` and the
+   * provider's explanation, the only thing that submit produced, is not in the
+   * tab order either.
+   *
+   * Moved only from `<body>`: that is the signature of a focus dropped by an
+   * unmount. Anywhere else is a place the visitor went — Sign out, a field they
+   * are correcting — and may not be taken from them. Once per message, so a
+   * later render does not pull the keyboard back from wherever they tabbed to.
+   * A layout effect, so the restore is done before paint. */
+  const focusedMessage = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (!shownMessage) {
+      focusedMessage.current = null;
+      return;
+    }
+    if (focusedMessage.current === shownMessage) return;
+    focusedMessage.current = shownMessage;
+    if (document.activeElement === document.body) alertRef.current?.focus();
+  }, [shownMessage]);
 
   const currentErrorId = `${currentId}-error`;
   const nextErrorId = `${nextId}-error`;
@@ -309,7 +349,7 @@ export default function ChangePasswordPage() {
               }}
               aria-invalid={errors.current ? true : undefined}
               aria-describedby={describedBy(errors.current, currentErrorId)}
-              disabled={pending || signingOut}
+              readOnly={pending || signingOut}
             />
             {errors.current ? (
               <span id={currentErrorId} style={styles.fieldError}>
@@ -338,7 +378,7 @@ export default function ChangePasswordPage() {
               }}
               aria-invalid={errors.next ? true : undefined}
               aria-describedby={describedBy(errors.next, nextErrorId, nextHintId)}
-              disabled={pending || signingOut}
+              readOnly={pending || signingOut}
             />
             <span id={nextHintId} style={styles.hint}>
               At least {NEW_MIN} characters, and at most {NEW_MAX_BYTES} bytes — accented
@@ -371,7 +411,7 @@ export default function ChangePasswordPage() {
               }}
               aria-invalid={errors.confirm ? true : undefined}
               aria-describedby={describedBy(errors.confirm, confirmErrorId)}
-              disabled={pending || signingOut}
+              readOnly={pending || signingOut}
             />
             {errors.confirm ? (
               <span id={confirmErrorId} style={styles.fieldError}>
@@ -380,11 +420,19 @@ export default function ChangePasswordPage() {
             ) : null}
           </div>
 
+          {/* `aria-disabled`, never `disabled`: this is the control the visitor
+              pressed, and disabling a focused element blurs it — the keyboard
+              would sit on `<body>` for as long as the POST takes (up to the
+              15 s deadline) with nothing announced and nothing to press. It
+              stays mounted and focused, announced as unavailable, and
+              `handleSubmit` is what refuses the second press. The same answer
+              `components/w3/primitives.tsx` gives for Retry; `.action[aria-
+              disabled="true"]` already carries the `[disabled]` look. */}
           <button
             type="submit"
             className="action"
             style={styles.submit}
-            disabled={pending || signingOut}
+            aria-disabled={pending || signingOut || undefined}
             aria-busy={pending}
           >
             {pending ? "Changing password…" : "Change password"}
