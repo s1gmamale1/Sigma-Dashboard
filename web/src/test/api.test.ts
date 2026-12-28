@@ -684,9 +684,12 @@ describe("apiFetch eagerErrorStatuses", () => {
   });
 
   it("does not disturb a 2xx", async () => {
+    // `toMatchObject`, not `toEqual`: a successful call now also hands back a
+    // read-only `headers` accessor, because the delivery routes publish `ETag`
+    // and `Idempotency-Replayed` there. `data` and `meta` are unchanged.
     await expect(
       apiFetch("/api/v1/platform/home", { eagerErrorStatuses: EAGER }),
-    ).resolves.toEqual({ data: { ok: true }, meta: {} });
+    ).resolves.toMatchObject({ data: { ok: true }, meta: {} });
     expect(lastInit()).not.toHaveProperty("eagerErrorStatuses");
   });
 

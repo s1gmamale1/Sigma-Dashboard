@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { RouterProvider, createMemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { PRIMARY_NAV_ITEMS } from "../app/AppShell";
+import { PRIMARY_NAV_ITEMS, PendingSection } from "../app/AppShell";
 import { appRoutes } from "../app/router";
 import { THEME_STORAGE_KEY, ThemeProvider } from "../app/theme";
 import { AuthProvider } from "../lib/auth";
@@ -55,7 +55,10 @@ function renderRoute(path: string) {
 const ROUTE_HEADINGS: Array<[string, string]> = [
   ["/", "Home"],
   ["/projects", "Projects"],
-  ["/projects/demo", "Project overview"],
+  // The workspace shell titles itself from the project the server returns; this
+  // stub answers every path with the session payload, so there is no name and
+  // the heading is the neutral one.
+  ["/projects/12", "Project"],
   ["/reviews", "Reviews"],
   ["/team", "Team"],
   ["/admin", "Admin"],
@@ -63,7 +66,7 @@ const ROUTE_HEADINGS: Array<[string, string]> = [
 ];
 
 /** The routes that will one day hold data, and today must hold none. */
-const DATA_ROUTES = ["/", "/projects", "/projects/demo", "/reviews", "/team", "/admin"];
+const DATA_ROUTES = ["/", "/projects", "/projects/12", "/reviews", "/team", "/admin"];
 
 beforeEach(() => {
   window.localStorage.clear();
@@ -123,15 +126,27 @@ describe("routes", () => {
     );
   });
 
-  it("reaches the project record from the Projects page", async () => {
-    renderRoute("/projects");
+  // Replaces the old "open the preview record" click-through: the portfolio no
+  // longer carries a fixed preview link into a project that does not exist.
+  it("renders the workspace sub-nav for a usable project id", async () => {
+    renderRoute("/projects/12");
     await screen.findByRole("heading", { level: 1 });
-    await userEvent.click(
-      screen.getByRole("link", { name: /open the preview record/i }),
-    );
+    const tabs = screen.getByRole("navigation", { name: "Project sections" });
+    for (const label of ["Overview", "Work", "Milestones", "Activity"]) {
+      expect(within(tabs).getByRole("link", { name: label })).toBeInTheDocument();
+    }
+    // No Documents tab: the documents API does not exist in this build.
+    expect(within(tabs).queryByRole("link", { name: "Documents" })).toBeNull();
+  });
+
+  it("answers an unusable project id with the generic not-found, asking nothing", async () => {
+    renderRoute("/projects/demo");
     expect(
-      await screen.findByRole("heading", { level: 1, name: "Project overview" }),
+      await screen.findByRole("heading", { level: 1, name: "Page not found" }),
     ).toBeInTheDocument();
+    const asked = (globalThis.fetch as unknown as { mock: { calls: unknown[][] } }).mock.calls
+      .map((call) => String(call[0]));
+    expect(asked.some((url) => url.includes("/projects/demo"))).toBe(false);
   });
 });
 
@@ -232,16 +247,13 @@ describe("empty states", () => {
     expect(container.querySelectorAll(".track")).toHaveLength(0);
   });
 
-  it("says why each section is empty", async () => {
-    // Team now writes its own wording per section (see team.test.tsx), so the
-    // shared PendingSection wording is checked on a route that still uses it.
-    renderRoute("/projects");
-    await screen.findByRole("heading", { level: 1 });
-    const empties = screen.getAllByText(/stays empty until the W\d/);
-    expect(empties.length).toBeGreaterThan(0);
-    expect(screen.getAllByText("Nothing to show yet").length).toBe(
-      empties.length,
-    );
+  it("says why a pending section is empty", async () => {
+    // The projects and reviews routes used to be the last PendingSection
+    // screens; they are real reads now, so the shared wording is asserted on
+    // the component itself rather than through a route that no longer uses it.
+    render(<PendingSection overline="Portfolio" title="All projects" waits="the W4 delivery API" />);
+    expect(screen.getByText(/stays empty until the W4 delivery API/)).toBeInTheDocument();
+    expect(screen.getByText("Nothing to show yet")).toBeInTheDocument();
   });
 
   it("says why the Team roster is empty", async () => {
@@ -255,13 +267,15 @@ describe("empty states", () => {
     ).toBeInTheDocument();
   });
 
-  it("keeps the reviews queue and detail pane honestly empty", async () => {
+  // Replaces the split queue/detail placeholder: the queue is a real read now,
+  // and the only thing it may say with no rows is that nothing is waiting.
+  it("keeps the reviews queue honestly empty", async () => {
     renderRoute("/reviews");
-    await screen.findByRole("heading", { level: 1 });
-    expect(screen.getByText("No items in the queue")).toBeInTheDocument();
+    await screen.findByRole("heading", { level: 1, name: "Reviews" });
+    expect(screen.queryByText("No items in the queue")).toBeNull();
     expect(
-      screen.getByRole("heading", { name: /pick an item to decide on/i }),
-    ).toBeInTheDocument();
+      screen.queryByRole("heading", { name: /pick an item to decide on/i }),
+    ).toBeNull();
   });
 });
 

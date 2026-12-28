@@ -1,0 +1,18 @@
+/* Projects area layout. Stage 1 is structure only — the Glass Console restyle
+   lands in a later stage, and glass stays on chrome, not on data. */
+
+.delivery-workspace { display: grid; gap: 16px; }
+.delivery-workspace__head { display: grid; gap: 4px; }
+.delivery-workspace__tabs { display: flex; gap: 4px; flex-wrap: wrap; }
+
+.delivery-screen { display: grid; gap: 12px; min-width: 0; }
+
+/* One unbreakable string (a slug, a path) must not widen the page: a grid
+   track keeps a min-content floor unless the child says otherwise. */
+.delivery-screen > * { min-width: 0; overflow-wrap: anywhere; }
+
+/* Read-only below the shell breakpoint: write controls are not rendered at all
+   (useMobileReadOnly), so this is the attribute hook for layout only. */
+@media (max-width: 860px) {
+  .delivery-workspace__tabs a { min-height: 44px; display: inline-flex; align-items: center; }
+}

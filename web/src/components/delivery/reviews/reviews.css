@@ -1,0 +1,11 @@
+/* The Reviews queue. Fully usable on mobile, unlike the projects screens. */
+
+.delivery-reviews { display: grid; gap: 12px; min-width: 0; }
+.delivery-reviews__filters { display: flex; gap: 12px; flex-wrap: wrap; align-items: end; }
+.delivery-reviews__queue { display: grid; gap: 8px; min-width: 0; }
+.delivery-reviews__queue > * { min-width: 0; overflow-wrap: anywhere; }
+
+@media (max-width: 860px) {
+  .delivery-reviews__filters { display: grid; grid-template-columns: 1fr; }
+  .delivery-reviews .action { min-height: 44px; }
+}

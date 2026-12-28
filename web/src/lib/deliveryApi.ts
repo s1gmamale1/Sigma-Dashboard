@@ -1,0 +1,807 @@
+/**
+ * The delivery (W5) data layer: typed transport, reads and the one write hook.
+ *
+ * Types come from the generated contract by path alias (`@contracts/api`,
+ * `web/tsconfig.json`), never copied: `api.d.ts` is types-only, so every import
+ * here is `import type` and erases at build time — Vite never resolves a module
+ * outside `web/`. A delivery field that disappears from the contract is a
+ * frontend type error, which is the point (plan §8.1).
+ *
+ * Transport stays `./api`: the cookie/CSRF behaviour, the `X-Sigma-Auth-State`
+ * handling and the rule that no Authorization header leaves that module are
+ * unchanged here. This file adds only what the delivery routes need on top —
+ * `If-Match`, `Idempotency-Key`, `ETag` read back off the response, raw binary
+ * bodies for the icon PUT, and a bounded deadline on every call.
+ *
+ * Concealment is the W3 machinery, reused rather than re-implemented: reads go
+ * through `useScopedQuery` in the `"w5"` namespace, so a 401 buries every
+ * delivery read, a 403/404 buries the projects area, a pending password change
+ * routes away, and a session change clears the cache exactly as it does for W3.
+ */
+import { useCallback, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+
+import type {
+  SchemaActionState,
+  SchemaActivityList,
+  SchemaDeliveryErrorBody,
+  SchemaDeletedOut,
+  SchemaIconDetail,
+  SchemaIconUploaded,
+  SchemaMemberList,
+  SchemaMemberOut,
+  SchemaMilestoneCreate,
+  SchemaMilestoneList,
+  SchemaMilestoneOut,
+  SchemaMilestonePatch,
+  SchemaPortfolioActions,
+  SchemaProgressOut,
+  SchemaProjectActions,
+  SchemaProjectDetail,
+  SchemaProjectList,
+  SchemaProjectPatch,
+  SchemaProjectSummary,
+  SchemaReviewItem,
+  SchemaReviewList,
+  SchemaScopeEventItem,
+  SchemaTaskActions,
+  SchemaTaskCreate,
+  SchemaTaskDetail,
+  SchemaTaskList,
+  SchemaTaskOut,
+  SchemaTaskPatch,
+  SchemaTaskRefs,
+} from "@contracts/api";
+import { ApiError, apiFetch, parseETagVersion } from "./api";
+import { readScope, useScopedQuery } from "./w3Api";
+import { useAuth } from "./auth";
+
+/* -------------------------------------------------------------------------- */
+/* Contract types, re-exported under screen-readable names                     */
+/* -------------------------------------------------------------------------- */
+
+export type ActionState = SchemaActionState;
+export type DeliveryErrorCode = SchemaDeliveryErrorBody["code"];
+export type PortfolioActions = SchemaPortfolioActions;
+export type ProjectActions = SchemaProjectActions;
+export type TaskActions = SchemaTaskActions;
+export type ProjectSummary = SchemaProjectSummary;
+export type ProjectList = SchemaProjectList;
+export type ProjectDetail = SchemaProjectDetail;
+export type ProgressOut = SchemaProgressOut;
+export type MilestoneList = SchemaMilestoneList;
+export type MilestoneOut = SchemaMilestoneOut;
+export type ActivityList = SchemaActivityList;
+export type ScopeEventItem = SchemaScopeEventItem;
+export type MemberList = SchemaMemberList;
+export type MemberOut = SchemaMemberOut;
+export type TaskList = SchemaTaskList;
+export type TaskRefs = SchemaTaskRefs;
+export type TaskDetail = SchemaTaskDetail;
+export type TaskOut = SchemaTaskOut;
+export type TaskStatus = TaskRefs["status"];
+export type ReviewList = SchemaReviewList;
+export type ReviewItem = SchemaReviewItem;
+export type IconDetail = SchemaIconDetail;
+export type IconUploaded = SchemaIconUploaded;
+export type DeletedOut = SchemaDeletedOut;
+export type TaskCreate = SchemaTaskCreate;
+export type TaskPatch = SchemaTaskPatch;
+export type MilestoneCreate = SchemaMilestoneCreate;
+export type MilestonePatch = SchemaMilestonePatch;
+export type ProjectPatch = SchemaProjectPatch;
+
+/** The four board columns, in the order `order=board` returns them. */
+export const TASK_STATUSES = ["todo", "in_progress", "in_review", "accepted"] as const;
+
+/* -------------------------------------------------------------------------- */
+/* Transport                                                                   */
+/* -------------------------------------------------------------------------- */
+
+const BASE = "/api/v1/platform";
+
+/**
+ * The statuses a delivery call acts on from the status line alone, without
+ * waiting for the body behind it — the same set, and for the same reason, as the
+ * W3 reads: a 403 or 404 is the generic concealment answer and a 401 ends the
+ * session, and none of those decisions needs anything the body could add.
+ *
+ * Writes do **not** opt in: their 4xx bodies carry the `error.code` the screens
+ * map to copy (`VERSION_CONFLICT`, `SELF_ACCEPTANCE_FORBIDDEN`, the 422 field
+ * errors), so a write reads its body.
+ */
+const EAGER_REFUSAL_STATUSES = [401, 403, 404] as const;
+
+/**
+ * How long one delivery call may take in total — the response *and* its body.
+ * React Query cannot time out a fetch nobody aborts, so without this a hung
+ * proxy leaves a read pending forever and a write pending with an unknown
+ * outcome.
+ */
+export const DELIVERY_TIMEOUT_MS = 15_000;
+
+/**
+ * What a call that ran out of time rejects with. Deliberately none of the
+ * statuses that mean something — not 401/403/404, so it is never read as a
+ * refusal and never buries a record, and not 0, because "we gave up" is not
+ * "the API is unreachable". 408 is the neutral status the rest of this app
+ * already treats as an uncertain outcome.
+ */
+function timedOut(path: string): ApiError {
+  return new ApiError("The request took too long to answer.", {
+    status: 408,
+    code: "delivery_timeout",
+    rawDetail: path,
+  });
+}
+
+export interface DeliveryResponse<T> {
+  data: T;
+  /** The object's `version`, read off `ETag`, or null when the route sends none. */
+  version: number | null;
+  /** The server replayed a stored idempotency receipt rather than writing again. */
+  replayed: boolean;
+}
+
+interface CallOptions {
+  method?: string;
+  /** JSON request body; serialized here so no call site forgets the header. */
+  json?: unknown;
+  /** Raw bytes with their own media type — the icon PUT, which is not JSON. */
+  binary?: { body: BodyInit; contentType: string };
+  /** The guarded object's version. Sent as a quoted `If-Match`. */
+  ifMatch?: number | null;
+  idempotencyKey?: string | null;
+  signal?: AbortSignal;
+  /** Container guard for the payload; throws `malformed_response` on a miss. */
+  shape?: (data: unknown) => void;
+}
+
+/**
+ * One delivery call, bounded. Our own controller is chained to the caller's so
+ * React Query's unmount/cancel aborts keep their own reason: an unmount abort
+ * is not a timeout, and only our deadline is re-raised as one.
+ */
+async function call<T>(path: string, options: CallOptions = {}): Promise<DeliveryResponse<T>> {
+  const { method = "GET", json, binary, ifMatch, idempotencyKey, signal, shape } = options;
+  const controller = new AbortController();
+  const forwardAbort = () => controller.abort(signal?.reason);
+  signal?.throwIfAborted();
+  signal?.addEventListener("abort", forwardAbort, { once: true });
+  let expired = false;
+  const deadline = setTimeout(() => {
+    expired = true;
+    controller.abort();
+  }, DELIVERY_TIMEOUT_MS);
+
+  const headers: Record<string, string> = {};
+  // The quoted form the contract requires. `If-Match` guards the row the write
+  // targets, which is not always the row it returns — the caller names the
+  // version, because only the screen knows which object the route guards.
+  if (typeof ifMatch === "number") headers["If-Match"] = `"${ifMatch}"`;
+  if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
+  if (binary) headers["Content-Type"] = binary.contentType;
+
+  try {
+    const response = await apiFetch<T>(`${BASE}${path}`, {
+      method,
+      headers,
+      body: binary ? binary.body : json === undefined ? undefined : JSON.stringify(json),
+      signal: controller.signal,
+      eagerErrorStatuses: method === "GET" ? EAGER_REFUSAL_STATUSES : undefined,
+    });
+    shape?.(response.data);
+    return {
+      data: response.data,
+      version: parseETagVersion(response.headers),
+      replayed: response.headers.get("idempotency-replayed") !== null,
+    };
+  } catch (error) {
+    if (expired && !signal?.aborted) throw timedOut(path);
+    throw error;
+  } finally {
+    clearTimeout(deadline);
+    signal?.removeEventListener("abort", forwardAbort);
+  }
+}
+
+/**
+ * Takes an `object` rather than an index-signature record so the typed param
+ * interfaces below pass without each gaining a catch-all key — a catch-all is
+ * what would let a misspelled filter reach the server unnoticed.
+ */
+/* -------------------------------------------------------------------------- */
+/* Runtime shape guards                                                        */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The generated types are a *compile-time* guarantee; a 200 carrying something
+ * else is a runtime one. Without a guard the screens read `data.items.length`
+ * off whatever arrived, and a proxy's or a mis-routed handler's payload crashes
+ * the page instead of showing "unavailable" — the W3 reads learned this the same
+ * way, which is why their parsers reject a malformed 200 as `malformed_response`
+ * rather than letting it through.
+ *
+ * These are container checks, not field-by-field parsers: the contract's own
+ * types cover the fields, and duplicating 60 of them here would be the stale
+ * copy §8.1 exists to avoid. What is checked is exactly what a screen indexes
+ * into before it can show anything — the collection and its total.
+ */
+function malformed(): never {
+  throw new ApiError("The server sent a delivery response this app could not read.", {
+    status: 200,
+    code: "malformed_response",
+  });
+}
+
+function expectObject(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return malformed();
+  return value as Record<string, unknown>;
+}
+
+/** Every delivery list is `{items: [...], total: n}` on every code path. */
+function expectList(value: unknown): void {
+  const row = expectObject(value);
+  if (!Array.isArray(row.items)) malformed();
+  if (typeof row.total !== "number" || !Number.isInteger(row.total) || row.total < 0) malformed();
+}
+
+/** A single record is identified by its own integer id on every code path. */
+function expectRecord(value: unknown, idField: string): void {
+  const row = expectObject(value);
+  if (typeof row[idField] !== "number") malformed();
+}
+
+function query(params: object): string {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === null) continue;
+    if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") continue;
+    search.set(key, String(value));
+  }
+  const text = search.toString();
+  return text ? `?${text}` : "";
+}
+
+/**
+ * A delivery path id is an integer in the contract, and a router param is a
+ * string that may be anything a visitor typed. A param this app cannot turn
+ * into one is not asked for at all: the read is disabled and the screen shows
+ * its own not-found, rather than sending `/projects/NaN` and relying on the
+ * server's generic 404.
+ */
+export function parseRecordId(value: string | undefined): number | null {
+  if (typeof value !== "string" || !/^\d+$/.test(value)) return null;
+  const id = Number(value);
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Every operation the screens need                                            */
+/* -------------------------------------------------------------------------- */
+
+export interface TaskListParams {
+  milestone_id?: number | null;
+  status?: TaskStatus | null;
+  assignee_user_id?: number | null;
+  committed?: boolean | null;
+  order?: "id" | "board" | "review_age";
+  limit?: number;
+  offset?: number;
+}
+
+export interface ReviewListParams {
+  project_id?: number | null;
+  submitted_by_user_id?: number | null;
+  assignee_user_id?: number | null;
+  limit?: number;
+  offset?: number;
+}
+
+export interface PageParams {
+  limit?: number;
+  offset?: number;
+}
+
+/**
+ * Every `/projects/**` and `/reviews` operation the W5 screens call, typed from
+ * the contract. The repo-link routes are deliberately absent: no screen in this
+ * wave shows repository evidence.
+ *
+ * Which writes carry which header follows the backend, not a guess
+ * (`delivery/routes.py`, `delivery/tasks.py`, `delivery/icon_routes.py`):
+ * creates take `Idempotency-Key` as **required** and no `If-Match`; updates and
+ * the task actions take `If-Match` as required and `Idempotency-Key` as
+ * optional; `scope/baseline` and the icon PUT take both.
+ */
+export const deliveryApi = {
+  /* reads */
+  projects: (params: { status?: string | null } & PageParams = {}, signal?: AbortSignal) =>
+    call<ProjectList>(`/projects${query(params)}`, { signal, shape: expectList }),
+  project: (projectId: number, signal?: AbortSignal) =>
+    call<ProjectDetail>(`/projects/${projectId}`, { signal, shape: (data) => expectRecord(data, "id") }),
+  progress: (projectId: number, signal?: AbortSignal) =>
+    call<ProgressOut>(`/projects/${projectId}/progress`, { signal, shape: (data) => expectRecord(data, "project_id") }),
+  milestones: (projectId: number, signal?: AbortSignal) =>
+    call<MilestoneList>(`/projects/${projectId}/milestones`, { signal, shape: expectList }),
+  members: (projectId: number, signal?: AbortSignal) =>
+    call<MemberList>(`/projects/${projectId}/members`, { signal, shape: expectList }),
+  activity: (projectId: number, params: { kind?: string | null } & PageParams = {}, signal?: AbortSignal) =>
+    call<ActivityList>(`/projects/${projectId}/activity${query(params)}`, { signal, shape: expectList }),
+  tasks: (projectId: number, params: TaskListParams = {}, signal?: AbortSignal) =>
+    call<TaskList>(`/projects/${projectId}/tasks${query(params)}`, { signal, shape: expectList }),
+  task: (projectId: number, taskId: number, params: PageParams = {}, signal?: AbortSignal) =>
+    call<TaskDetail>(`/projects/${projectId}/tasks/${taskId}${query(params)}`, { signal, shape: (data) => expectRecord(data, "id") }),
+  reviews: (params: ReviewListParams = {}, signal?: AbortSignal) =>
+    call<ReviewList>(`/reviews${query(params)}`, { signal, shape: expectList }),
+  icon: (projectId: number, signal?: AbortSignal) =>
+    call<IconDetail>(`/projects/${projectId}/icon`, { signal, shape: (data) => expectRecord(data, "byte_size") }),
+
+  /* writes — project */
+  patchProject: (projectId: number, body: ProjectPatch, ctx: WriteHeaders) =>
+    call<ProjectDetail>(`/projects/${projectId}`, { method: "PATCH", json: body, ...ctx }),
+  setBaseline: (projectId: number, body: { reason: string }, ctx: WriteHeaders) =>
+    call<unknown>(`/projects/${projectId}/scope/baseline`, { method: "POST", json: body, ...ctx }),
+
+  /* writes — milestones */
+  createMilestone: (projectId: number, body: MilestoneCreate, ctx: WriteHeaders) =>
+    call<MilestoneOut>(`/projects/${projectId}/milestones`, { method: "POST", json: body, ...ctx }),
+  patchMilestone: (projectId: number, milestoneId: number, body: MilestonePatch, ctx: WriteHeaders) =>
+    call<MilestoneOut>(`/projects/${projectId}/milestones/${milestoneId}`, { method: "PATCH", json: body, ...ctx }),
+  deleteMilestone: (projectId: number, milestoneId: number, ctx: WriteHeaders) =>
+    call<DeletedOut>(`/projects/${projectId}/milestones/${milestoneId}`, { method: "DELETE", ...ctx }),
+
+  /* writes — members */
+  addMember: (projectId: number, body: { user_id: number; kind: "manager" | "member" }, ctx: WriteHeaders) =>
+    call<MemberOut>(`/projects/${projectId}/members`, { method: "POST", json: body, ...ctx }),
+  patchMember: (projectId: number, memberId: number, body: { kind: "manager" | "member" }, ctx: WriteHeaders) =>
+    call<MemberOut>(`/projects/${projectId}/members/${memberId}`, { method: "PATCH", json: body, ...ctx }),
+  deleteMember: (projectId: number, memberId: number, ctx: WriteHeaders) =>
+    call<DeletedOut>(`/projects/${projectId}/members/${memberId}`, { method: "DELETE", ...ctx }),
+
+  /* writes — tasks */
+  createTask: (projectId: number, body: TaskCreate, ctx: WriteHeaders) =>
+    call<TaskOut>(`/projects/${projectId}/tasks`, { method: "POST", json: body, ...ctx }),
+  patchTask: (projectId: number, taskId: number, body: TaskPatch, ctx: WriteHeaders) =>
+    call<TaskOut>(`/projects/${projectId}/tasks/${taskId}`, { method: "PATCH", json: body, ...ctx }),
+  submitTask: (projectId: number, taskId: number, body: { note: string }, ctx: WriteHeaders) =>
+    call<TaskOut>(`/projects/${projectId}/tasks/${taskId}/submit`, { method: "POST", json: body, ...ctx }),
+  acceptTask: (projectId: number, taskId: number, body: { note: string }, ctx: WriteHeaders) =>
+    call<TaskOut>(`/projects/${projectId}/tasks/${taskId}/accept`, { method: "POST", json: body, ...ctx }),
+  reopenTask: (projectId: number, taskId: number, body: { reason: string }, ctx: WriteHeaders) =>
+    call<TaskOut>(`/projects/${projectId}/tasks/${taskId}/reopen`, { method: "POST", json: body, ...ctx }),
+  commitTask: (projectId: number, taskId: number, body: { reason: string }, ctx: WriteHeaders) =>
+    call<TaskOut>(`/projects/${projectId}/tasks/${taskId}/commit`, { method: "POST", json: body, ...ctx }),
+  uncommitTask: (projectId: number, taskId: number, body: { reason: string }, ctx: WriteHeaders) =>
+    call<TaskOut>(`/projects/${projectId}/tasks/${taskId}/uncommit`, { method: "POST", json: body, ...ctx }),
+
+  /* writes — icon. Raw bytes with their own media type: not multipart, not JSON. */
+  putIcon: (projectId: number, bytes: BodyInit, contentType: string, ctx: WriteHeaders) =>
+    call<IconUploaded>(`/projects/${projectId}/icon`, {
+      method: "PUT",
+      binary: { body: bytes, contentType },
+      ...ctx,
+    }),
+  deleteIcon: (projectId: number, ctx: WriteHeaders) =>
+    call<DeletedOut>(`/projects/${projectId}/icon`, { method: "DELETE", ...ctx }),
+};
+
+export interface WriteHeaders {
+  ifMatch?: number | null;
+  idempotencyKey?: string | null;
+  signal?: AbortSignal;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Error classification                                                        */
+/* -------------------------------------------------------------------------- */
+
+const DELIVERY_CODES = new Set<string>([
+  "IF_MATCH_REQUIRED", "IF_MATCH_INVALID", "IDEMPOTENCY_KEY_REQUIRED", "IDEMPOTENCY_KEY_INVALID",
+  "IDEMPOTENCY_KEY_REUSED", "IDEMPOTENCY_IN_PROGRESS", "VERSION_CONFLICT", "SLUG_TAKEN",
+  "INVALID_TRANSITION", "ALREADY_MEMBER", "MEMBER_ROLE_NOT_ELIGIBLE", "LAST_MANAGER",
+  "MEMBER_HAS_TASKS", "MILESTONE_TITLE_TAKEN", "MILESTONE_NOT_EMPTY", "ASSIGNEE_NOT_MEMBER",
+  "FIELD_NOT_PERMITTED", "WEIGHT_INVALID", "WEIGHT_IMMUTABLE", "SCOPE_UNCHANGED",
+  "CANNOT_UNCOMMIT_ACCEPTED", "BASELINE_UNCHANGED", "SELF_ACCEPTANCE_FORBIDDEN",
+  "TASK_NOT_IN_REVIEW", "PROJECT_ALREADY_LINKED", "REPO_ALREADY_LINKED", "ICON_EMPTY",
+  "ICON_TOO_LARGE", "ICON_UNSUPPORTED_FORMAT", "ICON_INVALID_IMAGE", "ICON_DIMENSIONS_EXCEEDED",
+  "ICON_ANIMATED", "ICON_UPLOAD_TIMEOUT", "USER_HAS_DELIVERY_HISTORY", "WRITE_CONFLICT_RETRY",
+]);
+
+/** The stable `error.code` a delivery refusal carries, or null for anything else. */
+export function deliveryErrorCode(error: unknown): DeliveryErrorCode | null {
+  if (!(error instanceof ApiError)) return null;
+  return DELIVERY_CODES.has(error.code) ? (error.code as DeliveryErrorCode) : null;
+}
+
+/** 412: the caller's `If-Match` named a version the row has moved past. */
+export function isVersionConflict(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 412;
+}
+
+/** 428: the route requires `If-Match` and this request carried none. */
+export function isIfMatchRequired(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 428;
+}
+
+/** 409: a business conflict on an object the caller may see. */
+export function isBusinessConflict(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 409;
+}
+
+/** The version the row has actually reached, when a 412 published one. */
+export function currentVersionOf(error: unknown): number | null {
+  if (!(error instanceof ApiError)) return null;
+  const value = error.details?.current_version;
+  return typeof value === "number" && Number.isSafeInteger(value) ? value : null;
+}
+
+/**
+ * The 422 field errors, keyed by field name. Covers both shapes the platform
+ * emits: a delivery `details` map and FastAPI's `detail` array of
+ * `{loc, msg}` — a screen should not have to know which one arrived.
+ */
+export function fieldErrors(error: unknown): Record<string, string> {
+  if (!(error instanceof ApiError) || error.status !== 422) return {};
+  const out: Record<string, string> = {};
+  const details = error.details;
+  if (!details) return out;
+  const detail = details.detail;
+  if (Array.isArray(detail)) {
+    for (const entry of detail) {
+      if (typeof entry !== "object" || entry === null) continue;
+      const row = entry as { loc?: unknown; msg?: unknown };
+      const loc = Array.isArray(row.loc) ? row.loc.filter((part) => typeof part === "string") : [];
+      const field = loc.length > 0 ? String(loc[loc.length - 1]) : "";
+      if (field && typeof row.msg === "string") out[field] = row.msg;
+    }
+    return out;
+  }
+  for (const [key, value] of Object.entries(details)) {
+    if (typeof value === "string") out[key] = value;
+  }
+  return out;
+}
+
+/**
+ * Did this failure leave the server's state unknown? A refusal the server
+ * answered (every 4xx except 408) changed nothing, so retrying is a fresh
+ * intent. A deadline, a dropped connection or a 5xx may or may not have
+ * written, which is exactly when the same `Idempotency-Key` has to go back out.
+ */
+export function outcomeUnknown(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return true;
+  if (error.status === 408 || error.status === 0) return true;
+  return error.status >= 500;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Idempotency keys                                                            */
+/* -------------------------------------------------------------------------- */
+
+/** A fresh key for a fresh user intent. */
+export function newIdempotencyKey(): string {
+  const webCrypto = globalThis.crypto;
+  if (webCrypto && typeof webCrypto.randomUUID === "function") return webCrypto.randomUUID();
+  // No UUID source (older jsdom, a hardened embed): still unique enough for a
+  // per-request receipt, and never derived from anything the user typed.
+  const random = () => Math.random().toString(36).slice(2, 10);
+  return `${Date.now().toString(36)}-${random()}-${random()}`;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Cache keys and reads                                                        */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The cache key of every delivery read, relative to the visitor scope
+ * `useScopedQuery` prepends. A write names the keys it invalidates from this
+ * same table, so "which reads does this write affect" is one readable answer
+ * rather than a string duplicated per call site.
+ */
+export const deliveryKeys = {
+  projects: (params: Record<string, unknown> = {}) => ["projects", params] as const,
+  project: (projectId: number) => ["project", projectId] as const,
+  progress: (projectId: number) => ["progress", projectId] as const,
+  milestones: (projectId: number) => ["milestones", projectId] as const,
+  members: (projectId: number) => ["members", projectId] as const,
+  activity: (projectId: number, params: Record<string, unknown> = {}) => ["activity", projectId, params] as const,
+  tasks: (projectId: number, params: Record<string, unknown> = {}) => ["tasks", projectId, params] as const,
+  task: (projectId: number, taskId: number) => ["task", projectId, taskId] as const,
+  reviews: (params: Record<string, unknown> = {}) => ["reviews", params] as const,
+  icon: (projectId: number) => ["icon", projectId] as const,
+};
+
+/** Everything under one project — what a project-scoped write invalidates. */
+export function projectReadKeys(projectId: number): readonly (readonly unknown[])[] {
+  return [
+    deliveryKeys.project(projectId),
+    deliveryKeys.progress(projectId),
+    deliveryKeys.milestones(projectId),
+    deliveryKeys.members(projectId),
+    ["activity", projectId],
+    ["tasks", projectId],
+    ["task", projectId],
+    deliveryKeys.icon(projectId),
+    ["projects"],
+    ["reviews"],
+  ];
+}
+
+export const DELIVERY_NAMESPACE = "w5";
+
+/** One delivery read. `enabled=false` asks nothing at all. */
+function useDeliveryQuery<T>(
+  key: readonly unknown[],
+  fetcher: (signal: AbortSignal) => Promise<DeliveryResponse<T>>,
+  enabled = true,
+) {
+  const query = useScopedQuery<DeliveryResponse<T>>(
+    DELIVERY_NAMESPACE,
+    "projects",
+    key,
+    async (signal) => fetcher(signal),
+    enabled,
+  );
+  return {
+    ...query,
+    data: query.data?.data,
+    /** The `ETag` version of the object this read returned, for the next write. */
+    version: query.data?.version ?? null,
+  };
+}
+
+export function useProjects(params: { status?: string | null } & PageParams = {}, enabled = true) {
+  const key = useMemo(() => deliveryKeys.projects(params as Record<string, unknown>), [params]);
+  return useDeliveryQuery<ProjectList>(key, (signal) => deliveryApi.projects(params, signal), enabled);
+}
+
+export function useProject(projectId: number | null) {
+  return useDeliveryQuery<ProjectDetail>(
+    deliveryKeys.project(projectId ?? -1),
+    (signal) => deliveryApi.project(projectId as number, signal),
+    projectId !== null,
+  );
+}
+
+export function useProjectProgress(projectId: number | null) {
+  return useDeliveryQuery<ProgressOut>(
+    deliveryKeys.progress(projectId ?? -1),
+    (signal) => deliveryApi.progress(projectId as number, signal),
+    projectId !== null,
+  );
+}
+
+export function useProjectMilestones(projectId: number | null) {
+  return useDeliveryQuery<MilestoneList>(
+    deliveryKeys.milestones(projectId ?? -1),
+    (signal) => deliveryApi.milestones(projectId as number, signal),
+    projectId !== null,
+  );
+}
+
+export function useProjectMembers(projectId: number | null) {
+  return useDeliveryQuery<MemberList>(
+    deliveryKeys.members(projectId ?? -1),
+    (signal) => deliveryApi.members(projectId as number, signal),
+    projectId !== null,
+  );
+}
+
+export function useProjectActivity(
+  projectId: number | null,
+  params: { kind?: string | null } & PageParams = {},
+) {
+  const key = useMemo(
+    () => deliveryKeys.activity(projectId ?? -1, params as Record<string, unknown>),
+    [projectId, params],
+  );
+  return useDeliveryQuery<ActivityList>(
+    key,
+    (signal) => deliveryApi.activity(projectId as number, params, signal),
+    projectId !== null,
+  );
+}
+
+export function useProjectTasks(projectId: number | null, params: TaskListParams = {}) {
+  const key = useMemo(
+    () => deliveryKeys.tasks(projectId ?? -1, params as Record<string, unknown>),
+    [projectId, params],
+  );
+  return useDeliveryQuery<TaskList>(
+    key,
+    (signal) => deliveryApi.tasks(projectId as number, params, signal),
+    projectId !== null,
+  );
+}
+
+export function useTask(projectId: number | null, taskId: number | null, params: PageParams = {}) {
+  const key = useMemo(
+    () => [...deliveryKeys.task(projectId ?? -1, taskId ?? -1), params] as const,
+    [projectId, taskId, params],
+  );
+  return useDeliveryQuery<TaskDetail>(
+    key,
+    (signal) => deliveryApi.task(projectId as number, taskId as number, params, signal),
+    projectId !== null && taskId !== null,
+  );
+}
+
+export function useReviews(params: ReviewListParams = {}, enabled = true) {
+  const key = useMemo(() => deliveryKeys.reviews(params as Record<string, unknown>), [params]);
+  return useDeliveryQuery<ReviewList>(key, (signal) => deliveryApi.reviews(params, signal), enabled);
+}
+
+/* -------------------------------------------------------------------------- */
+/* The write hook                                                              */
+/* -------------------------------------------------------------------------- */
+
+export type WriteStatus = "idle" | "pending" | "error" | "success";
+
+export interface WriteContext {
+  /** The key to send. The same value comes back on a retry of the same intent. */
+  idempotencyKey: string;
+}
+
+export interface WriteSuccess<T> {
+  ok: true;
+  data: T;
+  version: number | null;
+  replayed: boolean;
+}
+export interface WriteFailure {
+  ok: false;
+  error: ApiError;
+  /** The server's answer left the outcome unknown; `retry()` reuses the key. */
+  unknown: boolean;
+}
+export type WriteResult<T> = WriteSuccess<T> | WriteFailure;
+
+export interface UseDeliveryWriteOptions<V, T> {
+  /** Perform the call. The hook supplies the key; the caller supplies `If-Match`. */
+  run: (vars: V, ctx: WriteContext) => Promise<DeliveryResponse<T>>;
+  /**
+   * The reads this write affects, relative to the visitor scope. Every write
+   * response lacks `allowed_actions`, so a screen may never patch its cache from
+   * one: it refetches.
+   */
+  invalidate?: (vars: V, data: T) => readonly (readonly unknown[])[];
+  onSuccess?: (result: WriteSuccess<T>, vars: V) => void;
+}
+
+export interface DeliveryWrite<V, T> {
+  status: WriteStatus;
+  pending: boolean;
+  error: ApiError | null;
+  /** True while `error` is a failure whose server-side outcome is unknown. */
+  unknown: boolean;
+  data: T | null;
+  submit: (vars: V) => Promise<WriteResult<T>>;
+  /** Re-send the last intent with the **same** `Idempotency-Key`. */
+  retry: () => Promise<WriteResult<T>>;
+  reset: () => void;
+}
+
+/**
+ * The one write path the delivery screens use.
+ *
+ * - `Idempotency-Key` is minted per **intent**. A retry after a timeout, a
+ *   dropped connection or a 5xx re-sends the same key, so a write that did land
+ *   replays its stored receipt instead of writing twice; a new `submit()` is a
+ *   new intent and mints a new key.
+ * - `If-Match` comes from the caller, because only the screen knows which object
+ *   the route guards — 412 and 428 are reported, never worked around, and both
+ *   refetch the affected reads so the person sees the row as it now is.
+ * - Every settled write invalidates the reads it affects: write responses carry
+ *   no `allowed_actions`, so the screen's authority has to be re-read. A 412 or
+ *   428 invalidates too — the record moved, and the stale copy on screen is the
+ *   reason the write was refused.
+ * - The handler refuses repeats while pending, so a control that keeps focus
+ *   with `aria-disabled` cannot double-submit.
+ */
+export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): DeliveryWrite<V, T> {
+  const { run, invalidate, onSuccess } = options;
+  const client = useQueryClient();
+  const { user, isMocked } = useAuth();
+  const preview = isMocked || user?.isMocked === true;
+  const [status, setStatus] = useState<WriteStatus>("idle");
+  const [error, setError] = useState<ApiError | null>(null);
+  const [data, setData] = useState<T | null>(null);
+  const pendingRef = useRef(false);
+  /** The intent in flight or last settled: its variables and its one key. */
+  const intentRef = useRef<{ vars: V; key: string } | null>(null);
+  // Read through refs so `submit` stays stable across renders: a control that
+  // holds focus while pending must not be re-created mid-press.
+  const runRef = useRef(run);
+  runRef.current = run;
+  const invalidateRef = useRef(invalidate);
+  invalidateRef.current = invalidate;
+  const onSuccessRef = useRef(onSuccess);
+  onSuccessRef.current = onSuccess;
+
+  const scope = readScope(DELIVERY_NAMESPACE, user, preview, "projects");
+
+  const refetch = useCallback(
+    (keys: readonly (readonly unknown[])[]) => {
+      for (const key of keys) {
+        void client.invalidateQueries({ queryKey: [...scope, ...key] });
+      }
+    },
+    // The scope members are the visitor identity; spreading them keeps the
+    // callback honest when a session change rewrites the scope.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [client, ...scope],
+  );
+
+  const perform = useCallback(
+    async (vars: V, key: string): Promise<WriteResult<T>> => {
+      // A control that keeps focus while pending stays clickable on purpose
+      // (aria-disabled, not disabled), so the refusal lives here.
+      if (pendingRef.current) return { ok: false, error: inFlight(), unknown: false };
+      pendingRef.current = true;
+      intentRef.current = { vars, key };
+      setStatus("pending");
+      setError(null);
+      try {
+        const response = await runRef.current(vars, { idempotencyKey: key });
+        const result: WriteSuccess<T> = { ok: true, ...response };
+        setData(response.data);
+        setStatus("success");
+        refetch(invalidateRef.current?.(vars, response.data) ?? []);
+        onSuccessRef.current?.(result, vars);
+        return result;
+      } catch (cause) {
+        const apiError =
+          cause instanceof ApiError
+            ? cause
+            : new ApiError("The write could not be completed.", { status: 0, code: "network_error" });
+        setError(apiError);
+        setStatus("error");
+        // 412/428 mean the record moved on: refetch so the screen stops showing
+        // the version the write was refused for. A refusal the server answered
+        // changed nothing else, so nothing else is invalidated.
+        if (isVersionConflict(apiError) || isIfMatchRequired(apiError) || outcomeUnknown(apiError)) {
+          refetch(invalidateRef.current?.(vars, undefined as unknown as T) ?? []);
+        }
+        return { ok: false, error: apiError, unknown: outcomeUnknown(apiError) };
+      } finally {
+        pendingRef.current = false;
+      }
+    },
+    [refetch],
+  );
+
+  const submit = useCallback((vars: V) => perform(vars, newIdempotencyKey()), [perform]);
+
+  const retry = useCallback(() => {
+    const intent = intentRef.current;
+    if (!intent) return Promise.resolve<WriteResult<T>>({ ok: false, error: nothingToRetry(), unknown: false });
+    return perform(intent.vars, intent.key);
+  }, [perform]);
+
+  const reset = useCallback(() => {
+    intentRef.current = null;
+    setStatus("idle");
+    setError(null);
+    setData(null);
+  }, []);
+
+  return {
+    status,
+    pending: status === "pending",
+    error,
+    unknown: error !== null && outcomeUnknown(error),
+    data,
+    submit,
+    retry,
+    reset,
+  };
+}
+
+function inFlight(): ApiError {
+  return new ApiError("This change is already being saved.", { status: 0, code: "write_in_flight" });
+}
+
+function nothingToRetry(): ApiError {
+  return new ApiError("There is nothing to retry.", { status: 0, code: "no_intent" });
+}

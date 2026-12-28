@@ -18,9 +18,16 @@
     "resolveJsonModule": true,
     "isolatedModules": true,
     "noEmit": true,
-    "jsx": "react-jsx"
+    "jsx": "react-jsx",
+    "baseUrl": ".",
+    "paths": {
+      "@contracts/*": [
+        "../contracts/typescript/*"
+      ]
+    }
   },
   "include": [
-    "src"
+    "src",
+    "../contracts/typescript"
   ]
 }

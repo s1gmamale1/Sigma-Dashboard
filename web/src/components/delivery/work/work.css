@@ -1,0 +1,18 @@
+/* The board and the task record. Stage 1 is structure only. */
+
+.delivery-board { display: grid; gap: 12px; min-width: 0; }
+.delivery-board__columns {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(220px, 1fr));
+  gap: 12px;
+  overflow-x: auto;
+}
+/* A grid child keeps a min-content floor; without this one long task title
+   widens the whole board at 1280. */
+.delivery-board__columns > * { min-width: 0; }
+
+.delivery-task { display: grid; gap: 12px; min-width: 0; }
+
+@media (max-width: 860px) {
+  .delivery-board__columns { grid-template-columns: 1fr; overflow-x: visible; }
+}

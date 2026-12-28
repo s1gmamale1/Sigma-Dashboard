@@ -321,10 +321,12 @@ function conceal(client: QueryClient, scope: readonly unknown[], sentinel: Conce
   });
 }
 
-/** Everything a 401 buries: the whole W3 namespace. A denial is scoped to one
+/** Everything a 401 buries: the whole read family. A denial is scoped to one
  * area because the server refused that area; a 401 refused the session, which
  * is what every cached read of every area was made under. */
-const SESSION_SCOPE = ["w3"] as const;
+function sessionScopeFor(namespace: string): readonly unknown[] {
+  return [namespace];
+}
 
 /**
  * How many times one expiry may be reconciled before the UI stops asking.
@@ -377,13 +379,40 @@ function releaseSessionRecheck(client: QueryClient, visitor: unknown, self: stri
   if (spent.visitor !== visitor || spent.refused.has(self)) sessionRechecks.delete(client);
 }
 
-export function useW3Query<T>(area: AreaKey, key: readonly unknown[], fetcher: (signal: AbortSignal) => Promise<T>, enabled = true) {
+/**
+ * Everything one denial buries: this visitor's reads of one area, inside one
+ * namespace. Exported so a second read family — the W5 delivery screens — keys
+ * its cache the same way instead of re-deriving the identity half of it. The
+ * identity members are what makes a visitor change, a role change or an areas
+ * change invalidate every key: a record read under the old session must never
+ * be served under the new one.
+ */
+export function readScope(
+  namespace: string,
+  user: { id?: unknown; role?: unknown; areas?: unknown } | null | undefined,
+  preview: boolean,
+  area: AreaKey,
+): readonly unknown[] {
+  return [namespace, user?.id, user?.role, user?.areas, preview, area];
+}
+
+/**
+ * One area read, concealed on refusal, in a named read family.
+ *
+ * `namespace` is that family: `"w3"` for the platform reads this module serves,
+ * `"w5"` for the delivery reads of `deliveryApi.ts`. A 401 buries the whole
+ * namespace — the session every cached read of the family was made under is
+ * gone — a 403/404 buries one area inside it, and a pending password change
+ * buries the namespace and routes away.
+ */
+export function useScopedQuery<T>(namespace: string, area: AreaKey, key: readonly unknown[], fetcher: (signal: AbortSignal) => Promise<T>, enabled = true) {
   const { user, status, isMocked, refreshSession, requirePasswordChange } = useAuth();
   const client = useQueryClient();
   const preview = isMocked || user?.isMocked === true;
   const live = status === "authenticated" && !!user && !preview && canReadArea(user, area) && enabled;
   /** Everything one denial buries: this visitor's reads of this one area. */
-  const scope = ["w3", user?.id, user?.role, user?.areas, preview, area];
+  const scope = readScope(namespace, user, preview, area);
+  const sessionScope = sessionScopeFor(namespace);
   const queryKey = [...scope, ...key];
   const query = useQuery<T | Concealed>({
     queryKey,
@@ -409,7 +438,7 @@ export function useW3Query<T>(area: AreaKey, key: readonly unknown[], fetcher: (
         // to the change-password screen instead of being shown the generic
         // concealment, which is the one thing they cannot act on.
         if (isPasswordChangeRequired(error)) {
-          conceal(client, SESSION_SCOPE, SESSION_CONCEALED);
+          conceal(client, sessionScope, SESSION_CONCEALED);
           // No session recheck, so there is no loop: the route change unmounts
           // this page, and nothing re-asks the read that was refused.
           requirePasswordChange();
@@ -427,7 +456,7 @@ export function useW3Query<T>(area: AreaKey, key: readonly unknown[], fetcher: (
           // in-flight query to its pre-401 data. Only a fresh authorized 200
           // ever lifts this, so an inconclusive recheck leaves the records
           // buried rather than on screen.
-          conceal(client, SESSION_SCOPE, SESSION_CONCEALED);
+          conceal(client, sessionScope, SESSION_CONCEALED);
           // AuthContext owns the answer: its serialized queue coalesces this ask
           // with any check already running, a confirmed absence clears the cache
           // and RequireSession redirects to /login, and anything less certain
@@ -463,4 +492,14 @@ export function useW3Query<T>(area: AreaKey, key: readonly unknown[], fetcher: (
     concealed,
     denied,
   };
+}
+
+/**
+ * The W3 platform reads. A thin naming of `useScopedQuery` in the `"w3"`
+ * namespace, kept so every existing call site and its tests read unchanged —
+ * the query keys, the burial scopes and the reconciliation budget are the same
+ * values they were before the namespace became a parameter.
+ */
+export function useW3Query<T>(area: AreaKey, key: readonly unknown[], fetcher: (signal: AbortSignal) => Promise<T>, enabled = true) {
+  return useScopedQuery<T>("w3", area, key, fetcher, enabled);
 }

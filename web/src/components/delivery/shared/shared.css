@@ -1,0 +1,74 @@
+/* Shared delivery chrome: dialog, pagination, action reasons.
+   Stage 1 keeps this to layout and the existing tokens — the Glass Console
+   restyle is a later stage, and glass belongs to chrome, not to data. */
+
+.delivery-dialog__backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.45);
+}
+
+.delivery-dialog {
+  width: min(520px, 100%);
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  padding: 20px;
+  display: grid;
+  gap: 12px;
+  background: var(--surface, #fff);
+  color: var(--text, #111);
+  border: 1px solid var(--line, rgba(0, 0, 0, 0.12));
+  border-radius: var(--r-card, 18px);
+}
+
+.delivery-dialog:focus-visible { outline: 2px solid var(--focus, #0062cc); outline-offset: 2px; }
+
+.delivery-dialog__title { margin: 0; font-size: 1.125rem; font-weight: 600; }
+.delivery-dialog__description { margin: 0; color: var(--text-dim, #555); }
+.delivery-dialog__body { display: grid; gap: 8px; }
+.delivery-dialog__footer { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+
+/* Always mounted so it stays a live region; out of flow while empty so no
+   gapped grid parent pays a track for it. */
+.delivery-dialog__problem:empty {
+  position: absolute;
+  padding: 0;
+  border: none;
+}
+.delivery-dialog__problem { display: grid; gap: 6px; }
+.delivery-dialog__problem-text { margin: 0; font-weight: 600; }
+
+.delivery-pagination {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.delivery-pagination__range { margin: 0; color: var(--text-dim, #555); }
+
+.delivery-reason { font-weight: 400; color: var(--text-dim, #555); }
+
+/* aria-disabled is the pending state for a control that must keep focus, so it
+   needs the refused look on its own — a `:hover` rule would otherwise relight
+   it. Specificity 0-2-1 beats `.action:hover` at 0-2-0. */
+.action[aria-disabled="true"],
+.action[aria-disabled="true"]:hover {
+  opacity: 0.55;
+  cursor: default;
+}
+
+@media (max-width: 860px) {
+  .delivery-dialog__backdrop { padding: 12px; align-items: end; }
+  .delivery-dialog { width: 100%; }
+  /* 44px touch targets on mobile. */
+  .delivery-dialog__footer .action,
+  .delivery-pagination .action { min-height: 44px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .delivery-dialog { transition: none; animation: none; }
+}

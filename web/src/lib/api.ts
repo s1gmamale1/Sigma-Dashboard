@@ -224,6 +224,48 @@ function readAuthState(response: Response): string | undefined {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Response headers                                                            */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The read-only slice of the response headers a caller is handed back.
+ *
+ * The delivery routes put concurrency state on the status line — `ETag` is the
+ * object's `version`, and a replayed idempotent write is marked with
+ * `Idempotency-Replayed` — so a caller that has to build the next `If-Match`
+ * needs the header, not only the body. Narrowed to `get` on purpose: nothing
+ * outside this module may mutate a response, and the unit-test doubles across
+ * this app build bare objects whose `headers` may be absent entirely.
+ */
+export interface ResponseHeaders {
+  get(name: string): string | null;
+}
+
+const NO_HEADERS: ResponseHeaders = { get: () => null };
+
+function readableHeaders(response: Response): ResponseHeaders {
+  const headers = response.headers;
+  if (!headers || typeof headers.get !== "function") return NO_HEADERS;
+  return { get: (name: string) => headers.get(name) };
+}
+
+/**
+ * `ETag` as the delivery contract publishes it — a quoted version — reduced to
+ * the number inside, which is what `If-Match` is built from. A header that is
+ * absent or not a quoted integer reads as null rather than as a version this
+ * app invented: a write that then carries no `If-Match` is refused with 428 by
+ * the server, which is the honest outcome.
+ */
+export function parseETagVersion(headers: ResponseHeaders | null | undefined): number | null {
+  const raw = headers?.get("etag");
+  if (typeof raw !== "string") return null;
+  const match = /^(?:W\/)?"(\d+)"$/.exec(raw.trim());
+  if (!match) return null;
+  const version = Number(match[1]);
+  return Number.isSafeInteger(version) && version >= 0 ? version : null;
+}
+
+/* -------------------------------------------------------------------------- */
 /* Headers                                                                     */
 /* -------------------------------------------------------------------------- */
 
@@ -306,7 +348,7 @@ async function withAbort<T>(operation: () => Promise<T>, signal?: AbortSignal | 
 export async function apiFetch<T>(
   path: string,
   options: ApiFetchOptions = {},
-): Promise<{ data: T; meta: ApiMeta }> {
+): Promise<{ data: T; meta: ApiMeta; headers: ResponseHeaders }> {
   const {
     skipCsrf = false,
     eagerErrorStatuses,
@@ -320,7 +362,11 @@ export async function apiFetch<T>(
   stripAuthorization(headers);
 
   if (!hasHeader(headers, "accept")) headers.Accept = "application/json";
-  if (rest.body !== undefined && rest.body !== null && !hasHeader(headers, "content-type")) {
+  // Only a string body is assumed to be JSON. A raw binary body (the project
+  // icon PUT sends `image/png` bytes, not multipart and not JSON) states its own
+  // media type, and defaulting that to `application/json` would make the server
+  // reject bytes it can decode.
+  if (typeof rest.body === "string" && !hasHeader(headers, "content-type")) {
     headers["Content-Type"] = "application/json";
   }
 
@@ -446,5 +492,10 @@ export async function apiFetch<T>(
     );
   }
 
-  return { data: envelope.data as T, meta: envelope.meta as ApiMeta };
+  return {
+    data: envelope.data as T,
+    meta: envelope.meta as ApiMeta,
+    // Additive: existing callers destructure `data`/`meta` and are unaffected.
+    headers: readableHeaders(response),
+  };
 }

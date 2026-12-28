@@ -11,9 +11,15 @@ import {
 } from "./RequireSession";
 import ChangePasswordPage from "../routes/ChangePasswordPage";
 import HomePage from "../routes/HomePage";
-import ProjectsPage from "../routes/ProjectsPage";
-import ProjectOverviewPage from "../routes/ProjectOverviewPage";
-import ReviewsPage from "../routes/ReviewsPage";
+import {
+  ProjectActivityRoute,
+  ProjectMilestonesRoute,
+  ProjectOverviewRoute,
+  ProjectPortfolio,
+  ProjectWorkspace,
+} from "../components/delivery/project";
+import { TaskRecordRoute, WorkBoardRoute } from "../components/delivery/work";
+import { ReviewsQueue } from "../components/delivery/reviews";
 import TeamPage from "../routes/TeamPage";
 import AdminPage from "../routes/AdminPage";
 import LoginPage from "../routes/LoginPage";
@@ -39,10 +45,27 @@ export const appRoutes: RouteObject[] = [
         children: [
           { element: <RequireArea area="home" />, children: [{ index: true, element: <HomePage /> }] },
           { element: <RequireArea area="projects" />, children: [
-            { path: "projects", element: <ProjectsPage /> },
-            { path: "projects/:projectId", element: <ProjectOverviewPage /> },
+            { path: "projects", element: <ProjectPortfolio /> },
+            {
+              // The workspace shell owns the identity header and the sub-nav;
+              // each tab is a real sub-route under it, so a tab is linkable,
+              // reloadable and back-navigable.
+              path: "projects/:projectId",
+              element: <ProjectWorkspace />,
+              children: [
+                { index: true, element: <ProjectOverviewRoute /> },
+                { path: "work", element: <WorkBoardRoute /> },
+                { path: "work/:taskId", element: <TaskRecordRoute /> },
+                { path: "milestones", element: <ProjectMilestonesRoute /> },
+                { path: "activity", element: <ProjectActivityRoute /> },
+              ],
+            },
+            // GET /api/v1/platform/reviews is gated on the projects area
+            // (`delivery/reviews.py:47`, `require_area("projects")`), so the
+            // screen is gated on it too — otherwise the page renders for someone
+            // whose every read answers the generic 404.
+            { path: "reviews", element: <ReviewsQueue /> },
           ] },
-          { path: "reviews", element: <ReviewsPage /> },
           { element: <RequireArea area="team" />, children: [{ path: "team", element: <TeamPage /> }] },
           { element: <RequireArea area="performance" />, children: [
             { path: "performance", element: <PerformancePage /> },

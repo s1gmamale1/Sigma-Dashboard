@@ -1,0 +1,192 @@
+/**
+ * Delivery error codes, turned into something a person can act on.
+ *
+ * The backend publishes a stable `error.code` per refusal; the copy lives here,
+ * once, so every screen says the same thing. Nothing here invents a cause: a
+ * code this build does not know keeps the server's own `message`.
+ */
+import { ApiError } from "../../../lib/api";
+import {
+  currentVersionOf,
+  deliveryErrorCode,
+  fieldErrors,
+  isIfMatchRequired,
+  isVersionConflict,
+  outcomeUnknown,
+  type DeliveryErrorCode,
+} from "../../../lib/deliveryApi";
+
+const REASONS: Record<DeliveryErrorCode, string> = {
+  IF_MATCH_REQUIRED: "This change has to name the version it is replacing.",
+  IF_MATCH_INVALID: "The version this change named could not be read.",
+  IDEMPOTENCY_KEY_REQUIRED: "This change has to carry a request key.",
+  IDEMPOTENCY_KEY_INVALID: "The request key could not be read.",
+  IDEMPOTENCY_KEY_REUSED: "That request key was already used for a different change.",
+  IDEMPOTENCY_IN_PROGRESS: "The same change is still being saved. Wait for it to finish.",
+  VERSION_CONFLICT: "Someone else changed this record first.",
+  SLUG_TAKEN: "That short name is already in use.",
+  INVALID_TRANSITION: "This status change is not allowed from here.",
+  ALREADY_MEMBER: "That person is already on this project.",
+  MEMBER_ROLE_NOT_ELIGIBLE: "Only an admin or a manager account can be a project manager.",
+  LAST_MANAGER: "A project keeps at least one manager.",
+  MEMBER_HAS_TASKS: "This person still has tasks on the project.",
+  MILESTONE_TITLE_TAKEN: "Another milestone on this project already has that title.",
+  MILESTONE_NOT_EMPTY: "This milestone still has tasks in it.",
+  ASSIGNEE_NOT_MEMBER: "That person is not a member of this project.",
+  FIELD_NOT_PERMITTED: "You may not change that field on this record.",
+  WEIGHT_INVALID: "The weight is outside the range this project allows.",
+  WEIGHT_IMMUTABLE: "The weight of committed or accepted work cannot be changed.",
+  SCOPE_UNCHANGED: "Nothing in scope would change.",
+  CANNOT_UNCOMMIT_ACCEPTED: "Accepted work cannot be taken out of scope.",
+  BASELINE_UNCHANGED: "The baseline already matches the current scope.",
+  SELF_ACCEPTANCE_FORBIDDEN: "You cannot accept work you submitted yourself.",
+  TASK_NOT_IN_REVIEW: "This task is not waiting for a decision.",
+  PROJECT_ALREADY_LINKED: "This project already has a repository link.",
+  REPO_ALREADY_LINKED: "That repository is already linked to another project.",
+  ICON_EMPTY: "The image file was empty.",
+  ICON_TOO_LARGE: "The image is larger than 2 MB.",
+  ICON_UNSUPPORTED_FORMAT: "Use a PNG, JPEG or WebP image.",
+  ICON_INVALID_IMAGE: "That file could not be read as an image.",
+  ICON_DIMENSIONS_EXCEEDED: "The image is larger than the maximum size.",
+  ICON_ANIMATED: "Animated images cannot be used as a project icon.",
+  ICON_UPLOAD_TIMEOUT: "The upload took too long. Try again.",
+  USER_HAS_DELIVERY_HISTORY: "This account has delivery history and cannot be removed.",
+  WRITE_CONFLICT_RETRY: "The record was busy. Try again.",
+};
+
+/** The human form of one `ActionState.reason` / `error.code`. */
+export function reasonText(code: string | null | undefined): string {
+  if (!code) return "";
+  return REASONS[code as DeliveryErrorCode] ?? code;
+}
+
+export type DeliveryErrorKind =
+  | "stale"
+  | "precondition"
+  | "conflict"
+  | "validation"
+  | "too_large"
+  | "rate_limited"
+  | "unknown"
+  | "refused";
+
+export interface DeliveryMessage {
+  kind: DeliveryErrorKind;
+  /** One sentence naming what happened. */
+  message: string;
+  /** What to do about it, when there is something to do. */
+  hint: string | null;
+  /** 422 only: the server's per-field messages. */
+  fields: Record<string, string>;
+  /** The reads behind this screen are now known to be stale. */
+  refetch: boolean;
+  /** Retrying is safe and should reuse the same request key. */
+  retryable: boolean;
+}
+
+/**
+ * One refusal, classified. The 412/428 pair is the important one: both mean the
+ * screen is holding a version the server has moved past, so both say the record
+ * changed and both ask for a refetch — never a silent overwrite.
+ */
+export function deliveryMessage(error: unknown): DeliveryMessage | null {
+  if (error === null || error === undefined) return null;
+  const code = deliveryErrorCode(error);
+  const status = error instanceof ApiError ? error.status : 0;
+  const serverMessage = error instanceof ApiError ? error.message : "The change could not be saved.";
+
+  if (isVersionConflict(error)) {
+    const version = currentVersionOf(error);
+    return {
+      kind: "stale",
+      message: "This record changed while you were working on it, so nothing was saved.",
+      hint: version === null
+        ? "The latest version has been reloaded. Check it and try again."
+        : `The record is now at version ${version}. It has been reloaded — check it and try again.`,
+      fields: {},
+      refetch: true,
+      retryable: false,
+    };
+  }
+
+  if (isIfMatchRequired(error)) {
+    return {
+      kind: "precondition",
+      message: "This change did not name the version it was replacing, so nothing was saved.",
+      hint: "The record has been reloaded. Try the change again.",
+      fields: {},
+      refetch: true,
+      retryable: false,
+    };
+  }
+
+  if (status === 409) {
+    return {
+      kind: "conflict",
+      message: code ? reasonText(code) : serverMessage,
+      hint: code === "WRITE_CONFLICT_RETRY" || code === "IDEMPOTENCY_IN_PROGRESS" ? "Try again in a moment." : null,
+      fields: {},
+      refetch: true,
+      retryable: code === "WRITE_CONFLICT_RETRY",
+    };
+  }
+
+  if (status === 422) {
+    const fields = fieldErrors(error);
+    return {
+      kind: "validation",
+      message: code ? reasonText(code) : "Some of what was entered could not be saved.",
+      hint: Object.keys(fields).length > 0 ? "Check the fields marked below." : null,
+      fields,
+      refetch: false,
+      retryable: false,
+    };
+  }
+
+  if (status === 413) {
+    return {
+      kind: "too_large",
+      message: "That file is larger than the server accepts.",
+      hint: "Use a file under 2 MB.",
+      fields: {},
+      refetch: false,
+      retryable: false,
+    };
+  }
+
+  if (status === 429) {
+    return {
+      kind: "rate_limited",
+      message: "Too many requests in a row.",
+      hint: "Wait a moment and try again.",
+      fields: {},
+      refetch: false,
+      retryable: true,
+    };
+  }
+
+  if (outcomeUnknown(error)) {
+    return {
+      kind: "unknown",
+      message:
+        status === 408
+          ? "The server did not answer in time, so it is not known whether this change was saved."
+          : "The change could not be confirmed, so it is not known whether it was saved.",
+      // Retrying reuses the same request key, so a change that did land replays
+      // its receipt instead of being applied twice.
+      hint: "Retrying is safe — it will not apply the change twice.",
+      fields: {},
+      refetch: true,
+      retryable: true,
+    };
+  }
+
+  return {
+    kind: "refused",
+    message: code ? reasonText(code) : serverMessage,
+    hint: null,
+    fields: {},
+    refetch: false,
+    retryable: false,
+  };
+}

@@ -10,6 +10,7 @@ import { ApiError } from "../lib/api";
 import { AuthProvider, useAuth, type AuthContextValue } from "../lib/auth";
 import { safeNextPath } from "../lib/redirect";
 import { serverAreas, w3ReadData } from "./serverFixtures";
+import { projectDetail } from "./deliveryFixtures";
 
 class RouterRequest {
   readonly url: string;
@@ -28,6 +29,17 @@ function json(status: number, body: unknown) {
     status,
     headers: { "Content-Type": "application/json" },
   });
+}
+
+/**
+ * The delivery reads this suite may trip over: the project record the guard
+ * tests deep-link into, and the lists its shell asks for. Typed through the
+ * shared fixtures, so a contract change fails the build here too.
+ */
+function deliveryReadData(url: string): unknown {
+  if (/\/projects\/\d+$/.test(url)) return projectDetail();
+  if (url.includes("/projects") || url.includes("/reviews")) return { items: [], total: 0 };
+  return undefined;
 }
 
 // A live session/login payload must carry the server's complete areas map.
@@ -77,6 +89,12 @@ const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => 
   // payloads so the 404 fallthrough below cannot conceal the asserted page.
   const w3 = w3ReadData(url);
   if (w3 !== undefined) return json(200, { data: w3, meta: {}, error: null });
+  // Delivery reads are not what this suite exercises either, and a 404 on a
+  // project read is the generic concealment answer — it would replace the
+  // asserted workspace with the not-found page. One valid project payload keeps
+  // the fallthrough from deciding what this suite is testing.
+  const delivery = deliveryReadData(url);
+  if (delivery !== undefined) return json(200, { data: delivery, meta: {}, error: null });
   return json(404, { detail: "Not found" });
 });
 
@@ -174,7 +192,7 @@ beforeEach(() => {
   vi.stubGlobal("fetch", fetchMock);
 });
 
-const GUARDED = ["/", "/projects", "/projects/demo", "/reviews", "/team", "/admin"];
+const GUARDED = ["/", "/projects", "/projects/12", "/reviews", "/team", "/admin"];
 
 describe("RequireSession", () => {
   it("shows a neutral loading state while GET /session is pending", async () => {
@@ -206,7 +224,7 @@ describe("RequireSession", () => {
     await user.type(screen.getByLabelText("Password"), "pw");
     await user.click(screen.getByRole("button", { name: "Sign in" }));
     await waitFor(() => expect(loc()).toBe(path));
-    const heading = path === "/admin" ? "Admin" : path === "/projects/demo" ? "Project overview" : path.slice(1, 2).toUpperCase() + path.slice(2);
+    const heading = path === "/admin" ? "Admin" : path === "/projects/12" ? projectDetail().name : path.slice(1, 2).toUpperCase() + path.slice(2);
     expect(await screen.findByRole("heading", { level: 1, name: heading })).toBeInTheDocument();
     await new Promise((r) => setTimeout(r, 50));
     expect(loc()).toBe(path);
