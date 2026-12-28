@@ -7,6 +7,14 @@
  * 4. The same snapshot carries the version the dialog opened with, so a 412 and
  *    its refetch left the next submission naming the version the server had
  *    already moved past.
+ *
+ *    Half of this one was later found to be wrong, by the QA gate's Important #1:
+ *    it holds for a *decision* dialog, which carries no copy of a server field
+ *    and only needs the live version to get a second press through after a 412 —
+ *    and it is a silent lost update for an *edit draft*, whose fields were read
+ *    at the older version. The milestone case below therefore asserts the
+ *    opposite of what it used to; the full regression suite for the pin lives in
+ *    `w5ui-qa-draft-pin.test.tsx`.
  * 6. A successful retry of a create ran no completion handler: the dialog
  *    stayed open with its button live, and the next press was a *new* intent
  *    that would create the record twice.
@@ -246,7 +254,16 @@ describe("an open dialog submits the version the record now has (Important 4)", 
     expect(writesTo("/accept", "POST")[0].headers.get("If-Match")).toBe('"9"');
   });
 
-  it("sends the refreshed milestone version from the milestone dialog", async () => {
+  /**
+   * Inverted by the QA gate's Important #1, and kept here under its original
+   * heading so the change of mind is on the record.
+   *
+   * An edit dialog is not a decision dialog: its fields were seeded from the row
+   * at the version it opened on, so adopting a refreshed version authorizes
+   * those fields against a record they were never read from — a `200 OK` over a
+   * concurrent editor's change where 412 is the correct answer.
+   */
+  it("does NOT send a refreshed milestone version from the milestone edit dialog", async () => {
     const { client } = mount(<ProjectMilestones projectId={12} />);
     const card = await screen.findByRole("article", { name: "Attendance rebuild" });
     fireEvent.click(within(card).getByRole("button", { name: "Edit" }));
@@ -264,7 +281,7 @@ describe("an open dialog submits the version the record now has (Important 4)", 
     fireEvent.click(screen.getByRole("button", { name: "Save milestone" }));
 
     await waitFor(() => expect(writesTo("/milestones/51", "PATCH")).toHaveLength(1));
-    expect(writesTo("/milestones/51", "PATCH")[0].headers.get("If-Match")).toBe('"5"');
+    expect(writesTo("/milestones/51", "PATCH")[0].headers.get("If-Match")).toBe('"4"');
   });
 });
 

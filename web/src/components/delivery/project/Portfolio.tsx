@@ -14,7 +14,15 @@ import { Link } from "react-router-dom";
 
 import { useProjects } from "../../../lib/deliveryApi";
 import type { ProjectList, ProjectSummary } from "../../../lib/deliveryApi";
-import { ActionButton, countLabel, isActionLive, Pagination, useCloseWhenReadOnly, useMobileReadOnly } from "../shared";
+import {
+  ActionButton,
+  countLabel,
+  isActionLive,
+  Pagination,
+  useCloseWhenReadOnly,
+  useLastValidPage,
+  useMobileReadOnly,
+} from "../shared";
 import { CreateProjectDialog } from "./CreateProjectDialog";
 import { ProgressBar, ScreenState } from "./parts";
 
@@ -41,6 +49,15 @@ export function ProjectPortfolio() {
      because the dialog it opens is a write control and a refetch that withdraws
      the action has to take that with the button. */
   const createAction = projects.data?.allowed_actions?.["project.create"];
+  /* The same drain the Reviews queue has: a filter's last page can empty while
+     somebody is on it (a project archived out of "Active"), and an empty page 20
+     of 21 projects is a page that drained, not an empty portfolio. */
+  const pastEnd = useLastValidPage({
+    offset,
+    limit: PAGE_SIZE,
+    total: projects.data?.total,
+    onOffsetChange: setOffset,
+  });
 
   return (
     <section className="delivery-screen" aria-labelledby="delivery-portfolio-title">
@@ -75,7 +92,18 @@ export function ProjectPortfolio() {
         empty="No projects to show."
         ready={(list: ProjectList) =>
           list.items.length === 0 ? (
-            <p className="support">No projects to show.</p>
+            pastEnd ? (
+              <Pagination
+                label="Projects"
+                offset={offset}
+                limit={PAGE_SIZE}
+                total={list.total}
+                onOffsetChange={setOffset}
+                busy={projects.isFetching}
+              />
+            ) : (
+              <p className="support">No projects to show.</p>
+            )
           ) : (
             <>
               <ul className="delivery-cards">

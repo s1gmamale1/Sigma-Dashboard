@@ -44,6 +44,32 @@
 }
 .delivery-dialog__problem { display: grid; gap: 6px; }
 .delivery-dialog__problem-text { margin: 0; font-weight: 600; }
+/* The message fills the column so a long one wraps in it; the control does not —
+   a grid item stretches by default, which drew Try again a whole dialog wide. */
+.delivery-dialog__problem > .action { justify-self: start; }
+/* The server's own per-field messages, 422 only. */
+.delivery-dialog__problem-fields { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
+
+/* "Somebody else changed this while you were typing." Always mounted so it stays
+   a live region; clipped rather than hidden while empty, because the keyboard
+   parks here when the reload it was on takes the control away — which needs it
+   focusable, out of flow, and without a ring drawn around a 1px box. */
+.delivery-draft-conflict {
+  display: grid;
+  gap: 6px;
+  min-inline-size: 0;
+  font-size: var(--fs-support);
+}
+.delivery-draft-conflict[data-empty="true"] {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.delivery-draft-conflict:focus { outline: none; }
+.delivery-draft-conflict__text { margin: 0; font-weight: 600; color: var(--attention); }
+.delivery-draft-conflict > .action { justify-self: start; }
 
 .delivery-pagination {
   display: flex;

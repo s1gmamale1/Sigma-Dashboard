@@ -109,8 +109,13 @@
 
 @media (max-width: 860px) {
   .delivery-reviews__body { grid-template-columns: 1fr; }
-  .delivery-reviews__filters { display: grid; grid-template-columns: 1fr; }
-  .delivery-reviews__filters label { display: grid; gap: var(--sp-1); justify-items: stretch; }
+  /* `minmax(0, 1fr)` and `min-inline-size: 0`, not a bare `1fr`: a `<select>`
+     sizes to its **longest option**, and a project name long enough would
+     otherwise widen the track past the viewport exactly as a milestone title did
+     on the board. */
+  .delivery-reviews__filters { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .delivery-reviews__filters label { display: grid; gap: var(--sp-1); justify-items: stretch; min-inline-size: 0; }
+  .delivery-reviews__filters .field { min-inline-size: 0; max-inline-size: 100%; }
   .delivery-reviews__summary { grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); }
   .delivery-reviews__stat-figure { font-size: var(--fs-section); line-height: var(--lh-section); }
   /* 390px: the label column shrinks before the bar does, never the count. */

@@ -1,19 +1,26 @@
 /**
  * Edit or archive a project — `PATCH /projects/{id}`.
  *
- * `If-Match` carries the project version the screen is holding. A 412 says
- * somebody else changed the row first: the panel says so and the reads are
- * refetched, and nothing this dialog holds is written over the newer record.
+ * `If-Match` carries the version this draft **opened** on, not the one the live
+ * record has reached since — see `shared/draft.tsx`. A 412 says somebody else
+ * changed the row first: the panel says so and the reads are refetched, and
+ * nothing this dialog holds is written over the newer record.
  *
  * Archiving is the same route (`status`), so it lives here rather than in a
  * second control with its own guard — one write, one version, one outcome.
  */
-import { useEffect, useState } from "react";
+import { useRef } from "react";
 
 import { deliveryApi, projectReadKeys, useDeliveryWrite } from "../../../lib/deliveryApi";
 import type { ProjectDetail, ProjectOut, ProjectPatch } from "../../../lib/deliveryApi";
-import { Dialog, isActionLive, useMobileReadOnly } from "../shared";
+import { Dialog, DraftConflict, isActionLive, useMobileReadOnly, usePinnedDraft } from "../shared";
 import { WriteNotice } from "./parts";
+
+/** What this dialog holds: the two fields `PATCH /projects/{id}` takes here. */
+interface ProjectDraft {
+  name: string;
+  description: string;
+}
 
 export interface ProjectEditDialogProps {
   open: boolean;
@@ -27,21 +34,37 @@ export interface ProjectEditDialogProps {
 }
 
 export function ProjectEditDialog({ open, project, version, onClose }: ProjectEditDialogProps) {
-  const [name, setName] = useState(project.name);
-  const [description, setDescription] = useState(project.description);
   const readOnly = useMobileReadOnly();
+  /* The project row's version comes from its `ETag`, which `ProjectDetail` does
+     not carry — so the pin below reads it from the prop the shell holds, through
+     a ref, exactly as it would read it off a record. */
+  const versionRef = useRef(version);
+  versionRef.current = version;
 
-  // A refetch after someone else's change reloads the record under the dialog;
-  // the fields follow it rather than keeping a value the server has moved past.
-  useEffect(() => {
-    if (!open) return;
-    setName(project.name);
-    setDescription(project.description);
-  }, [open, project.name, project.description]);
+  /**
+   * The draft, seeded and version-pinned when the dialog opens.
+   *
+   * The fields used to follow every refetch while `If-Match` read the live
+   * `version`, which went wrong in both directions at once: a concurrent change
+   * to the description threw away the name being typed, and a version bumped
+   * with no change to either field authorized this form's values against a
+   * record it had never seen — a `200 OK` where 412 was the right answer. Now
+   * fields and version move together, and only on `reload()`.
+   */
+  const draft = usePinnedDraft<ProjectDraft, ProjectDetail>({
+    identity: open ? project.id : null,
+    record: open ? project : null,
+    seed: (record) => ({ name: record?.name ?? "", description: record?.description ?? "" }),
+    versionOf: () => versionRef.current,
+  });
+  const { name, description } = draft.fields;
+  const set = (patch: Partial<ProjectDraft>) => draft.setFields((prev) => ({ ...prev, ...patch }));
 
   const patch = useDeliveryWrite<ProjectPatch, ProjectOut>({
     run: (body, ctx) =>
-      deliveryApi.patchProject(project.id, body, { ifMatch: version, idempotencyKey: ctx.idempotencyKey }),
+      // The draft's own version, pinned when it opened: these fields may only
+      // replace the record they were read from.
+      deliveryApi.patchProject(project.id, body, { ifMatch: draft.version, idempotencyKey: ctx.idempotencyKey }),
     invalidate: () => projectReadKeys(project.id),
     projectId: project.id,
     // `project` is the live record the shell re-reads, so this is the authority
@@ -102,7 +125,7 @@ export function ProjectEditDialog({ open, project, version, onClose }: ProjectEd
           className="field"
           value={name}
           readOnly={patch.pending}
-          onChange={(event) => setName(event.target.value)}
+          onChange={(event) => set({ name: event.target.value })}
         />
         <label className="field-label" htmlFor="project-description">Project description</label>
         <textarea
@@ -111,10 +134,20 @@ export function ProjectEditDialog({ open, project, version, onClose }: ProjectEd
           rows={3}
           value={description}
           readOnly={patch.pending}
-          onChange={(event) => setDescription(event.target.value)}
+          onChange={(event) => set({ description: event.target.value })}
         />
         {/* The short name is not editable: no field on the patch accepts it. */}
         <p className="support">Short name: {project.slug}</p>
+        {/* The record moved while this draft was open. Reloading re-seeds these
+            fields *and* re-pins the version, together — which is what makes a
+            save possible again after the 412 a stale draft now gets. */}
+        <DraftConflict
+          behind={draft.behind}
+          liveVersion={draft.liveVersion}
+          onReload={draft.reload}
+          pending={patch.pending}
+          readOnly={readOnly}
+        />
         <WriteNotice
           error={patch.error}
           onRetry={patch.canRetry ? patch.retry : undefined}

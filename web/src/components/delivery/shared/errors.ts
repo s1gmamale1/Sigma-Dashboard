@@ -130,9 +130,13 @@ export function deliveryMessage(error: unknown): DeliveryMessage | null {
     return {
       kind: "stale",
       message: "This record changed while you were working on it, so nothing was saved.",
+      /* What was reloaded is the *screen's* copy of the record — an open edit
+         draft keeps its own fields and the version it opened on, and says so
+         itself (`DraftConflict`), because replacing what someone is typing is
+         their decision, not a side effect of a refusal. */
       hint: version === null
-        ? "The latest version has been reloaded. Check it and try again."
-        : `The record is now at version ${version}. It has been reloaded — check it and try again.`,
+        ? "The screen has been reloaded with the latest version."
+        : `The record is now at version ${version}. The screen has been reloaded with it.`,
       fields: {},
       refetch: true,
       retryable: false,

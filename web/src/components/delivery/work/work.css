@@ -258,4 +258,14 @@
 @media (max-width: 860px) {
   .delivery-board__columns { grid-template-columns: 1fr; overflow-x: visible; }
   .delivery-task__fields { grid-template-columns: minmax(0, 1fr); }
+  /* The compact filter grid `reviews.css` already has. `.d-filters` is a wrapped
+     flex row whose items size to their content, and a `<select>`'s content is
+     its **longest option** — a long milestone title pushed the toolbar 6px past
+     390, 36px past 360 and 77px past 320. One stacked column, label over
+     control, with the column floored at 0 so the select shrinks with it: a
+     `1fr` track and a flex item both keep a min-content floor otherwise, which
+     is the overflow itself rather than a width to tune. */
+  .delivery-board__filters { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .delivery-board__filters label { display: grid; gap: var(--sp-1); justify-items: stretch; min-inline-size: 0; }
+  .delivery-board__filters .field { min-inline-size: 0; max-inline-size: 100%; }
 }

@@ -48,6 +48,7 @@ import {
   Pagination,
   ReopenDialog,
   useCompactShell,
+  useLastValidPage,
 } from "../shared";
 import "./reviews.css";
 
@@ -217,6 +218,25 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
   const loading = !answered && !unavailable;
 
   /**
+   * The page this queue is on, after a decision drained it.
+   *
+   * Accepting the last review on page 2 drops the total to 50 while `offset` is
+   * still 50, so the server answers an empty page: the rows are all on page 1,
+   * and rendering that answer claimed "nothing is waiting" about a queue of
+   * fifty, under a range line reading `51–50 of 50`. The window steps back to
+   * the last page that has rows, and the claim is held until it has.
+   */
+  const pastEnd = useLastValidPage({
+    offset,
+    limit: PAGE_SIZE,
+    total: data?.total,
+    onOffsetChange: (next) => {
+      setOffset(next);
+      setSelectedTaskId(null);
+    },
+  });
+
+  /**
    * The one selected-review panel, placed by the layout below rather than
    * rendered twice: two copies would mean two elements carrying
    * `id="delivery-reviews-panel"` and two Accept buttons for one decision.
@@ -304,7 +324,10 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
               The queue is unavailable right now.
             </p>
           ) : null}
-          {answered && !unavailable && items.length === 0 ? (
+          {/* Not while the window is past the end: an empty page 2 of a queue of
+              fifty is a page that drained, not an empty queue, and the step-back
+              above is already on its way. */}
+          {answered && !unavailable && !pastEnd && items.length === 0 ? (
             <p className="support">Nothing is waiting for a decision.</p>
           ) : null}
           {items.length > 0 ? (

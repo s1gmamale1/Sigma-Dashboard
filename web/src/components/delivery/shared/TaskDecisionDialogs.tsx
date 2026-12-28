@@ -13,6 +13,8 @@ import { deliveryMessage, type DeliveryMessage } from "./errors";
 
 /** `delivery/tasks.py` caps the reopen reason at 2,000 characters. */
 export const REOPEN_REASON_MAX = 2000;
+/** `NoteBody.note` is `Field(default="", max_length=2000)` — the same ceiling. */
+export const ACCEPT_NOTE_MAX = 2000;
 
 export interface DecisionDialogProps {
   open: boolean;
@@ -49,7 +51,24 @@ function retryThenClose(
     });
 }
 
-function WriteProblem({ error, onRetry }: { error: unknown; onRetry?: () => Promise<void> }) {
+function WriteProblem({
+  error,
+  onRetry,
+  inlineField,
+}: {
+  error: unknown;
+  onRetry?: () => Promise<void>;
+  /**
+   * The one body field this dialog renders a control for (`note` / `reason`).
+   *
+   * A 422 names its fields, and the dialog shows that one against its own
+   * textarea — so it is listed here rather than twice. Every *other* field the
+   * server named is still printed below, because a message parsed and then
+   * dropped is a refusal the person cannot act on: before this, the whole
+   * `fields` map was discarded and the dialog said only "could not be saved".
+   */
+  inlineField?: string;
+}) {
   const detail = deliveryMessage(error);
   /**
    * The retry this problem block started.
@@ -90,6 +109,15 @@ function WriteProblem({ error, onRetry }: { error: unknown; onRetry?: () => Prom
         <>
           <p className="delivery-dialog__problem-text">{shown.message}</p>
           {shown.hint ? <p className="support">{shown.hint}</p> : null}
+          {Object.entries(shown.fields).filter(([field]) => field !== inlineField).length > 0 ? (
+            <ul className="delivery-dialog__problem-fields">
+              {Object.entries(shown.fields)
+                .filter(([field]) => field !== inlineField)
+                .map(([field, text]) => (
+                  <li className="support" key={field}>{field}: {text}</li>
+                ))}
+            </ul>
+          ) : null}
           {shown.retryable && (retry || retrying) ? (
             <button
               type="button"
@@ -113,7 +141,11 @@ function WriteProblem({ error, onRetry }: { error: unknown; onRetry?: () => Prom
 export function AcceptDialog({ open, taskTitle, onClose, onConfirm, pending, error, onRetry }: DecisionDialogProps) {
   const [note, setNote] = useState("");
   const noteId = useId();
+  const capId = useId();
+  const errorId = useId();
   useEffect(() => { if (open) setNote(""); }, [open]);
+  /** The server's own message for this field, when a 422 named it. */
+  const noteError = deliveryMessage(error)?.fields.note;
 
   return (
     <Dialog
@@ -148,15 +180,25 @@ export function AcceptDialog({ open, taskTitle, onClose, onConfirm, pending, err
       }
     >
       <label className="field-label" htmlFor={noteId}>Note (optional)</label>
+      {/* `maxLength` is the server's own ceiling, so 2,001 characters cannot be
+          typed into a request the route would refuse. The cap is stated beside
+          the field rather than enforced silently. */}
       <textarea
         id={noteId}
         className="field"
         rows={3}
+        maxLength={ACCEPT_NOTE_MAX}
         value={note}
         readOnly={pending}
+        aria-describedby={[capId, noteError ? errorId : null].filter(Boolean).join(" ")}
+        aria-invalid={noteError ? true : undefined}
         onChange={(event) => setNote(event.target.value)}
       />
-      <WriteProblem error={error} onRetry={retryThenClose(onRetry, onClose)} />
+      <p className="support" id={capId}>
+        {note.length} of {ACCEPT_NOTE_MAX} characters.
+      </p>
+      {noteError ? <p className="d-field__error" id={errorId}>{noteError}</p> : null}
+      <WriteProblem error={error} onRetry={retryThenClose(onRetry, onClose)} inlineField="note" />
     </Dialog>
   );
 }
@@ -169,7 +211,10 @@ export function ReopenDialog({ open, taskTitle, onClose, onConfirm, pending, err
   const [reason, setReason] = useState("");
   const reasonId = useId();
   const countId = useId();
+  const errorId = useId();
   useEffect(() => { if (open) setReason(""); }, [open]);
+  /** The server's own message for this field, when a 422 named it. */
+  const reasonError = deliveryMessage(error)?.fields.reason;
 
   const tooLong = reason.length > REOPEN_REASON_MAX;
   const empty = reason.trim().length === 0;
@@ -212,8 +257,8 @@ export function ReopenDialog({ open, taskTitle, onClose, onConfirm, pending, err
         rows={4}
         value={reason}
         readOnly={pending}
-        aria-describedby={countId}
-        aria-invalid={tooLong ? true : undefined}
+        aria-describedby={[countId, reasonError ? errorId : null].filter(Boolean).join(" ")}
+        aria-invalid={tooLong || reasonError ? true : undefined}
         onChange={(event) => setReason(event.target.value)}
       />
       <p className="support" id={countId}>
@@ -221,7 +266,8 @@ export function ReopenDialog({ open, taskTitle, onClose, onConfirm, pending, err
           ? `${reason.length} of ${REOPEN_REASON_MAX} characters — too long to save.`
           : `${reason.length} of ${REOPEN_REASON_MAX} characters.`}
       </p>
-      <WriteProblem error={error} onRetry={retryThenClose(onRetry, onClose)} />
+      {reasonError ? <p className="d-field__error" id={errorId}>{reasonError}</p> : null}
+      <WriteProblem error={error} onRetry={retryThenClose(onRetry, onClose)} inlineField="reason" />
     </Dialog>
   );
 }

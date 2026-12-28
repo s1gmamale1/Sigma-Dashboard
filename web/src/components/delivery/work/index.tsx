@@ -57,6 +57,7 @@ import {
   AcceptDialog,
   ActionButton,
   Dialog,
+  DraftConflict,
   Pagination,
   ReopenDialog,
   countLabel,
@@ -64,6 +65,7 @@ import {
   isActionLive,
   useCloseWhenReadOnly,
   useMobileReadOnly,
+  usePinnedDraft,
 } from "../shared";
 import "./work.css";
 
@@ -105,8 +107,26 @@ function isPatchable(status: TaskStatus): status is PatchableStatus {
 /* Writes                                                                      */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * A `PATCH /tasks/{id}`, and the version its `If-Match` names.
+ *
+ * The version is a member of the intent rather than read off `task` as the
+ * request goes out, because the two callers mean different moments by it. A
+ * board card's status move is a press: the version it acts on is the one the
+ * card is showing right now. An open edit dialog is a *draft*: its fields were
+ * seeded when it opened, so the version it may write under is the one from that
+ * same moment — a background refetch advancing it is exactly how the old code
+ * authorized stale fields against a record they had never seen.
+ */
+interface TaskPatchVars {
+  task: TaskRefs;
+  body: TaskPatch;
+  /** What `If-Match` names. `null` only if the record carried no version. */
+  version: number | null;
+}
+
 interface TaskWrites {
-  patch: DeliveryWrite<{ task: TaskRefs; body: TaskPatch }, TaskOut>;
+  patch: DeliveryWrite<TaskPatchVars, TaskOut>;
   create: DeliveryWrite<{ body: TaskCreate }, TaskOut>;
   submit: DeliveryWrite<{ task: TaskRefs; note: string }, TaskOut>;
   accept: DeliveryWrite<{ task: TaskRefs; note: string }, TaskOut>;
@@ -157,9 +177,9 @@ function useTaskWrites(projectId: number, live: TaskAuthority): TaskWrites {
   const taskAction = (taskId: number, action: keyof TaskRefs["allowed_actions"]) =>
     live.actionsFor(taskId)?.[action];
   return {
-    patch: useDeliveryWrite<{ task: TaskRefs; body: TaskPatch }, TaskOut>({
+    patch: useDeliveryWrite<TaskPatchVars, TaskOut>({
       run: (v, ctx) =>
-        deliveryApi.patchTask(projectId, v.task.id, v.body, { ifMatch: v.task.version, idempotencyKey: ctx.idempotencyKey }),
+        deliveryApi.patchTask(projectId, v.task.id, v.body, { ifMatch: v.version, idempotencyKey: ctx.idempotencyKey }),
       ...options,
       authority: (v) => taskAction(v.task.id, "task.update"),
     }),
@@ -732,7 +752,9 @@ function BoardCard({
               onClick={() => {
                 if (writes.patch.pending) return;
                 onTransition();
-                void writes.patch.submit({ task, body: { status: target } });
+                // A press, not a draft: the version it acts on is the one this
+                // card is showing.
+                void writes.patch.submit({ task, body: { status: target }, version: task.version });
               }}
             >
               Move to {STATUS_LABEL[target]}
@@ -1242,6 +1264,26 @@ function BaselineContext({ progress }: { progress: ProgressOut | undefined }) {
   );
 }
 
+/** What the edit dialog holds: the five patchable fields, as text. */
+interface TaskDraft {
+  title: string;
+  description: string;
+  weight: string;
+  milestoneId: string;
+  assigneeId: string;
+}
+
+/** A fresh draft of a task — the record's own values, or empty without one. */
+function seedTaskDraft(task: TaskDetail | null): TaskDraft {
+  return {
+    title: task?.title ?? "",
+    description: task?.description ?? "",
+    weight: task === null ? "" : String(task.weight),
+    milestoneId: task?.milestone_id == null ? "" : String(task.milestone_id),
+    assigneeId: task?.assignee_user_id == null ? "" : String(task.assignee_user_id),
+  };
+}
+
 /** The editable fields are exactly `editable_fields`, and nothing else. */
 const EDITABLE_LABEL: Record<string, string> = {
   title: "Title",
@@ -1268,11 +1310,22 @@ function EditTaskDialog({
   write: TaskWrites["patch"];
   onClose: () => void;
 }) {
-  const [title, setTitle] = useState(task.title);
-  const [description, setDescription] = useState(task.description);
-  const [weight, setWeight] = useState(String(task.weight));
-  const [milestoneId, setMilestoneId] = useState(task.milestone_id === null ? "" : String(task.milestone_id));
-  const [assigneeId, setAssigneeId] = useState(task.assignee_user_id === null ? "" : String(task.assignee_user_id));
+  /**
+   * The draft, pinned to the version the task was at when it opened.
+   *
+   * The fields and the `If-Match` version are one fact about one moment. The
+   * version used to be read off `task` as the request went out, so a tab switch
+   * — `revalidateFront` runs a refetch — advanced it under these very fields and
+   * a Save answered `200 OK` over a concurrent editor's change instead of 412.
+   */
+  const draft = usePinnedDraft<TaskDraft, TaskDetail>({
+    identity: task.id,
+    record: task,
+    seed: seedTaskDraft,
+    versionOf: (record) => record.version,
+  });
+  const { title, description, weight, milestoneId, assigneeId } = draft.fields;
+  const set = (patch: Partial<TaskDraft>) => draft.setFields((prev) => ({ ...prev, ...patch }));
   const editable = new Set(task.editable_fields.filter((field) => field in EDITABLE_LABEL));
   const detail = deliveryMessage(write.error);
   const fields = detail?.fields ?? {};
@@ -1291,7 +1344,9 @@ function EditTaskDialog({
     if (editable.has("weight")) body.weight = Number(weight);
     if (editable.has("milestone_id")) body.milestone_id = milestoneId === "" ? null : Number(milestoneId);
     if (editable.has("assignee_user_id")) body.assignee_user_id = assigneeId === "" ? null : Number(assigneeId);
-    void write.submit({ task, body }).then(complete);
+    // The draft's own version, not the task's: these fields were read at that
+    // version, so that is the only record they may replace.
+    void write.submit({ task, body, version: draft.version }).then(complete);
   };
 
   return (
@@ -1328,7 +1383,7 @@ function EditTaskDialog({
               className="field"
               value={title}
               readOnly={write.pending}
-              onChange={(event) => setTitle(event.target.value)}
+              onChange={(event) => set({ title: event.target.value })}
             />
             {fields.title ? <p className="d-field__error">{fields.title}</p> : null}
           </div>
@@ -1342,7 +1397,7 @@ function EditTaskDialog({
               rows={3}
               value={description}
               readOnly={write.pending}
-              onChange={(event) => setDescription(event.target.value)}
+              onChange={(event) => set({ description: event.target.value })}
             />
           </div>
         ) : null}
@@ -1356,7 +1411,7 @@ function EditTaskDialog({
               min={0}
               value={weight}
               readOnly={write.pending}
-              onChange={(event) => setWeight(event.target.value)}
+              onChange={(event) => set({ weight: event.target.value })}
             />
             {fields.weight ? <p className="d-field__error">{fields.weight}</p> : null}
           </div>
@@ -1368,7 +1423,7 @@ function EditTaskDialog({
               id="edit-task-milestone"
               className="field"
               value={milestoneId}
-              onChange={(event) => setMilestoneId(event.target.value)}
+              onChange={(event) => set({ milestoneId: event.target.value })}
             >
               <option value="">No milestone</option>
               {(milestones?.items ?? []).map((milestone) => (
@@ -1386,7 +1441,7 @@ function EditTaskDialog({
               id="edit-task-assignee"
               className="field"
               value={assigneeId}
-              onChange={(event) => setAssigneeId(event.target.value)}
+              onChange={(event) => set({ assigneeId: event.target.value })}
             >
               <option value="">Unassigned</option>
               {(members?.items ?? []).map((member) => (
@@ -1399,6 +1454,15 @@ function EditTaskDialog({
           </div>
         ) : null}
         {editable.size === 0 ? <p className="support">There is nothing on this task you may change.</p> : null}
+        {/* The record moved while this draft was open. Reloading re-seeds these
+            fields *and* re-pins the version, together — which is also what makes
+            a save possible again after the 412 a stale draft now gets. */}
+        <DraftConflict
+          behind={draft.behind}
+          liveVersion={draft.liveVersion}
+          onReload={draft.reload}
+          pending={write.pending}
+        />
       </form>
       {/* The notice draws its control from `write.canRetry` and the hook
           refuses the request on the same fact, so the retry only has to carry

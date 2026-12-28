@@ -22,10 +22,25 @@ import {
 } from "../../../lib/deliveryApi";
 import type { ActionState, DeletedOut, MilestoneList, MilestoneOut, MilestonePatch } from "../../../lib/deliveryApi";
 import { formatDate } from "../../w3/primitives";
-import { ActionButton, Dialog, isActionLive, useCloseWhenReadOnly, useMobileReadOnly } from "../shared";
+import {
+  ActionButton,
+  Dialog,
+  DraftConflict,
+  isActionLive,
+  useCloseWhenReadOnly,
+  useMobileReadOnly,
+  usePinnedDraft,
+} from "../shared";
 import { Panel, ScreenState, WriteNotice } from "./parts";
 
 type Milestone = MilestoneList["items"][number];
+
+/** What the milestone dialog holds — the three fields both writes carry. */
+interface MilestoneDraft {
+  title: string;
+  description: string;
+  dueDate: string;
+}
 
 export interface ProjectScreenProps {
   projectId: number;
@@ -75,10 +90,19 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
   const liveActions = (milestoneId: number) =>
     rows?.find((item) => item.id === milestoneId)?.allowed_actions;
 
-  const patch = useDeliveryWrite<{ milestone: Milestone; body: MilestonePatch }, MilestoneOut>({
-    run: ({ milestone, body }, ctx) =>
+  /**
+   * `version` travels with the intent instead of being read off `milestone` as
+   * the request goes out, because the two callers mean different moments by it.
+   * Close/reopen on a card is a press: the version it acts on is the one the
+   * card is showing. The edit dialog is a *draft* — its fields were seeded when
+   * it opened — so the only record those fields may replace is the one they were
+   * read from. Letting a background refetch advance it is how a stale draft came
+   * to be authorized against a record it had never seen.
+   */
+  const patch = useDeliveryWrite<{ milestone: Milestone; body: MilestonePatch; version: number | null }, MilestoneOut>({
+    run: ({ milestone, body, version }, ctx) =>
       deliveryApi.patchMilestone(projectId, milestone.id, body, {
-        ifMatch: milestone.version,
+        ifMatch: version,
         idempotencyKey: ctx.idempotencyKey,
       }),
     invalidate: () => projectReadKeys(projectId),
@@ -134,6 +158,9 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
                         void patch.submit({
                           milestone,
                           body: { status: milestone.status === "open" ? "closed" : "open" },
+                          // A press, not a draft: the version it acts on is the
+                          // one this card is showing.
+                          version: milestone.version,
                         })
                       }
                       onDelete={() => void remove.submit(milestone)}
@@ -168,11 +195,13 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
         createAction={createAction}
         readOnly={readOnly}
         onClose={() => setEditingId(null)}
-        onPatch={(body) => {
+        onPatch={(body, version) => {
           // The row may have been refused, deleted, or had this edit withdrawn
           // while the dialog was open.
           if (readOnly || !canEdit || row === null) return;
-          void patch.submit({ milestone: row, body });
+          // `version` is the draft's own, pinned when it opened — never `row`'s,
+          // which a background refetch may have moved past these very fields.
+          void patch.submit({ milestone: row, body, version });
         }}
         patchPending={patch.pending}
         patchError={patch.error}
@@ -241,7 +270,8 @@ function MilestoneDialog({
   /** The compact shell renders no write control, and a retry is a write. */
   readOnly: boolean;
   onClose: () => void;
-  onPatch: (body: MilestonePatch) => void;
+  /** `version` is the draft's pinned version, which is what `If-Match` names. */
+  onPatch: (body: MilestonePatch, version: number | null) => void;
   patchPending: boolean;
   patchError: import("../../../lib/api").ApiError | null;
   /** `undefined` once the server stops offering the edit behind the intent. */
@@ -249,20 +279,29 @@ function MilestoneDialog({
 }) {
   const creating = target === "new";
   const existing = target !== null && target !== "new" ? target : null;
-  const [title, setTitle] = useState("");
-  const [description, setDescription] = useState("");
-  const [dueDate, setDueDate] = useState("");
-  const [keyed, setKeyed] = useState<number | "new" | null>(null);
 
-  // Seed the fields from the row being edited, once per target: a refetch under
-  // an open dialog must not throw away what is being typed.
-  const identity = creating ? "new" : existing?.id ?? null;
-  if (identity !== keyed) {
-    setKeyed(identity);
-    setTitle(existing?.title ?? "");
-    setDescription(existing?.description ?? "");
-    setDueDate(existing?.due_date ?? "");
-  }
+  /**
+   * The draft, seeded from the row being edited and pinned to the version that
+   * row was at — once per target, so a refetch under an open dialog throws away
+   * neither what is being typed nor the version it was typed against.
+   *
+   * Before the pin, only the fields were seeded once: the version was read off
+   * the live row as the request went out, so a tab switch (`revalidateFront`
+   * refetches) advanced it under these fields and a Save answered `200 OK` over
+   * somebody else's change where a 412 was the correct answer.
+   */
+  const draft = usePinnedDraft<MilestoneDraft, Milestone>({
+    identity: creating ? "new" : existing?.id ?? null,
+    record: existing,
+    seed: (row) => ({
+      title: row?.title ?? "",
+      description: row?.description ?? "",
+      dueDate: row?.due_date ?? "",
+    }),
+    versionOf: (row) => row.version,
+  });
+  const { title, description, dueDate } = draft.fields;
+  const set = (patch: Partial<MilestoneDraft>) => draft.setFields((prev) => ({ ...prev, ...patch }));
 
   const create = useDeliveryWrite<{ title: string; description: string; due_date: string | null; sort_order: number }, MilestoneOut>({
     run: (body, ctx) => deliveryApi.createMilestone(projectId, body, { idempotencyKey: ctx.idempotencyKey }),
@@ -291,11 +330,14 @@ function MilestoneDialog({
       });
       return;
     }
-    onPatch({
-      title: title.trim(),
-      description: description.trim(),
-      due_date: dueDate.trim() === "" ? null : dueDate.trim(),
-    });
+    onPatch(
+      {
+        title: title.trim(),
+        description: description.trim(),
+        due_date: dueDate.trim() === "" ? null : dueDate.trim(),
+      },
+      draft.version,
+    );
   };
 
   return (
@@ -317,11 +359,21 @@ function MilestoneDialog({
     >
       <form className="delivery-form" onSubmit={(event) => { event.preventDefault(); submit(); }}>
         <label className="field-label" htmlFor="milestone-title">Title</label>
-        <input id="milestone-title" className="field" value={title} readOnly={pending} onChange={(event) => setTitle(event.target.value)} />
+        <input id="milestone-title" className="field" value={title} readOnly={pending} onChange={(event) => set({ title: event.target.value })} />
         <label className="field-label" htmlFor="milestone-description">Description</label>
-        <textarea id="milestone-description" className="field" rows={3} value={description} readOnly={pending} onChange={(event) => setDescription(event.target.value)} />
+        <textarea id="milestone-description" className="field" rows={3} value={description} readOnly={pending} onChange={(event) => set({ description: event.target.value })} />
         <label className="field-label" htmlFor="milestone-due">Due date</label>
-        <input id="milestone-due" className="field" type="date" value={dueDate} readOnly={pending} onChange={(event) => setDueDate(event.target.value)} />
+        <input id="milestone-due" className="field" type="date" value={dueDate} readOnly={pending} onChange={(event) => set({ dueDate: event.target.value })} />
+        {/* The row moved while this draft was open. Reloading re-seeds these
+            fields *and* re-pins the version, together — which is what makes a
+            save possible again after the 412 a stale draft now gets. */}
+        <DraftConflict
+          behind={draft.behind}
+          liveVersion={draft.liveVersion}
+          onReload={draft.reload}
+          pending={pending}
+          readOnly={readOnly}
+        />
         <WriteNotice
           error={creating ? create.error : patchError}
           onRetry={creating ? (create.canRetry ? create.retry : undefined) : onPatchRetry}
