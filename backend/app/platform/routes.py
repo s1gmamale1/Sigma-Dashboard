@@ -169,8 +169,17 @@ def session_change_password(
                 db, user, payload, credential=request_credential(request)
             )
         except HTTPException as exc:
-            if exc.status_code in (status.HTTP_400_BAD_REQUEST, status.HTTP_401_UNAUTHORIZED):
-                ratelimit.fail(client_key, rate_token)  # a wrong current password, or a lost race
+            # Only a wrong current password spends budget. Every 401 this helper can
+            # raise is a *recheck* refusal — the session was revoked or expired, the
+            # account was retired, or the compare-and-swap lost to an admin reset — and
+            # charging those let a concurrent reset/logout storm spend a shared per-IP
+            # login budget on somebody who typed nothing wrong, locking every account
+            # behind one NAT or proxy address out of signing in. The guessing gate this
+            # limiter exists for is the 400 alone: a 401 cannot be produced by trying
+            # passwords, because `get_current_user` has already accepted the credential
+            # ahead of `reserve()`.
+            if exc.status_code == status.HTTP_400_BAD_REQUEST:
+                ratelimit.fail(client_key, rate_token)  # a wrong current password
             raise
     finally:
         # Idempotent per token: the refund on success, a no-op after fail(). Its real job is

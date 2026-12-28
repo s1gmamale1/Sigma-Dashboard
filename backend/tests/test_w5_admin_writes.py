@@ -63,7 +63,7 @@ from backend.app.platform.ids import MAX_PLATFORM_OFFSET
 from backend.app.platform.sessions import CSRF_HEADER
 from backend.tests._pg_helper import requires_pg
 from backend.tests.conftest import COOKIE_PASSWORD, cookie_login
-from backend.tests._w4_helpers import (  # noqa: PLC0414 -- pytest fixture exports
+from backend.tests._w4_helpers import (
     PREFIX,
     add_member,
     data_of,
@@ -437,8 +437,11 @@ def test_every_admin_user_write_recheck_runs_before_its_commit():
         source = inspect.getsource(getattr(routes, name))
         assert "_recheck_acting_credential" in source, name
         assert "check_credential_expiry" in source, name
-        assert source.index("check_credential_expiry") < source.index("db.commit()"), name
-        assert source.index("_recheck_acting_credential") < source.index("db.commit()"), name
+        # `rindex` for the commit: `create_user`'s comment on its new pre-expiry flush
+        # explains what used to surface out of `db.commit()`, and an `index` finds that
+        # mention of the call rather than the call itself.
+        assert source.index("check_credential_expiry") < source.rindex("db.commit()"), name
+        assert source.index("_recheck_acting_credential") < source.rindex("db.commit()"), name
 
 
 def test_apply_password_change_requires_its_credential():
@@ -1210,7 +1213,7 @@ def test_every_cross_connection_wait_in_this_module_is_bounded():
 #     by the other target — each transaction holds the row the other needs, on projects
 #     they have nothing in common on, so no per-user or per-project ordering can help.
 #     The old exclusive lock on the acting admin's row hid this for one admin and never
-#     for two; `_lock_user_deletions` serializes the operation instead.
+#     for two; `_lock_user_removals` serializes the operation instead.
 #
 #     PostgreSQL only: SQLite's single engine-wide write lock already serializes these.
 # --------------------------------------------------------------------------- #
@@ -1352,17 +1355,17 @@ def test_user_deletions_are_serialized_before_any_row_lock():
     that keeps `delete_user` from deadlocking with a concurrent delivery write.
     """
     attempt = inspect.getsource(routes._delete_user_locked)
-    assert attempt.index("_lock_user_deletions(db)") < attempt.index(
+    assert attempt.index("_lock_user_removals(db)") < attempt.index(
         "_lock_user_rows(db, admin_id, target_id=user_id)"
     ), attempt
-    advisory = inspect.getsource(routes._lock_user_deletions)
+    advisory = inspect.getsource(routes._lock_user_removals)
     assert "pg_advisory_xact_lock" in advisory, advisory
     assert 'dialect.name != "postgresql"' in advisory, advisory
     # Transaction-scoped, so it is released by the commit *and* by the rollback the
     # retry does — a session-scoped lock would leak across attempts.
     assert "pg_advisory_lock(" not in advisory, advisory
-    assert routes._USER_DELETE_LOCK_KEY != sheet_sync.PERIODIC_LOCK_KEY
-    assert -(2**63) <= routes._USER_DELETE_LOCK_KEY < 2**63
+    assert routes._USER_REMOVAL_LOCK_KEY != sheet_sync.PERIODIC_LOCK_KEY
+    assert -(2**63) <= routes._USER_REMOVAL_LOCK_KEY < 2**63
 
 
 def test_no_receipt_paths_are_cited_in_the_shipped_source():

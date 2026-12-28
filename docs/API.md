@@ -549,6 +549,65 @@ one engine-wide write lock already serializes deletions. The user-facing contrac
 concurrent deletions were already serialized in effect, by a retry that sometimes spent an attempt
 recovering from a deadlock instead of simply waiting.
 
+#### …and the last active admin can no longer be raced away
+
+That same advisory lock now covers `PATCH /api/v1/users/{user_id}` as well, whenever the body could
+retire an admin (`role` set to anything but `admin`, or `active: false`). The refusal
+**409 `Cannot demote or disable the last active admin`** is counted from the aggregate
+`_active_admin_count`, and no row lock can hold an aggregate still: a *self*-demotion or self-disable
+locks only the acting admin's own row, so two admins retiring themselves at the same moment held
+disjoint rows, both counted two active admins, and both committed — leaving **zero**, with no account
+able to reach this route to undo it. Locking every admin row instead would be an unbounded lock set
+and still would not cover the row a concurrent `DELETE /users/{user_id}` is removing.
+
+With the lock taken before any row lock, the second such transaction reads the count after the first
+has committed and gets the 409 that already existed; a three-way race ends with one admin standing,
+and a self-demotion racing a delete of the other admin leaves exactly one of the two succeeding.
+`delete_user` and `update_user` share the one key, so they serialize against each other too. A
+request that cannot retire an admin — a rename, or `active: true` — takes nothing extra, because the
+decision is read from the payload before anything is locked. SQLite needs nothing here either. The
+success contract, the response shape and the 409's message are all unchanged.
+
+#### `POST /api/v1/users` is refused when its credential dies while it waits for a duplicate
+
+Production sessions do not autoflush, so the new account's `INSERT` used to reach the server for the
+first time inside `commit()` — *after* the last credential-expiry read. Another transaction holding
+an **uncommitted** insert of the same username is invisible to the duplicate lookup, so the handler
+proceeded and that first arrival waited on the unique index; a bearer `exp` or a session expiry that
+passed during the wait was therefore never seen, and the account was created on a dead credential.
+The pending rows are now flushed **before** the expiry check, so the wait happens first and the
+request is refused with the usual **401** and stores nothing.
+
+If the other transaction commits its own row, the username really is taken and the flush fails on
+the unique index: that is now the same **409 `A user with that username already exists`** the
+pre-flush lookup gives, where before it escaped `commit()` as an uncaught 500 with no envelope.
+Every other response this route can give — `422`, `403`, `404`, the 409 from the lookup itself — is
+decided before the flush and is unchanged.
+
+#### A change-password refused by the recheck no longer spends a login attempt
+
+`POST /api/v1/platform/auth/change-password` charges the per-client login budget (5 failed attempts
+per 60s, shared with `POST /api/v1/platform/auth/login`) for a **wrong current password — 400 — only**.
+Every `401` this route can raise comes from the pre-commit recheck above: the session was revoked or
+expired, the acting account was deleted or deactivated, or the password compare-and-swap lost to an
+admin reset. None of those is a guess, and none is reachable by trying passwords — `get_current_user`
+has already accepted the credential before the reservation is taken — so charging them let a
+concurrent reset or logout storm spend the budget of everyone behind one NAT, proxy or office
+address and lock them all out of signing in. Those refusals now refund their reservation. The `429`
+after five wrong current passwords is unchanged, and `POST /api/v1/platform/auth/login` is untouched:
+a login that loses the same race is still a failed login and still spends its slot.
+
+#### A session whose account is deleted mid-request answers 401, not 500
+
+Every cookie-authenticated request stamps `auth_sessions.last_used_at` between the session lookup and
+the route body. `DELETE /api/v1/users/{user_id}` removes the account's session rows in the same
+transaction as the account itself, so a request belonging to that account could find its own row gone
+and the stamp matched no rows at all — which escaped as a bare `Internal Server Error` with **no
+`{data, meta, error}` envelope**. It is now the same **401 `Invalid session`** the session lookup
+itself returns when the row is already gone, in the envelope. Only that one condition is converted;
+any other database error still surfaces as the platform prefix's `500 INTERNAL_ERROR`, because a
+transient fault is not a dead session.
+
 #### Reviews queue (W5) — `GET /api/v1/platform/reviews`
 
 The one cross-project delivery read: every other delivery read is scoped under

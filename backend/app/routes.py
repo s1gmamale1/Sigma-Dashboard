@@ -4,7 +4,7 @@ from datetime import date, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import delete, func, select, text, update
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from . import ratelimit
@@ -1045,39 +1045,55 @@ def _lock_user_rows(db: Session, actor_id: int, *, target_id: int | None = None)
         lock_users(db, [user_id], mode="update" if user_id == target_id else "share")
 
 
-#: Fixed signed bigint, shared by every `delete_user` transaction. Distinct from the
-#: scheduler's own advisory key; the two namespaces must not collide.
-_USER_DELETE_LOCK_KEY = 0x5349474D41555352
+#: Fixed signed bigint, shared by every transaction that can remove an account or an
+#: active admin. Distinct from the scheduler's own advisory key; the two namespaces must
+#: not collide.
+_USER_REMOVAL_LOCK_KEY = 0x5349474D41555352
 
 
-def _lock_user_deletions(db: Session) -> None:
-    """Serialize `delete_user` transactions on PostgreSQL, before any row lock.
+def _lock_user_removals(db: Session) -> None:
+    """Serialize every removal of an account or of an active admin, before any row lock.
 
-    `cleanup_user_delivery_rows` touches membership rows this transaction never locked:
-    it deletes the rows *naming* the account and then nulls `added_by_user_id` on the
-    rows the account *added*. Two deletions with crossed ownership — each target's
-    membership added by the other target — therefore each hold the row the other needs
-    and close a cycle, on projects neither transaction has in common, so no amount of
-    per-project or per-user ordering can prevent it. The old exclusive lock on the
-    acting admin's row hid this for one admin only; two different admins never shared
-    that row at all, and restoring an exclusive actor lock would reopen the earlier
-    cycle with a concurrent delivery write.
+    Two different writes need this, for the same reason: each reads state no row lock of
+    theirs covers, so two of them running at once each decide against a snapshot the
+    other is about to invalidate. One key and one helper serialize them against each
+    other as well as against themselves.
 
-    A transaction-scoped advisory lock covers both cases, because it is keyed on the
-    *operation* rather than on any row: every `delete_user`, whoever runs it, queues
-    behind the one in flight and releases at commit or rollback. It is also invisible to
-    the foreign-key machinery — advisory locks live in their own namespace and conflict
-    with nothing a delivery write takes — so the actor's row stays `FOR SHARE` and the
+    **`delete_user`.** `cleanup_user_delivery_rows` touches membership rows the
+    transaction never locked: it deletes the rows *naming* the account and then nulls
+    `added_by_user_id` on the rows the account *added*. Two deletions with crossed
+    ownership — each target's membership added by the other target — therefore each hold
+    the row the other needs and close a cycle, on projects neither transaction has in
+    common, so no amount of per-project or per-user ordering can prevent it. The old
+    exclusive lock on the acting admin's row hid this for one admin only; two different
+    admins never shared that row at all, and restoring an exclusive actor lock would
+    reopen the earlier cycle with a concurrent delivery write.
+
+    **`update_user`, when the payload could remove an admin.** The last-active-admin
+    guard reads the aggregate `_active_admin_count`, which no row lock can hold still: a
+    *self*-demotion or self-disable locks only the actor's own row, so two admins
+    retiring themselves at the same moment hold disjoint rows, both count 2, and both
+    commit — leaving zero active admins and nobody who can reach `PATCH /users/{id}` to
+    undo it. Locking every admin row instead would be a growing lock set on an unbounded
+    table and would still not cover the row a concurrent `delete_user` is removing.
+
+    A transaction-scoped advisory lock covers all of it, because it is keyed on the
+    *operation* rather than on any row: every such write, whoever runs it and whichever
+    route it came in on, queues behind the one in flight and releases at commit or
+    rollback — so the second one's `_active_admin_count` is read after the first
+    committed and the existing 409/400 fires. It is also invisible to the foreign-key
+    machinery — advisory locks live in their own namespace and conflict with nothing a
+    delivery write takes — so the actor's row stays `FOR SHARE` and the
     `delete_user`-versus-delivery-write fix is untouched. The ascending-`id` user lock
     order, the last-admin and authority checks and the bounded retry all stay exactly as
-    they were; this only removes a cycle the retry used to absorb.
+    they were.
 
     SQLite needs nothing here: `_take_write_lock` already holds the single engine-wide
-    write lock for the whole transaction, which serializes these deletions outright.
+    write lock for the whole transaction, which serializes these writes outright.
     """
     if db.get_bind().dialect.name != "postgresql":
         return
-    db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _USER_DELETE_LOCK_KEY})
+    db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _USER_REMOVAL_LOCK_KEY})
 
 
 def _take_write_lock(db: Session) -> None:
@@ -1353,6 +1369,26 @@ def create_user(
     )
     db.add(user)
     _audit(db, acting.username, "create_user", f"user:{payload.username}", {"role": payload.role})
+    # Flush **before** the expiry check, not inside `commit()`. Production sessions run
+    # with `autoflush=False` (see `db.py`), so without this the INSERT's first arrival at
+    # the server was inside the commit — and an uncommitted insert of the same username
+    # in another transaction makes that arrival *wait* on the unique index. The W5 QA
+    # gate measured the whole wait landing after the last expiry read: a bearer `exp`
+    # that passed, or a session that expired, while the request was parked still
+    # committed the account. Flushing here puts the wait ahead of the clock read, which
+    # is the only ordering that can refuse it.
+    try:
+        db.flush()
+    except IntegrityError:
+        # The blocking transaction committed its own row, so the username really is
+        # taken. Before this flush the same collision surfaced out of `db.commit()` as
+        # an unhandled 500; every other response this route can give is reached before
+        # the flush and is unchanged. The duplicate check above already owns the
+        # already-committed case, so this is the same refusal, one instant later.
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="A user with that username already exists"
+        ) from None
     check_credential_expiry(db, credential)
     db.commit()
     db.refresh(user)
@@ -1378,7 +1414,18 @@ def update_user(
     credential = request_credential(request)
     # Only the id survives the rollback below; the name comes from the revalidated row.
     admin_id = admin.id
+    # Decided from the payload alone, so it can be known before anything is read — which
+    # is what lets the advisory lock be taken ahead of every row lock. A rename or an
+    # `active: true` cannot retire an admin and pays nothing.
+    would_remove_admin = (payload.role is not None and payload.role != "admin") or payload.active is False
     db.rollback()
+    if would_remove_admin:
+        # Position 0 for this payload, ahead of the user rows: a *self*-demotion locks
+        # only the actor's own row, so two of them hold disjoint rows and the
+        # last-active-admin aggregate below is read against a snapshot the other
+        # transaction is about to invalidate. Serialized against `delete_user` too, on
+        # the same key. See `_lock_user_removals`.
+        _lock_user_removals(db)
     _lock_user_rows(db, admin_id, target_id=user_id)
     # Ahead of the mutations below, not after them: `recheck_credential` re-reads the
     # account with `populate_existing=True`, which with autoflush off (db.py) would
@@ -1387,7 +1434,6 @@ def update_user(
     user = db.get(User, user_id, populate_existing=True)
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="user not found")
-    would_remove_admin = (payload.role is not None and payload.role != "admin") or payload.active is False
     if user.role == "admin" and user.active and would_remove_admin and _active_admin_count(db) <= 1:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -1559,8 +1605,8 @@ def _delete_user_locked(
     db.rollback()
     # Position 0 for this path specifically, ahead of the user rows: `cleanup` reaches
     # membership rows no row lock here covers, so deletions are serialized against each
-    # other as an operation. See `_lock_user_deletions`.
-    _lock_user_deletions(db)
+    # other as an operation. See `_lock_user_removals`.
+    _lock_user_removals(db)
     _lock_user_rows(db, admin_id, target_id=user_id)
     # Enumerated under the lock. On SQLite the no-op write above already holds the
     # engine-wide write lock, so this cannot race; on PostgreSQL `FOR UPDATE` on the
