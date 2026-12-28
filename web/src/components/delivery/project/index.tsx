@@ -15,7 +15,7 @@ import { NavLink, Outlet, useOutletContext, useParams } from "react-router-dom";
 
 import NotFoundPage from "../../../routes/NotFoundPage";
 import { parseRecordId, useProject } from "../../../lib/deliveryApi";
-import { ActionButton, countLabel, useMobileReadOnly } from "../shared";
+import { ActionButton, countLabel, useCloseWhenReadOnly, useMobileReadOnly } from "../shared";
 import { IconPanel } from "./IconPanel";
 import { ProjectEditDialog } from "./ProjectEditDialog";
 import "./project.css";
@@ -68,6 +68,7 @@ export function ProjectWorkspace() {
   const project = useProject(projectId);
   const mobileReadOnly = useMobileReadOnly();
   const [editing, setEditing] = useState(false);
+  useCloseWhenReadOnly(mobileReadOnly, () => setEditing(false));
 
   // An id this app cannot turn into a record id is answered here, with no
   // request at all — asking would only get the same generic 404 back.
@@ -142,7 +143,7 @@ export function ProjectWorkspace() {
 
       {record ? (
         <ProjectEditDialog
-          open={editing}
+          open={editing && !mobileReadOnly}
           project={record}
           version={version}
           onClose={() => setEditing(false)}

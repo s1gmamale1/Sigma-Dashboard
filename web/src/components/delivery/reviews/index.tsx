@@ -25,7 +25,7 @@
  * call `useMobileReadOnly`: a decision waiting on someone has to be actionable
  * from a phone.
  */
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import {
   deliveryApi,
@@ -40,7 +40,7 @@ import {
   type TaskRefs,
 } from "../../../lib/deliveryApi";
 import { formatTimestamp } from "../../w3/primitives";
-import { AcceptDialog, ActionButton, countLabel, Pagination, ReopenDialog } from "../shared";
+import { AcceptDialog, ActionButton, countLabel, Pagination, ReopenDialog, useCompactShell } from "../shared";
 import "./reviews.css";
 
 const PAGE_SIZE = 50;
@@ -69,8 +69,20 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
   const [submitter, setSubmitter] = useState<number | null>(null);
   const [offset, setOffset] = useState(0);
   const [selectedTaskId, setSelectedTaskId] = useState<number | null>(null);
-  const [accepting, setAccepting] = useState<ReviewItem | null>(null);
-  const [reopening, setReopening] = useState<ReviewItem | null>(null);
+  /**
+   * What a dialog is deciding on is a task **id**, never a copy of the row.
+   *
+   * A snapshot outlives the record it was taken from: a queue concealed by a
+   * 403/404 mid-decision still disclosed the title and still offered to
+   * confirm, and a 412's refetch left the next submission carrying the version
+   * the dialog opened with. Holding the id and reading the row out of the live
+   * queue below is what makes both impossible — concealment empties the queue,
+   * so the dialog closes with it, and a refreshed row is the row the dialog is
+   * looking at.
+   */
+  const [acceptingTaskId, setAcceptingTaskId] = useState<number | null>(null);
+  const [reopeningTaskId, setReopeningTaskId] = useState<number | null>(null);
+  const compact = useCompactShell();
 
   const params = useMemo<ReviewListParams>(
     () => ({ project_id: project, submitted_by_user_id: submitter, limit: PAGE_SIZE, offset }),
@@ -108,7 +120,11 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
     setSelectedTaskId(null);
   };
 
-  const selected = items.find((item) => item.task.id === selectedTaskId) ?? null;
+  const byTaskId = (taskId: number | null) =>
+    taskId === null ? null : items.find((item) => item.task.id === taskId) ?? null;
+  const selected = byTaskId(selectedTaskId);
+  const accepting = byTaskId(acceptingTaskId);
+  const reopening = byTaskId(reopeningTaskId);
 
   const accept = useDeliveryWrite<{ item: ReviewItem; note: string }, TaskOut>({
     run: (v, ctx) =>
@@ -121,6 +137,9 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
     // Every read under that project moves, and `projectReadKeys` covers the
     // queue itself: the decided row leaves it and the rest re-read their actions.
     invalidate: (v) => projectReadKeys(v.item.project.id),
+    // This queue spans projects, so which project a refusal conceals is the
+    // row's, not the screen's.
+    projectId: (v) => v.item.project.id,
   });
   const reopen = useDeliveryWrite<{ item: ReviewItem; reason: string }, TaskOut>({
     run: (v, ctx) =>
@@ -131,6 +150,7 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
         { ifMatch: v.item.task.version, idempotencyKey: ctx.idempotencyKey },
       ),
     invalidate: (v) => projectReadKeys(v.item.project.id),
+    projectId: (v) => v.item.project.id,
   });
 
   /**
@@ -142,6 +162,27 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
   const answered = data !== undefined;
   const unavailable = reviews.denied === true || reviews.error != null;
   const loading = !answered && !unavailable;
+
+  /**
+   * The one selected-review panel, placed by the layout below rather than
+   * rendered twice: two copies would mean two elements carrying
+   * `id="delivery-reviews-panel"` and two Accept buttons for one decision.
+   */
+  const panel =
+    items.length > 0 ? (
+      <ReviewPanel
+        item={selected}
+        median={summary?.median_wait_seconds ?? null}
+        onAccept={() => setAcceptingTaskId(selectedTaskId)}
+        onReopen={() => setReopeningTaskId(selectedTaskId)}
+        acceptPending={accept.pending}
+        reopenPending={reopen.pending}
+        // On a phone the panel is the thing the press revealed, so the keyboard
+        // and the screen reader go with it. Beside the queue it is already in
+        // view and moving focus would take it away from the row list.
+        focusOnSelect={compact}
+      />
+    ) : null;
 
   return (
     <section className="delivery-reviews" aria-labelledby="delivery-reviews-title">
@@ -232,22 +273,18 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
                       <span className="chip d-chip--attn">Reopened ×{item.task.reopen_count}</span>
                     ) : null}
                   </button>
+                  {/* On a phone the decision belongs *to this row*. Rendered
+                      after the whole page of rows it was unreachable: selecting
+                      the first of fifty revealed nothing, because the actions
+                      were fifty rows further down. */}
+                  {compact && item.task.id === selectedTaskId ? panel : null}
                 </li>
               ))}
             </ul>
           ) : null}
         </div>
 
-        {items.length > 0 ? (
-          <ReviewPanel
-            item={selected}
-            median={summary?.median_wait_seconds ?? null}
-            onAccept={() => setAccepting(selected)}
-            onReopen={() => setReopening(selected)}
-            acceptPending={accept.pending}
-            reopenPending={reopen.pending}
-          />
-        ) : null}
+        {compact ? null : panel}
       </div>
 
       <Pagination
@@ -262,13 +299,15 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
         busy={reviews.isFetching}
       />
 
+      {/* `open` is the *live* row, not the press: a row the server has since
+          refused or decided takes its dialog with it. */}
       <AcceptDialog
         open={accepting !== null}
         taskTitle={accepting?.task.title ?? ""}
-        onClose={() => setAccepting(null)}
+        onClose={() => setAcceptingTaskId(null)}
         pending={accept.pending}
         error={accept.error}
-        onRetry={() => void accept.retry()}
+        onRetry={async () => (await accept.retry()).ok}
         onConfirm={async (note) => {
           if (!accepting) return false;
           return (await accept.submit({ item: accepting, note })).ok;
@@ -277,10 +316,10 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
       <ReopenDialog
         open={reopening !== null}
         taskTitle={reopening?.task.title ?? ""}
-        onClose={() => setReopening(null)}
+        onClose={() => setReopeningTaskId(null)}
         pending={reopen.pending}
         error={reopen.error}
-        onRetry={() => void reopen.retry()}
+        onRetry={async () => (await reopen.retry()).ok}
         onConfirm={async (reason) => {
           if (!reopening) return false;
           return (await reopen.submit({ item: reopening, reason })).ok;
@@ -413,6 +452,7 @@ function ReviewPanel({
   onReopen,
   acceptPending,
   reopenPending,
+  focusOnSelect = false,
 }: {
   item: ReviewItem | null;
   median: number | null;
@@ -420,17 +460,40 @@ function ReviewPanel({
   onReopen: () => void;
   acceptPending: boolean;
   reopenPending: boolean;
+  /** Move the keyboard to the panel each time a different review is selected. */
+  focusOnSelect?: boolean;
 }) {
+  const panelRef = useRef<HTMLElement | null>(null);
+  const taskId = item?.task.id ?? null;
+  useEffect(() => {
+    if (!focusOnSelect || taskId === null) return;
+    panelRef.current?.focus();
+  }, [focusOnSelect, taskId]);
+
   if (!item) {
     return (
-      <section className="d-card delivery-reviews__panel" id="delivery-reviews-panel" aria-label="Selected review">
+      <section
+        className="d-card delivery-reviews__panel"
+        id="delivery-reviews-panel"
+        aria-label="Selected review"
+        ref={panelRef}
+        tabIndex={-1}
+      >
         <p className="support">Choose a review from the queue to see it here.</p>
       </section>
     );
   }
   const task: TaskRefs = item.task;
   return (
-    <section className="d-card delivery-reviews__panel" id="delivery-reviews-panel" aria-label="Selected review">
+    <section
+      className="d-card delivery-reviews__panel"
+      id="delivery-reviews-panel"
+      aria-label="Selected review"
+      ref={panelRef}
+      // Programmatically focusable only: the panel is a destination the queue
+      // sends the keyboard to, never an extra stop on the way past it.
+      tabIndex={-1}
+    >
       <h2 className="d-card__title">{task.title}</h2>
       <p className="d-row__meta">{item.project.name}</p>
       <p className="support">

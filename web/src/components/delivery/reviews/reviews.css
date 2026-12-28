@@ -115,8 +115,12 @@
   .delivery-reviews__stat-figure { font-size: var(--fs-section); line-height: var(--lh-section); }
   /* 390px: the label column shrinks before the bar does, never the count. */
   .delivery-reviews__bar { grid-template-columns: minmax(64px, auto) minmax(0, 1fr) auto; gap: var(--sp-2); }
-  /* The panel follows the row it belongs to instead of floating beside it. */
+  /* The panel follows the row it belongs to instead of floating beside it:
+     down here it is rendered *inside* that row's list item, so it needs the
+     same gap the rows have between them — a `.d-card` carries no margin, and
+     flush against the row it reads as one taller card. */
   .delivery-reviews__panel { position: static; }
+  .delivery-reviews__rows > li > .delivery-reviews__panel { margin-block-start: var(--sp-2); }
   .delivery-reviews .action,
   .delivery-reviews .field { min-height: 44px; }
 }

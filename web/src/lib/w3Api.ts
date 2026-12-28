@@ -309,8 +309,25 @@ function isConcealed(value: unknown): boolean {
  * longer revert anything. It also stops a fetch that started before the
  * refusal from writing its pre-refusal payload back over the sentinel.
  */
-function conceal(client: QueryClient, scope: readonly unknown[], sentinel: Concealed = CONCEALED) {
-  const inScope = { queryKey: scope };
+function conceal(
+  client: QueryClient,
+  scope: readonly unknown[],
+  sentinel: Concealed = CONCEALED,
+  /**
+   * Narrows the burial to the refused *object* inside the area.
+   *
+   * The W3 reads leave it unset: an area is the smallest thing the platform
+   * reads refuse. The delivery reads do not work that way — every project is
+   * read through the one `projects` area, so a 404 for project 999 is a refusal
+   * of that project and burying the area took every other project's cached
+   * records with it. The predicate receives each cached key with the visitor
+   * scope stripped, which is the part that names the object.
+   */
+  within?: (relativeKey: readonly unknown[]) => boolean,
+) {
+  const inScope = within
+    ? { queryKey: scope, predicate: (entry: { queryKey: readonly unknown[] }) => within(entry.queryKey.slice(scope.length)) }
+    : { queryKey: scope };
   // One notification batch, so no observer renders the pre-refusal records the
   // revert briefly restores between the cancel and the write.
   notifyManager.batch(() => {
@@ -405,7 +422,15 @@ export function readScope(
  * gone — a 403/404 buries one area inside it, and a pending password change
  * buries the namespace and routes away.
  */
-export function useScopedQuery<T>(namespace: string, area: AreaKey, key: readonly unknown[], fetcher: (signal: AbortSignal) => Promise<T>, enabled = true) {
+export function useScopedQuery<T>(
+  namespace: string,
+  area: AreaKey,
+  key: readonly unknown[],
+  fetcher: (signal: AbortSignal) => Promise<T>,
+  enabled = true,
+  /** See `conceal`: narrows a 403/404 burial to the object it refused. */
+  buries?: (relativeKey: readonly unknown[]) => boolean,
+) {
   const { user, status, isMocked, refreshSession, requirePasswordChange } = useAuth();
   const client = useQueryClient();
   const preview = isMocked || user?.isMocked === true;
@@ -445,7 +470,7 @@ export function useScopedQuery<T>(namespace: string, area: AreaKey, key: readonl
           return SESSION_CONCEALED;
         }
         if (isDenial(error)) {
-          conceal(client, scope);
+          conceal(client, scope, CONCEALED, buries);
           return CONCEALED;
         }
         if (isSessionExpired(error)) {
@@ -491,6 +516,53 @@ export function useScopedQuery<T>(namespace: string, area: AreaKey, key: readonl
     // error has taken the denial's place as the server's last word.
     concealed,
     denied,
+  };
+}
+
+/**
+ * The same concealment and reconciliation a refused *read* performs, for a
+ * caller that is not a query — a write, or a binary read outside React Query.
+ *
+ * A write refusal says exactly what a read refusal says: a 401 means the
+ * session every cached record was read under is gone, the password-change 403
+ * means this account owes a change before it may do anything, and a 403/404 is
+ * the generic "you may not see this" over the object the write named. Treating
+ * those as ordinary errors left the refused records on screen behind an error
+ * banner and never asked who, if anyone, is still signed in.
+ *
+ * Unlike the read path this does not spend the session-recheck budget. The
+ * budget exists because a *read* re-fires on every remount, and reconciling
+ * closes the auth gate, which remounts — a write is a person pressing a button,
+ * so there is no cycle to bound, and spending the budget here would deny a
+ * later read the one recheck it is allowed.
+ *
+ * Returns true when the error was a refusal this handled, so the caller can
+ * tell "the screen is now concealed" from "report this to the person".
+ */
+export function useRefusalHandler(namespace: string, area: AreaKey) {
+  const { user, isMocked, refreshSession, requirePasswordChange } = useAuth();
+  const client = useQueryClient();
+  const preview = isMocked || user?.isMocked === true;
+  const scope = readScope(namespace, user, preview, area);
+  const sessionScope = sessionScopeFor(namespace);
+  return (error: unknown, within?: (relativeKey: readonly unknown[]) => boolean): boolean => {
+    if (isPasswordChangeRequired(error)) {
+      conceal(client, sessionScope, SESSION_CONCEALED);
+      requirePasswordChange();
+      return true;
+    }
+    if (isSessionExpired(error)) {
+      conceal(client, sessionScope, SESSION_CONCEALED);
+      // Never awaited: AuthContext's serialized queue owns the answer, and a
+      // reconciliation that hangs may not hold the burial back.
+      void refreshSession();
+      return true;
+    }
+    if (isDenial(error)) {
+      conceal(client, scope, CONCEALED, within);
+      return true;
+    }
+    return false;
   };
 }
 

@@ -62,7 +62,18 @@ export function Dialog({ open, title, description, onClose, children, footer, bu
       // Only if it is still in the document: a dialog that deleted its own row
       // has no trigger to go back to, and focusing a detached node is a no-op
       // that silently leaves the keyboard on `<body>`.
-      if (trigger && trigger.isConnected) trigger.focus();
+      if (trigger && trigger.isConnected) {
+        trigger.focus();
+        return;
+      }
+      // The trigger left with the record it acted on — a decided review leaves
+      // the queue, an accepted card changes column, a deleted milestone is
+      // gone. The keyboard then goes to the page's own main region rather than
+      // to `<body>`, from where Tab starts again at the browser chrome.
+      const main = document.getElementById("main");
+      if (!main) return;
+      if (!main.hasAttribute("tabindex")) main.setAttribute("tabindex", "-1");
+      main.focus();
     };
   }, [open, focusables]);
 

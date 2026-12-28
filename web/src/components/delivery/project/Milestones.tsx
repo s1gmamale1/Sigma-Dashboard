@@ -22,7 +22,7 @@ import {
 } from "../../../lib/deliveryApi";
 import type { DeletedOut, MilestoneList, MilestoneOut, MilestonePatch } from "../../../lib/deliveryApi";
 import { formatDate } from "../../w3/primitives";
-import { ActionButton, Dialog, useMobileReadOnly } from "../shared";
+import { ActionButton, Dialog, useCloseWhenReadOnly, useMobileReadOnly } from "../shared";
 import { Panel, ScreenState, WriteNotice } from "./parts";
 
 type Milestone = MilestoneList["items"][number];
@@ -35,7 +35,21 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
   const milestones = useProjectMilestones(projectId);
   const project = useProject(projectId);
   const readOnly = useMobileReadOnly();
-  const [editing, setEditing] = useState<Milestone | "new" | null>(null);
+  /**
+   * What is being edited is a milestone **id**, not a copy of the row.
+   *
+   * The dialog's write is guarded on the row's `version`, and a 412 refetches
+   * the list underneath it — so a snapshot taken when the dialog opened sends
+   * the version the server has already moved past, every time, however many
+   * times the person presses Save. The row is read out of the live list
+   * instead, which is also what closes the dialog when the record is refused or
+   * deleted out from under it.
+   */
+  const [editingId, setEditingId] = useState<number | "new" | null>(null);
+  const rows = milestones.data?.items;
+  const editing: Milestone | "new" | null =
+    editingId === "new" ? "new" : rows?.find((row) => row.id === editingId) ?? null;
+  useCloseWhenReadOnly(readOnly, () => setEditingId(null));
 
   const patch = useDeliveryWrite<{ milestone: Milestone; body: MilestonePatch }, MilestoneOut>({
     run: ({ milestone, body }, ctx) =>
@@ -44,7 +58,8 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
         idempotencyKey: ctx.idempotencyKey,
       }),
     invalidate: () => projectReadKeys(projectId),
-    onSuccess: () => setEditing(null),
+    projectId,
+    onSuccess: () => setEditingId(null),
   });
 
   const remove = useDeliveryWrite<Milestone, DeletedOut>({
@@ -54,6 +69,7 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
         idempotencyKey: ctx.idempotencyKey,
       }),
     invalidate: () => projectReadKeys(projectId),
+    projectId,
   });
 
   return (
@@ -64,7 +80,7 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
           readOnly ? null : (
             <ActionButton
               action={project.data?.allowed_actions?.["milestone.create"]}
-              onClick={() => setEditing("new")}
+              onClick={() => setEditingId("new")}
             >
               New milestone
             </ActionButton>
@@ -85,7 +101,7 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
                       milestone={milestone}
                       readOnly={readOnly}
                       pending={patch.pending || remove.pending}
-                      onEdit={() => setEditing(milestone)}
+                      onEdit={() => setEditingId(milestone.id)}
                       onToggle={() =>
                         void patch.submit({
                           milestone,
@@ -107,10 +123,12 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
         />
       </Panel>
 
+      {/* Gated on the shell, not only on the launch button: a dialog opened at
+          a desktop width keeps its Save control through a rotation otherwise. */}
       <MilestoneDialog
         projectId={projectId}
-        target={editing}
-        onClose={() => setEditing(null)}
+        target={readOnly ? null : editing}
+        onClose={() => setEditingId(null)}
         onPatch={(body) => {
           if (editing && editing !== "new") void patch.submit({ milestone: editing, body });
         }}
@@ -198,6 +216,7 @@ function MilestoneDialog({
   const create = useDeliveryWrite<{ title: string; description: string; due_date: string | null; sort_order: number }, MilestoneOut>({
     run: (body, ctx) => deliveryApi.createMilestone(projectId, body, { idempotencyKey: ctx.idempotencyKey }),
     invalidate: () => projectReadKeys(projectId),
+    projectId,
     onSuccess: () => onClose(),
   });
 

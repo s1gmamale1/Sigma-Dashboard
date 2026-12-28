@@ -91,6 +91,11 @@ const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => 
   return json(404, { detail: "Not found" });
 });
 
+function lastCandidateRead(): string {
+  const reads = candidateReads();
+  return reads.length === 0 ? "" : reads[reads.length - 1].url;
+}
+
 function candidateReads(): Call[] {
   return calls.filter((call) => call.method === "GET" && call.url.includes("/member-candidates"));
 }
@@ -219,6 +224,21 @@ describe("the member picker", () => {
     expect(post.headers.get("idempotency-key")).toBeTruthy();
     expect(post.headers.get("if-match")).toBeNull();
     expect(JSON.parse(String(post.body))).toEqual({ user_id: 9, kind: "member" });
+  });
+
+  /* Review Minor 1: Clear emptied the input and then searched with the draft
+     this render had already captured, so the filtered query and the Clear
+     button both stayed. */
+  it("drops the applied query when the search is cleared", async () => {
+    mount(form());
+    fireEvent.change(await screen.findByLabelText("Search accounts"), { target: { value: "shirin" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    await waitFor(() => expect(lastCandidateRead()).toContain("q=shirin"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+
+    await waitFor(() => expect(lastCandidateRead()).not.toContain("q="));
+    expect(screen.queryByRole("button", { name: "Clear" })).toBeNull();
   });
 
   it("re-reads the candidates after a membership change", async () => {

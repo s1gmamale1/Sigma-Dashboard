@@ -23,7 +23,7 @@ import {
 } from "../../../lib/deliveryApi";
 import type { ProgressOut, TaskOut, TaskRefs } from "../../../lib/deliveryApi";
 import { formatTimestamp } from "../../w3/primitives";
-import { ActionButton, Dialog, useMobileReadOnly } from "../shared";
+import { ActionButton, Dialog, useCloseWhenReadOnly, useMobileReadOnly } from "../shared";
 import { Panel, WriteNotice } from "./parts";
 
 const HISTORY_LIMIT = 5;
@@ -33,10 +33,17 @@ export interface ScopeEditorProps {
   progress: ProgressOut;
 }
 
-/** What a reason dialog is currently collecting a reason for. */
+/**
+ * What a reason dialog is currently collecting a reason for.
+ *
+ * A task intent names the task's **id**, not a copy of the row: these writes
+ * are guarded on the task's own `version`, and a 412 refetches the list under
+ * the open dialog — a snapshot would keep naming the version the server has
+ * moved past, press after press.
+ */
 type Intent =
   | { kind: "baseline" }
-  | { kind: "commit" | "uncommit"; task: TaskRefs };
+  | { kind: "commit" | "uncommit"; taskId: number };
 
 export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
   const project = useProject(projectId);
@@ -48,6 +55,11 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
   const tasks = useProjectTasks(projectId, taskParams);
   const historyParams = useMemo(() => ({ limit: HISTORY_LIMIT, offset: 0 }), []);
   const history = useProjectActivity(projectId, historyParams);
+  /** The row the open intent is about, as the last read left it. */
+  const intentTask: TaskRefs | null =
+    intent && intent.kind !== "baseline"
+      ? tasks.data?.items.find((task) => task.id === intent.taskId) ?? null
+      : null;
 
   const baseline = useDeliveryWrite<{ reason: string }, unknown>({
     run: (body, ctx) =>
@@ -56,6 +68,7 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
         idempotencyKey: ctx.idempotencyKey,
       }),
     invalidate: () => projectReadKeys(projectId),
+    projectId,
     onSuccess: () => closeDialog(),
   });
 
@@ -67,6 +80,7 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
         : deliveryApi.uncommitTask(projectId, task.id, { reason: text }, ctxHeaders);
     },
     invalidate: () => projectReadKeys(projectId),
+    projectId,
     onSuccess: () => closeDialog(),
   });
 
@@ -74,6 +88,8 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
     setIntent(null);
     setReason("");
   }
+
+  useCloseWhenReadOnly(readOnly, closeDialog);
 
   const pending = baseline.pending || scopeTask.pending;
 
@@ -83,7 +99,9 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
       void baseline.submit({ reason: reason.trim() });
       return;
     }
-    void scopeTask.submit({ task: intent.task, commit: intent.kind === "commit", reason: reason.trim() });
+    // The row may have been refused or deleted while the dialog was open.
+    if (!intentTask) return;
+    void scopeTask.submit({ task: intentTask, commit: intent.kind === "commit", reason: reason.trim() });
   };
 
   return (
@@ -120,7 +138,7 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
                   action={task.allowed_actions?.["task.uncommit"]}
                   pending={pending}
                   className="action action--quiet"
-                  onClick={() => { setReason(""); setIntent({ kind: "uncommit", task }); }}
+                  onClick={() => { setReason(""); setIntent({ kind: "uncommit", taskId: task.id }); }}
                 >
                   Take out of scope
                 </ActionButton>
@@ -129,7 +147,7 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
                   action={task.allowed_actions?.["task.commit"]}
                   pending={pending}
                   className="action action--quiet"
-                  onClick={() => { setReason(""); setIntent({ kind: "commit", task }); }}
+                  onClick={() => { setReason(""); setIntent({ kind: "commit", taskId: task.id }); }}
                 >
                   Commit to scope
                 </ActionButton>
@@ -159,7 +177,7 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
       )}
 
       <Dialog
-        open={intent !== null}
+        open={intent !== null && !readOnly && (intent.kind === "baseline" || intentTask !== null)}
         title={
           intent?.kind === "baseline"
             ? "Set the scope baseline"

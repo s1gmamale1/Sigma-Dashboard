@@ -21,7 +21,7 @@
  * There is no text search: `/tasks` has none, and a client-side filter would
  * search the page rather than the project.
  */
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 
 import NotFoundPage from "../../../routes/NotFoundPage";
@@ -59,6 +59,7 @@ import {
   countLabel,
   deliveryMessage,
   resolveAction,
+  useCloseWhenReadOnly,
   useMobileReadOnly,
 } from "../shared";
 import "./work.css";
@@ -118,32 +119,34 @@ interface TaskWrites {
  */
 function useTaskWrites(projectId: number): TaskWrites {
   const invalidate = () => projectReadKeys(projectId);
+  // Which project a refused write conceals: this one, never the whole area.
+  const options = { invalidate, projectId };
   return {
     patch: useDeliveryWrite<{ task: TaskRefs; body: TaskPatch }, TaskOut>({
       run: (v, ctx) =>
         deliveryApi.patchTask(projectId, v.task.id, v.body, { ifMatch: v.task.version, idempotencyKey: ctx.idempotencyKey }),
-      invalidate,
+      ...options,
     }),
     create: useDeliveryWrite<{ body: TaskCreate }, TaskOut>({
       // A create guards nothing, so it carries no `If-Match`; the key alone is
       // what makes a retry after a timeout safe.
       run: (v, ctx) => deliveryApi.createTask(projectId, v.body, { idempotencyKey: ctx.idempotencyKey }),
-      invalidate,
+      ...options,
     }),
     submit: useDeliveryWrite<{ task: TaskRefs; note: string }, TaskOut>({
       run: (v, ctx) =>
         deliveryApi.submitTask(projectId, v.task.id, { note: v.note }, { ifMatch: v.task.version, idempotencyKey: ctx.idempotencyKey }),
-      invalidate,
+      ...options,
     }),
     accept: useDeliveryWrite<{ task: TaskRefs; note: string }, TaskOut>({
       run: (v, ctx) =>
         deliveryApi.acceptTask(projectId, v.task.id, { note: v.note }, { ifMatch: v.task.version, idempotencyKey: ctx.idempotencyKey }),
-      invalidate,
+      ...options,
     }),
     reopen: useDeliveryWrite<{ task: TaskRefs; reason: string }, TaskOut>({
       run: (v, ctx) =>
         deliveryApi.reopenTask(projectId, v.task.id, { reason: v.reason }, { ifMatch: v.task.version, idempotencyKey: ctx.idempotencyKey }),
-      invalidate,
+      ...options,
     }),
     commit: useDeliveryWrite<{ task: TaskRefs; reason: string; on: boolean }, TaskOut>({
       run: (v, ctx) => {
@@ -152,7 +155,7 @@ function useTaskWrites(projectId: number): TaskWrites {
           ? deliveryApi.commitTask(projectId, v.task.id, { reason: v.reason }, headers)
           : deliveryApi.uncommitTask(projectId, v.task.id, { reason: v.reason }, headers);
       },
-      invalidate,
+      ...options,
     }),
   };
 }
@@ -164,7 +167,24 @@ function useTaskWrites(projectId: number): TaskWrites {
  * of the layout while empty (`:empty` in the sheet) so no gapped grid parent
  * pays a track for it.
  */
-function WriteNotice({ write, label }: { write: { error: unknown; retry: () => unknown }; label: string }) {
+function WriteNotice({
+  write,
+  label,
+  onRetry,
+}: {
+  write: { error: unknown; retry: () => unknown };
+  label: string;
+  /**
+   * What the retry runs instead of the bare `write.retry()`.
+   *
+   * A retry that succeeds is the same outcome as the first attempt succeeding,
+   * so a caller whose completion is more than "the write landed" — a dialog
+   * that has to empty its fields and close — hands that whole handler in here.
+   * Without it a successful retry left the dialog open with its Create button
+   * live, and the next press was a *new* intent the server has no receipt for.
+   */
+  onRetry?: () => void;
+}) {
   const detail = deliveryMessage(write.error);
   return (
     <div className="delivery-work__notice" role="alert" data-label={label}>
@@ -173,7 +193,11 @@ function WriteNotice({ write, label }: { write: { error: unknown; retry: () => u
           <p className="delivery-work__notice-text">{detail.message}</p>
           {detail.hint ? <p className="support">{detail.hint}</p> : null}
           {detail.retryable ? (
-            <button type="button" className="action action--quiet" onClick={() => void write.retry()}>
+            <button
+              type="button"
+              className="action action--quiet"
+              onClick={() => (onRetry ? onRetry() : void write.retry())}
+            >
               Try again
             </button>
           ) : null}
@@ -194,8 +218,13 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
   const [assigneeId, setAssigneeId] = useState<number | null>(null);
   const [committed, setCommitted] = useState<boolean | null>(null);
   const [creating, setCreating] = useState(false);
-  const [accepting, setAccepting] = useState<TaskRefs | null>(null);
-  const [reopening, setReopening] = useState<TaskRefs | null>(null);
+  /**
+   * What a decision dialog is deciding on is a task **id**, never a copy of the
+   * card: a snapshot keeps disclosing a record the server has since refused,
+   * and keeps naming the version a 412's refetch has already replaced.
+   */
+  const [acceptingId, setAcceptingId] = useState<number | null>(null);
+  const [reopeningId, setReopeningId] = useState<number | null>(null);
 
   const params = useMemo<Omit<TaskListParams, "limit" | "offset">>(
     () => ({
@@ -214,6 +243,48 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
   const members = useProjectMembers(projectId);
   const project = useProject(projectId);
   const writes = useTaskWrites(projectId);
+
+  const loaded = tasks.data?.items;
+  const byId = (taskId: number | null) =>
+    taskId === null ? null : loaded?.find((task) => task.id === taskId) ?? null;
+  const accepting = byId(acceptingId);
+  const reopening = byId(reopeningId);
+  const closeDialogs = useCallback(() => {
+    setCreating(false);
+    setAcceptingId(null);
+    setReopeningId(null);
+  }, []);
+  // The breakpoint hides every write control, so it also dismisses the ones
+  // already open: a dialog opened at a desktop width is a write control.
+  useCloseWhenReadOnly(readOnly, closeDialogs);
+
+  /**
+   * The card a move has just been asked for, so the keyboard can follow it.
+   *
+   * A move is a PATCH of `status`, and the refetch behind it puts the card in
+   * another column — which unmounts the button that was pressed, leaving a
+   * keyboard-only visitor on `<body>` with no way back to the card they moved.
+   */
+  const [followTaskId, setFollowTaskId] = useState<number | null>(null);
+  const followRef = useRef<number | null>(null);
+  followRef.current = followTaskId;
+  useEffect(() => {
+    const taskId = followRef.current;
+    if (taskId === null) return;
+    // Only when the press really did cost the keyboard its place. Anywhere else
+    // — the button survived because the card did not change column, or the
+    // visitor has moved on — there is nothing to restore, and the request is
+    // dropped so no later read can pull focus back to this card.
+    if (document.activeElement !== null && document.activeElement !== document.body) {
+      setFollowTaskId(null);
+      return;
+    }
+    const card = document.querySelector<HTMLElement>(`[data-task-card="${taskId}"]`);
+    const target = card?.querySelector<HTMLElement>("a[href], button") ?? null;
+    if (!target) return;
+    target.focus();
+    setFollowTaskId(null);
+  }, [loaded]);
 
   /** A filter change starts the board again: a wider page of the old filter is
       not a page of the new one. */
@@ -273,8 +344,9 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
                             task={task}
                             readOnly={readOnly}
                             writes={writes}
-                            onAccept={() => setAccepting(task)}
-                            onReopen={() => setReopening(task)}
+                            onAccept={() => setAcceptingId(task.id)}
+                            onReopen={() => setReopeningId(task.id)}
+                            onMove={() => setFollowTaskId(task.id)}
                           />
                         ))}
                       </ul>
@@ -299,25 +371,27 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
         members={members.data}
         write={writes.create}
       />
+      {/* Open while the *live* board still has the row, and never while the
+          shell is read-only. */}
       <AcceptDialog
-        open={accepting !== null}
+        open={accepting !== null && !readOnly}
         taskTitle={accepting?.title ?? ""}
-        onClose={() => setAccepting(null)}
+        onClose={() => setAcceptingId(null)}
         pending={writes.accept.pending}
         error={writes.accept.error}
-        onRetry={() => void writes.accept.retry()}
+        onRetry={async () => (await writes.accept.retry()).ok}
         onConfirm={async (note) => {
           if (!accepting) return false;
           return (await writes.accept.submit({ task: accepting, note })).ok;
         }}
       />
       <ReopenDialog
-        open={reopening !== null}
+        open={reopening !== null && !readOnly}
         taskTitle={reopening?.title ?? ""}
-        onClose={() => setReopening(null)}
+        onClose={() => setReopeningId(null)}
         pending={writes.reopen.pending}
         error={writes.reopen.error}
-        onRetry={() => void writes.reopen.retry()}
+        onRetry={async () => (await writes.reopen.retry()).ok}
         onConfirm={async (reason) => {
           if (!reopening) return false;
           return (await writes.reopen.submit({ task: reopening, reason })).ok;
@@ -441,12 +515,15 @@ function BoardCard({
   writes,
   onAccept,
   onReopen,
+  onMove,
 }: {
   task: TaskRefs;
   readOnly: boolean;
   writes: TaskWrites;
   onAccept: () => void;
   onReopen: () => void;
+  /** Told before the PATCH goes out, so the board can follow the card. */
+  onMove: () => void;
 }) {
   /**
    * A move is a PATCH of `status`, which the contract allows only into `todo`
@@ -462,7 +539,9 @@ function BoardCard({
     : [];
 
   return (
-    <li className="d-card delivery-board__card">
+    /* Named so the board can find this card again after a move has taken its
+       old position — and with it the control that was pressed — away. */
+    <li className="d-card delivery-board__card" data-task-card={task.id}>
       <div className="delivery-board__card-head">
         <h4 className="delivery-board__card-title">
           <Link to={String(task.id)}>{task.title}</Link>
@@ -490,6 +569,7 @@ function BoardCard({
               aria-disabled={writes.patch.pending ? true : undefined}
               onClick={() => {
                 if (writes.patch.pending) return;
+                onMove();
                 void writes.patch.submit({ task, body: { status: target } });
               }}
             >
@@ -546,6 +626,23 @@ function CreateTaskDialog({
   const weightNumber = Number(weight);
   const usable = title.trim().length > 0 && Number.isFinite(weightNumber);
 
+  /**
+   * What finishing this intent means — emptied fields and a closed dialog.
+   *
+   * The retry below runs the *same* handler: a retried create that lands is a
+   * created task, and leaving the dialog open with Create still live invited a
+   * second press, which is a new intent under a new key and so a second task.
+   */
+  const complete = (result: { ok: boolean }) => {
+    if (!result.ok) return;
+    setTitle("");
+    setDescription("");
+    setWeight("1");
+    setMilestoneId("");
+    setAssigneeId("");
+    onClose();
+  };
+
   const send = () => {
     if (write.pending || !usable) return;
     void write
@@ -558,15 +655,12 @@ function CreateTaskDialog({
           assignee_user_id: assigneeId === "" ? null : Number(assigneeId),
         },
       })
-      .then((result) => {
-        if (!result.ok) return;
-        setTitle("");
-        setDescription("");
-        setWeight("1");
-        setMilestoneId("");
-        setAssigneeId("");
-        onClose();
-      });
+      .then(complete);
+  };
+
+  const again = () => {
+    if (write.pending) return;
+    void write.retry().then(complete);
   };
 
   return (
@@ -664,7 +758,7 @@ function CreateTaskDialog({
         </select>
         {fields.assignee_user_id ? <p className="d-field__error">{fields.assignee_user_id}</p> : null}
       </div>
-      <WriteNotice write={write} label="create" />
+      <WriteNotice write={write} label="create" onRetry={again} />
     </Dialog>
   );
 }
@@ -684,6 +778,14 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
   const [accepting, setAccepting] = useState(false);
   const [reopening, setReopening] = useState(false);
   const [scoping, setScoping] = useState(false);
+  // Read-only is read-only for what is already open too, not only for the
+  // controls that open it.
+  useCloseWhenReadOnly(readOnly, () => {
+    setEditing(false);
+    setAccepting(false);
+    setReopening(false);
+    setScoping(false);
+  });
 
   if (task.denied) return <NotFoundPage />;
 
@@ -809,25 +911,25 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
             ) : null}
 
             <AcceptDialog
-              open={accepting}
+              open={accepting && !readOnly}
               taskTitle={data.title}
               onClose={() => setAccepting(false)}
               pending={writes.accept.pending}
               error={writes.accept.error}
-              onRetry={() => void writes.accept.retry()}
+              onRetry={async () => (await writes.accept.retry()).ok}
               onConfirm={async (note) => (await writes.accept.submit({ task: data, note })).ok}
             />
             <ReopenDialog
-              open={reopening}
+              open={reopening && !readOnly}
               taskTitle={data.title}
               onClose={() => setReopening(false)}
               pending={writes.reopen.pending}
               error={writes.reopen.error}
-              onRetry={() => void writes.reopen.retry()}
+              onRetry={async () => (await writes.reopen.retry()).ok}
               onConfirm={async (reason) => (await writes.reopen.submit({ task: data, reason })).ok}
             />
             <ScopeDialog
-              open={scoping}
+              open={scoping && !readOnly}
               committed={data.committed}
               onClose={() => setScoping(false)}
               write={writes.commit}

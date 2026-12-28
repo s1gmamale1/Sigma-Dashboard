@@ -39,6 +39,7 @@ export function ProjectEditDialog({ open, project, version, onClose }: ProjectEd
     run: (body, ctx) =>
       deliveryApi.patchProject(project.id, body, { ifMatch: version, idempotencyKey: ctx.idempotencyKey }),
     invalidate: () => projectReadKeys(project.id),
+    projectId: project.id,
     onSuccess: () => onClose(),
   });
 

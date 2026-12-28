@@ -56,8 +56,8 @@ import type {
   SchemaTaskPatch,
   SchemaTaskRefs,
 } from "@contracts/api";
-import { ApiError, apiFetch, parseETagVersion } from "./api";
-import { readScope, useScopedQuery } from "./w3Api";
+import { AUTH_STATE_HEADER_NAME, ApiError, apiFetch, parseETagVersion } from "./api";
+import { readScope, useRefusalHandler, useScopedQuery } from "./w3Api";
 import { useAuth } from "./auth";
 
 /* -------------------------------------------------------------------------- */
@@ -214,6 +214,59 @@ async function call<T>(path: string, options: CallOptions = {}): Promise<Deliver
 }
 
 /**
+ * One delivery read whose body is bytes, bounded the same way `call` is.
+ *
+ * Written out rather than routed through `apiFetch` because that module's
+ * success path is the `{data, meta, error}` envelope, and an image is not one.
+ * Everything else is deliberately identical: `credentials: "include"` (ADR
+ * 0003 — the cookie is the credential, and there is no signed URL for these
+ * bytes), no Authorization header, one deadline over the response and the body
+ * together, and a refusal raised as an `ApiError` with its status and its
+ * `X-Sigma-Auth-State` so the caller can conceal and reconcile like any other.
+ */
+async function readBytes(path: string, signal?: AbortSignal): Promise<Blob> {
+  const controller = new AbortController();
+  const forwardAbort = () => controller.abort(signal?.reason);
+  signal?.throwIfAborted();
+  signal?.addEventListener("abort", forwardAbort, { once: true });
+  let expired = false;
+  const deadline = setTimeout(() => {
+    expired = true;
+    controller.abort();
+  }, DELIVERY_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${BASE}${path}`, {
+      method: "GET",
+      headers: { Accept: "image/*" },
+      credentials: "include",
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      // Let go of a body nobody will read, so it does not hold its connection
+      // open behind a status we have already acted on.
+      try {
+        void Promise.resolve(response.body?.cancel?.()).catch(() => {});
+      } catch {
+        /* Nothing to release. */
+      }
+      throw new ApiError(`Request failed with status ${response.status}.`, {
+        status: response.status,
+        code: response.status === 404 ? "not_found" : response.status === 401 ? "unauthenticated" : "api_error",
+        authState: response.headers?.get?.(AUTH_STATE_HEADER_NAME.toLowerCase()) ?? undefined,
+      });
+    }
+    return await response.blob();
+  } catch (error) {
+    if (expired && !signal?.aborted) throw timedOut(path);
+    if (error instanceof ApiError) throw error;
+    throw new ApiError("Could not reach the Sigma API.", { status: 0, code: "network_error" });
+  } finally {
+    clearTimeout(deadline);
+    signal?.removeEventListener("abort", forwardAbort);
+  }
+}
+
+/**
  * Takes an `object` rather than an index-signature record so the typed param
  * interfaces below pass without each gaining a catch-all key — a catch-all is
  * what would let a misspelled filter reach the server unnoticed.
@@ -358,8 +411,16 @@ export const deliveryApi = {
     call<TaskDetail>(`/projects/${projectId}/tasks/${taskId}${query(params)}`, { signal, shape: (data) => expectRecord(data, "id") }),
   reviews: (params: ReviewListParams = {}, signal?: AbortSignal) =>
     call<ReviewList>(`/reviews${query(params)}`, { signal, shape: expectList }),
-  icon: (projectId: number, signal?: AbortSignal) =>
-    call<IconDetail>(`/projects/${projectId}/icon`, { signal, shape: (data) => expectRecord(data, "byte_size") }),
+  /**
+   * The icon's **bytes**. `GET /{id}/icon` answers an image, not an envelope —
+   * the metadata a screen shows comes with the project record's `icon` field —
+   * so this is the one read that cannot go through `apiFetch`, which validates
+   * a JSON envelope on every 2xx. What it does share is everything that matters:
+   * the session cookie, the 15-second deadline over the response *and* its
+   * body, and an `ApiError` carrying the status and `X-Sigma-Auth-State` so a
+   * refusal reaches the same handling every other delivery call's does.
+   */
+  iconBytes: (projectId: number, signal?: AbortSignal) => readBytes(`/projects/${projectId}/icon`, signal),
 
   /* writes — project. The create carries `Idempotency-Key` only: there is no
      project row to guard yet, which is §3.0.3's one lock-order exemption. */
@@ -564,18 +625,57 @@ export function projectReadKeys(projectId: number): readonly (readonly unknown[]
 
 export const DELIVERY_NAMESPACE = "w5";
 
+/**
+ * The read families whose key names one project: `[family, projectId, …]`.
+ *
+ * Every delivery read lives in the one `projects` area, so the area is not the
+ * unit a refusal is about — the project is. A 404 for project 999 is the
+ * generic "no access or no such project" for *that* project and says nothing
+ * about project 12, which is why the burial below is narrowed to the keys that
+ * name the refused project. `projects` and `reviews` are deliberately absent:
+ * both span projects, so a refusal on either really is the area's.
+ */
+const PROJECT_SCOPED_READS = new Set([
+  "project", "progress", "milestones", "members", "member-candidates", "activity", "tasks", "task", "icon",
+]);
+
+/** The project a cache key is about, or null when the key spans projects. */
+function projectOfKey(key: readonly unknown[]): number | null {
+  if (typeof key[0] !== "string" || !PROJECT_SCOPED_READS.has(key[0])) return null;
+  return typeof key[1] === "number" ? key[1] : null;
+}
+
+/** "Bury only what belongs to this project" — see `conceal` in `w3Api`. */
+function withinProject(projectId: number) {
+  return (relativeKey: readonly unknown[]) => projectOfKey(relativeKey) === projectId;
+}
+
+/**
+ * The refusal handling every delivery call shares: concealment scoped to the
+ * project when the caller names one, the session reconciliation and the
+ * password-change route-away. Used by the write hook and by the icon's binary
+ * read, which is not a React Query read and so cannot inherit it from one.
+ */
+export function useDeliveryRefusal() {
+  const handle = useRefusalHandler(DELIVERY_NAMESPACE, "projects");
+  return (error: unknown, projectId?: number | null): boolean =>
+    handle(error, typeof projectId === "number" ? withinProject(projectId) : undefined);
+}
+
 /** One delivery read. `enabled=false` asks nothing at all. */
 function useDeliveryQuery<T>(
   key: readonly unknown[],
   fetcher: (signal: AbortSignal) => Promise<DeliveryResponse<T>>,
   enabled = true,
 ) {
+  const projectId = projectOfKey(key);
   const query = useScopedQuery<DeliveryResponse<T>>(
     DELIVERY_NAMESPACE,
     "projects",
     key,
     async (signal) => fetcher(signal),
     enabled,
+    projectId === null ? undefined : withinProject(projectId),
   );
   return {
     ...query,
@@ -770,6 +870,16 @@ export interface UseDeliveryWriteOptions<V, T> {
    */
   invalidate?: (vars: V, data: T) => readonly (readonly unknown[])[];
   onSuccess?: (result: WriteSuccess<T>, vars: V) => void;
+  /**
+   * The project this write is about, when it is about one. A function where
+   * only the variables know — the Reviews queue writes across projects.
+   *
+   * It is what a refusal is scoped to: a 403/404 on a write against project 12
+   * buries project 12's cached reads and leaves every other project alone. A
+   * write with no project — `POST /projects` — leaves it unset, and a refusal
+   * there is the area's.
+   */
+  projectId?: number | null | ((vars: V) => number | null);
 }
 
 export interface DeliveryWrite<V, T> {
@@ -780,7 +890,10 @@ export interface DeliveryWrite<V, T> {
   unknown: boolean;
   data: T | null;
   submit: (vars: V) => Promise<WriteResult<T>>;
-  /** Re-send the last intent with the **same** `Idempotency-Key`. */
+  /**
+   * Re-send the last intent: the **same** `Idempotency-Key`, and the same
+   * request it was minted for — the same target, body and `If-Match`.
+   */
   retry: () => Promise<WriteResult<T>>;
   reset: () => void;
 }
@@ -803,7 +916,7 @@ export interface DeliveryWrite<V, T> {
  *   with `aria-disabled` cannot double-submit.
  */
 export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): DeliveryWrite<V, T> {
-  const { run, invalidate, onSuccess } = options;
+  const { run, invalidate, onSuccess, projectId } = options;
   const client = useQueryClient();
   const { user, isMocked } = useAuth();
   const preview = isMocked || user?.isMocked === true;
@@ -811,8 +924,15 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
   const [error, setError] = useState<ApiError | null>(null);
   const [data, setData] = useState<T | null>(null);
   const pendingRef = useRef(false);
-  /** The intent in flight or last settled: its variables and its one key. */
-  const intentRef = useRef<{ vars: V; key: string } | null>(null);
+  /**
+   * The intent in flight or last settled: its variables, its one key, and the
+   * very function that performed it. The function matters as much as the key:
+   * a screen closes over the version it was holding when the person pressed,
+   * so re-running the *current* one would send a newer `If-Match` under a key
+   * minted for the older request — and if the first attempt did commit, that
+   * second request would overwrite whatever landed in between.
+   */
+  const intentRef = useRef<{ vars: V; key: string; run: UseDeliveryWriteOptions<V, T>["run"] } | null>(null);
   // Read through refs so `submit` stays stable across renders: a control that
   // holds focus while pending must not be re-created mid-press.
   const runRef = useRef(run);
@@ -821,6 +941,13 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
   invalidateRef.current = invalidate;
   const onSuccessRef = useRef(onSuccess);
   onSuccessRef.current = onSuccess;
+  // Through a ref like the rest: `submit` stays stable across renders, because
+  // a control that holds focus while pending must not be re-created mid-press.
+  const refusal = useDeliveryRefusal();
+  const refusalRef = useRef(refusal);
+  refusalRef.current = refusal;
+  const projectIdRef = useRef(projectId);
+  projectIdRef.current = projectId;
 
   const scope = readScope(DELIVERY_NAMESPACE, user, preview, "projects");
 
@@ -837,16 +964,16 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
   );
 
   const perform = useCallback(
-    async (vars: V, key: string): Promise<WriteResult<T>> => {
+    async (vars: V, key: string, send: UseDeliveryWriteOptions<V, T>["run"]): Promise<WriteResult<T>> => {
       // A control that keeps focus while pending stays clickable on purpose
       // (aria-disabled, not disabled), so the refusal lives here.
       if (pendingRef.current) return { ok: false, error: inFlight(), unknown: false };
       pendingRef.current = true;
-      intentRef.current = { vars, key };
+      intentRef.current = { vars, key, run: send };
       setStatus("pending");
       setError(null);
       try {
-        const response = await runRef.current(vars, { idempotencyKey: key });
+        const response = await send(vars, { idempotencyKey: key });
         const result: WriteSuccess<T> = { ok: true, ...response };
         setData(response.data);
         setStatus("success");
@@ -860,6 +987,17 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
             : new ApiError("The write could not be completed.", { status: 0, code: "network_error" });
         setError(apiError);
         setStatus("error");
+        // A refusal is not an ordinary error: a 401 ends the session every
+        // cached record was read under, the password-change 403 is about the
+        // account, and a 403/404 refuses the object this write named. Each one
+        // buries what it refuses and reconciles, exactly as a refused read
+        // does — otherwise the records the server just refused stay on screen
+        // behind the error, and nobody asks who is still signed in. Nothing is
+        // invalidated afterwards: a refetch would re-ask for what was refused.
+        const subject = projectIdRef.current;
+        if (refusalRef.current(apiError, typeof subject === "function" ? subject(vars) : subject)) {
+          return { ok: false, error: apiError, unknown: false };
+        }
         // 412/428 mean the record moved on: refetch so the screen stops showing
         // the version the write was refused for. A refusal the server answered
         // changed nothing else, so nothing else is invalidated.
@@ -874,12 +1012,14 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
     [refetch],
   );
 
-  const submit = useCallback((vars: V) => perform(vars, newIdempotencyKey()), [perform]);
+  // A new press is a new intent, so it takes a fresh key and the call as the
+  // screen means it *now*.
+  const submit = useCallback((vars: V) => perform(vars, newIdempotencyKey(), runRef.current), [perform]);
 
   const retry = useCallback(() => {
     const intent = intentRef.current;
     if (!intent) return Promise.resolve<WriteResult<T>>({ ok: false, error: nothingToRetry(), unknown: false });
-    return perform(intent.vars, intent.key);
+    return perform(intent.vars, intent.key, intent.run);
   }, [perform]);
 
   const reset = useCallback(() => {

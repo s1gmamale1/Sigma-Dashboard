@@ -23,8 +23,31 @@ export interface DecisionDialogProps {
   onConfirm: (text: string) => Promise<boolean>;
   pending: boolean;
   error: unknown;
-  /** Re-sends the same request with the same key, for an unknown outcome. */
-  onRetry?: () => void;
+  /**
+   * Re-sends the same request with the same key, for an unknown outcome.
+   *
+   * It resolves like `onConfirm`: true when the retry succeeded, so the dialog
+   * closes on it. A retry that silently left the dialog open with its confirm
+   * button live was an invitation to press again — and a second press is a new
+   * intent with a new key, which the server has no receipt for.
+   */
+  onRetry?: () => Promise<boolean> | void;
+}
+
+/**
+ * The retry, wired to finish the intent it re-sends: a retry that succeeds is
+ * the same outcome as a confirm that succeeded, so it closes the dialog.
+ */
+function retryThenClose(
+  onRetry: DecisionDialogProps["onRetry"],
+  onClose: () => void,
+): (() => void) | undefined {
+  if (!onRetry) return undefined;
+  return () => {
+    void Promise.resolve(onRetry()).then((done) => {
+      if (done === true) onClose();
+    });
+  };
 }
 
 function WriteProblem({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
@@ -99,7 +122,7 @@ export function AcceptDialog({ open, taskTitle, onClose, onConfirm, pending, err
         readOnly={pending}
         onChange={(event) => setNote(event.target.value)}
       />
-      <WriteProblem error={error} onRetry={onRetry} />
+      <WriteProblem error={error} onRetry={retryThenClose(onRetry, onClose)} />
     </Dialog>
   );
 }
@@ -164,7 +187,7 @@ export function ReopenDialog({ open, taskTitle, onClose, onConfirm, pending, err
           ? `${reason.length} of ${REOPEN_REASON_MAX} characters — too long to save.`
           : `${reason.length} of ${REOPEN_REASON_MAX} characters.`}
       </p>
-      <WriteProblem error={error} onRetry={onRetry} />
+      <WriteProblem error={error} onRetry={retryThenClose(onRetry, onClose)} />
     </Dialog>
   );
 }

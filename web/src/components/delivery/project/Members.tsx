@@ -36,6 +36,7 @@ export function MembersPanel({ projectId, addAction }: MembersPanelProps) {
         idempotencyKey: ctx.idempotencyKey,
       }),
     invalidate: () => projectReadKeys(projectId),
+    projectId,
   });
 
   const remove = useDeliveryWrite<Member, DeletedOut>({
@@ -45,6 +46,7 @@ export function MembersPanel({ projectId, addAction }: MembersPanelProps) {
         idempotencyKey: ctx.idempotencyKey,
       }),
     invalidate: () => projectReadKeys(projectId),
+    projectId,
   });
 
   return (

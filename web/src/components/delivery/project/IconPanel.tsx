@@ -15,14 +15,11 @@
  */
 import { useEffect, useRef, useState } from "react";
 
-import { ApiError } from "../../../lib/api";
-import { deliveryApi, projectReadKeys, useDeliveryWrite } from "../../../lib/deliveryApi";
+import { ApiError, isPasswordChangeRequired } from "../../../lib/api";
+import { deliveryApi, projectReadKeys, useDeliveryRefusal, useDeliveryWrite } from "../../../lib/deliveryApi";
 import type { DeletedOut, IconDetail, IconUploaded } from "../../../lib/deliveryApi";
 import { ActionButton } from "../shared";
 import { WriteNotice } from "./parts";
-
-/** The same prefix `lib/deliveryApi` calls every delivery route under. */
-const BASE = "/api/v1/platform";
 
 /** The client-side hint. The server's own cap is what actually decides. */
 const SIZE_HINT_BYTES = 2 * 1024 * 1024;
@@ -44,6 +41,12 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
   const [hint, setHint] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
+  // The refusal handling every delivery call shares, through a ref so the read
+  // effect below does not re-run on each render of this panel.
+  const refusal = useDeliveryRefusal();
+  const refusalRef = useRef(refusal);
+  refusalRef.current = refusal;
+
   // Re-fetched whenever the icon's own version changes — a replacement has new
   // bytes behind the same URL, and the browser may not re-ask for them.
   const stamp = icon ? `${icon.version}:${icon.sha256}` : null;
@@ -60,17 +63,30 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
     const controller = new AbortController();
     void (async () => {
       try {
-        const response = await fetch(`${BASE}/projects/${projectId}/icon`, {
-          credentials: "include",
-          signal: controller.signal,
-        });
-        if (!response.ok) return;
-        const blob = await response.blob();
+        // The shared bounded read: the same 15-second deadline over the
+        // response *and* its body as every other delivery call, so a stalled
+        // proxy cannot leave this request pending until the panel unmounts.
+        const blob = await deliveryApi.iconBytes(projectId, controller.signal);
         if (revoked) return;
         url = URL.createObjectURL(blob);
         setObjectUrl(url);
-      } catch {
-        // A refused or unreachable icon is simply no icon: the monogram shows.
+      } catch (error) {
+        if (revoked) return;
+        // A 401, or the 403 that means this account owes a password change, is
+        // about the session and not about this image: it buries the delivery
+        // cache and asks who is signed in, exactly as a refused read does.
+        //
+        // A 403/404 is **not** forwarded as a project refusal: this route
+        // answers one indistinguishable 404 for "no access *or* no icon"
+        // (`icon_routes.read_project_icon`), and the project header beside this
+        // panel has already been read successfully. Concealing the project over
+        // a deleted icon would hide a record the server is still serving.
+        if (error instanceof ApiError && (error.status === 401 || isPasswordChangeRequired(error))) {
+          refusalRef.current(error);
+          return;
+        }
+        // Anything else — refused bytes, a timeout, an unreachable API — is
+        // simply no icon: the monogram shows.
       }
     })();
     return () => {
@@ -88,12 +104,14 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
         idempotencyKey: ctx.idempotencyKey,
       }),
     invalidate: () => projectReadKeys(projectId),
+    projectId,
   });
 
   const remove = useDeliveryWrite<void, DeletedOut>({
     run: (_vars, ctx) =>
       deliveryApi.deleteIcon(projectId, { ifMatch: projectVersion, idempotencyKey: ctx.idempotencyKey }),
     invalidate: () => projectReadKeys(projectId),
+    projectId,
   });
 
   const onPick = (file: File | null) => {

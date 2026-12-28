@@ -14,7 +14,7 @@ import { Link } from "react-router-dom";
 
 import { useProjects } from "../../../lib/deliveryApi";
 import type { ProjectList, ProjectSummary } from "../../../lib/deliveryApi";
-import { ActionButton, countLabel, Pagination, useMobileReadOnly } from "../shared";
+import { ActionButton, countLabel, Pagination, useCloseWhenReadOnly, useMobileReadOnly } from "../shared";
 import { CreateProjectDialog } from "./CreateProjectDialog";
 import { ProgressBar, ScreenState } from "./parts";
 
@@ -27,6 +27,9 @@ export function ProjectPortfolio() {
   const [offset, setOffset] = useState(0);
   const [creating, setCreating] = useState(false);
   const readOnly = useMobileReadOnly();
+  // The breakpoint renders no write control at all, which includes a dialog
+  // that was opened before the window changed.
+  useCloseWhenReadOnly(readOnly, () => setCreating(false));
 
   // The params object is the query key, so it has to be stable across renders.
   const params = useMemo(
@@ -94,7 +97,7 @@ export function ProjectPortfolio() {
         }
       />
 
-      <CreateProjectDialog open={creating} onClose={() => setCreating(false)} />
+      <CreateProjectDialog open={creating && !readOnly} onClose={() => setCreating(false)} />
     </section>
   );
 }

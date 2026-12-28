@@ -63,6 +63,7 @@ export function AddMemberForm({ projectId, action }: AddMemberFormProps) {
   const add = useDeliveryWrite<{ user_id: number; kind: "manager" | "member" }, MemberOut>({
     run: (body, ctx) => deliveryApi.addMember(projectId, body, { idempotencyKey: ctx.idempotencyKey }),
     invalidate: () => projectReadKeys(projectId),
+    projectId,
     onSuccess: () => { setUserId(""); setKind("member"); },
   });
 
@@ -75,10 +76,16 @@ export function AddMemberForm({ projectId, action }: AddMemberFormProps) {
 
   if (!authorized) return null;
 
-  const search = () => {
+  /**
+   * Apply a query. The text is a parameter rather than read off `draft`,
+   * because Clear sets the draft and searches in the same handler — and a state
+   * setter does not change the value this closure already captured, so
+   * `search()` there re-applied the query it was meant to drop.
+   */
+  const search = (text: string = draft) => {
     setOffset(0);
     setUserId("");
-    setQ(draft.trim());
+    setQ(text.trim());
   };
 
   const submit = () => {
@@ -116,7 +123,7 @@ export function AddMemberForm({ projectId, action }: AddMemberFormProps) {
           <button
             type="button"
             className="action action--quiet"
-            onClick={() => { setDraft(""); search(); }}
+            onClick={() => { setDraft(""); search(""); }}
           >
             Clear
           </button>
