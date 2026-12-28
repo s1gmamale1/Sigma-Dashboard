@@ -13,7 +13,10 @@ What is proved here:
 
 - every refusal path exits nonzero and writes nothing at all — including an occupied
   SQLite file with a partial schema, whose table list must survive the refusal, and a
-  `dashboard.db` reached through a symlink;
+  `dashboard.db` reached through a symlink — directly, through a `..` segment behind a
+  symlinked directory (where the path the dialect opens and the path `Path.resolve`
+  reports are different files), and through a real symlink loop, all built with real
+  symlinks under `tmp_path`;
 - the freshness guard covers *every* mapped table, not a hand-written subset: a row in
   `background_jobs` or `reports` refuses, `audit_logs` refuses over anything but
   bootstrap's own single row, and a bootstrap-only database is still seedable;
@@ -344,8 +347,8 @@ def test_a_dangling_symlink_to_dashboard_db_is_refused_without_creating_it(
     """The same link, with nothing on the other end yet.
 
     This is the case that would otherwise *create* `dashboard.db`: pysqlite's default
-    `mode=rwc` follows the link and makes the target. `Path.resolve(strict=False)` reads
-    the link without requiring the target to exist, so the refusal still lands first.
+    `mode=rwc` follows the link and makes the target. `realpath` reads the link without
+    requiring the target to exist, so the refusal still lands first.
     """
     link = tmp_path / "e2e.db"
     link.symlink_to(tmp_path / "dashboard.db")
@@ -356,6 +359,153 @@ def test_a_dangling_symlink_to_dashboard_db_is_refused_without_creating_it(
     assert not (tmp_path / "dashboard.db").exists()
     # Nothing but the link itself: no database file was created on either name.
     assert sorted(p.name for p in tmp_path.iterdir()) == ["e2e.db"]
+
+
+def _dotdot_layout(tmp_path) -> tuple[Path, Path]:
+    """`r/link -> real/sub` (a symlinked *directory*) plus an `r/e2e.db` symlink.
+
+    Returns `(r, protected)`. The URL built over `r/link/../e2e.db` is the bypass: the
+    dialect's `abspath` collapses `link/..` lexically and lands back in `r/`, where the
+    link to `dashboard.db` is, while `Path.resolve` follows `link` first and lands in
+    `real/`, where nothing of that name exists.
+    """
+    r = tmp_path / "r"
+    r.mkdir()
+    (tmp_path / "real" / "sub").mkdir(parents=True)
+    (r / "link").symlink_to(tmp_path / "real" / "sub", target_is_directory=True)
+    (r / "e2e.db").symlink_to(r / "dashboard.db")
+    return r, r / "dashboard.db"
+
+
+def test_dashboard_db_reached_through_dotdot_past_a_symlinked_dir_is_refused(
+    tmp_path, monkeypatch, capsys
+):
+    """A `..` segment behind a symlinked directory must not walk past the refusal.
+
+    `os.path.abspath` — which is what the pysqlite dialect opens — is purely lexical, so
+    it deletes `link/..` *before* the kernel follows a single link; `Path.resolve` does
+    the two together and ends up somewhere else entirely. Checking the resolved spelling
+    therefore guarded a path that was never opened: this URL passed the guard and the
+    seed wrote through `r/e2e.db` into the app's own `dashboard.db`.
+    """
+    r, protected = _dotdot_layout(tmp_path)
+    engine = create_engine(f"sqlite:///{protected}")
+    try:
+        Base.metadata.create_all(bind=engine)
+    finally:
+        engine.dispose()
+    before = protected.read_bytes()
+    assert before
+
+    err = _refuse(monkeypatch, capsys, f"sqlite:///{r / 'link' / '..' / 'e2e.db'}")
+    assert "dashboard.db" in err
+    assert str(r) not in err  # the path it was given is never echoed
+    # Byte for byte: no schema added, no row written, no journal left behind.
+    assert protected.read_bytes() == before
+    assert sorted(p.name for p in r.iterdir()) == ["dashboard.db", "e2e.db", "link"]
+    assert sorted(p.name for p in (tmp_path / "real").iterdir()) == ["sub"]
+    assert sorted(p.name for p in (tmp_path / "real" / "sub").iterdir()) == []
+
+
+def test_a_dangling_dotdot_symlink_to_dashboard_db_is_refused_without_creating_it(
+    tmp_path, monkeypatch, capsys
+):
+    """The same shape with nothing on the other end of the link.
+
+    The one that actually creates the file: `mode=rwc` follows `r/e2e.db` and makes
+    `r/dashboard.db`, so the refusal has to land before the first connection.
+    """
+    r, protected = _dotdot_layout(tmp_path)
+    assert not protected.exists()
+
+    err = _refuse(monkeypatch, capsys, f"sqlite:///{r / 'link' / '..' / 'e2e.db'}")
+    assert "dashboard.db" in err
+    assert not protected.exists()
+    assert sorted(p.name for p in r.iterdir()) == ["e2e.db", "link"]
+    assert sorted(p.name for p in (tmp_path / "real" / "sub").iterdir()) == []
+
+
+def test_a_legitimate_path_through_a_symlinked_dir_and_dotdot_still_seeds(
+    tmp_path, monkeypatch, capsys
+):
+    """The flip side of the fix: `link/../ok.db` is an ordinary target and must work.
+
+    The same shape as the two refusals above, minus the link to `dashboard.db` — so the
+    fix has to leave it seedable rather than refuse every path with a `..` in it. The
+    decoy `real/dashboard.db` sits on the branch `Path.resolve` would have walked and is
+    asserted untouched: that branch is not where the data goes.
+    """
+    r = tmp_path / "r"
+    r.mkdir()
+    (tmp_path / "real" / "sub").mkdir(parents=True)
+    (r / "link").symlink_to(tmp_path / "real" / "sub", target_is_directory=True)
+    # A `dashboard.db` on the *resolved* branch, which is not the branch pysqlite opens.
+    (tmp_path / "real" / "dashboard.db").write_bytes(b"")
+
+    manifest = _run_seed(monkeypatch, capsys, f"sqlite:///{r / 'link' / '..' / 'ok.db'}")
+    assert manifest["label"] == SCRIPT.LABEL
+    # The seed landed on the lexically-collapsed path, which is what pysqlite opens.
+    assert (r / "ok.db").is_file()
+    assert (r / "ok.db").stat().st_size > 0
+    assert not (tmp_path / "real" / "sub" / "ok.db").exists()
+    assert (tmp_path / "real" / "dashboard.db").read_bytes() == b""
+
+
+def test_a_real_symlink_loop_is_refused_cleanly_without_echoing_the_path(
+    tmp_path, monkeypatch, capsys
+):
+    """A genuine `e2e.db -> e2e-alt.db -> e2e.db` loop, built with real symlinks.
+
+    CPython's non-strict `realpath` does not raise on a loop — it gives the unresolved
+    path back — so the name guard passes and the driver is what hits `ELOOP`. Either way
+    the run must end in the script's own refusal: nonzero exit, no manifest, no file
+    created, and neither the path nor the driver's message on stderr (a SQLite URL may
+    carry a query, and SQLAlchemy quotes rejected values through `repr`).
+    """
+    link = tmp_path / "e2e.db"
+    other = tmp_path / "e2e-alt.db"
+    link.symlink_to(other)
+    other.symlink_to(link)
+
+    err = _refuse(monkeypatch, capsys, f"sqlite:///{link}")
+    assert str(tmp_path) not in err
+    assert "unable to open database file" not in err
+    assert "OperationalError" in err or "cannot be resolved" in err
+    # Only the two links; no database was created on either name.
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["e2e-alt.db", "e2e.db"]
+    assert link.is_symlink() and not link.is_file()
+
+
+@pytest.mark.parametrize("directory", ["plain", "with?question"])
+def test_the_accepted_sqlite_url_names_the_path_the_guard_checked(
+    tmp_path, monkeypatch, directory
+):
+    """`resolve_target` hands back the guarded absolute path, so the engine cannot
+    re-derive a different one — unless pinning it would corrupt the URL.
+
+    `URL.render_as_string` writes the database into the URL *unquoted*, so an absolute
+    path containing `?` parses back out truncated at that character. The URL is left as
+    written in that case, which is just as safe: pysqlite's own `abspath` starts from the
+    same working directory the guard did.
+    """
+    work = tmp_path / directory
+    work.mkdir()
+    monkeypatch.chdir(work)
+    monkeypatch.setenv(SCRIPT.URL_ENV, "sqlite:///./e2e.db")
+
+    url, backend = SCRIPT.resolve_target()
+    assert backend == "sqlite"
+    if "?" in directory:
+        assert url == "sqlite:///./e2e.db"  # untouched; the round trip would have lied
+    else:
+        assert url == f"sqlite:///{work / 'e2e.db'}"
+    # The claim that matters, either way: the file the dialect would hand to
+    # `sqlite3.connect` is the absolute path the guard checked.
+    from sqlalchemy.dialects.sqlite import pysqlite
+    from sqlalchemy.engine import make_url
+
+    opened, _opts = pysqlite.dialect().create_connect_args(make_url(url))
+    assert opened == [str(work / "e2e.db")]
 
 
 # --------------------------------------------------------------------------- #

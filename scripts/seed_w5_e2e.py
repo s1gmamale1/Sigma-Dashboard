@@ -53,8 +53,11 @@ Two target shapes are accepted and nothing else:
 * **File-backed SQLite**, whose schema is created with `Base.metadata.create_all`.
   In-memory SQLite is refused (there would be nothing left to run against), and so is
   any file named `dashboard.db` — that is the app's own default database. The name is
-  checked both as the URL spells it and as it resolves on disk, so an `e2e.db` symlink
-  pointing at `dashboard.db` is refused too. SQLite URI mode (`?uri=true`) is refused
+  checked as the URL spells it and as the path the *dialect* opens reads once its
+  symlinks are followed (`realpath(abspath(path))`, derived exactly as pysqlite derives
+  it), so an `e2e.db` symlink pointing at `dashboard.db` is refused too — including
+  through a `..` segment, which `abspath` collapses before any link is read. SQLite URI
+  mode (`?uri=true`) is refused
   outright, because it hands the path to SQLite's own grammar and both of those checks
   would then be reading a name that is not the database opened.
 
@@ -100,8 +103,9 @@ _PG_DRIVER = "postgresql+psycopg://"
 _PG_ALIASES = ("postgresql://", "postgres://")
 
 #: The app's own default database. Seeding it would stamp synthetic accounts onto a
-#: developer's real local deployment. Matched against the path as written *and* against
-#: the path with its symlinks resolved — see `resolve_target`.
+#: developer's real local deployment. Matched against the path as written, as it is made
+#: absolute, and as that absolute path reads with its symlinks followed — which is how
+#: the pysqlite dialect derives the file it opens. See `resolve_target`.
 _FORBIDDEN_SQLITE_NAMES = ("dashboard.db",)
 
 #: Every secret seen while resolving the run, in both its decoded form and exactly as
@@ -304,43 +308,64 @@ def resolve_target() -> tuple[str, str]:
                 f" ?{'/'.join(memory_query)}=memory. The seeded data has to outlive this"
                 " process — name a file instead."
             )
-        # Both spellings of the name, because the path this script reads and the file
+        # Three spellings of the name, because the path this script reads and the file
         # pysqlite ends up opening are only the same thing when no symlink is involved:
         # `e2e.db -> dashboard.db` passes a check on `Path(database).name` and opens the
-        # app's own database anyway. `resolve(strict=False)` follows the link without
-        # requiring the target to exist, so a *dangling* `e2e.db -> dashboard.db` — the
-        # case that would otherwise create `dashboard.db` on the spot — is refused too.
-        # Relative paths resolve against the working directory, which is also what
-        # pysqlite's own `os.path.abspath` does, so the two agree.
+        # app's own database anyway. The checked path is therefore derived exactly the
+        # way the dialect derives the one it opens — `os.path.abspath(database)`, which
+        # is purely lexical and so collapses `..` *before* any link is followed, and only
+        # then the kernel's own symlink resolution over that result.
+        #
+        # Deriving it as `Path(database).resolve(strict=False)` instead was a bypass,
+        # because `resolve` follows links and `..` segments together: given a symlinked
+        # directory `link -> real/sub` alongside `e2e.db -> dashboard.db`, the path
+        # `link/../e2e.db` *resolves* to `real/e2e.db`, where no such link exists, so the
+        # guard passed — while pysqlite opened the `e2e.db` beside the link and wrote to
+        # `dashboard.db`. `realpath` reads a *dangling* link too — the case that would
+        # otherwise create `dashboard.db` on the spot — and a relative path is made
+        # absolute against the working directory, which is where `abspath` starts as well.
         try:
-            resolved_name = Path(database).resolve(strict=False).name
-        except OSError:
-            # Defence in depth: CPython 3.13's non-strict `resolve` returns the link
-            # itself for a symlink loop rather than raising, but a path can still be
-            # unresolvable (ELOOP on other versions, ENAMETOOLONG, a vanished cwd). The
-            # path is never echoed — a SQLite URL is still a URL and may carry a query.
+            absolute = os.path.abspath(database)
+            effective = os.path.realpath(absolute)
+        except (OSError, ValueError):
+            # Defence in depth: a symlink loop is not an error here — CPython's
+            # non-strict `realpath` returns the unresolved path and pysqlite is then the
+            # one that fails to open it — but a path can still be unresolvable
+            # (ENAMETOOLONG, a vanished working directory, or an embedded NUL, which
+            # comes back as `ValueError` out of `lstat`). The path is never echoed — a
+            # SQLite URL is still a URL and may carry a query.
             _fail(
                 f"{URL_ENV} names a SQLite path that cannot be resolved on this"
-                " filesystem (a symlink loop, for example), so the dashboard.db refusal"
-                " below could not be checked against the file that would actually be"
-                " opened. Its value is withheld from this message; point it at a plain"
-                " file (sqlite:///./e2e.db)."
+                " filesystem, so the dashboard.db refusal below could not be checked"
+                " against the file that would actually be opened. Its value is withheld"
+                " from this message; point it at a plain file (sqlite:///./e2e.db)."
             )
         forbidden = sorted(
             {
                 name
-                for name in (Path(database).name, resolved_name)
+                for name in (Path(database).name, Path(absolute).name, Path(effective).name)
                 if name in _FORBIDDEN_SQLITE_NAMES
             }
         )
         if forbidden:
             _fail(
                 f"{URL_ENV} points at a SQLite file named {', '.join(forbidden)} — as"
-                " written, or as the path resolves once its symlinks are followed —"
-                " which is the app's own default database. Seeding it would stamp"
-                " synthetic E2E accounts and projects onto a real local deployment —"
-                " name a separate file (sqlite:///./e2e.db)."
+                " written, as it is made absolute, or as that absolute path reads once"
+                " its symlinks are followed — which is the app's own default database."
+                " Seeding it would stamp synthetic E2E accounts and projects onto a real"
+                " local deployment — name a separate file (sqlite:///./e2e.db)."
             )
+        # Hand the engine the very path the guard checked, instead of letting pysqlite
+        # re-derive it from the working directory a second time, so the guard and every
+        # later connection (the freshness check included) are talking about one file.
+        # Only when the pinned URL survives a round trip, though: `render_as_string`
+        # writes the database into the URL unquoted, so an absolute path containing `?`
+        # or `#` would parse back out truncated. Keeping the original URL is safe in that
+        # case — pysqlite's own `abspath` lands on the guarded path anyway.
+        if absolute != database:
+            pinned = parsed.set(database=absolute).render_as_string(hide_password=False)
+            if make_url(pinned).database == absolute:
+                return pinned, "sqlite"
         return url, "sqlite"
 
     _fail(
