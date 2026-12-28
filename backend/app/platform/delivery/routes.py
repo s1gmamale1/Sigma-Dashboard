@@ -124,6 +124,18 @@ DELIVERY_ERROR_RESPONSES: dict[int | str, dict] = {
     503: {"model": DeliveryErrorEnvelope, "description": "Write-lock contention; retry after `Retry-After`."},
 }
 
+#: A paginated read's only coded refusal is query validation. Declaring it replaces
+#: FastAPI's default `HTTPValidationError` (`{"detail": [...]}`), a shape this app never
+#: emits: `main.safe_validation_errors` renders every 422 into the envelope, nesting the
+#: entries under `error.details.errors`. Without this a client generating types off the
+#: contract would branch on a key that never arrives.
+QUERY_VALIDATION_RESPONSE: dict[int | str, dict] = {
+    422: {
+        "model": ValidationErrorEnvelope,
+        "description": "Query validation: a bound on `limit`, `offset` or `q` was exceeded.",
+    },
+}
+
 #: Reads gate on the area's read authority; writes on its write authority. The one
 #: deliberate asymmetry (a `viewer` updating their own task) belongs to stage 2.
 read_user = require_area("projects")
@@ -606,6 +618,7 @@ def _like_contains(term: str) -> str:
     "/{project_id}/member-candidates",
     response_model=Envelope[MemberCandidateList],
     summary="List accounts this project may still add as members",
+    responses=QUERY_VALIDATION_RESPONSE,
 )
 def list_member_candidates(
     project_id: int,
@@ -647,6 +660,11 @@ def list_member_candidates(
     # every keystroke it undoes, and an empty pattern would match everyone anyway.
     term = (q or "").strip()
     if term:
+        # `ilike` folds case with the *engine's* own `lower()`: PostgreSQL 17 is
+        # Unicode-aware, SQLite's built-in is ASCII-only, so a non-ASCII name matches
+        # case-sensitively there. Documented in docs/API.md rather than hidden — the
+        # alternative is a custom SQLite collation on the shared engine, which is not
+        # this route's to install.
         pattern = _like_contains(term)
         conditions.append(
             or_(
@@ -670,7 +688,6 @@ def list_member_candidates(
             user_id=row.id,
             username=row.username,
             display_name=row.display_name,
-            account_role=row.role,
             can_manage=_eligible_for_manager(row),
         )
         for row in rows

@@ -39,6 +39,7 @@ missing, outside the actor's authority, or in a denied area.
 | `member.update` | allow | allow | **404** | **404** | **404** | **404** | **404** |
 | `member.remove` | allow | allow | **404** | **404** | **404** | **404** | **404** |
 | `member.list` | allow | allow | allow | **404** | allow | allow | **404** |
+| `member.candidates` | allow | allow | **404** | **404** | **404** | **404** | **404** |
 | `milestone.create` | allow | allow | **404** | **404** | **404** | **404** | **404** |
 | `milestone.update` | allow | allow | **404** | **404** | **404** | **404** | **404** |
 | `milestone.delete` | allow | allow | **404** | **404** | **404** | **404** | **404** |
@@ -189,21 +190,14 @@ family that reads a request body which is not JSON. Three rules it adds, all ass
 ## Member candidates (W5)
 
 `GET /{project_id}/member-candidates` is a **read gated like a write**, and the only one.
-It is not a row in the table above because that table's source is `MATRIX` in
-`backend/tests/test_w4_authz_matrix.py`; this section states its cells instead, asserted
-by `backend/tests/test_w5_member_candidates.py`:
-
-| Action | Global Admin | PM (assigned) | PM (as member) | PM (other) | User (assignee) | User (member) | User (non-member) |
-|---|---|---|---|---|---|---|---|
-| `member.candidates` | allow | allow | **404** | **404** | **404** | **404** | **404** |
-
-That row is `member.add`'s, copied deliberately — same `require_area("projects", write=True)`
-dependency, same `authorize_project_write`, same generic 404 — and
-`test_the_read_refuses_exactly_where_the_add_refuses` asserts the two statuses agree actor
-by actor. The reason the read needs write authority at all is that it names **people**: a
-project `member` may list the project's existing members (`member.list` above is
-authority ≠ none) but may not enumerate accounts that are *not* members, which is an
-account-directory read the platform otherwise reserves to `admin`.
+Its `member.candidates` row in the table above is `member.add`'s, deliberately — same
+`require_area("projects", write=True)` dependency, same `authorize_project_write`, same
+generic 404 — and `test_the_read_refuses_exactly_where_the_add_refuses` in
+`backend/tests/test_w5_member_candidates.py` asserts the two statuses agree actor by actor.
+The reason the read needs write authority at all is that it names **people**: a project
+`member` may list the project's existing members (`member.list`, authority ≠ none) but may
+not enumerate accounts that are *not* members, which is an account-directory read the
+platform otherwise reserves to `admin`.
 
 Two consequences follow from "the read mirrors the write" and are asserted directly:
 
@@ -216,6 +210,7 @@ Two consequences follow from "the read mirrors the write" and are asserted direc
   `MEMBER_ROLE_NOT_ELIGIBLE` — rule 6 above (membership and account role are independent)
   is what makes that a separate field rather than something a client could infer.
 
-No account field beyond `user_id`, `username`, `display_name`, `account_role` and
-`can_manage` is exposed; the candidate payload inherits the `UserRef` allowlist rather than
-widening it.
+A candidate carries exactly four fields — `user_id`, `username`, `display_name` and
+`can_manage` — and no more. `account_role` is **not** among them: the account tier is a
+directory fact reserved to `admin`, and `can_manage` already answers the only question
+about it a project manager may ask.

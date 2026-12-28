@@ -30,10 +30,13 @@ from backend.tests._w4_helpers import (
     user_id,
 )
 
-#: The whole field set a candidate may expose. Asserted as an equality, so a future field
-#: added to `MemberCandidate` has to be justified here rather than leaking quietly —
-#: `users` also carries `password_hash`, `active` and `must_change_password`.
-CANDIDATE_FIELDS = {"user_id", "username", "display_name", "account_role", "can_manage"}
+#: The whole field set a candidate may expose: exactly four keys, asserted as an
+#: equality so a future field added to `MemberCandidate` has to be justified here rather
+#: than leaking quietly — `users` also carries `password_hash`, `active`,
+#: `must_change_password` and `role`. `account_role` was deliberately *removed*: the
+#: account tier is a directory fact reserved to `admin`, and `can_manage` already answers
+#: the only question about it a project manager may ask.
+CANDIDATE_FIELDS = {"user_id", "username", "display_name", "can_manage"}
 
 #: Seeded by `_w4_helpers.seed_accounts`, ordered by `display_name` then `id` — which is
 #: the order this read promises. `inactive` is absent from every expectation on purpose.
@@ -254,15 +257,24 @@ def test_can_manage_matches_what_the_add_accepts_for_every_candidate(env):
     assert {c["username"] for c in candidates if c["can_manage"]} == {"admin2", "manager", "manager2"}
 
 
-def test_account_role_is_the_live_tier(env):
+def test_the_account_tier_is_not_exposed(env):
+    """`account_role` is absent on purpose. A project manager cannot read the account
+    directory (`GET /api/v1/platform/administration/users` is admin-only), so this read
+    publishes who an account *is* and whether the add would accept it as a manager —
+    never the tier that decision came from."""
     client, db, settings = env
     project = make_project(client, settings)
 
-    by_name = {c["username"]: c for c in listed(client, settings, project["id"])["items"]}
+    items = listed(client, settings, project["id"])["items"]
 
-    assert by_name["manager"]["account_role"] == "manager"
-    assert by_name["viewer"]["account_role"] == "viewer"
-    assert by_name["admin2"]["account_role"] == "admin"
+    assert items, "no candidates to inspect"
+    for item in items:
+        assert set(item) == CANDIDATE_FIELDS == {"user_id", "username", "display_name", "can_manage"}
+    # The tier still decides `can_manage`; it is just not published alongside it.
+    by_name = {c["username"]: c for c in items}
+    assert by_name["manager"]["can_manage"] is True
+    assert by_name["admin2"]["can_manage"] is True
+    assert by_name["viewer"]["can_manage"] is False
 
 
 def test_every_returned_candidate_can_be_added(env):
@@ -276,7 +288,7 @@ def test_every_returned_candidate_can_be_added(env):
         )
         assert added["user_id"] == candidate["user_id"]
         assert added["username"] == candidate["username"]
-        assert added["account_role"] == candidate["account_role"]
+        assert added["display_name"] == candidate["display_name"]
 
     # And the list is empty once every candidate has been taken.
     assert listed(client, settings, project["id"]) == {"items": [], "total": 0}
@@ -295,6 +307,32 @@ def test_q_matches_username_and_display_name_case_insensitively(env):
     assert usernames(listed(client, settings, project["id"], q="manager")) == ["manager", "manager2"]
     assert usernames(listed(client, settings, project["id"], q="MaNaGeR2")) == ["manager2"]
     assert listed(client, settings, project["id"], q="nobody-at-all") == {"items": [], "total": 0}
+
+
+def test_q_case_folding_is_the_engines_own(env):
+    """`ilike` folds case with whatever `lower()` the engine ships: PostgreSQL 17's is
+    Unicode-aware, SQLite's built-in is ASCII-only. So a non-ASCII name is matched
+    case-*sensitively* on SQLite. Pinned here and stated in `docs/API.md` rather than
+    papered over — the alternative is a custom collation on the shared SQLite engine,
+    which is not this route's to install, and production is PostgreSQL.
+    """
+    client, db, settings = env
+    new_user(db, "elodie", "Élodie Dupont")
+    project = make_project(client, settings)
+    pid = project["id"]
+
+    # ASCII folds identically on both engines, in either direction.
+    assert usernames(listed(client, settings, pid, q="ELODIE")) == ["elodie"]
+    assert usernames(listed(client, settings, pid, q="Dupont")) == ["elodie"]
+    assert usernames(listed(client, settings, pid, q="DUPONT")) == ["elodie"]
+    # The non-ASCII character matches in its own case on both engines.
+    assert usernames(listed(client, settings, pid, q="Élodie")) == ["elodie"]
+
+    folded = usernames(listed(client, settings, pid, q="élodie"))
+    if db.get_bind().dialect.name == "sqlite":
+        assert folded == [], "SQLite's ASCII-only lower() is the documented behaviour"
+    else:
+        assert folded == ["elodie"]
 
 
 def test_q_is_a_substring_not_a_prefix(env):
@@ -422,6 +460,11 @@ def test_out_of_range_query_parameters_are_422(env, query):
     project = make_project(client, settings)
 
     body = envelope(fetch(client, settings, project["id"], **query), 422, code="VALIDATION_ERROR")
+
+    # The *published* 422 is `ValidationErrorEnvelope`, which is what this body is —
+    # never FastAPI's default `{"detail": [...]}`, a shape this app does not emit.
+    assert set(body) == {"data", "meta", "error"}
+    assert "detail" not in body
 
     errors = body["error"]["details"]["errors"]
     assert errors

@@ -203,7 +203,7 @@ on `PUT /{project_id}/icon`, the one route whose body the client can hold open.
 | `GET` | `/` | `projects:read` | `{items, total}`. Admin sees every project; everyone else sees their memberships, and a non-member gets an empty list. Query: `status`, `limit` (1–100, default 50), `offset`. Each item also carries `my_authority`, `counts`, `progress`, `created_by` and `managers` (W5). |
 | `GET` | `/{project_id}` | authority ≠ none | The project plus `my_authority`, `repo_link`, `counts {milestones, tasks, committed_tasks, members}` and (W5) `created_by`, `managers`, `icon`. Carries `ETag`. |
 | `GET` | `/{project_id}/members` | authority ≠ none | `{items, total}` — each with `user_id`, `username`, `display_name`, `account_role`, `kind`, `version`. |
-| `GET` | `/{project_id}/member-candidates` | admin, PM — **not** authority ≠ none | `{items, total}` of accounts `POST /{project_id}/members` would accept. Query: `limit` (1–100, default 50), `offset`, `q`. Each item is `{user_id, username, display_name, account_role, can_manage}`. See below (W5). |
+| `GET` | `/{project_id}/member-candidates` | admin, PM — **not** authority ≠ none | `{items, total}` of accounts `POST /{project_id}/members` would accept. Query: `limit` (1–100, default 50), `offset`, `q`. Each item is exactly `{user_id, username, display_name, can_manage}`. See below (W5). |
 | `GET` | `/{project_id}/milestones` | authority ≠ none | `{items, total}`, ordered by `sort_order` then `id`. Unpaginated. Each item also carries `rollup` (W5). |
 | `GET` | `/{project_id}/tasks` | authority ≠ none | `{items, total}`. Query: `milestone_id`, `status`, `assignee_user_id`, `committed`, `order`, `limit`, `offset`. Each item also carries `assignee`, `submitted_by`, `accepted_by` and `milestone` (W5). |
 | `GET` | `/{project_id}/tasks/{task_id}` | authority ≠ none | One task with the four W5 references, plus `history` and `history_total`. Query: `limit`, `offset` (they page `history`). Carries `ETag`. |
@@ -225,19 +225,28 @@ so a manager holding only `kind='member'`, a non-member and an unknown project a
   exactly the two things that make `add_member` answer 404 and 409 `ALREADY_MEMBER`. The exclusion
   is by *row*, so a `viewer` holding a stale `kind='manager'` row (which grants no authority) is
   still excluded, because the write would still refuse them.
+- **The payload is exactly four fields** — `user_id`, `username`, `display_name`, `can_manage` —
+  and nothing else: never `account_role`, `active`, `must_change_password` or anything else on
+  `users`. The account tier is a directory fact the platform reserves to `admin`, so a project
+  manager gets the one decision derived from it rather than the tier itself.
 - **`can_manage`** is the write's own `_eligible_for_manager` predicate: `true` exactly when
   `POST /members` with `kind="manager"` would be accepted rather than refused 422
-  `MEMBER_ROLE_NOT_ELIGIBLE`. No other account field is exposed — never `active`,
-  `must_change_password` or anything else on `users`.
+  `MEMBER_ROLE_NOT_ELIGIBLE`.
 - **`q`** (optional, max 160 characters) matches `username` or `display_name` case-insensitively as
   a **literal** substring: `%`, `_` and `\` are escaped, so a `q` of `_` matches only a real
-  underscore. A blank or whitespace-only `q` filters nothing.
+  underscore. A blank or whitespace-only `q` filters nothing. Case folding is the **engine's**:
+  PostgreSQL 17 (production) folds Unicode, while SQLite's built-in `lower()` is ASCII-only, so on
+  SQLite a non-ASCII name such as `Élodie` matches only in its own case. Pinned by
+  `test_q_case_folding_is_the_engines_own`.
 - **Order** is `display_name` then `user_id`; the id tiebreak is what makes paging deterministic on
   both engines when two accounts share a display name.
 - **`total`** is the count after `q` and the membership exclusion and **before** the page, so a
   picker can show "5 of 120" without a second call.
 - Bounds are 422, not a clamp: `limit` outside 1–100, `offset` outside `0 … 2**31-1`, or a `q`
-  longer than 160 characters. The body never echoes the submitted value.
+  longer than 160 characters. The body never echoes the submitted value, and it is the envelope —
+  the route declares `ValidationErrorEnvelope` for 422, with the entries under
+  `error.details.errors`, rather than FastAPI's default `{"detail": [...]}`, which this app never
+  emits.
 
 #### W5 read models — the added fields
 
