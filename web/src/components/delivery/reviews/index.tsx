@@ -2,23 +2,58 @@
  * The Reviews queue — tasks awaiting acceptance across every project the
  * visitor manages.
  *
- * Fixed here for the later stage: only the project and submitter filters (the
- * route accepts an assignee filter too, but the screen has no picker for it),
- * a fixed oldest-first order with no sort control, and no per-project median —
- * `summary.median_wait_seconds` is one figure for the whole queue, and slicing
- * it per project would be an invented statistic.
+ * What the route gives is what the screen shows:
+ *
+ * - **The summary is the server's.** `summary.*` is computed over the same
+ *   filtered, authorized set as `total`, independent of `limit`/`offset`, so
+ *   paging never moves a figure. The age chart is `summary.age_buckets` and
+ *   nothing else — no trend, no forecast, no per-project median, because
+ *   `median_wait_seconds` is one figure for the whole queue and slicing it per
+ *   project would be an invented statistic.
+ * - **Two filters only.** Project and submitter. The route accepts an assignee
+ *   filter too, but the queue is about whose decision is waiting and there is no
+ *   picker for it. The order is the route's own fixed oldest-first, so there is
+ *   no sort control to mislead with.
+ * - **A wait is never shown alone.** Every wait is stated against the queue's
+ *   own median, the only comparison the API publishes.
+ * - **Authority is the server's.** Accept and reopen come from the row's own
+ *   `allowed_actions`; each write carries the *task's* `If-Match` and an
+ *   `Idempotency-Key`, and the queue is re-read afterwards because a write
+ *   response carries no `allowed_actions`.
  *
  * Unlike the projects screens this one is fully usable on mobile, so it does not
  * call `useMobileReadOnly`: a decision waiting on someone has to be actionable
  * from a phone.
  */
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
-import { useReviews, type ReviewListParams } from "../../../lib/deliveryApi";
-import { Pagination } from "../shared";
+import {
+  deliveryApi,
+  projectReadKeys,
+  useDeliveryWrite,
+  useReviews,
+  type ReviewItem,
+  type ReviewList,
+  type ReviewListParams,
+  type TaskOut,
+  type TaskRefs,
+} from "../../../lib/deliveryApi";
+import { formatTimestamp } from "../../w3/primitives";
+import { AcceptDialog, ActionButton, Pagination, ReopenDialog } from "../shared";
 import "./reviews.css";
 
 const PAGE_SIZE = 50;
+
+/** The aggregate block beside the page — one figure set for the whole queue. */
+type ReviewSummary = ReviewList["summary"];
+
+/** The four values `AgeBucket.key` can take, with the copy for each. */
+const BUCKET_LABEL: Record<string, string> = {
+  under_1d: "Under 1 day",
+  "1d_to_3d": "1 to 3 days",
+  "3d_to_7d": "3 to 7 days",
+  over_7d: "Over 7 days",
+};
 
 export interface ReviewsQueueProps {
   /** Pre-selected project filter, for a link in from a project workspace. */
@@ -29,58 +64,416 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
   const [project, setProject] = useState<number | null>(projectId);
   const [submitter, setSubmitter] = useState<number | null>(null);
   const [offset, setOffset] = useState(0);
+  const [selectedTaskId, setSelectedTaskId] = useState<number | null>(null);
+  const [accepting, setAccepting] = useState<ReviewItem | null>(null);
+  const [reopening, setReopening] = useState<ReviewItem | null>(null);
 
   const params = useMemo<ReviewListParams>(
     () => ({ project_id: project, submitted_by_user_id: submitter, limit: PAGE_SIZE, offset }),
     [project, submitter, offset],
   );
   const reviews = useReviews(params);
+  const data = reviews.data;
+  const items = data?.items ?? [];
+  // The transport validates the envelope and `items`, not the aggregate block
+  // beside it. A reply without a usable `summary` or `submitters` is malformed,
+  // so the queue renders without those parts rather than throwing over the rows
+  // it did receive.
+  const summary = usableSummary(data);
+  const submitters = data && Array.isArray(data.submitters) ? data.submitters : [];
+  const submittersTotal = typeof data?.submitters_total === "number" ? data.submitters_total : submitters.length;
+
+  /**
+   * The projects this queue has named, kept as they are seen.
+   *
+   * `/reviews` publishes no project list — only `summary.project_count` and the
+   * `project` on each row — so the picker offers exactly the projects the queue
+   * has shown. Holding them matters: filtering down to one project must not
+   * strand the visitor with that project as the only remaining choice.
+   */
+  const [seenProjects, setSeenProjects] = useState<ReadonlyMap<number, string>>(new Map());
+  useEffect(() => {
+    if (!data) return;
+    setSeenProjects((previous) => {
+      let changed = false;
+      const next = new Map(previous);
+      for (const item of data.items) {
+        if (next.get(item.project.id) !== item.project.name) {
+          next.set(item.project.id, item.project.name);
+          changed = true;
+        }
+      }
+      return changed ? next : previous;
+    });
+  }, [data]);
+
+  /** A filter change starts again: page 3 of the old filter is not page 3 of the new one. */
+  const refilter = (apply: () => void) => {
+    apply();
+    setOffset(0);
+    setSelectedTaskId(null);
+  };
+
+  const selected = items.find((item) => item.task.id === selectedTaskId) ?? null;
+
+  const accept = useDeliveryWrite<{ item: ReviewItem; note: string }, TaskOut>({
+    run: (v, ctx) =>
+      deliveryApi.acceptTask(
+        v.item.project.id,
+        v.item.task.id,
+        { note: v.note },
+        { ifMatch: v.item.task.version, idempotencyKey: ctx.idempotencyKey },
+      ),
+    // Every read under that project moves, and `projectReadKeys` covers the
+    // queue itself: the decided row leaves it and the rest re-read their actions.
+    invalidate: (v) => projectReadKeys(v.item.project.id),
+  });
+  const reopen = useDeliveryWrite<{ item: ReviewItem; reason: string }, TaskOut>({
+    run: (v, ctx) =>
+      deliveryApi.reopenTask(
+        v.item.project.id,
+        v.item.task.id,
+        { reason: v.reason },
+        { ifMatch: v.item.task.version, idempotencyKey: ctx.idempotencyKey },
+      ),
+    invalidate: (v) => projectReadKeys(v.item.project.id),
+  });
+
+  /**
+   * "Nothing is waiting" is a claim about the server's answer, so it waits for
+   * one. Before the first answer the read may be idle rather than loading — the
+   * scoped query asks nothing until the visitor is known — and an empty `items`
+   * at that point is the absence of a reply, not an empty queue.
+   */
+  const answered = data !== undefined;
+  const unavailable = reviews.denied === true || reviews.error != null;
+  const loading = !answered && !unavailable;
 
   return (
     <section className="delivery-reviews" aria-labelledby="delivery-reviews-title">
-      <h1 className="page-title" id="delivery-reviews-title">Reviews</h1>
-      {/* Stage 4 fills the filters and the queue. The state and the setters are
-          fixed here so both halves agree on what a filter change does: it resets
-          the offset, because page 3 of the old filter is not page 3 of the new
-          one. */}
-      <div className="delivery-reviews__filters" data-project={project ?? undefined} data-submitter={submitter ?? undefined}>
-        <ResetOnFilterChange onProject={setProject} onSubmitter={setSubmitter} onReset={() => setOffset(0)} />
-      </div>
-      <div className="delivery-reviews__queue">
-        {reviews.isLoading ? <p className="support" role="status">Loading the queue…</p> : null}
-        {reviews.error ? <p className="support" role="status">The queue is unavailable right now.</p> : null}
-        {!reviews.isLoading && !reviews.error && reviews.data?.items.length === 0 ? (
-          <p className="support">Nothing is waiting for a decision.</p>
+      <h1 className="page-title" id="delivery-reviews-title">
+        Reviews
+      </h1>
+
+      {data && data.total > 0 && summary ? <QueueSummary total={data.total} summary={summary} /> : null}
+
+      <div className="d-filters delivery-reviews__filters">
+        <label>
+          Project
+          <select
+            className="field"
+            value={project === null ? "" : String(project)}
+            onChange={(event) =>
+              refilter(() => setProject(event.target.value === "" ? null : Number(event.target.value)))
+            }
+          >
+            <option value="">All projects</option>
+            {[...seenProjects].map(([id, name]) => (
+              <option key={id} value={id}>
+                {name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Submitter
+          <select
+            className="field"
+            value={submitter === null ? "" : String(submitter)}
+            onChange={(event) =>
+              refilter(() => setSubmitter(event.target.value === "" ? null : Number(event.target.value)))
+            }
+          >
+            <option value="">Everyone</option>
+            {submitters.map((person) => (
+              <option key={person.user_id} value={person.user_id}>
+                {person.display_name} ({person.count})
+              </option>
+            ))}
+          </select>
+        </label>
+        {submitters.length < submittersTotal ? (
+          <p className="support">
+            {submitters.length} of {submittersTotal} submitters listed.
+          </p>
         ) : null}
       </div>
+
+      <div className="delivery-reviews__body">
+        <div className="delivery-reviews__queue">
+          {loading ? (
+            <p className="support" role="status">
+              Loading the queue…
+            </p>
+          ) : null}
+          {unavailable ? (
+            <p className="support" role="status">
+              The queue is unavailable right now.
+            </p>
+          ) : null}
+          {answered && !unavailable && items.length === 0 ? (
+            <p className="support">Nothing is waiting for a decision.</p>
+          ) : null}
+          {items.length > 0 ? (
+            <ul className="delivery-reviews__rows" aria-label="Review queue, oldest first">
+              {items.map((item) => (
+                <li key={`${item.project.id}-${item.task.id}`}>
+                  <button
+                    type="button"
+                    className="d-card delivery-reviews__row"
+                    aria-current={item.task.id === selectedTaskId ? "true" : undefined}
+                    aria-controls="delivery-reviews-panel"
+                    onClick={() => setSelectedTaskId(item.task.id)}
+                  >
+                    <span className="delivery-reviews__row-title">{item.task.title}</span>
+                    <span className="d-row__meta">
+                      {item.project.name} · {item.task.weight}w · waiting {formatWait(waitSeconds(item))}
+                    </span>
+                    {item.task.reopen_count > 0 ? (
+                      <span className="chip d-chip--attn">Reopened ×{item.task.reopen_count}</span>
+                    ) : null}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+        </div>
+
+        {items.length > 0 ? (
+          <ReviewPanel
+            item={selected}
+            median={summary?.median_wait_seconds ?? null}
+            onAccept={() => setAccepting(selected)}
+            onReopen={() => setReopening(selected)}
+            acceptPending={accept.pending}
+            reopenPending={reopen.pending}
+          />
+        ) : null}
+      </div>
+
       <Pagination
         label="Reviews"
         offset={offset}
         limit={PAGE_SIZE}
-        total={reviews.data?.total}
-        onOffsetChange={setOffset}
+        total={data?.total}
+        onOffsetChange={(next) => {
+          setOffset(next);
+          setSelectedTaskId(null);
+        }}
         busy={reviews.isFetching}
+      />
+
+      <AcceptDialog
+        open={accepting !== null}
+        taskTitle={accepting?.task.title ?? ""}
+        onClose={() => setAccepting(null)}
+        pending={accept.pending}
+        error={accept.error}
+        onRetry={() => void accept.retry()}
+        onConfirm={async (note) => {
+          if (!accepting) return false;
+          return (await accept.submit({ item: accepting, note })).ok;
+        }}
+      />
+      <ReopenDialog
+        open={reopening !== null}
+        taskTitle={reopening?.task.title ?? ""}
+        onClose={() => setReopening(null)}
+        pending={reopen.pending}
+        error={reopen.error}
+        onRetry={() => void reopen.retry()}
+        onConfirm={async (reason) => {
+          if (!reopening) return false;
+          return (await reopen.submit({ item: reopening, reason })).ok;
+        }}
       />
     </section>
   );
 }
 
+/* -------------------------------------------------------------------------- */
+/* Summary and chart                                                           */
+/* -------------------------------------------------------------------------- */
+
 /**
- * The filter wiring, kept as one component so stage 4 replaces the controls
- * without re-deriving "a filter change resets the page".
+ * The server's aggregates, each one a field.
+ *
+ * Every tile is a single text node on purpose: a figure split from its unit
+ * into two elements reads as two unrelated things, and each of these is one
+ * statement.
  */
-function ResetOnFilterChange({
-  onProject,
-  onSubmitter,
-  onReset,
+function QueueSummary({ total, summary }: { total: number; summary: ReviewSummary }) {
+  return (
+    <>
+      <section className="delivery-reviews__summary" aria-label="Queue summary">
+        <p className="delivery-reviews__stat">{total} in review</p>
+        <p className="delivery-reviews__stat">{plural(summary.project_count, "project")}</p>
+        <p className="delivery-reviews__stat">{summary.total_weight} weight</p>
+        <p className="delivery-reviews__stat">{summary.reopened_count} reopened</p>
+        <p className="delivery-reviews__stat">{summary.self_submitted_count} submitted by you</p>
+        <p className="support delivery-reviews__stat-note">
+          {summary.median_wait_seconds === null
+            ? "No queue median wait yet."
+            : `Median wait ${formatWait(summary.median_wait_seconds)}.`}
+          {summary.oldest_submitted_at ? ` Oldest submitted ${formatTimestamp(summary.oldest_submitted_at)}.` : ""}
+        </p>
+      </section>
+      <AgeChart buckets={summary.age_buckets} />
+    </>
+  );
+}
+
+/**
+ * The age buckets, as bars.
+ *
+ * One `role="img"` carrying every bucket and count, because four bars read one
+ * at a time are four numbers without the comparison that makes them a chart.
+ * The same text sits under each bar, so nothing is available to one sense only.
+ */
+function AgeChart({ buckets }: { buckets: ReviewSummary["age_buckets"] }) {
+  if (buckets.length === 0) return null;
+  const tallest = Math.max(1, ...buckets.map((bucket) => bucket.count));
+  const label = `Queue age: ${buckets
+    .map((bucket) => `${BUCKET_LABEL[bucket.key] ?? bucket.key}: ${bucket.count}`)
+    .join(", ")}`;
+  return (
+    <div className="d-card delivery-reviews__chart" role="img" aria-label={label}>
+      {buckets.map((bucket) => (
+        <div key={bucket.key} className="delivery-reviews__bar">
+          <span className="delivery-reviews__bar-label">{BUCKET_LABEL[bucket.key] ?? bucket.key}</span>
+          {/* `.d-track` is the shared bar: the length is a share of the tallest
+              bucket, which is why the count sits beside it rather than inside. */}
+          <span
+            className="d-track"
+            style={{ ["--len" as string]: `${Math.round((bucket.count / tallest) * 100)}%` }}
+          >
+            <span />
+          </span>
+          <span className="delivery-reviews__bar-count">{bucket.count}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* The detail panel                                                            */
+/* -------------------------------------------------------------------------- */
+
+function ReviewPanel({
+  item,
+  median,
+  onAccept,
+  onReopen,
+  acceptPending,
+  reopenPending,
 }: {
-  onProject: (value: number | null) => void;
-  onSubmitter: (value: number | null) => void;
-  onReset: () => void;
+  item: ReviewItem | null;
+  median: number | null;
+  onAccept: () => void;
+  onReopen: () => void;
+  acceptPending: boolean;
+  reopenPending: boolean;
 }) {
-  // Stage 4 renders the two selects here and calls these.
-  void onProject;
-  void onSubmitter;
-  void onReset;
-  return null;
+  if (!item) {
+    return (
+      <section className="d-card delivery-reviews__panel" id="delivery-reviews-panel" aria-label="Selected review">
+        <p className="support">Choose a review from the queue to see it here.</p>
+      </section>
+    );
+  }
+  const task: TaskRefs = item.task;
+  return (
+    <section className="d-card delivery-reviews__panel" id="delivery-reviews-panel" aria-label="Selected review">
+      <h2 className="d-card__title">{task.title}</h2>
+      <p className="d-row__meta">{item.project.name}</p>
+      <p className="support">
+        Submitted by{" "}
+        {task.submitted_by ? task.submitted_by.display_name : `user ${task.submitted_by_user_id ?? "unknown"}`}
+        {task.assignee ? `, assigned to ${task.assignee.display_name}` : ", unassigned"}
+      </p>
+      <p className="delivery-reviews__wait">{waitAgainstMedian(waitSeconds(item), median)}</p>
+      <div className="d-chips">
+        <span className="d-topic">{task.weight}w</span>
+        <span className={`chip ${task.committed ? "d-chip--ok" : "d-chip--none"}`}>
+          {task.committed ? "Committed" : "Uncommitted"}
+        </span>
+        {task.reopen_count > 0 ? <span className="chip d-chip--attn">Reopened ×{task.reopen_count}</span> : null}
+        {task.milestone ? <span className="d-topic">{task.milestone.title}</span> : null}
+      </div>
+      <p className="support">Waiting since {formatTimestamp(item.waiting_since)}.</p>
+      {task.description === "" ? null : <p className="delivery-reviews__description">{task.description}</p>}
+      <div className="d-actions">
+        <ActionButton
+          action={task.allowed_actions["task.accept"]}
+          className="action"
+          pending={acceptPending}
+          onClick={onAccept}
+        >
+          Accept
+        </ActionButton>
+        <ActionButton
+          action={task.allowed_actions["task.reopen"]}
+          className="action action--quiet"
+          pending={reopenPending}
+          onClick={onReopen}
+        >
+          Reopen
+        </ActionButton>
+      </div>
+    </section>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Derivations — each one from a field the server sent                         */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The summary, only if it is one.
+ *
+ * `expectList` validates the envelope and `items`; it does not walk the
+ * aggregate block. A reply whose `summary` is missing or whose `age_buckets` is
+ * not a list is malformed, and the screen shows the rows it did get rather than
+ * throwing — or, worse, rendering a chart of nothing.
+ */
+function usableSummary(data: ReviewList | undefined): ReviewSummary | null {
+  const summary: unknown = data?.summary;
+  if (summary === null || typeof summary !== "object") return null;
+  const buckets = (summary as { age_buckets?: unknown }).age_buckets;
+  return Array.isArray(buckets) ? (summary as ReviewSummary) : null;
+}
+
+/** How long this row has waited: `waiting_since` against the clock. */
+function waitSeconds(item: ReviewItem): number {
+  const since = Date.parse(item.waiting_since);
+  if (Number.isNaN(since)) return 0;
+  return Math.max(0, (Date.now() - since) / 1000);
+}
+
+function plural(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+function formatWait(seconds: number): string {
+  const total = Math.max(0, Math.round(seconds));
+  const days = Math.floor(total / 86_400);
+  const hours = Math.floor((total % 86_400) / 3_600);
+  const minutes = Math.floor((total % 3_600) / 60);
+  if (days > 0) return hours > 0 ? `${plural(days, "day")} ${plural(hours, "hour")}` : plural(days, "day");
+  if (hours > 0) return minutes > 0 ? `${plural(hours, "hour")} ${plural(minutes, "minute")}` : plural(hours, "hour");
+  return plural(minutes, "minute");
+}
+
+/**
+ * A wait, never alone.
+ *
+ * The queue median is the one comparison `/reviews` publishes, so it is the one
+ * this screen makes. With no median there is nothing to compare against, and the
+ * panel says so rather than implying the wait is normal or not.
+ */
+function waitAgainstMedian(wait: number, median: number | null): string {
+  if (median === null) return `Waiting ${formatWait(wait)} — no queue median to compare with yet.`;
+  const comparison = wait > median ? "longer than" : wait < median ? "shorter than" : "the same as";
+  return `Waiting ${formatWait(wait)} — ${comparison} the queue median of ${formatWait(median)}.`;
 }
