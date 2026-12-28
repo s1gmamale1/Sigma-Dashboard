@@ -5,7 +5,7 @@ again under its locks, but that second pass re-resolved the *account* and never 
 **credential**. On every other route the gap is microseconds; on `PUT /icon` the
 uploader controls it, because the body is read after authorization — so an admin could
 reset the uploader's password and revoke their sessions and the upload would still
-commit (`VERDICT.draft.md` I-2, reproduced over a real chunked socket).
+commit (W5 QA gate, reproduced over a real chunked socket).
 
 What is pinned here:
 

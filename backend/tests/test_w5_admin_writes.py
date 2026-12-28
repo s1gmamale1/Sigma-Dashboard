@@ -1,4 +1,4 @@
-"""W5 carry-forwards on the **admin user writes** — `VERDICT.md` I-A and `m-B`.
+"""W5 carry-forwards on the **admin user writes**, from the W5 QA gate.
 
 Three things are regressed here.
 
@@ -13,10 +13,13 @@ Three things are regressed here.
    password change and a self reset must not be refused by their own effect, and
    `change-password` must still work for an account with `must_change_password` set.
 
-2. **The PG17 deadlock.** `delete_user` took the acting admin's row `FOR UPDATE`, the
+2. **Two PG17 deadlocks.** `delete_user` took the acting admin's row `FOR UPDATE`, the
    one row mode that conflicts with the `FOR KEY SHARE` a concurrent delivery write
-   takes on `users` through `delivery_projects.created_by_user_id`. The cycle in
-   `auth/logs/pg.log:2038` is reproduced deterministically and asserted not to deadlock.
+   takes on `users` through `delivery_projects.created_by_user_id`; that cycle is
+   reproduced deterministically below. Weakening that lock to `FOR SHARE` then exposed a
+   second one between two concurrent deletions, through the membership rows
+   `cleanup_user_delivery_rows` reaches but no row lock here covers — also reproduced,
+   for one admin and for two.
 
 3. **The `offset` bound (m-B).** Every platform `offset` parameter is derived from the
    live OpenAPI document and must carry the same 32-bit ceiling.
@@ -48,7 +51,13 @@ from backend.app import ratelimit, routes
 from backend.app.config import get_settings
 from backend.app.db import Base, get_db, utc_now
 from backend.app.main import create_app
-from backend.app.models import AuthSession, User
+from backend.app.jobs import sheet_sync
+from backend.app.models import (
+    AuthSession,
+    DeliveryProject,
+    DeliveryProjectMember,
+    User,
+)
 from backend.app.platform.delivery import concurrency
 from backend.app.platform.ids import MAX_PLATFORM_OFFSET
 from backend.app.platform.sessions import CSRF_HEADER
@@ -505,7 +514,7 @@ def test_the_acting_admin_row_is_never_locked_for_update(env):
 
 # --------------------------------------------------------------------------- #
 # 5. The PG17 deadlock between `delete_user` and a delivery write by the account
-#    being deleted (`auth/logs/pg.log:2038`). PostgreSQL only: one in-process SQLite
+#    being deleted. PostgreSQL only: one in-process SQLite
 #    engine-wide write lock cannot express two transactions waiting on different rows.
 # --------------------------------------------------------------------------- #
 
@@ -1190,3 +1199,181 @@ def test_every_cross_connection_wait_in_this_module_is_bounded():
     assert unbounded == [], unbounded
     # And the second-connection helper hands sqlite3 its own bound.
     assert "timeout=BUSY_TIMEOUT" in inspect.getsource(_independent_write)
+
+
+# --------------------------------------------------------------------------- #
+# 11. Two concurrent `delete_user` calls must not deadlock either (r3 review).
+#
+#     `cleanup_user_delivery_rows` reaches membership rows no lock in this path covers:
+#     it deletes the rows *naming* the target and then nulls `added_by_user_id` on the
+#     rows the target *added*. With crossed ownership — each target's membership added
+#     by the other target — each transaction holds the row the other needs, on projects
+#     they have nothing in common on, so no per-user or per-project ordering can help.
+#     The old exclusive lock on the acting admin's row hid this for one admin and never
+#     for two; `_lock_user_deletions` serializes the operation instead.
+#
+#     PostgreSQL only: SQLite's single engine-wide write lock already serializes these.
+# --------------------------------------------------------------------------- #
+
+
+#: How long one transaction waits for the other to reach the same point. Bounded and
+#: short: once deletions are serialized the second arrival never comes, and that wait is
+#: paid once per test.
+GATE_SECONDS = 1.0
+
+
+def _cross_added_by(factory, first: str, second: str) -> tuple[int, int]:
+    """`first`'s membership was added by `second`, and `second`'s by `first`.
+
+    Inserted straight into `delivery_project_members`: the API refuses a viewer a
+    manager-kind row and will not let one ordinary member add another, but the state is
+    reachable through role changes and is what the review's probe found. Both rows are
+    `kind='member'` on projects that keep their own manager, so the last-manager guard
+    passes, and `added_by_user_id` is not a history column, so the delete is allowed.
+    """
+    with factory() as db:
+        ids = (user_id(db, first), user_id(db, second))
+        projects = sorted(db.scalars(select(DeliveryProject.id)).all())
+        assert len(projects) == 2, projects
+        db.execute(
+            DeliveryProjectMember.__table__.insert(),
+            [
+                {"project_id": projects[0], "user_id": ids[0], "kind": "member",
+                 "added_by_user_id": ids[1], "version": 1},
+                {"project_id": projects[1], "user_id": ids[1], "kind": "member",
+                 "added_by_user_id": ids[0], "version": 1},
+            ],
+        )
+        db.commit()
+    return ids
+
+
+def _gate_both_cleanups(monkeypatch, gate: threading.Barrier, both_inside: threading.Event):
+    """Hold each deletion inside `cleanup` until the other is there too.
+
+    The pre-lock `SELECT ... FOR UPDATE` takes exactly the membership row the real
+    `DELETE` is about to take, a moment earlier, so the interleaving is forced rather
+    than hoped for — `cleanup_user_delivery_rows` itself runs unmodified. The barrier
+    wait is bounded: with deletions serialized the second arrival never happens, the
+    barrier breaks, and the first transaction simply carries on.
+    """
+    real_cleanup = routes.delivery_cleanup.cleanup_user_delivery_rows
+
+    def gated(session, uid):
+        session.execute(
+            select(DeliveryProjectMember.id)
+            .where(DeliveryProjectMember.user_id == uid)
+            .with_for_update()
+        ).all()
+        try:
+            gate.wait(timeout=GATE_SECONDS)
+            both_inside.set()
+        except threading.BrokenBarrierError:
+            pass
+        return real_cleanup(session, uid)
+
+    monkeypatch.setattr(routes.delivery_cleanup, "cleanup_user_delivery_rows", gated)
+
+
+@requires_pg
+@pytest.mark.parametrize("actors", [("admin", "admin"), ("admin", "admin2")],
+                         ids=["same-admin", "two-admins"])
+def test_two_concurrent_user_deletions_do_not_deadlock(file_env, monkeypatch, actors):
+    client, factory, settings, *_ = (*file_env, None)
+    first_actor, second_actor = actors
+    make_project(client, settings, slug="cross-a", key="cross-a")
+    make_project(client, settings, slug="cross-b", key="cross-b")
+    first_target, second_target = _cross_added_by(factory, "viewer", "viewer2")
+
+    attempts = {"n": 0}
+    real_attempt = routes._delete_user_locked
+
+    def counted(*args, **kwargs):
+        attempts["n"] += 1
+        return real_attempt(*args, **kwargs)
+
+    monkeypatch.setattr(routes, "_delete_user_locked", counted)
+    gate = threading.Barrier(2)
+    both_inside = threading.Event()
+    _gate_both_cleanups(monkeypatch, gate, both_inside)
+
+    before = _deadlocks(factory)
+    out: dict[str, int] = {}
+
+    def delete(tag: str, actor: str, target: int):
+        def run() -> None:
+            response = client.delete(
+                f"/api/v1/users/{target}", headers=headers(settings, actor),
+            )
+            out[tag] = response.status_code
+
+        return run
+
+    threads = [
+        threading.Thread(target=delete("first", first_actor, first_target),
+                         name="delete-first", daemon=True),
+        threading.Thread(target=delete("second", second_actor, second_target),
+                         name="delete-second", daemon=True),
+    ]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+    finally:
+        gate.abort()  # nothing may stay parked on it if an assertion fails above
+
+    after = _deadlocks(factory)
+    breaches = []
+    if any(thread.is_alive() for thread in threads):
+        breaches.append("a deletion never returned")
+    if after != before:
+        breaches.append(f"PostgreSQL reported {after - before} deadlock(s)")
+    if attempts["n"] != 2:
+        # One attempt each. A deadlock is absorbed by the retry, so the status codes
+        # alone cannot see it — this and the counter above are what can.
+        breaches.append(f"the contention retry was used ({attempts['n']} attempts for 2 requests)")
+    if sorted(out) != ["first", "second"] or set(out.values()) != {200}:
+        breaches.append(f"a deletion did not succeed: {out}")
+    assert not breaches, (
+        f"{breaches} (deadlocks {before} -> {after}, responses {out}, "
+        f"both inside cleanup at once: {both_inside.is_set()})"
+    )
+
+    with factory() as db:
+        assert db.scalar(select(func.count(User.id)).where(User.id.in_([first_target, second_target]))) == 0
+
+
+def test_user_deletions_are_serialized_before_any_row_lock():
+    """Structural: the advisory lock is taken before the user rows and is PG-only.
+
+    SQLite needs nothing — `_take_write_lock` already holds the one engine-wide write
+    lock — and an engine-wide lock on PostgreSQL would undo the actor-row `FOR SHARE`
+    that keeps `delete_user` from deadlocking with a concurrent delivery write.
+    """
+    attempt = inspect.getsource(routes._delete_user_locked)
+    assert attempt.index("_lock_user_deletions(db)") < attempt.index(
+        "_lock_user_rows(db, admin_id, target_id=user_id)"
+    ), attempt
+    advisory = inspect.getsource(routes._lock_user_deletions)
+    assert "pg_advisory_xact_lock" in advisory, advisory
+    assert 'dialect.name != "postgresql"' in advisory, advisory
+    # Transaction-scoped, so it is released by the commit *and* by the rollback the
+    # retry does — a session-scoped lock would leak across attempts.
+    assert "pg_advisory_lock(" not in advisory, advisory
+    assert routes._USER_DELETE_LOCK_KEY != sheet_sync.PERIODIC_LOCK_KEY
+    assert -(2**63) <= routes._USER_DELETE_LOCK_KEY < 2**63
+
+
+def test_no_receipt_paths_are_cited_in_the_shipped_source():
+    """r3 item 3: a QA receipt path means nothing to anyone reading the repo later."""
+    roots = pathlib.Path(__file__).resolve().parents[1]
+    offenders = []
+    for path in sorted((*roots.glob("app/**/*.py"), *roots.glob("tests/test_w5_*.py"))):
+        body = path.read_text()
+        # Spelled in halves so this gate does not match its own source.
+        for needle in ("auth/" + "logs/", "pg" + ".log:", "qa-" + "receipts",
+                       "VERDI" + "CT.md", "VERDI" + "CT.draft"):
+            if needle in body:
+                offenders.append(f"{path.name}: {needle}")
+    assert offenders == [], offenders

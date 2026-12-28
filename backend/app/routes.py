@@ -3,7 +3,7 @@ import logging
 from datetime import date, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
@@ -1015,8 +1015,8 @@ def _lock_user_rows(db: Session, actor_id: int, *, target_id: int | None = None)
     The acting admin's row is held `FOR SHARE`, never `FOR UPDATE`: the credential
     recheck below only needs that row's role, `active` flag and password revision to
     stay put for the duration, and `FOR SHARE` already blocks every write that could
-    move one. `FOR UPDATE` on the *actor's* row is also the PG17 deadlock the W5 gate
-    recorded (`auth/logs/pg.log:2038`): it is the one row mode that conflicts with the
+    move one. `FOR UPDATE` on the *actor's* row is also the PostgreSQL deadlock the W5
+    QA gate recorded: it is the one row mode that conflicts with the
     `FOR KEY SHARE` a concurrent delivery write takes on `users` through
     `delivery_projects.created_by_user_id`, so an admin write holding the actor row
     exclusively while waiting for the target row closed a cycle with a delivery write
@@ -1043,6 +1043,41 @@ def _lock_user_rows(db: Session, actor_id: int, *, target_id: int | None = None)
         return
     for user_id in sorted({actor_id, target_id}):
         lock_users(db, [user_id], mode="update" if user_id == target_id else "share")
+
+
+#: Fixed signed bigint, shared by every `delete_user` transaction. Distinct from the
+#: scheduler's own advisory key; the two namespaces must not collide.
+_USER_DELETE_LOCK_KEY = 0x5349474D41555352
+
+
+def _lock_user_deletions(db: Session) -> None:
+    """Serialize `delete_user` transactions on PostgreSQL, before any row lock.
+
+    `cleanup_user_delivery_rows` touches membership rows this transaction never locked:
+    it deletes the rows *naming* the account and then nulls `added_by_user_id` on the
+    rows the account *added*. Two deletions with crossed ownership — each target's
+    membership added by the other target — therefore each hold the row the other needs
+    and close a cycle, on projects neither transaction has in common, so no amount of
+    per-project or per-user ordering can prevent it. The old exclusive lock on the
+    acting admin's row hid this for one admin only; two different admins never shared
+    that row at all, and restoring an exclusive actor lock would reopen the earlier
+    cycle with a concurrent delivery write.
+
+    A transaction-scoped advisory lock covers both cases, because it is keyed on the
+    *operation* rather than on any row: every `delete_user`, whoever runs it, queues
+    behind the one in flight and releases at commit or rollback. It is also invisible to
+    the foreign-key machinery — advisory locks live in their own namespace and conflict
+    with nothing a delivery write takes — so the actor's row stays `FOR SHARE` and the
+    `delete_user`-versus-delivery-write fix is untouched. The ascending-`id` user lock
+    order, the last-admin and authority checks and the bounded retry all stay exactly as
+    they were; this only removes a cycle the retry used to absorb.
+
+    SQLite needs nothing here: `_take_write_lock` already holds the single engine-wide
+    write lock for the whole transaction, which serializes these deletions outright.
+    """
+    if db.get_bind().dialect.name != "postgresql":
+        return
+    db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _USER_DELETE_LOCK_KEY})
 
 
 def _take_write_lock(db: Session) -> None:
@@ -1120,7 +1155,7 @@ def _recheck_acting_credential(
     body runs, which is not enough for these writes: bcrypt costs ~300 ms per hash and
     `delete_user` walks every project the account belongs to, so a logout, a reset of
     the actor's own password, a session expiry or a bearer `exp` can all land inside the
-    handler — and before this guard all four still committed (`VERDICT.draft.md` I-A).
+    handler — and before this guard all four still committed, as the W5 QA gate found.
 
     This is the delivery lane's own recheck, reused: `recheck_credential` re-resolves
     the credential from live rows (session row unrevoked and unexpired, password
@@ -1522,6 +1557,10 @@ def _delete_user_locked(
     """
     # End the read transaction auth opened, then write *immediately*.
     db.rollback()
+    # Position 0 for this path specifically, ahead of the user rows: `cleanup` reaches
+    # membership rows no row lock here covers, so deletions are serialized against each
+    # other as an operation. See `_lock_user_deletions`.
+    _lock_user_deletions(db)
     _lock_user_rows(db, admin_id, target_id=user_id)
     # Enumerated under the lock. On SQLite the no-op write above already holds the
     # engine-wide write lock, so this cannot race; on PostgreSQL `FOR UPDATE` on the

@@ -43,7 +43,7 @@ MAX_PLATFORM_ID = 2**31 - 1
 #: Inclusive upper bound for a platform `offset` query parameter. Same 32-bit ceiling,
 #: and for the same reason: an `offset` reaches the driver as an `OFFSET` bind, and a
 #: value past 64 bits is not a number either engine's protocol can carry — psycopg
-#: raised and the route answered 500 (`VERDICT.draft.md` m-B) while SQLite answered a
+#: raised and the route answered 500, as the W5 QA gate found, while SQLite answered a
 #: different error for the same request. `le=` turns both into the 422 a bad query
 #: parameter already gets: this is a *filter* on an already-authorized collection, so
 #: unlike an out-of-range path id it does not need the generic 404, and answering an

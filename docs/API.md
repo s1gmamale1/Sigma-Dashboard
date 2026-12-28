@@ -529,6 +529,26 @@ granted, the delivery write commits, and the delete proceeds. The retry stays as
 genuine contention and for the membership-set re-check. SQLite is unaffected: it has no row locks,
 and position 1 is a single engine-wide write lock either way.
 
+#### …nor with another `delete_user`
+
+Weakening that one lock mode exposed a second cycle, between two deletions. Cleanup deletes the
+membership rows *naming* the account being removed and then nulls `added_by_user_id` on the rows
+that account *added* — rows on projects this transaction never locked. So if one target's
+membership was added by the other target and vice versa, each deletion holds the row the other
+needs and neither can proceed; the two projects have nothing in common, so no per-user or
+per-project lock ordering can prevent it. The exclusive actor lock used to hide this, and only when
+one admin ran both deletions — two different admins never shared that row at all.
+
+`delete_user` therefore takes a **transaction-scoped PostgreSQL advisory lock** before any row lock,
+keyed on the operation rather than on a row, so every deletion queues behind the one in flight
+whoever runs it and the lock is released by the commit or by the retry's rollback. Advisory locks
+live in their own namespace and conflict with nothing the foreign-key machinery takes, so the
+actor's row stays `FOR SHARE` and the fix above is untouched. Ascending-`id` user locking, the
+last-admin and authority checks and the bounded retry are all unchanged. SQLite needs nothing: the
+one engine-wide write lock already serializes deletions. The user-facing contract does not change —
+concurrent deletions were already serialized in effect, by a retry that sometimes spent an attempt
+recovering from a deadlock instead of simply waiting.
+
 #### Reviews queue (W5) — `GET /api/v1/platform/reviews`
 
 The one cross-project delivery read: every other delivery read is scoped under
