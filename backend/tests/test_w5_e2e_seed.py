@@ -1,0 +1,470 @@
+"""`scripts/seed_w5_e2e.py`: the synthetic seed for the W5 signed-in E2E run.
+
+Runs on SQLite (a file under `tmp_path`, because the seed deliberately refuses an
+in-memory target) and, when `SIGMA_TEST_PG_URL` is set, against the session's throwaway
+PostgreSQL database at the Alembic head, through the usual `db_engine` fixture.
+
+Two tests, on purpose. The refusals are cheap and parametrized; everything else is
+asserted against **one** seeded database, because seeding costs a bcrypt hash plus ~70
+real API writes and repeating it per assertion would dominate the suite's runtime.
+
+What is proved here:
+
+- every refusal path exits nonzero and writes nothing at all;
+- `SIGMA_E2E_PASSWORD` appears in neither stdout nor stderr;
+- all six accounts sign in through the real platform login;
+- the manifest's project and task ids are the ids the API serves;
+- the three `complete` flags are exactly as specified, including 999/1000;
+- the Reviews queue for the admin and for a manager, self-submission included;
+- the outsider sees no projects;
+- and a full create → scope → work → submit → accept flow still works on top of the
+  seed, which is the thing an E2E run actually does.
+"""
+
+import importlib.util
+import json
+from collections.abc import Iterator
+from datetime import date
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, func, select
+from sqlalchemy.orm import Session
+
+from backend.app import ratelimit
+from backend.app.auth import create_access_token
+from backend.app.config import Settings, get_settings
+from backend.app.db import get_db
+from backend.app.main import create_app
+from backend.app.models import AttendanceRecord, AuthSession, DeliveryProject, Person, User
+
+ROOT = Path(__file__).resolve().parents[2]
+PREFIX = "/api/v1/platform/projects"
+REVIEWS = "/api/v1/platform/reviews"
+
+#: Synthetic, and long enough for the app's own 6-character minimum. Never a real one.
+PASSWORD = "synthetic-e2e-seed-password"
+
+
+def _load_script():
+    """Import `scripts/seed_w5_e2e.py` by path: `scripts/` is not a package."""
+    spec = importlib.util.spec_from_file_location(
+        "sigma_seed_w5_e2e", ROOT / "scripts" / "seed_w5_e2e.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+SCRIPT = _load_script()
+
+
+@pytest.fixture
+def target_url(tmp_path, db_engine, pg_test_url) -> str:
+    """The URL the seed script is pointed at: the migrated throwaway PostgreSQL database
+    when `SIGMA_TEST_PG_URL` is set, a fresh SQLite **file** otherwise.
+
+    `db_engine` is requested for its side effect on PostgreSQL — it truncates the
+    throwaway database before the test, which is what makes "a fresh database" true.
+    """
+    if pg_test_url is None:
+        return f"sqlite:///{tmp_path / 'w5-e2e.db'}"
+    return pg_test_url.render_as_string(hide_password=False)
+
+
+def _settings() -> Settings:
+    return Settings(
+        _env_file=None, jwt_secret="synthetic-w5-e2e-seed-jwt-signing-key",
+        viper_token="synthetic-w5-e2e-seed-ingest-key", database_url="sqlite://",
+        sheet_sync_enabled=False, google_credentials_path=None, hq_control_creds_path="",
+        session_cookie_secure=False, frontend_dist_path="/nonexistent-w5-e2e-frontend",
+    )
+
+
+def _run_seed(monkeypatch, capsys, url: str, *, password: str | None = PASSWORD) -> dict:
+    """Run the script's `main()` in-process and return the parsed manifest."""
+    monkeypatch.setenv(SCRIPT.URL_ENV, url)
+    if password is None:
+        monkeypatch.delenv(SCRIPT.PASSWORD_ENV, raising=False)
+    else:
+        monkeypatch.setenv(SCRIPT.PASSWORD_ENV, password)
+    SCRIPT.main()
+    captured = capsys.readouterr()
+    # The one hard output rule: the account password never reaches a log.
+    assert password is None or password not in captured.out
+    assert password is None or password not in captured.err
+    return json.loads(captured.out)
+
+
+@pytest.fixture
+def seeded(target_url, monkeypatch, capsys) -> Iterator[tuple[dict, TestClient, Session, Settings]]:
+    """A seeded database plus a client that talks to the same rows the seed wrote."""
+    manifest = _run_seed(monkeypatch, capsys, target_url)
+    engine = create_engine(target_url)
+    settings = _settings()
+    application = create_app()
+    with Session(engine) as db:
+        application.dependency_overrides[get_db] = lambda: db
+        application.dependency_overrides[get_settings] = lambda: settings
+        ratelimit.reset()
+        client = TestClient(application)  # No lifespan: never initialize the runtime DB.
+        try:
+            yield manifest, client, db, settings
+        finally:
+            client.close()
+            application.dependency_overrides.clear()
+    engine.dispose()
+
+
+# --------------------------------------------------------------------------- #
+# Request helpers. Bearer tokens are minted from the *stored* hash, exactly as
+# `backend/tests/conftest.py:246` does, so a token this file makes is bound to the
+# password revision the seed actually wrote.
+# --------------------------------------------------------------------------- #
+
+
+def auth(db, settings, username: str, *, key=None, if_match=None) -> dict:
+    user = db.scalar(select(User).where(User.username == username))
+    assert user is not None, username
+    # `conftest.user_headers` mints the token from the *stored* hash, which is the point:
+    # a token is bound to the password revision the seed wrote. Its second argument is
+    # both `sub` and `role`, so the role is passed explicitly here.
+    token, _ = create_access_token(
+        settings, user.username, user.role, password_hash=user.password_hash
+    )
+    sent = {"Authorization": f"Bearer {token}"}
+    if key is not None:
+        sent["Idempotency-Key"] = key
+    if if_match is not None:
+        sent["If-Match"] = f'"{if_match}"'
+    return sent
+
+
+def data_of(response, expected: int = 200, *, code=None):
+    assert response.status_code == expected, response.text
+    body = response.json()
+    if expected >= 300:
+        assert body["data"] is None
+        if code is not None:
+            assert body["error"]["code"] == code, body["error"]
+        return body["error"]
+    assert body["error"] is None
+    return body["data"]
+
+
+# --------------------------------------------------------------------------- #
+# Refusals.
+# --------------------------------------------------------------------------- #
+
+
+def _bad_targets(tmp_path) -> list[tuple[str, str | None, str | None]]:
+    """(label, url, password) triples that must all be refused. The URL is `None` for
+    "unset"; every file path lives under `tmp_path` so "nothing was written" is checkable."""
+    return [
+        ("url_unset", None, PASSWORD),
+        ("url_blank", "   ", PASSWORD),
+        ("sqlite_in_memory", "sqlite://", PASSWORD),
+        ("sqlite_memory_literal", "sqlite:///:memory:", PASSWORD),
+        ("sqlite_memory_query", f"sqlite:///{tmp_path / 'm.db'}?mode=memory", PASSWORD),
+        ("sqlite_dashboard_db", f"sqlite:///{tmp_path / 'dashboard.db'}", PASSWORD),
+        ("wrong_dialect", f"mysql+pymysql://user@localhost/{tmp_path.name}", PASSWORD),
+        ("postgres_without_database", "postgresql+psycopg://postgres@127.0.0.1:55432", PASSWORD),
+        ("postgres_dbname_override", "postgresql+psycopg://postgres@127.0.0.1:55432/a?dbname=b", PASSWORD),
+        ("password_unset", f"sqlite:///{tmp_path / 'nopass.db'}", None),
+        ("password_too_short", f"sqlite:///{tmp_path / 'short.db'}", "abc"),
+        ("password_too_long", f"sqlite:///{tmp_path / 'long.db'}", "x" * 73),
+    ]
+
+
+def test_every_refusal_exits_nonzero_and_writes_nothing(tmp_path, monkeypatch, capsys):
+    """Each refused target: `SystemExit(2)`, a message naming the variable, and not a
+    single file created — the checks all run before any engine is built."""
+    for label, url, password in _bad_targets(tmp_path):
+        if url is None:
+            monkeypatch.delenv(SCRIPT.URL_ENV, raising=False)
+        else:
+            monkeypatch.setenv(SCRIPT.URL_ENV, url)
+        if password is None:
+            monkeypatch.delenv(SCRIPT.PASSWORD_ENV, raising=False)
+        else:
+            monkeypatch.setenv(SCRIPT.PASSWORD_ENV, password)
+
+        with pytest.raises(SystemExit) as excinfo:
+            SCRIPT.main()
+        assert excinfo.value.code == 2, label
+
+        captured = capsys.readouterr()
+        assert captured.out == "", label  # no manifest on a refusal
+        assert "seed_w5_e2e:" in captured.err, label
+        if password not in (None, PASSWORD):
+            assert password not in captured.err, label
+        # Nothing at all was written: no SQLite file was even created.
+        assert sorted(p.name for p in tmp_path.iterdir()) == [], label
+
+
+def test_a_second_run_refuses_and_leaves_the_first_seed_untouched(
+    target_url, monkeypatch, capsys
+):
+    manifest = _run_seed(monkeypatch, capsys, target_url)
+    engine = create_engine(target_url)
+    try:
+        with Session(engine) as db:
+            before = db.scalar(select(func.count()).select_from(User))
+
+        with pytest.raises(SystemExit) as excinfo:
+            SCRIPT.main()
+        assert excinfo.value.code == 2
+        err = capsys.readouterr().err
+        assert "refusing to seed" in err
+        assert "Nothing was written" in err
+        assert PASSWORD not in err
+
+        with Session(engine) as db:
+            assert db.scalar(select(func.count()).select_from(User)) == before
+            # The ids the first run published are still the ids that exist.
+            for slug, project_id in manifest["projects"].items():
+                project = db.get(DeliveryProject, project_id)
+                assert project is not None and project.slug == slug
+    finally:
+        engine.dispose()
+
+
+# --------------------------------------------------------------------------- #
+# The seeded fixture.
+# --------------------------------------------------------------------------- #
+
+
+def test_the_seed_is_what_the_e2e_run_needs(seeded):
+    manifest, client, db, settings = seeded
+
+    # ---- accounts ---------------------------------------------------------- #
+    expected_roles = {
+        "e2e_admin": "admin", "e2e_manager": "manager", "e2e_manager2": "manager",
+        "e2e_member": "viewer", "e2e_member2": "viewer", "e2e_outsider": "viewer",
+    }
+    assert {k: v["role"] for k, v in manifest["users"].items()} == expected_roles
+    for username, role in expected_roles.items():
+        user = db.scalar(select(User).where(User.username == username))
+        assert user is not None and user.role == role
+        assert user.active and not user.must_change_password
+        assert user.id == manifest["users"][username]["id"]
+        assert "E2E" in user.display_name  # clearly synthetic in any screenshot
+
+    # The seed is bearer-only, so it must have left no server-side session behind.
+    assert db.scalar(select(func.count()).select_from(AuthSession)) == 0
+
+    # ---- every account signs in through the real platform login ------------ #
+    for username in expected_roles:
+        ratelimit.reset()
+        body = data_of(
+            client.post(
+                "/api/v1/platform/auth/login",
+                json={"username": username, "password": PASSWORD},
+            )
+        )
+        assert body["username"] == username
+        assert body["must_change_password"] is False
+        assert body["role"] == expected_roles[username]
+        data_of(client.post("/api/v1/platform/auth/logout", headers={"X-CSRF-Token": body["csrf_token"]}))
+        client.cookies.clear()
+
+    # ---- the manifest ids are the API's ids -------------------------------- #
+    admin = auth(db, settings, "e2e_admin")
+    for slug, project_id in manifest["projects"].items():
+        project = data_of(client.get(f"{PREFIX}/{project_id}", headers=admin))
+        assert project["slug"] == slug
+        assert project["id"] == project_id
+    atlas_id = manifest["projects"]["e2e-atlas"]
+
+    tasks = {
+        key: data_of(client.get(f"{PREFIX}/{atlas_id}/tasks/{task_id}", headers=admin))
+        for key, task_id in manifest["tasks"].items()
+    }
+    assert tasks["todo"]["status"] == "todo"
+    assert tasks["in_progress"]["status"] == "in_progress"
+    assert tasks["in_review"]["status"] == "in_review"
+    assert tasks["accepted"]["status"] == "accepted"
+    assert tasks["in_review_submitted_by_manager"]["status"] == "in_review"
+    assert (
+        tasks["in_review_submitted_by_manager"]["submitted_by_user_id"]
+        == manifest["users"]["e2e_manager"]["id"]
+    )
+    assert tasks["unassigned"]["assignee_user_id"] is None
+    assert tasks["uncommitted"]["committed"] is False
+    assert tasks["reopened"]["reopen_count"] >= 1
+
+    # Milestones: one closed, one already past due on the run date.
+    milestones = {
+        row["id"]: row
+        for row in data_of(client.get(f"{PREFIX}/{atlas_id}/milestones", headers=admin))["items"]
+    }
+    assert len(milestones) >= 3
+    run_date = date.fromisoformat(manifest["run_date"])
+    assert milestones[manifest["milestones"]["closed"]]["status"] == "closed"
+    past_due = milestones[manifest["milestones"]["past_due"]]
+    assert past_due["status"] == "open"
+    assert date.fromisoformat(past_due["due_date"]) < run_date
+
+    # A baseline plus later scope changes, and the reopen recorded as scope history.
+    activity = data_of(client.get(f"{PREFIX}/{atlas_id}/activity", headers=admin))
+    kinds = {row["kind"] for row in activity["items"]}
+    assert {"baseline_set", "task_committed", "task_uncommitted", "reopened"} <= kinds
+
+    # ---- progress: the three `complete` flags ------------------------------ #
+    def progress(project_id, actor="e2e_admin"):
+        return data_of(client.get(f"{PREFIX}/{project_id}/progress", headers=auth(db, settings, actor)))
+
+    assert progress(manifest["projects"]["e2e-complete"])["complete"] is True
+
+    nearly = progress(manifest["projects"]["e2e-nearly-done"])
+    assert (nearly["committed_weight"], nearly["accepted_weight"]) == (1000, 999)
+    assert nearly["complete"] is False
+    # The whole point of 999/1000: a whole-percent display reads 100% and the flag does not.
+    assert round(100 * nearly["ratio"]["numerator"] / nearly["ratio"]["denominator"]) == 100
+
+    empty = progress(manifest["projects"]["e2e-empty"])
+    assert (empty["committed_weight"], empty["committed_task_count"]) == (0, 0)
+    assert empty["complete"] is False and empty["baseline"] is None
+
+    atlas_progress = progress(atlas_id)
+    assert atlas_progress["complete"] is False
+    assert atlas_progress["baseline"] is not None
+    assert atlas_progress["uncommitted"]["task_count"] >= 1
+
+    assert data_of(client.get(f"{PREFIX}/{manifest['projects']['e2e-archived']}", headers=admin))[
+        "status"
+    ] == "archived"
+
+    # ---- the Reviews queue ------------------------------------------------- #
+    admin_queue = data_of(client.get(REVIEWS, headers=admin))
+    assert admin_queue["total"] >= 4
+    assert admin_queue["summary"]["project_count"] >= 2
+    assert len({row["task"]["submitted_by_user_id"] for row in admin_queue["items"]}) >= 2
+    queued_ids = {row["task"]["id"] for row in admin_queue["items"]}
+    assert manifest["tasks"]["in_review"] in queued_ids
+    assert manifest["tasks"]["in_review_submitted_by_manager"] in queued_ids
+
+    manager_queue = data_of(client.get(REVIEWS, headers=auth(db, settings, "e2e_manager")))
+    assert {row["task"]["id"] for row in manager_queue["items"]} == queued_ids
+    # The manager's own submission is in their queue and is counted as self-submitted.
+    assert manager_queue["summary"]["self_submitted_count"] >= 1
+
+    # …and the API refuses if they try to accept it, which is the case the screen exists for.
+    own = tasks["in_review_submitted_by_manager"]
+    data_of(
+        client.post(
+            f"{PREFIX}/{atlas_id}/tasks/{own['id']}/accept",
+            json={},
+            headers=auth(db, settings, "e2e_manager", key="self-accept", if_match=own["version"]),
+        ),
+        409,
+        code="SELF_ACCEPTANCE_FORBIDDEN",
+    )
+
+    # ---- the outsider sees nothing ----------------------------------------- #
+    outsider = auth(db, settings, "e2e_outsider")
+    assert data_of(client.get(PREFIX, headers=outsider))["items"] == []
+    data_of(client.get(f"{PREFIX}/{atlas_id}", headers=outsider), 404)
+    assert data_of(client.get(REVIEWS, headers=outsider))["items"] == []
+
+    # ---- the icon is stored and served ------------------------------------- #
+    icon = client.get(f"{PREFIX}/{atlas_id}/icon", headers=admin)
+    assert icon.status_code == 200, icon.text
+    assert icon.content.startswith(b"\x89PNG\r\n\x1a\n")
+
+    # ---- Home / Team Tonight have rows ------------------------------------- #
+    assert db.scalar(select(func.count()).select_from(Person)) == len(manifest["people"])
+    assert db.scalar(
+        select(func.count()).select_from(AttendanceRecord).where(
+            AttendanceRecord.shift_date == run_date
+        )
+    ) == len(manifest["people"])
+    home = data_of(client.get("/api/v1/platform/home", headers=admin))
+    assert home is not None
+
+
+def test_the_full_delivery_flow_still_works_on_top_of_the_seed(seeded):
+    """Create → member → task → commit → baseline → work → submit → accept, as an E2E
+    run would drive it. Proves the seeded database is a usable *starting point*, not just
+    a correct snapshot."""
+    manifest, client, db, settings = seeded
+    manager_id = manifest["users"]["e2e_manager"]["id"]
+    member_id = manifest["users"]["e2e_member"]["id"]
+
+    def admin(**kwargs):
+        return auth(db, settings, "e2e_admin", **kwargs)
+
+    project = data_of(
+        client.post(
+            PREFIX,
+            json={"slug": "e2e-smoke", "name": "E2E Smoke (synthetic)"},
+            headers=admin(key="smoke-project"),
+        ),
+        201,
+    )
+    pid = project["id"]
+    for user_id, kind in ((manager_id, "manager"), (member_id, "member")):
+        data_of(
+            client.post(
+                f"{PREFIX}/{pid}/members",
+                json={"user_id": user_id, "kind": kind},
+                headers=admin(key=f"smoke-member-{user_id}"),
+            ),
+            201,
+        )
+
+    task = data_of(
+        client.post(
+            f"{PREFIX}/{pid}/tasks",
+            json={"title": "E2E smoke task", "weight": 7, "assignee_user_id": member_id},
+            headers=admin(key="smoke-task"),
+        ),
+        201,
+    )
+    task = data_of(
+        client.post(
+            f"{PREFIX}/{pid}/tasks/{task['id']}/commit",
+            json={},
+            headers=admin(key="smoke-commit", if_match=task["version"]),
+        )
+    )
+    version = data_of(client.get(f"{PREFIX}/{pid}", headers=admin()))["version"]
+    data_of(
+        client.post(
+            f"{PREFIX}/{pid}/scope/baseline",
+            json={"reason": "E2E smoke baseline"},
+            headers=admin(key="smoke-baseline", if_match=version),
+        ),
+        201,
+    )
+
+    task = data_of(
+        client.patch(
+            f"{PREFIX}/{pid}/tasks/{task['id']}",
+            json={"status": "in_progress"},
+            headers=admin(key="smoke-progress", if_match=task["version"]),
+        )
+    )
+    task = data_of(
+        client.post(
+            f"{PREFIX}/{pid}/tasks/{task['id']}/submit",
+            json={"note": "E2E smoke submit"},
+            headers=auth(db, settings, "e2e_member", key="smoke-submit", if_match=task["version"]),
+        )
+    )
+    assert task["status"] == "in_review"
+    task = data_of(
+        client.post(
+            f"{PREFIX}/{pid}/tasks/{task['id']}/accept",
+            json={"note": "E2E smoke accept"},
+            headers=auth(db, settings, "e2e_manager", key="smoke-accept", if_match=task["version"]),
+        )
+    )
+    assert task["status"] == "accepted"
+    assert task["accepted_by_user_id"] == manager_id
+
+    progress = data_of(client.get(f"{PREFIX}/{pid}/progress", headers=admin()))
+    assert (progress["committed_weight"], progress["accepted_weight"]) == (7, 7)
+    assert progress["complete"] is True
