@@ -6,7 +6,7 @@
  * rounded percentage is what makes 99.6% read as finished; completion is
  * `complete`, a field, and it is the only thing that says "Complete".
  */
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 
 import type { ApiError } from "../../../lib/api";
@@ -27,6 +27,16 @@ export interface ReadState<T> {
   denied?: boolean;
   concealed?: boolean;
   preview?: boolean;
+  /**
+   * Ask the read again — what the Retry below presses.
+   *
+   * Optional only so a caller may hand this component a state it has assembled
+   * by hand; every delivery screen passes its query object, which carries
+   * `refetch`, so every delivery screen gets the control. Without it a failed
+   * read is a dead end: the sentence says the records are unavailable and the
+   * only way back is a browser reload.
+   */
+  refetch?: () => unknown;
 }
 
 /**
@@ -34,15 +44,98 @@ export interface ReadState<T> {
  * first row renders. React Query keeps the last successful `data` through a
  * later failure, which is why "ready" is last and never shares the screen with
  * an error banner.
+ *
+ * The unavailable state carries a Retry, and has to: this component *replaces*
+ * the subtree below it, so a read that fails takes every recovery control on
+ * the screen with it. On the task record that was the edit dialog — a post-save
+ * `GET` answering 503 unmounted the draft's own "Try again" and left one
+ * sentence with nothing to press. The other two edit surfaces render their
+ * dialog beside this component rather than inside it, so they kept theirs; the
+ * control below is what makes the task surface recoverable too, and it answers
+ * for every other delivery read in the same breath.
+ *
+ * Everything it has to say goes in one host that is mounted for every state,
+ * records included — the same shape as `WriteNotice` and `DraftWaiting`, and
+ * for the same two reasons. A `role="status"` that arrives with its text is not
+ * reliably announced, and the Retry is the element the keyboard is on when the
+ * records it asked for finally render, so the host is where that focus parks.
+ * Empty, it leaves the layout (`project.css`) so no gapped grid pays a track
+ * for a box with nothing in it.
  */
 export function ScreenState<T>({ state, empty, ready }: { state: ReadState<T>; empty: string; ready: (data: T) => ReactNode }) {
-  if (state.preview) return <p className="support">Sign in to see delivery records.</p>;
-  if (state.isLoading) return <p className="support" role="status">Loading records…</p>;
-  if (state.error !== null && state.error !== undefined) {
-    return <p className="support" role="status">These records are unavailable right now.</p>;
-  }
-  if (state.concealed || state.data === undefined) return <p className="support">{empty}</p>;
-  return <>{ready(state.data)}</>;
+  const host = useRef<HTMLDivElement | null>(null);
+  const retryControl = useRef<HTMLButtonElement | null>(null);
+  /** The visitor pressed Retry, so their focus is this component's to look after. */
+  const pressedRetry = useRef(false);
+  /**
+   * ...and the read they asked for is still out. Held by `refetch`'s own
+   * promise rather than by the query's pending flags: React Query notifies its
+   * observers from a scheduler, so the render right after the press still reads
+   * the old values — and refetching a query that failed with no data resets
+   * `error` to null and `status` to pending (query-core's `fetchState`), which
+   * is the bare "Loading records…" paragraph that would otherwise replace the
+   * button mid-press.
+   */
+  const [retrying, setRetrying] = useState(false);
+  // Layout effect: focus is restored before paint, so nothing renders a frame
+  // with the keyboard sitting on the document. Runs after every render, because
+  // what it watches for is the render the control disappeared in.
+  useLayoutEffect(() => {
+    if (!pressedRetry.current || retryControl.current) return;
+    pressedRetry.current = false;
+    // `<body>` is the signature of a focus dropped by an unmount. Anywhere else
+    // is a place the visitor went, and may not be taken from them.
+    if (document.activeElement === document.body) host.current?.focus();
+  });
+  const failed = state.error !== null && state.error !== undefined;
+  const canRetry = (retrying || failed) && !state.denied && !state.concealed && !!state.refetch;
+  const retry = () => {
+    if (retrying) return;
+    pressedRetry.current = true;
+    setRetrying(true);
+    // `refetch` settles with a result object either way — it rejects nothing —
+    // so this is the read's own end, not a guess about when it ended.
+    void Promise.resolve(state.refetch?.()).finally(() => setRetrying(false));
+  };
+  const notice = state.preview ? (
+    <p className="support">Sign in to see delivery records.</p>
+  ) : /* A retry the visitor started outranks the query's own pending state:
+       that state is what takes the control away from under their keyboard. */
+  retrying || failed ? (
+    <>
+      <p className="support">{retrying ? "Asking again…" : "These records are unavailable right now."}</p>
+      {canRetry ? (
+        <button
+          type="button"
+          className="action action--quiet"
+          ref={retryControl}
+          aria-disabled={retrying || undefined}
+          onClick={retry}
+        >
+          Retry
+        </button>
+      ) : null}
+    </>
+  ) : state.isLoading ? (
+    <p className="support">Loading records…</p>
+  ) : state.concealed || state.data === undefined ? (
+    <p className="support">{empty}</p>
+  ) : null;
+
+  return (
+    <>
+      <div
+        className="delivery-read-state"
+        role="status"
+        data-empty={notice ? undefined : "true"}
+        ref={host}
+        tabIndex={-1}
+      >
+        {notice}
+      </div>
+      {notice === null ? ready(state.data as T) : null}
+    </>
+  );
 }
 
 /* -------------------------------------------------------------------------- */

@@ -1418,7 +1418,6 @@ function EditTaskDialog({
           waiting={draft.waiting}
           stalled={draft.stalled}
           onRetry={refresh.retry}
-          pending={refresh.pending}
         />
         {draft.waiting ? null : (
         <>

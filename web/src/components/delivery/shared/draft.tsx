@@ -138,8 +138,16 @@ export interface DraftRefresh {
   pending: boolean;
   /** The last read failed, and nothing newer has answered since. */
   failed: boolean;
-  /** Ask again — what Try again does. */
-  retry: () => void;
+  /**
+   * Ask again — what Try again does.
+   *
+   * It hands back the read's own promise where it has one, so the control can
+   * stay mounted and `aria-disabled` for exactly as long as *that* ask is out.
+   * React Query's `refetch` also replaces the request in flight rather than
+   * joining it (`cancelRefetch` is its default), which is what makes Try again
+   * mean something while the read it is retrying has merely gone quiet.
+   */
+  retry: () => unknown;
 }
 
 /** `DraftRefresh` from a delivery read: the three facts, off the one query. */
@@ -151,7 +159,7 @@ export function draftRefresh(query: {
   return {
     pending: query.isFetching,
     failed: query.error !== null && query.error !== undefined,
-    retry: () => void query.refetch(),
+    retry: () => query.refetch(),
   };
 }
 
@@ -308,9 +316,7 @@ export interface DraftWaitingProps {
   /** `PinnedDraft.stalled` — the wait ended with no newer record. */
   stalled: boolean;
   /** `DraftRefresh.retry`. */
-  onRetry: () => void;
-  /** A read is already out, so Try again has nothing to add. */
-  pending: boolean;
+  onRetry: () => unknown;
 }
 
 /**
@@ -329,7 +335,7 @@ export interface DraftWaitingProps {
  * outside an open dialog's trap. The sheet takes it out of flow while empty so
  * no gapped grid parent pays a track for it.
  */
-export function DraftWaiting({ waiting, stalled, onRetry, pending }: DraftWaitingProps) {
+export function DraftWaiting({ waiting, stalled, onRetry }: DraftWaitingProps) {
   const host = useRef<HTMLDivElement | null>(null);
   const wasShowing = useRef(false);
   const showing = waiting;
@@ -340,6 +346,24 @@ export function DraftWaiting({ waiting, stalled, onRetry, pending }: DraftWaitin
     if (document.activeElement !== document.body) return;
     host.current?.focus();
   }, [showing]);
+
+  /**
+   * An ask of this person's own is out — not "a read is out".
+   *
+   * The two are not the same, and taking the second for the first is what made
+   * the timeout branch useless: the read `DRAFT_WAIT_LIMIT_MS` gives up on is
+   * still in flight when the message appears, so a control disabled by
+   * `refresh.pending` was born refusing every press. What a press is owed is
+   * that *their* ask has not come back yet, which is the retry's own promise —
+   * and React Query's `refetch` replaces the quiet request rather than joining
+   * it, so the press really is a new ask.
+   */
+  const [retrying, setRetrying] = useState(false);
+  const retry = () => {
+    if (retrying) return;
+    setRetrying(true);
+    void Promise.resolve(onRetry()).finally(() => setRetrying(false));
+  };
 
   return (
     <div
@@ -360,8 +384,8 @@ export function DraftWaiting({ waiting, stalled, onRetry, pending }: DraftWaitin
           <button
             type="button"
             className="action action--quiet"
-            aria-disabled={pending ? true : undefined}
-            onClick={() => { if (!pending) onRetry(); }}
+            aria-disabled={retrying ? true : undefined}
+            onClick={retry}
           >
             Try again
           </button>
