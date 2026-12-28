@@ -1285,21 +1285,23 @@ folded into the §6 identity and replay-purity tests:
 Donatello's half is the malformed, oversized, polyglot, decode-bomb and animated fixtures against
 `normalize_icon`, plus the `0004` up/down proof on PG17.
 
-## 10. Open items — not decided here
+## 10. Decisions and remaining open items
 
 - **Decision 4 — dense-data extension of the chosen visual direction.** **Decided Dec 28, 2026**
-  (`ROADMAP.md:885`): dense data follows the approved W5 mockups — glass is for chrome, data sits on
-  solid surfaces, and numbers come with their context (never a bare percentage; the fraction,
-  baseline and scope deltas travel with it). Every chart or count must trace to a field the API
-  returns. The board and the Reviews queue are where it bites first. Nothing in §3–§6 changes: the
-  plan never assumed a row height, a column count or a table-versus-card rendering, and the API
-  returns the same fields either way — what the decision adds is that no screen may render a mark
-  these payloads do not source.
-- **Decision 8 — mobile scope.** **Decided Dec 28, 2026** (`ROADMAP.md:889`): Home, Team Tonight and
-  Reviews are fully usable on mobile; Projects is readable and read-only on mobile; anything else on
-  mobile is a WISHLIST item. The read models stay unsplit — no "mobile" and "desktop" variants — so
-  the same payloads serve both, and the read-only line is enforced where it already is, by
-  `allowed_actions` (§6) and the write guards behind it.
+  (the `Open decisions for Leo` table in `ROADMAP.md`): dense data follows the approved W5 mockups —
+  glass is for chrome, data sits on solid surfaces, and numbers come with their context (never a bare
+  percentage; the fraction, baseline and scope deltas travel with it). Every chart or count must
+  trace to a field the API returns. The board and the Reviews queue are where it bites first. Nothing
+  in §3–§6 changes: the plan never assumed a row height, a column count or a table-versus-card
+  rendering, and the API returns the same fields either way — what the decision adds is that no
+  screen may render a mark these payloads do not source.
+- **Decision 8 — mobile scope.** **Decided Dec 28, 2026** (the `Open decisions for Leo` table in
+  `ROADMAP.md`): Home, Team Tonight and Reviews are fully usable on mobile; Projects is readable and
+  read-only on mobile; anything else on mobile is a WISHLIST item. The read models stay unsplit — no
+  "mobile" and "desktop" variants — so the same payloads serve both. Mobile read-only Projects is a
+  **frontend scope restriction in `web/`**: the API does not distinguish devices, and
+  `allowed_actions` (§6) and the write guards behind it keep enforcing the same actor permissions and
+  project authority on every device.
 - **Leo's restyle sign-off.** **Approved Dec 28, 2026**: the liquid-glass redesign with glowing
   bubbles, from the Glass Console design in Tuff Designs. W5 phase 2 is unlocked and the screens and
   the restyle are being built in `web/`; this plan still covers the API only, which is why it landed

@@ -465,8 +465,8 @@ Nov phase mapping: **P2 UI** (portfolio, workspace, board, task detail, review d
 
 ### Goal
 
-A signed-in person can drive a project from creation to accepted work in a real browser, on desktop
-and mobile, without touching an API client.
+A signed-in person can drive a project from creation to accepted work in a real browser on desktop,
+and on mobile can act on Reviews and read Projects, without touching an API client.
 
 ### Deliverables
 
@@ -503,8 +503,9 @@ end-to-end proof was never done for the platform UI at all
 4. **Michelangelo** — evidence and progress surfaces show baseline, scope change and reopen history
    rather than a bare percentage (`docs/platform/ARCHITECTURE.md:18`); unbuilt areas are hidden, not
    faked (`docs/platform/ARCHITECTURE.md:31`).
-5. **Raphael** — signed-in E2E for the full project → acceptance path at 1440 and 390 px, light and
-   dark, keyboard-only, reduced motion, with a rendered-DOM contrast probe including hover/active.
+5. **Raphael** — signed-in E2E for the full project → acceptance path at 1440 px, plus Reviews
+   actions and a readable, read-only Projects at 390 px (decision 8); light and dark, keyboard-only,
+   reduced motion, with a rendered-DOM contrast probe including hover/active at both widths.
 
 ### Findings + recommendation
 
