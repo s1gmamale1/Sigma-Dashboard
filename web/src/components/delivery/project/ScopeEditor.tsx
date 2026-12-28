@@ -1,0 +1,203 @@
+/**
+ * The scope editor — `POST /projects/{id}/scope/baseline`, plus committing and
+ * uncommitting individual tasks.
+ *
+ * A baseline is a snapshot of the committed scope, and it is the thing every
+ * later "scope changed by" statement is measured against, so it is never taken
+ * silently: the reason travels with the write and shows up in the scope history
+ * below. The baseline write is the one create that carries **both** guards —
+ * `Idempotency-Key` and an `If-Match` on the project row it also bumps.
+ *
+ * Committing and uncommitting a task are guarded on the **task** row's version,
+ * not the project's, because that is the row those routes lock.
+ */
+import { useMemo, useState } from "react";
+
+import {
+  deliveryApi,
+  projectReadKeys,
+  useDeliveryWrite,
+  useProject,
+  useProjectActivity,
+  useProjectTasks,
+} from "../../../lib/deliveryApi";
+import type { ProgressOut, TaskOut, TaskRefs } from "../../../lib/deliveryApi";
+import { formatTimestamp } from "../../w3/primitives";
+import { ActionButton, Dialog, useMobileReadOnly } from "../shared";
+import { Panel, WriteNotice } from "./parts";
+
+const HISTORY_LIMIT = 5;
+
+export interface ScopeEditorProps {
+  projectId: number;
+  progress: ProgressOut;
+}
+
+/** What a reason dialog is currently collecting a reason for. */
+type Intent =
+  | { kind: "baseline" }
+  | { kind: "commit" | "uncommit"; task: TaskRefs };
+
+export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
+  const project = useProject(projectId);
+  const readOnly = useMobileReadOnly();
+  const [intent, setIntent] = useState<Intent | null>(null);
+  const [reason, setReason] = useState("");
+
+  const taskParams = useMemo(() => ({ limit: 100, order: "id" as const }), []);
+  const tasks = useProjectTasks(projectId, taskParams);
+  const historyParams = useMemo(() => ({ limit: HISTORY_LIMIT, offset: 0 }), []);
+  const history = useProjectActivity(projectId, historyParams);
+
+  const baseline = useDeliveryWrite<{ reason: string }, unknown>({
+    run: (body, ctx) =>
+      deliveryApi.setBaseline(projectId, body, {
+        ifMatch: project.version ?? project.data?.version ?? null,
+        idempotencyKey: ctx.idempotencyKey,
+      }),
+    invalidate: () => projectReadKeys(projectId),
+    onSuccess: () => closeDialog(),
+  });
+
+  const scopeTask = useDeliveryWrite<{ task: TaskRefs; commit: boolean; reason: string }, TaskOut>({
+    run: ({ task, commit, reason: text }, ctx) => {
+      const ctxHeaders = { ifMatch: task.version, idempotencyKey: ctx.idempotencyKey };
+      return commit
+        ? deliveryApi.commitTask(projectId, task.id, { reason: text }, ctxHeaders)
+        : deliveryApi.uncommitTask(projectId, task.id, { reason: text }, ctxHeaders);
+    },
+    invalidate: () => projectReadKeys(projectId),
+    onSuccess: () => closeDialog(),
+  });
+
+  function closeDialog() {
+    setIntent(null);
+    setReason("");
+  }
+
+  const pending = baseline.pending || scopeTask.pending;
+
+  const submit = () => {
+    if (!intent || pending) return;
+    if (intent.kind === "baseline") {
+      void baseline.submit({ reason: reason.trim() });
+      return;
+    }
+    void scopeTask.submit({ task: intent.task, commit: intent.kind === "commit", reason: reason.trim() });
+  };
+
+  return (
+    <Panel
+      title="Scope"
+      actions={
+        readOnly ? null : (
+          <ActionButton
+            action={project.data?.allowed_actions?.["scope.baseline_set"]}
+            pending={baseline.pending}
+            onClick={() => { setReason(""); setIntent({ kind: "baseline" }); }}
+          >
+            Set baseline
+          </ActionButton>
+        )
+      }
+    >
+      <p className="support">
+        {progress.baseline
+          ? `Committed scope is measured against baseline ${progress.baseline.sequence}.`
+          : "No baseline has been taken, so there is nothing to measure scope change against yet."}
+      </p>
+
+      {readOnly ? null : (
+        <ul className="delivery-list delivery-list--rows">
+          {(tasks.data?.items ?? []).map((task) => (
+            <li key={task.id} className="delivery-scope-row">
+              <span className="delivery-scope-row__title">{task.title}</span>
+              <span className="support">
+                {task.weight} weight · {task.committed ? "in scope" : "not in scope"}
+              </span>
+              {task.committed ? (
+                <ActionButton
+                  action={task.allowed_actions?.["task.uncommit"]}
+                  pending={pending}
+                  className="action action--quiet"
+                  onClick={() => { setReason(""); setIntent({ kind: "uncommit", task }); }}
+                >
+                  Take out of scope
+                </ActionButton>
+              ) : (
+                <ActionButton
+                  action={task.allowed_actions?.["task.commit"]}
+                  pending={pending}
+                  className="action action--quiet"
+                  onClick={() => { setReason(""); setIntent({ kind: "commit", task }); }}
+                >
+                  Commit to scope
+                </ActionButton>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+
+      <h3 className="delivery-subhead">Scope history</h3>
+      {(history.data?.items.length ?? 0) === 0 ? (
+        <p className="support">No scope changes have been recorded.</p>
+      ) : (
+        <ul className="delivery-list">
+          {(history.data?.items ?? []).map((event) => (
+            <li key={event.id}>
+              <span className="delivery-event__kind">{event.kind.replace(/_/g, " ")}</span>{" "}
+              {event.task_title ? `— ${event.task_title} ` : ""}
+              <span className="support">
+                {formatTimestamp(event.created_at)}
+                {event.actor ? ` · ${event.actor.display_name}` : ""}
+              </span>
+              {event.reason ? <p className="support">{event.reason}</p> : null}
+            </li>
+          ))}
+        </ul>
+      )}
+
+      <Dialog
+        open={intent !== null}
+        title={
+          intent?.kind === "baseline"
+            ? "Set the scope baseline"
+            : intent?.kind === "commit"
+              ? "Commit this task to scope"
+              : "Take this task out of scope"
+        }
+        description="The reason is recorded in the scope history."
+        busy={pending}
+        onClose={() => { if (!pending) { baseline.reset(); scopeTask.reset(); closeDialog(); } }}
+        footer={
+          <>
+            <button type="button" className="action action--quiet" aria-disabled={pending ? true : undefined} onClick={() => { if (!pending) { baseline.reset(); scopeTask.reset(); closeDialog(); } }}>
+              Cancel
+            </button>
+            <button type="button" className="action" aria-disabled={pending ? true : undefined} onClick={submit}>
+              {intent?.kind === "baseline" ? "Save baseline" : "Save change"}
+            </button>
+          </>
+        }
+      >
+        <form className="delivery-form" onSubmit={(event) => { event.preventDefault(); submit(); }}>
+          <label className="field-label" htmlFor="scope-reason">Reason</label>
+          <textarea
+            id="scope-reason"
+            className="field"
+            rows={3}
+            value={reason}
+            readOnly={pending}
+            onChange={(event) => setReason(event.target.value)}
+          />
+          <WriteNotice
+            error={baseline.error ?? scopeTask.error}
+            onRetry={baseline.error ? baseline.retry : scopeTask.retry}
+            pending={pending}
+          />
+        </form>
+      </Dialog>
+    </Panel>
+  );
+}

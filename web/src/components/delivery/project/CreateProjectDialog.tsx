@@ -1,0 +1,101 @@
+/**
+ * Create a project — `POST /projects`.
+ *
+ * The one create that carries an `Idempotency-Key` and **no** `If-Match`: there
+ * is no project row to guard yet. A retry after a timeout re-sends the same key,
+ * so a project that did land replays its receipt instead of being created twice.
+ *
+ * The slug is typed, not derived: the server owns uniqueness (`SLUG_TAKEN`), and
+ * a slug quietly rewritten from the name is a value the person never agreed to.
+ */
+import { useState } from "react";
+import { useNavigate } from "react-router-dom";
+
+import { deliveryApi, deliveryKeys, useDeliveryWrite } from "../../../lib/deliveryApi";
+import type { ProjectCreate, ProjectOut } from "../../../lib/deliveryApi";
+import { Dialog } from "../shared";
+import { WriteNotice } from "./parts";
+
+export interface CreateProjectDialogProps {
+  open: boolean;
+  onClose: () => void;
+}
+
+export function CreateProjectDialog({ open, onClose }: CreateProjectDialogProps) {
+  const navigate = useNavigate();
+  const [name, setName] = useState("");
+  const [slug, setSlug] = useState("");
+  const [description, setDescription] = useState("");
+
+  const create = useDeliveryWrite<ProjectCreate, ProjectOut>({
+    run: (body, ctx) => deliveryApi.createProject(body, { idempotencyKey: ctx.idempotencyKey }),
+    // The create response carries no `allowed_actions`, so the list is re-read
+    // rather than patched from it.
+    invalidate: () => [deliveryKeys.projects()],
+    onSuccess: (result) => {
+      onClose();
+      setName("");
+      setSlug("");
+      setDescription("");
+      // A project a person just created is the one they want to be in.
+      if (typeof result.data?.id === "number") navigate(`/projects/${result.data.id}`);
+    },
+  });
+
+  const submit = () => {
+    if (create.pending) return;
+    void create.submit({ name: name.trim(), slug: slug.trim(), description: description.trim() });
+  };
+
+  return (
+    <Dialog
+      open={open}
+      title="New project"
+      description="The short name appears in links and cannot be changed later."
+      busy={create.pending}
+      onClose={() => { if (!create.pending) { create.reset(); onClose(); } }}
+      footer={
+        <>
+          <button type="button" className="action action--quiet" aria-disabled={create.pending ? true : undefined} onClick={() => { if (!create.pending) { create.reset(); onClose(); } }}>
+            Cancel
+          </button>
+          <button type="button" className="action" aria-disabled={create.pending ? true : undefined} onClick={submit}>
+            Create project
+          </button>
+        </>
+      }
+    >
+      <form
+        className="delivery-form"
+        onSubmit={(event) => { event.preventDefault(); submit(); }}
+      >
+        <label className="field-label" htmlFor="create-project-name">Name</label>
+        <input
+          id="create-project-name"
+          className="field"
+          value={name}
+          readOnly={create.pending}
+          onChange={(event) => setName(event.target.value)}
+        />
+        <label className="field-label" htmlFor="create-project-slug">Short name</label>
+        <input
+          id="create-project-slug"
+          className="field"
+          value={slug}
+          readOnly={create.pending}
+          onChange={(event) => setSlug(event.target.value)}
+        />
+        <label className="field-label" htmlFor="create-project-description">Description</label>
+        <textarea
+          id="create-project-description"
+          className="field"
+          rows={3}
+          value={description}
+          readOnly={create.pending}
+          onChange={(event) => setDescription(event.target.value)}
+        />
+        <WriteNotice error={create.error} onRetry={create.retry} pending={create.pending} />
+      </form>
+    </Dialog>
+  );
+}

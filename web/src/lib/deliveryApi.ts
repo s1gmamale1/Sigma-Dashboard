@@ -28,6 +28,8 @@ import type {
   SchemaDeletedOut,
   SchemaIconDetail,
   SchemaIconUploaded,
+  SchemaMemberCandidate,
+  SchemaMemberCandidateList,
   SchemaMemberList,
   SchemaMemberOut,
   SchemaMilestoneCreate,
@@ -40,7 +42,9 @@ import type {
   SchemaProjectDetail,
   SchemaProjectList,
   SchemaProjectPatch,
+  SchemaProjectOut,
   SchemaProjectSummary,
+  SchemaBackendAppPlatformDeliverySchemasProjectCreate,
   SchemaReviewItem,
   SchemaReviewList,
   SchemaScopeEventItem,
@@ -75,6 +79,8 @@ export type ActivityList = SchemaActivityList;
 export type ScopeEventItem = SchemaScopeEventItem;
 export type MemberList = SchemaMemberList;
 export type MemberOut = SchemaMemberOut;
+export type MemberCandidate = SchemaMemberCandidate;
+export type MemberCandidateList = SchemaMemberCandidateList;
 export type TaskList = SchemaTaskList;
 export type TaskRefs = SchemaTaskRefs;
 export type TaskDetail = SchemaTaskDetail;
@@ -90,6 +96,8 @@ export type TaskPatch = SchemaTaskPatch;
 export type MilestoneCreate = SchemaMilestoneCreate;
 export type MilestonePatch = SchemaMilestonePatch;
 export type ProjectPatch = SchemaProjectPatch;
+export type ProjectOut = SchemaProjectOut;
+export type ProjectCreate = SchemaBackendAppPlatformDeliverySchemasProjectCreate;
 
 /** The four board columns, in the order `order=board` returns them. */
 export const TASK_STATUSES = ["todo", "in_progress", "in_review", "accepted"] as const;
@@ -326,6 +334,22 @@ export const deliveryApi = {
     call<MilestoneList>(`/projects/${projectId}/milestones`, { signal, shape: expectList }),
   members: (projectId: number, signal?: AbortSignal) =>
     call<MemberList>(`/projects/${projectId}/members`, { signal, shape: expectList }),
+  /**
+   * The accounts `POST /{project_id}/members` would accept right now.
+   *
+   * Authorization here is `member.add`'s, not "authority ≠ none" like its
+   * sibling reads, so a manager who may add members may read it while a plain
+   * member gets the same generic 404 the write would answer.
+   */
+  memberCandidates: (
+    projectId: number,
+    params: { q?: string | null } & PageParams = {},
+    signal?: AbortSignal,
+  ) =>
+    call<MemberCandidateList>(`/projects/${projectId}/member-candidates${query(params)}`, {
+      signal,
+      shape: expectList,
+    }),
   activity: (projectId: number, params: { kind?: string | null } & PageParams = {}, signal?: AbortSignal) =>
     call<ActivityList>(`/projects/${projectId}/activity${query(params)}`, { signal, shape: expectList }),
   tasks: (projectId: number, params: TaskListParams = {}, signal?: AbortSignal) =>
@@ -337,7 +361,10 @@ export const deliveryApi = {
   icon: (projectId: number, signal?: AbortSignal) =>
     call<IconDetail>(`/projects/${projectId}/icon`, { signal, shape: (data) => expectRecord(data, "byte_size") }),
 
-  /* writes — project */
+  /* writes — project. The create carries `Idempotency-Key` only: there is no
+     project row to guard yet, which is §3.0.3's one lock-order exemption. */
+  createProject: (body: ProjectCreate, ctx: WriteHeaders) =>
+    call<ProjectOut>(`/projects`, { method: "POST", json: body, ...ctx }),
   patchProject: (projectId: number, body: ProjectPatch, ctx: WriteHeaders) =>
     call<ProjectDetail>(`/projects/${projectId}`, { method: "PATCH", json: body, ...ctx }),
   setBaseline: (projectId: number, body: { reason: string }, ctx: WriteHeaders) =>
@@ -505,6 +532,8 @@ export const deliveryKeys = {
   progress: (projectId: number) => ["progress", projectId] as const,
   milestones: (projectId: number) => ["milestones", projectId] as const,
   members: (projectId: number) => ["members", projectId] as const,
+  memberCandidates: (projectId: number, params: Record<string, unknown> = {}) =>
+    ["member-candidates", projectId, params] as const,
   activity: (projectId: number, params: Record<string, unknown> = {}) => ["activity", projectId, params] as const,
   tasks: (projectId: number, params: Record<string, unknown> = {}) => ["tasks", projectId, params] as const,
   task: (projectId: number, taskId: number) => ["task", projectId, taskId] as const,
@@ -519,6 +548,11 @@ export function projectReadKeys(projectId: number): readonly (readonly unknown[]
     deliveryKeys.progress(projectId),
     deliveryKeys.milestones(projectId),
     deliveryKeys.members(projectId),
+    // The candidate list is "accounts not already on this project", so every
+    // membership write changes it — a stale page offers an account whose add
+    // would answer 409 ALREADY_MEMBER. Keyed by prefix: the search term and the
+    // page are part of the key, and all of them are now wrong.
+    ["member-candidates", projectId],
     ["activity", projectId],
     ["tasks", projectId],
     ["task", projectId],
@@ -585,6 +619,27 @@ export function useProjectMembers(projectId: number | null) {
     deliveryKeys.members(projectId ?? -1),
     (signal) => deliveryApi.members(projectId as number, signal),
     projectId !== null,
+  );
+}
+
+/**
+ * The member picker's candidates. `enabled` is the project's `member.add`
+ * authorization: this read answers 404 where the write refuses, so asking
+ * without it would turn an unauthorized picker into a not-found banner.
+ */
+export function useProjectMemberCandidates(
+  projectId: number | null,
+  params: { q?: string | null } & PageParams = {},
+  enabled = true,
+) {
+  const key = useMemo(
+    () => deliveryKeys.memberCandidates(projectId ?? -1, params as Record<string, unknown>),
+    [projectId, params],
+  );
+  return useDeliveryQuery<MemberCandidateList>(
+    key,
+    (signal) => deliveryApi.memberCandidates(projectId as number, params, signal),
+    projectId !== null && enabled,
   );
 }
 
