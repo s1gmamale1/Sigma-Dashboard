@@ -5,7 +5,7 @@ through `run_write` (§3), which owns the lock order, the idempotency receipt, t
 bounded retry and the commit — a handler body here only decides and mutates.
 """
 
-from typing import Union
+from typing import Protocol, Union
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy import and_, case, func, select
@@ -52,6 +52,8 @@ from .schemas import (
     IconDetail,
     ManagerRef,
     MemberActions,
+    MemberCandidate,
+    MemberCandidateList,
     MemberCreate,
     MemberList,
     MemberListItem,
@@ -120,6 +122,18 @@ DELIVERY_ERROR_RESPONSES: dict[int | str, dict] = {
     },
     428: {"model": DeliveryErrorEnvelope, "description": "`If-Match` is required on this write."},
     503: {"model": DeliveryErrorEnvelope, "description": "Write-lock contention; retry after `Retry-After`."},
+}
+
+#: A paginated read's only coded refusal is query validation. Declaring it replaces
+#: FastAPI's default `HTTPValidationError` (`{"detail": [...]}`), a shape this app never
+#: emits: `main.safe_validation_errors` renders every 422 into the envelope, nesting the
+#: entries under `error.details.errors`. Without this a client generating types off the
+#: contract would branch on a key that never arrives.
+QUERY_VALIDATION_RESPONSE: dict[int | str, dict] = {
+    422: {
+        "model": ValidationErrorEnvelope,
+        "description": "Query validation: a bound on `limit`, `offset` or `q` was exceeded.",
+    },
 }
 
 #: Reads gate on the area's read authority; writes on its write authority. The one
@@ -585,6 +599,95 @@ def list_members(
     return ok(MemberList(items=items, total=len(items)))
 
 
+@router.get(
+    "/{project_id}/member-candidates",
+    response_model=Envelope[MemberCandidateList],
+    summary="List accounts this project may still add as members",
+    responses=QUERY_VALIDATION_RESPONSE,
+)
+def list_member_candidates(
+    project_id: int,
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=MAX_PLATFORM_OFFSET),
+    q: str | None = Query(default=None, max_length=160),
+    user: User = Depends(write_user),
+    db: Session = Depends(get_db),
+) -> Envelope:
+    """Who `POST /{project_id}/members` would accept — the picker behind that write.
+
+    A Project Manager may add members but may **not** list accounts (that is admin-only),
+    so without this read a manager has nobody to choose from. It is therefore gated
+    exactly like `member.add` and not like the other reads on this router: the area's
+    *write* authority, then `admin`/`manager` **object** authority, then the generic 404.
+    A manager holding only `kind='member'`, a non-member and an unknown project are one
+    indistinguishable refusal — a read that answered where the write refuses would
+    disclose the project *and* a staff list.
+
+    The filter mirrors `add_member`'s own checks: `users.active`, and no membership row on
+    this project (the two things that make it answer 404 and 409 `ALREADY_MEMBER`). The
+    exclusion is by *row*, so a stale `kind='manager'` row held by a `viewer` — which
+    grants no authority — still removes its holder, because the write would still refuse.
+
+    `q` is matched **in Python**, not in SQL: `ILIKE` folds case with whatever `lower()`
+    the database happens to ship, which depends on the engine *and* its locale — SQLite's
+    built-in is ASCII-only and PostgreSQL 17 in the `C` locale folds nothing above ASCII,
+    so `élodie` would miss `Élodie Dupont` on both. `str.casefold()` on both sides is the
+    same answer everywhere this app runs, which is what the screen's search box promises.
+    """
+    project, authority = require_readable_project(db, user, project_id)
+    if not authz.authorize_project_write(authz.actor_of(user), authority):
+        raise not_found()
+
+    already_a_member = (
+        select(DeliveryProjectMember.id)
+        .where(
+            DeliveryProjectMember.project_id == project.id,
+            DeliveryProjectMember.user_id == User.id,
+        )
+        .exists()
+    )
+    conditions = [User.active.is_(True), ~already_a_member]
+    # Only the columns the payload needs, plus `role` for `can_manage` — never
+    # `password_hash` or the rest of the row.
+    eligible = (
+        select(User.id, User.username, User.display_name, User.role)
+        .where(*conditions)
+        .order_by(User.display_name, User.id)
+    )
+    # Whitespace-only is "no filter": a picker's search box sends the empty string on
+    # every keystroke it undoes, and an empty term would match everyone anyway.
+    term = (q or "").strip()
+    if term:
+        # Case folding happens here rather than in SQL (see the docstring). Both sides
+        # go through `str.casefold()`, and `in` is a literal substring test, so `%`, `_`
+        # and `\` are ordinary characters with no escaping to get wrong. The candidate
+        # set is one project's slice of the account directory, loaded in the same
+        # deterministic order the paged query uses, so the page below is the same list.
+        needle = term.casefold()
+        matches = [
+            row
+            for row in db.execute(eligible).all()
+            if needle in row.username.casefold() or needle in row.display_name.casefold()
+        ]
+        total = len(matches)
+        rows = matches[offset : offset + limit]
+    else:
+        # No term, so the database can count and page it.
+        total = _count(db, User, *conditions)
+        rows = db.execute(eligible.limit(limit).offset(offset)).all()
+    items = [
+        MemberCandidate(
+            user_id=row.id,
+            username=row.username,
+            display_name=row.display_name,
+            # The write's own predicate, so the flag cannot drift from what it accepts.
+            can_manage=_eligible_for_manager(row),
+        )
+        for row in rows
+    ]
+    return ok(MemberCandidateList(items=items, total=total))
+
+
 @router.get("/{project_id}/milestones", response_model=Envelope[MilestoneList], summary="List project milestones")
 def list_milestones(
     project_id: int,
@@ -746,7 +849,13 @@ def patch_project(
 # --------------------------------------------------------------------------- #
 
 
-def _eligible_for_manager(target: User) -> bool:
+class HasRole(Protocol):
+    """Anything carrying an account tier — a `User`, or a row of selected columns."""
+
+    role: str
+
+
+def _eligible_for_manager(target: HasRole) -> bool:
     """"Only admin/manager accounts may hold manager" — the write-time half (§2.2)."""
     return target.role in ("admin", "manager")
 

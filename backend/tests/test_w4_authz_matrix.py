@@ -261,6 +261,17 @@ MATRIX = (
         READABLE,
     ),
     Action(
+        # A read gated like a write, and the only one: it enumerates accounts that are
+        # *not* members, which is an account-directory read the platform otherwise
+        # reserves to `admin`. Its cells are therefore `member.add`'s, not
+        # `member.list`'s — a project `member` gets the generic 404.
+        "member.candidates",
+        lambda ctx, actor: ctx.client.get(
+            f"{PREFIX}/{ctx.project['id']}/member-candidates", headers=_h(ctx, actor)
+        ),
+        MANAGERIAL,
+    ),
+    Action(
         "milestone.create",
         lambda ctx, actor: ctx.client.post(
             f"{PREFIX}/{ctx.project['id']}/milestones",
@@ -457,6 +468,7 @@ MATRIX_ROUTE_COVERAGE = {
     ("GET", PREFIX + "/{project_id}"),
     ("PATCH", PREFIX + "/{project_id}"),
     ("GET", PREFIX + "/{project_id}/members"),
+    ("GET", PREFIX + "/{project_id}/member-candidates"),
     ("POST", PREFIX + "/{project_id}/members"),
     ("PATCH", PREFIX + "/{project_id}/members/{member_id}"),
     ("DELETE", PREFIX + "/{project_id}/members/{member_id}"),

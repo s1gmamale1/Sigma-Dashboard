@@ -144,6 +144,7 @@ def platform_get_paths(project_id: int, milestone_id: int, task_id: int) -> list
         PREFIX,
         f"{PREFIX}/{project_id}",
         f"{PREFIX}/{project_id}/members",
+        f"{PREFIX}/{project_id}/member-candidates",
         f"{PREFIX}/{project_id}/milestones",
         f"{PREFIX}/{project_id}/tasks",
         f"{PREFIX}/{project_id}/tasks/{task_id}",
