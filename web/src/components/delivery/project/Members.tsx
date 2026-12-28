@@ -29,6 +29,20 @@ export function MembersPanel({ projectId, addAction }: MembersPanelProps) {
   const members = useProjectMembers(projectId);
   const readOnly = useMobileReadOnly();
 
+  /**
+   * The member row as the **latest** read holds it — looked up by id, never
+   * taken from the intent.
+   *
+   * The intent keeps the row the person pressed on, because its `version` is
+   * what the `Idempotency-Key` was minted against. Its `allowed_actions` are a
+   * snapshot though, and the refetch every write performs is exactly where a
+   * demotion or a LAST_MANAGER refusal arrives — so the authority is read from
+   * here and the request body from there. A row that has left the list answers
+   * `undefined`, which fails closed.
+   */
+  const liveActions = (memberId: number) =>
+    members.data?.items.find((item) => item.id === memberId)?.allowed_actions;
+
   const patch = useDeliveryWrite<{ member: Member; kind: "manager" | "member" }, MemberOut>({
     run: ({ member, kind }, ctx) =>
       deliveryApi.patchMember(projectId, member.id, { kind }, {
@@ -37,6 +51,8 @@ export function MembersPanel({ projectId, addAction }: MembersPanelProps) {
       }),
     invalidate: () => projectReadKeys(projectId),
     projectId,
+    authority: ({ member }) => liveActions(member.id)?.["member.update"],
+    blocked: readOnly,
   });
 
   const remove = useDeliveryWrite<Member, DeletedOut>({
@@ -47,6 +63,8 @@ export function MembersPanel({ projectId, addAction }: MembersPanelProps) {
       }),
     invalidate: () => projectReadKeys(projectId),
     projectId,
+    authority: (member) => liveActions(member.id)?.["member.delete"],
+    blocked: readOnly,
   });
 
   return (
@@ -99,11 +117,22 @@ export function MembersPanel({ projectId, addAction }: MembersPanelProps) {
           </table>
         )}
       />
-      {/* A retry is a write, so the compact shell takes its control with every
-          other one — the message it explains stays. */}
+      {/* A retry is a write: the compact shell takes its control with every
+          other one, and so does a refetch that withdraws the action behind the
+          intent being held — `canRetry` is that same authority, re-read on
+          every render. The message it explains stays either way.
+
+          Which write to re-send is decided by which one is *carrying* the
+          error, which is the thing a retry clears — so the notice holds the
+          pair it started with rather than re-reading this expression mid-flight.
+          Both branches are gated, not just the first. */}
       <WriteNotice
         error={patch.error ?? remove.error}
-        onRetry={patch.error ? patch.retry : remove.retry}
+        onRetry={
+          patch.error
+            ? patch.canRetry ? patch.retry : undefined
+            : remove.canRetry ? remove.retry : undefined
+        }
         pending={patch.pending || remove.pending}
         readOnly={readOnly}
       />

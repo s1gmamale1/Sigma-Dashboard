@@ -168,6 +168,14 @@ const sessionStub = vi.fn(async () =>
 beforeEach(() => vi.stubGlobal("fetch", sessionStub));
 afterEach(() => vi.unstubAllGlobals());
 
+/**
+ * The authority these cases write under: granted and decidable only by the
+ * write itself, which is what `eligible: null` means. The option is required,
+ * so every write declares the server action it performs and the hook refuses
+ * the request — first attempt and retry alike — when that action is withdrawn.
+ */
+const LIVE = () => ({ authorized: true, eligible: null, reason: null }) as const;
+
 function ok<T>(data: T): DeliveryResponse<T> {
   return { data, version: 7, replayed: false };
 }
@@ -182,7 +190,7 @@ describe("useDeliveryWrite", () => {
       return ok({ id: 1 });
     });
 
-    const { result } = renderHook(() => useDeliveryWrite({ run }), { wrapper });
+    const { result } = renderHook(() => useDeliveryWrite({ run, authority: LIVE }), { wrapper });
 
     await act(async () => { await result.current.submit({ id: 1 }); });
     expect(result.current.unknown).toBe(true);
@@ -204,7 +212,7 @@ describe("useDeliveryWrite", () => {
       keys.push(ctx.idempotencyKey);
       throw new ApiError("conflict", { status: 409, code: "LAST_MANAGER" });
     });
-    const { result } = renderHook(() => useDeliveryWrite({ run }), { wrapper });
+    const { result } = renderHook(() => useDeliveryWrite({ run, authority: LIVE }), { wrapper });
     await act(async () => { await result.current.submit(null); });
     // Nothing was written, so the next attempt is a new intent, not a replay.
     expect(result.current.unknown).toBe(false);
@@ -215,7 +223,7 @@ describe("useDeliveryWrite", () => {
   it("refuses a repeat while the write is in flight", async () => {
     let release: (value: DeliveryResponse<null>) => void = () => {};
     const run = vi.fn(() => new Promise<DeliveryResponse<null>>((resolve) => { release = resolve; }));
-    const { result } = renderHook(() => useDeliveryWrite({ run }), { wrapper });
+    const { result } = renderHook(() => useDeliveryWrite({ run, authority: LIVE }), { wrapper });
 
     let second: Awaited<ReturnType<typeof result.current.submit>> | undefined;
     await act(async () => {
@@ -235,7 +243,7 @@ describe("useDeliveryWrite", () => {
       return ok({ id: 301 });
     });
     const { result } = renderHook(
-      () => useDeliveryWrite({ run, invalidate: invalidate as unknown as () => readonly (readonly unknown[])[] }),
+      () => useDeliveryWrite({ run, authority: LIVE, invalidate: invalidate as unknown as () => readonly (readonly unknown[])[] }),
       { wrapper },
     );
     await act(async () => { await result.current.submit(null); });
@@ -249,7 +257,7 @@ describe("useDeliveryWrite", () => {
 
   it("reports a replayed receipt and the new version", async () => {
     const run = vi.fn(async () => ({ data: { id: 301 }, version: 8, replayed: true }));
-    const { result } = renderHook(() => useDeliveryWrite({ run }), { wrapper });
+    const { result } = renderHook(() => useDeliveryWrite({ run, authority: LIVE }), { wrapper });
     let outcome: unknown;
     await act(async () => { outcome = await result.current.submit(null); });
     expect(outcome).toMatchObject({ ok: true, version: 8, replayed: true });

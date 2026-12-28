@@ -11,7 +11,7 @@ import type { CSSProperties, ReactNode } from "react";
 
 import type { ApiError } from "../../../lib/api";
 import type { ProgressOut, ProjectSummary } from "../../../lib/deliveryApi";
-import { deliveryMessage } from "../shared";
+import { deliveryMessage, type DeliveryMessage } from "../shared";
 
 /** The contract's `Ratio`, named through the summary that carries it. */
 export type Ratio = ProjectSummary["progress"]["ratio"];
@@ -57,6 +57,12 @@ export interface WriteNoticeProps {
    * It hands back the write's own promise where it has one, so the button below
    * can stay mounted and `aria-disabled` for exactly as long as the request is
    * in flight rather than being deleted the instant the error clears.
+   *
+   * `undefined` means there is nothing to re-send, or the server has withdrawn
+   * the action behind it — pass `write.canRetry ? write.retry : undefined` and
+   * the control follows the authority the launching button follows. It may go
+   * `undefined` at any moment, including mid-retry, and the block below holds
+   * the callback it started with rather than re-reading this prop.
    */
   onRetry?: () => void | Promise<unknown>;
   pending?: boolean;
@@ -95,14 +101,26 @@ export function WriteNotice({ error, onRetry, pending = false, readOnly = false 
    * with the handler refusing the repeat.
    */
   const [retrying, setRetrying] = useState(false);
-  const held = useRef<ReturnType<typeof deliveryMessage>>(null);
-  if (detail) held.current = detail;
-  const message = detail ?? (retrying ? held.current : null);
+  /**
+   * The message **and the callback that sent it**.
+   *
+   * Holding only the message was half the fix. A caller picks which of two
+   * writes to re-send by asking which one is carrying an error — and that is
+   * the very thing the retry clears, so one render later `onRetry` is the
+   * *other* write's retry, or `undefined`. Undefined unmounts the focused
+   * button; the other write is worse than that (an icon upload's Try again
+   * became the icon's delete). So the pair is held together, and the retry in
+   * flight keeps running the callback it was started with.
+   */
+  const held = useRef<{ detail: DeliveryMessage; retry: WriteNoticeProps["onRetry"] } | null>(null);
+  if (detail) held.current = { detail, retry: onRetry };
+  const message = detail ?? (retrying ? held.current?.detail ?? null : null);
+  const retry = detail ? onRetry : retrying ? held.current?.retry : undefined;
 
   const again = () => {
-    if (retrying || pending || readOnly || !onRetry) return;
+    if (retrying || pending || readOnly || !retry) return;
     setRetrying(true);
-    void Promise.resolve(onRetry()).finally(() => setRetrying(false));
+    void Promise.resolve(retry()).finally(() => setRetrying(false));
   };
 
   /**
@@ -142,7 +160,11 @@ export function WriteNotice({ error, onRetry, pending = false, readOnly = false 
           {Object.entries(message.fields).map(([field, text]) => (
             <p className="support" key={field}>{field}: {text}</p>
           ))}
-          {message.retryable && onRetry && !readOnly ? (
+          {/* `retrying` keeps it mounted through its own request: the keyboard
+              is on this button, and letting it go because `onRetry` turned
+              `undefined` mid-flight is the focus drop the whole held pair
+              above exists to prevent. */}
+          {message.retryable && (retry || retrying) && !readOnly ? (
             <button
               type="button"
               className="action action--quiet"

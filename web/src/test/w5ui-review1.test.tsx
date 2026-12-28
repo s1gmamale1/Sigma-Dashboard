@@ -110,6 +110,9 @@ function ListAndWrite({ version = 9 }: { version?: number }) {
     run: (body, ctx) =>
       deliveryApi.patchProject(12, body, { ifMatch: version, idempotencyKey: ctx.idempotencyKey }),
     projectId: 12,
+    // These cases are about concealment, not authority: the action stays
+    // offered so the write reaches the transport and its refusal is handled.
+    authority: () => ({ authorized: true, eligible: null, reason: null }),
   });
   return (
     <>

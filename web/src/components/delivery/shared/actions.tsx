@@ -17,8 +17,19 @@
  */
 import type { ReactNode } from "react";
 
+import { isActionLive } from "../../../lib/deliveryApi";
 import type { ActionState } from "../../../lib/deliveryApi";
 import { reasonText } from "./errors";
+
+/**
+ * Re-exported, not re-implemented.
+ *
+ * The predicate now lives in `deliveryApi` beside `ActionState`, because
+ * `useDeliveryWrite` refuses every write on it — the button and the request can
+ * then only ever read the same rule. This module keeps the name every screen
+ * already imports and builds the three-way visibility below on top of it.
+ */
+export { isActionLive };
 
 export type ActionVisibility = "hidden" | "enabled" | "disabled";
 
@@ -50,38 +61,17 @@ const EXPLAINED_REASONS = new Set<string>([
 ]);
 
 export function resolveAction(state: ActionState | undefined | null): ResolvedAction {
+  // The one predicate the write hook also refuses on, so "enabled" here and
+  // "the request will be sent" there cannot come apart.
+  if (isActionLive(state)) return { visibility: "enabled", reason: null, code: state?.reason ?? null };
   if (!state || !state.authorized) return { visibility: "hidden", reason: null, code: null };
-  if (state.eligible === false) {
-    const explained = state.reason !== null && EXPLAINED_REASONS.has(state.reason);
-    return {
-      visibility: explained ? "disabled" : "hidden",
-      reason: explained ? reasonText(state.reason) : null,
-      code: state.reason,
-    };
-  }
-  // true, or null — "not decidable at read time", where the write answers.
-  return { visibility: "enabled", reason: null, code: state.reason };
-}
-
-/**
- * Is the server *still* offering this action?
- *
- * The question every open write surface has to re-ask on each render, not only
- * the control that launched it. Every write refetches the reads it moved, and a
- * refetch may answer with the same record carrying a narrower authority: an
- * acceptance handed to someone else comes back `authorized: false`, a submitter
- * accepting their own work comes back `SELF_ACCEPTANCE_FORBIDDEN`, a manager
- * demoted mid-edit loses `project.update`. The launching button reads that same
- * `ActionState` through `ActionButton` and disappears with it — a dialog, a
- * disclosure or a confirm handler that did not re-read it would be the one thing
- * on the screen still acting on authority the server has withdrawn.
- *
- * "Enabled" and not merely "not hidden": a `disabled` control is one the server
- * has already refused, so submitting it would be a request we know the answer
- * to. An absent map fails closed, which is also the authority rule.
- */
-export function isActionLive(state: ActionState | undefined | null): boolean {
-  return resolveAction(state).visibility === "enabled";
+  // `eligible: false` — the server has already decided against this one.
+  const explained = state.reason !== null && EXPLAINED_REASONS.has(state.reason);
+  return {
+    visibility: explained ? "disabled" : "hidden",
+    reason: explained ? reasonText(state.reason) : null,
+    code: state.reason,
+  };
 }
 
 export interface ActionButtonProps {

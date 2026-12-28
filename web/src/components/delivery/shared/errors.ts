@@ -13,6 +13,7 @@ import {
   isIfMatchRequired,
   isVersionConflict,
   outcomeUnknown,
+  wasNotSent,
   type DeliveryErrorCode,
 } from "../../../lib/deliveryApi";
 
@@ -68,7 +69,36 @@ export type DeliveryErrorKind =
   | "too_large"
   | "rate_limited"
   | "unknown"
+  | "not_sent"
   | "refused";
+
+/**
+ * The copy for a refusal this client raised itself, before anything was sent.
+ *
+ * Each one is a certainty, which is what separates them from the `unknown`
+ * branch below: no request left the browser, so nothing changed, and there is
+ * nothing to re-send. They are told apart by code rather than folded into one
+ * sentence because they ask for different things — one is "somebody took this
+ * away from you", one is "not on this screen", one is "wait".
+ */
+const NOT_SENT_COPY: Record<string, { message: string; hint: string | null }> = {
+  action_withdrawn: {
+    message: "This change is no longer available to you, so nothing was sent.",
+    hint: "The record has been reloaded. Check it — someone may have changed who can do this.",
+  },
+  read_only_surface: {
+    message: "This screen is read-only on a small screen, so nothing was sent.",
+    hint: "Open the project on a wider screen to make changes.",
+  },
+  write_in_flight: {
+    message: "This change is already being saved.",
+    hint: "Wait for it to finish.",
+  },
+  no_intent: {
+    message: "There is nothing to retry.",
+    hint: null,
+  },
+};
 
 export interface DeliveryMessage {
   kind: DeliveryErrorKind;
@@ -162,6 +192,21 @@ export function deliveryMessage(error: unknown): DeliveryMessage | null {
       fields: {},
       refetch: false,
       retryable: true,
+    };
+  }
+
+  // Before the status branches: these carry `status: 0`, which the unknown
+  // branch would otherwise read as a dropped connection and answer with a Try
+  // again button and "it is not known whether this change was saved".
+  if (error instanceof ApiError && wasNotSent(error)) {
+    const copy = NOT_SENT_COPY[error.code];
+    return {
+      kind: "not_sent",
+      message: copy?.message ?? serverMessage,
+      hint: copy?.hint ?? null,
+      fields: {},
+      refetch: false,
+      retryable: false,
     };
   }
 

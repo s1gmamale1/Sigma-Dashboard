@@ -9,7 +9,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 
 import { Dialog } from "./Dialog";
-import { deliveryMessage } from "./errors";
+import { deliveryMessage, type DeliveryMessage } from "./errors";
 
 /** `delivery/tasks.py` caps the reopen reason at 2,000 characters. */
 export const REOPEN_REASON_MAX = 2000;
@@ -61,14 +61,24 @@ function WriteProblem({ error, onRetry }: { error: unknown; onRetry?: () => Prom
    * `aria-disabled`, with the handler refusing the repeat.
    */
   const [retrying, setRetrying] = useState(false);
-  const held = useRef<ReturnType<typeof deliveryMessage>>(null);
-  if (detail) held.current = detail;
-  const shown = detail ?? (retrying ? held.current : null);
+  /**
+   * The message and the callback that produced it, held as one pair.
+   *
+   * `onRetry` is derived from the live row and its live authority — the caller
+   * hands `undefined`, or a handler that refuses, the moment the server stops
+   * offering the decision. That can happen while this very retry is in flight,
+   * and the element the keyboard is on is the button it would unmount. So the
+   * request keeps running the callback it was started with.
+   */
+  const held = useRef<{ detail: DeliveryMessage; retry?: () => Promise<void> } | null>(null);
+  if (detail) held.current = { detail, retry: onRetry };
+  const shown = detail ?? (retrying ? held.current?.detail ?? null : null);
+  const retry = detail ? onRetry : retrying ? held.current?.retry : undefined;
 
   const again = () => {
-    if (retrying || !onRetry) return;
+    if (retrying || !retry) return;
     setRetrying(true);
-    void onRetry().finally(() => setRetrying(false));
+    void retry().finally(() => setRetrying(false));
   };
 
   // Always mounted, contents conditional: a `role="alert"` that appears with its
@@ -80,7 +90,7 @@ function WriteProblem({ error, onRetry }: { error: unknown; onRetry?: () => Prom
         <>
           <p className="delivery-dialog__problem-text">{shown.message}</p>
           {shown.hint ? <p className="support">{shown.hint}</p> : null}
-          {shown.retryable && onRetry ? (
+          {shown.retryable && (retry || retrying) ? (
             <button
               type="button"
               className="action action--quiet"

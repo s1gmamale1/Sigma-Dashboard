@@ -57,6 +57,7 @@ import type {
   SchemaTaskRefs,
 } from "@contracts/api";
 import { AUTH_STATE_HEADER_NAME, ApiError, apiFetch, parseETagVersion } from "./api";
+import type { ReadNamespace } from "./readNamespaces";
 import { readScope, useRefusalHandler, useScopedQuery } from "./w3Api";
 import { useAuth } from "./auth";
 
@@ -101,6 +102,28 @@ export type ProjectCreate = SchemaBackendAppPlatformDeliverySchemasProjectCreate
 
 /** The four board columns, in the order `order=board` returns them. */
 export const TASK_STATUSES = ["todo", "in_progress", "in_review", "accepted"] as const;
+
+/**
+ * Is the server *still* offering this action?
+ *
+ * The one predicate every write surface in the area asks — the launching button,
+ * the dialog it opens, the confirm handler, and the retry, which is the same
+ * request once more. It lives here, beside `ActionState` and inside the module
+ * that owns the write path, so `useDeliveryWrite` can refuse on it without the
+ * library reaching up into a component: a gate only the components applied is a
+ * gate each new surface has to remember, and four of them did not.
+ *
+ * "Still offering" and not merely "not hidden": `authorized: false` is an action
+ * this visitor does not have, and `eligible: false` is one the server has
+ * already refused — sending it would be a request we know the answer to.
+ * `eligible: null` is "not decidable at read time", where the write itself is
+ * the answer, so it counts as live. An absent state fails closed, which is also
+ * the authority rule. `resolveAction` in the shared UI builds its three-way
+ * visibility on top of this, so the button and the handler cannot disagree.
+ */
+export function isActionLive(state: ActionState | undefined | null): boolean {
+  return !!state && state.authorized && state.eligible !== false;
+}
 
 /* -------------------------------------------------------------------------- */
 /* Transport                                                                   */
@@ -552,6 +575,35 @@ export function fieldErrors(error: unknown): Record<string, string> {
 }
 
 /**
+ * The refusals this client raises itself, before anything is sent.
+ *
+ * They are `status: 0` like a dropped connection, and that is the whole problem
+ * they had: `outcomeUnknown` reads status 0 as "it may have been written", so
+ * the notice offered a Try again and said the change *might* have landed. For a
+ * request that never left the browser both are false, and "retrying is safe —
+ * it will not apply the change twice" is a sentence about a request that does
+ * not exist.
+ */
+const NOT_SENT_CODES = new Set([
+  /** The server has withdrawn the action this write performs. */
+  "action_withdrawn",
+  /** The compact shell renders no write control, and a retry is a write. */
+  "read_only_surface",
+  /** The same intent is already in flight. */
+  "write_in_flight",
+  /** `retry()` with nothing retained to re-send. */
+  "no_intent",
+]);
+
+/**
+ * Was this failure raised here rather than answered by the server? Then nothing
+ * reached the API, nothing changed, and there is no receipt to replay.
+ */
+export function wasNotSent(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 0 && NOT_SENT_CODES.has(error.code);
+}
+
+/**
  * Did this failure leave the server's state unknown? A refusal the server
  * answered (every 4xx except 408) changed nothing, so retrying is a fresh
  * intent. A deadline, a dropped connection or a 5xx may or may not have
@@ -559,6 +611,8 @@ export function fieldErrors(error: unknown): Record<string, string> {
  */
 export function outcomeUnknown(error: unknown): boolean {
   if (!(error instanceof ApiError)) return true;
+  // A request this client refused to send is the one certainty in the set.
+  if (wasNotSent(error)) return false;
   if (error.status === 408 || error.status === 0) return true;
   return error.status >= 500;
 }
@@ -623,7 +677,7 @@ export function projectReadKeys(projectId: number): readonly (readonly unknown[]
   ];
 }
 
-export const DELIVERY_NAMESPACE = "w5";
+export const DELIVERY_NAMESPACE: ReadNamespace = "w5";
 
 /**
  * The read families whose key names one project: `[family, projectId, …]`.
@@ -915,6 +969,39 @@ export interface UseDeliveryWriteOptions<V, T> {
    * there is the area's.
    */
   projectId?: number | null | ((vars: V) => number | null);
+  /**
+   * The server action this write performs, re-read from the **live** record.
+   *
+   * Required, and required for a reason: "is the server still offering this?"
+   * was asked by each screen separately, and the screens that forgot were found
+   * one at a time — four panel retries, one dialog, one disclosure. Every write
+   * goes through this hook, so this is the one place the question can be asked
+   * for all of them, and a new surface cannot be written without answering it.
+   *
+   * It is called with the intent's own variables each time the request goes out,
+   * on the first attempt and on every retry, and it is read through a ref — so
+   * it closes over the *current* render's read. That is what makes a withdrawn
+   * authorization bite: the intent keeps the row it was minted for (the version
+   * the key was minted against), while the authority is looked up in the list as
+   * the last refetch left it. A write whose record has left the read entirely
+   * returns `undefined`, which fails closed.
+   *
+   * Give it the action behind the control that launched the write — the same
+   * `ActionState` the button is rendered from. Then the button and the handler
+   * can only ever agree.
+   */
+  authority: (vars: V) => ActionState | undefined | null;
+  /**
+   * This surface renders no write control at all — the compact shell, where the
+   * projects screens are read-only.
+   *
+   * The message a failed desktop write left stays readable through a rotation,
+   * but every control that would send a request goes, and a retry is a request.
+   * Passing it here refuses the write itself rather than only hiding a button,
+   * so a handler reached any other way (an Enter on a field, a focus-held
+   * `aria-disabled` control, a race with the media query) cannot get one out.
+   */
+  blocked?: boolean;
 }
 
 export interface DeliveryWrite<V, T> {
@@ -928,8 +1015,22 @@ export interface DeliveryWrite<V, T> {
   /**
    * Re-send the last intent: the **same** `Idempotency-Key`, and the same
    * request it was minted for — the same target, body and `If-Match`.
+   *
+   * Refused on exactly what `submit` is refused on, re-read at the moment it
+   * runs: the surface being read-only, and the server still offering the action
+   * behind the retained intent.
    */
   retry: () => Promise<WriteResult<T>>;
+  /**
+   * Is there an intent to re-send, and would it be allowed to go out?
+   *
+   * What a "Try again" control is *rendered* from — the render-time half of the
+   * same question `retry()` asks as it runs. A refetch that withdraws the
+   * action takes the button with it, exactly as it takes the button that
+   * launched the write; the notice explaining what happened stays, because that
+   * is what happened.
+   */
+  canRetry: boolean;
   reset: () => void;
 }
 
@@ -951,7 +1052,7 @@ export interface DeliveryWrite<V, T> {
  *   with `aria-disabled` cannot double-submit.
  */
 export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): DeliveryWrite<V, T> {
-  const { run, invalidate, onSuccess, projectId } = options;
+  const { run, invalidate, onSuccess, projectId, authority, blocked = false } = options;
   const client = useQueryClient();
   const { user, isMocked } = useAuth();
   const preview = isMocked || user?.isMocked === true;
@@ -983,6 +1084,20 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
   refusalRef.current = refusal;
   const projectIdRef = useRef(projectId);
   projectIdRef.current = projectId;
+  /**
+   * The live authority, and whether this surface may write at all.
+   *
+   * Through refs for the same reason as everything above — `submit` and `retry`
+   * stay stable across renders, because a control that holds focus while
+   * pending must not be re-created mid-press — and, more importantly, because a
+   * ref is what makes the lookup *live*. A closure captured once would answer
+   * with the read as it was when the person pressed; this answers with the read
+   * as the last refetch left it.
+   */
+  const authorityRef = useRef(authority);
+  authorityRef.current = authority;
+  const blockedRef = useRef(blocked);
+  blockedRef.current = blocked;
 
   const scope = readScope(DELIVERY_NAMESPACE, user, preview, "projects");
 
@@ -1003,6 +1118,25 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
       // A control that keeps focus while pending stays clickable on purpose
       // (aria-disabled, not disabled), so the refusal lives here.
       if (pendingRef.current) return { ok: false, error: inFlight(), unknown: false };
+      /**
+       * Nothing goes out from a surface that renders no write controls, and
+       * nothing goes out on authority the server has withdrawn — the first
+       * attempt and every retry alike, since a retry *is* the request again.
+       *
+       * Read here, as the request is about to go out, rather than when the
+       * control was drawn: between the two sits the refetch every write
+       * performs, which is exactly where a demotion, a handed-over acceptance
+       * or a self-acceptance refusal arrives. The error is published so the
+       * person is told why their press did nothing; it is classified as
+       * never-sent, so the notice does not offer to try again and does not
+       * claim the change may have landed.
+       */
+      const stop = blockedRef.current ? readOnlySurface() : !isActionLive(authorityRef.current(vars)) ? withdrawn() : null;
+      if (stop) {
+        setError(stop);
+        setStatus("error");
+        return { ok: false, error: stop, unknown: false };
+      }
       pendingRef.current = true;
       intentRef.current = { vars, key, run: send };
       setStatus("pending");
@@ -1070,6 +1204,18 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
     setData(null);
   }, []);
 
+  /**
+   * The render-time half of the retry gate.
+   *
+   * Evaluated on every render from the retained intent and the live read, so a
+   * refetch that withdraws the action re-renders this screen and the control
+   * goes — the notice it sat under stays. Reading `intentRef` during render is
+   * safe here because nothing else ever sees it: the intent is written in the
+   * same tick as the `status`/`error` change that caused this render, so there
+   * is no state this could be a frame behind.
+   */
+  const canRetry = !blocked && intentRef.current !== null && isActionLive(authority(intentRef.current.vars));
+
   return {
     status,
     pending: status === "pending",
@@ -1078,6 +1224,7 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
     data,
     submit,
     retry,
+    canRetry,
     reset,
   };
 }
@@ -1088,4 +1235,14 @@ function inFlight(): ApiError {
 
 function nothingToRetry(): ApiError {
   return new ApiError("There is nothing to retry.", { status: 0, code: "no_intent" });
+}
+
+/** The server is no longer offering the action this write performs. */
+function withdrawn(): ApiError {
+  return new ApiError("This change is no longer available to you.", { status: 0, code: "action_withdrawn" });
+}
+
+/** The compact shell renders no write control, and a retry is a write. */
+function readOnlySurface(): ApiError {
+  return new ApiError("This screen is read-only on a small screen.", { status: 0, code: "read_only_surface" });
 }

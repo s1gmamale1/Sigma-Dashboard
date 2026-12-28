@@ -12,7 +12,7 @@ import { useEffect, useState } from "react";
 
 import { deliveryApi, projectReadKeys, useDeliveryWrite } from "../../../lib/deliveryApi";
 import type { ProjectDetail, ProjectPatch } from "../../../lib/deliveryApi";
-import { Dialog, isActionLive } from "../shared";
+import { Dialog, isActionLive, useMobileReadOnly } from "../shared";
 import { WriteNotice } from "./parts";
 
 export interface ProjectEditDialogProps {
@@ -26,6 +26,7 @@ export interface ProjectEditDialogProps {
 export function ProjectEditDialog({ open, project, version, onClose }: ProjectEditDialogProps) {
   const [name, setName] = useState(project.name);
   const [description, setDescription] = useState(project.description);
+  const readOnly = useMobileReadOnly();
 
   // A refetch after someone else's change reloads the record under the dialog;
   // the fields follow it rather than keeping a value the server has moved past.
@@ -40,6 +41,14 @@ export function ProjectEditDialog({ open, project, version, onClose }: ProjectEd
       deliveryApi.patchProject(project.id, body, { ifMatch: version, idempotencyKey: ctx.idempotencyKey }),
     invalidate: () => projectReadKeys(project.id),
     projectId: project.id,
+    // `project` is the live record the shell re-reads, so this is the authority
+    // as the last refetch left it — a manager demoted mid-edit loses the write
+    // and its retry together, not just the buttons.
+    authority: () => project.allowed_actions?.["project.update"],
+    /* The workspace unmounts this dialog at the compact breakpoint; declared
+       here anyway so the refusal belongs to the write rather than to a parent
+       remembering to take the dialog away. */
+    blocked: readOnly,
     onSuccess: () => onClose(),
   });
 
@@ -105,7 +114,7 @@ export function ProjectEditDialog({ open, project, version, onClose }: ProjectEd
         <p className="support">Short name: {project.slug}</p>
         <WriteNotice
           error={patch.error}
-          onRetry={authorized ? patch.retry : undefined}
+          onRetry={patch.canRetry ? patch.retry : undefined}
           pending={patch.pending}
         />
       </form>

@@ -2,6 +2,7 @@ import { hashKey, notifyManager, useQuery, useQueryClient, type QueryClient } fr
 import { apiFetch, ApiError, isPasswordChangeRequired } from "./api";
 import { useAuth } from "./auth";
 import { canReadArea, parseAreas } from "./areas";
+import type { ReadNamespace } from "./readNamespaces";
 import type { AreaKey, AreaMap } from "./types";
 
 type ObjectData = Record<string, unknown>;
@@ -341,7 +342,7 @@ function conceal(
 /** Everything a 401 buries: the whole read family. A denial is scoped to one
  * area because the server refused that area; a 401 refused the session, which
  * is what every cached read of every area was made under. */
-function sessionScopeFor(namespace: string): readonly unknown[] {
+function sessionScopeFor(namespace: ReadNamespace): readonly unknown[] {
   return [namespace];
 }
 
@@ -405,7 +406,7 @@ function releaseSessionRecheck(client: QueryClient, visitor: unknown, self: stri
  * be served under the new one.
  */
 export function readScope(
-  namespace: string,
+  namespace: ReadNamespace,
   user: { id?: unknown; role?: unknown; areas?: unknown } | null | undefined,
   preview: boolean,
   area: AreaKey,
@@ -421,9 +422,14 @@ export function readScope(
  * namespace — the session every cached read of the family was made under is
  * gone — a 403/404 buries one area inside it, and a pending password change
  * buries the namespace and routes away.
+ *
+ * It is a `ReadNamespace` and not a `string` on purpose: `READ_NAMESPACES` is
+ * what the tab-return revalidation iterates, so a family keyed by a name that
+ * is not in that list would be the one nobody re-asks on return to the front.
+ * Typing it here makes registering the name the only way to open a read family.
  */
 export function useScopedQuery<T>(
-  namespace: string,
+  namespace: ReadNamespace,
   area: AreaKey,
   key: readonly unknown[],
   fetcher: (signal: AbortSignal) => Promise<T>,
@@ -539,7 +545,7 @@ export function useScopedQuery<T>(
  * Returns true when the error was a refusal this handled, so the caller can
  * tell "the screen is now concealed" from "report this to the person".
  */
-export function useRefusalHandler(namespace: string, area: AreaKey) {
+export function useRefusalHandler(namespace: ReadNamespace, area: AreaKey) {
   const { user, isMocked, refreshSession, requirePasswordChange } = useAuth();
   const client = useQueryClient();
   const preview = isMocked || user?.isMocked === true;

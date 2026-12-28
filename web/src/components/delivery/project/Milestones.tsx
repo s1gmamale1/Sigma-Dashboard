@@ -20,7 +20,7 @@ import {
   useProject,
   useProjectMilestones,
 } from "../../../lib/deliveryApi";
-import type { DeletedOut, MilestoneList, MilestoneOut, MilestonePatch } from "../../../lib/deliveryApi";
+import type { ActionState, DeletedOut, MilestoneList, MilestoneOut, MilestonePatch } from "../../../lib/deliveryApi";
 import { formatDate } from "../../w3/primitives";
 import { ActionButton, Dialog, isActionLive, useCloseWhenReadOnly, useMobileReadOnly } from "../shared";
 import { Panel, ScreenState, WriteNotice } from "./parts";
@@ -57,11 +57,23 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
    * `ActionState` and disappears with it. A dialog gated on the record alone was
    * the one control left acting on authority the server had withdrawn.
    */
-  const canCreate = isActionLive(project.data?.allowed_actions?.["milestone.create"]);
+  const createAction = project.data?.allowed_actions?.["milestone.create"];
+  const canCreate = isActionLive(createAction);
   const canEdit = row !== null && isActionLive(row.allowed_actions?.["milestone.update"]);
   const editing: Milestone | "new" | null =
     editingId === "new" ? (canCreate ? "new" : null) : canEdit ? row : null;
   useCloseWhenReadOnly(readOnly, () => setEditingId(null));
+
+  /**
+   * The milestone row as the **latest** read holds it, by id.
+   *
+   * The intent keeps the row the person pressed on — its `version` is what the
+   * `Idempotency-Key` was minted against — but its `allowed_actions` are a
+   * snapshot, and the refetch every write performs is where a withdrawal
+   * arrives. A row that has left the list answers `undefined`: closed.
+   */
+  const liveActions = (milestoneId: number) =>
+    rows?.find((item) => item.id === milestoneId)?.allowed_actions;
 
   const patch = useDeliveryWrite<{ milestone: Milestone; body: MilestonePatch }, MilestoneOut>({
     run: ({ milestone, body }, ctx) =>
@@ -71,6 +83,8 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
       }),
     invalidate: () => projectReadKeys(projectId),
     projectId,
+    authority: ({ milestone }) => liveActions(milestone.id)?.["milestone.update"],
+    blocked: readOnly,
     onSuccess: () => setEditingId(null),
   });
 
@@ -82,6 +96,8 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
       }),
     invalidate: () => projectReadKeys(projectId),
     projectId,
+    authority: (milestone) => liveActions(milestone.id)?.["milestone.delete"],
+    blocked: readOnly,
   });
 
   return (
@@ -128,11 +144,17 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
             )
           }
         />
-        {/* A retry is a write, so the compact shell takes its control with
-            every other one — the message it explains stays. */}
+        {/* A retry is a write: the compact shell takes its control, and so
+            does a refetch that withdraws the action behind the held intent.
+            Both branches are gated, not only the first — the branch is chosen
+            by which write carries the error, which is what a retry clears. */}
         <WriteNotice
           error={patch.error ?? remove.error}
-          onRetry={patch.error ? patch.retry : remove.retry}
+          onRetry={
+            patch.error
+              ? patch.canRetry ? patch.retry : undefined
+              : remove.canRetry ? remove.retry : undefined
+          }
           pending={patch.pending || remove.pending}
           readOnly={readOnly}
         />
@@ -143,7 +165,8 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
       <MilestoneDialog
         projectId={projectId}
         target={readOnly ? null : editing}
-        canCreate={canCreate && !readOnly}
+        createAction={createAction}
+        readOnly={readOnly}
         onClose={() => setEditingId(null)}
         onPatch={(body) => {
           // The row may have been refused, deleted, or had this edit withdrawn
@@ -153,7 +176,7 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
         }}
         patchPending={patch.pending}
         patchError={patch.error}
-        onPatchRetry={patch.retry}
+        onPatchRetry={patch.canRetry ? patch.retry : undefined}
       />
     </section>
   );
@@ -205,19 +228,24 @@ function MilestoneCard({
 
 /** One dialog for both create and edit: the same fields, two different writes. */
 function MilestoneDialog({
-  projectId, target, canCreate, onClose, onPatch, patchPending, patchError, onPatchRetry,
+  projectId, target, createAction, readOnly, onClose, onPatch, patchPending, patchError, onPatchRetry,
 }: {
   projectId: number;
   target: Milestone | "new" | null;
-  /** `milestone.create`, as the latest read left it. The caller already closes
-      this dialog when the server withdraws it; the create handler below refuses
-      on the same fact, so a press that raced the refetch sends nothing. */
-  canCreate: boolean;
+  /** `milestone.create`, as the latest read left it — the `ActionState` itself
+      rather than a boolean, because the write hook re-asks it as each request
+      goes out. The caller already closes this dialog when the server withdraws
+      it; the create and its retry are refused on the same fact, so a press that
+      raced the refetch sends nothing. */
+  createAction: ActionState | undefined;
+  /** The compact shell renders no write control, and a retry is a write. */
+  readOnly: boolean;
   onClose: () => void;
   onPatch: (body: MilestonePatch) => void;
   patchPending: boolean;
   patchError: import("../../../lib/api").ApiError | null;
-  onPatchRetry: () => void;
+  /** `undefined` once the server stops offering the edit behind the intent. */
+  onPatchRetry: (() => void) | undefined;
 }) {
   const creating = target === "new";
   const existing = target !== null && target !== "new" ? target : null;
@@ -240,9 +268,15 @@ function MilestoneDialog({
     run: (body, ctx) => deliveryApi.createMilestone(projectId, body, { idempotencyKey: ctx.idempotencyKey }),
     invalidate: () => projectReadKeys(projectId),
     projectId,
+    // `createAction` is the project record's own `milestone.create` as the last
+    // read left it — the caller re-reads it on every render, so a withdrawal
+    // refuses the create *and* its retry here, not only the button above.
+    authority: () => createAction,
+    blocked: readOnly,
     onSuccess: () => onClose(),
   });
 
+  const canCreate = isActionLive(createAction) && !readOnly;
   const pending = creating ? create.pending : patchPending;
 
   const submit = () => {
@@ -290,8 +324,9 @@ function MilestoneDialog({
         <input id="milestone-due" className="field" type="date" value={dueDate} readOnly={pending} onChange={(event) => setDueDate(event.target.value)} />
         <WriteNotice
           error={creating ? create.error : patchError}
-          onRetry={creating ? (canCreate ? create.retry : undefined) : onPatchRetry}
+          onRetry={creating ? (create.canRetry ? create.retry : undefined) : onPatchRetry}
           pending={pending}
+          readOnly={readOnly}
         />
       </form>
     </Dialog>

@@ -38,6 +38,7 @@ import {
   useProjectProgress,
   useProjectTaskPages,
   useTask,
+  type ActionState,
   type DeliveryWrite,
   type MemberList,
   type MilestoneList,
@@ -114,6 +115,27 @@ interface TaskWrites {
 }
 
 /**
+ * What each of those writes is allowed to do, as the screen's **own live read**
+ * holds it right now.
+ *
+ * The board reads a page of `TaskRefs`, the task record reads one `TaskDetail`;
+ * both carry the same `TaskActions`, so one resolver by task id serves both. It
+ * is deliberately *not* the intent's copy of the row: the intent keeps the
+ * record its `If-Match` and `Idempotency-Key` were minted against, and between
+ * minting and a retry sits the refetch every write performs — which is exactly
+ * where an acceptance handed to someone else, a demotion, or a task that left
+ * the page arrives. A task the screen no longer holds answers `undefined`, which
+ * fails closed.
+ */
+interface TaskAuthority {
+  actionsFor: (taskId: number) => TaskRefs["allowed_actions"] | undefined;
+  /** `task.create` from the live project record. */
+  create: ActionState | undefined;
+  /** The compact shell renders no write control, and a retry is a write. */
+  readOnly: boolean;
+}
+
+/**
  * Every write the two screens make, in one place.
  *
  * `If-Match` is always the **task's** own version, because the task row is what
@@ -121,37 +143,50 @@ interface TaskWrites {
  * is showing — not from a cached copy of something else. Every write invalidates
  * the whole project's reads: a write response carries no `allowed_actions`, so
  * the screen's authority has to be read again.
+ *
+ * And read again is what `authority` below does, for the request as well as for
+ * the button: these six writes are reached from a board card, a task record's
+ * action row, two decision dialogs, two forms and five "Try again" controls, and
+ * gating them one surface at a time is how four of those surfaces ended up with
+ * no gate at all.
  */
-function useTaskWrites(projectId: number): TaskWrites {
+function useTaskWrites(projectId: number, live: TaskAuthority): TaskWrites {
   const invalidate = () => projectReadKeys(projectId);
   // Which project a refused write conceals: this one, never the whole area.
-  const options = { invalidate, projectId };
+  const options = { invalidate, projectId, blocked: live.readOnly };
+  const taskAction = (taskId: number, action: keyof TaskRefs["allowed_actions"]) =>
+    live.actionsFor(taskId)?.[action];
   return {
     patch: useDeliveryWrite<{ task: TaskRefs; body: TaskPatch }, TaskOut>({
       run: (v, ctx) =>
         deliveryApi.patchTask(projectId, v.task.id, v.body, { ifMatch: v.task.version, idempotencyKey: ctx.idempotencyKey }),
       ...options,
+      authority: (v) => taskAction(v.task.id, "task.update"),
     }),
     create: useDeliveryWrite<{ body: TaskCreate }, TaskOut>({
       // A create guards nothing, so it carries no `If-Match`; the key alone is
       // what makes a retry after a timeout safe.
       run: (v, ctx) => deliveryApi.createTask(projectId, v.body, { idempotencyKey: ctx.idempotencyKey }),
       ...options,
+      authority: () => live.create,
     }),
     submit: useDeliveryWrite<{ task: TaskRefs; note: string }, TaskOut>({
       run: (v, ctx) =>
         deliveryApi.submitTask(projectId, v.task.id, { note: v.note }, { ifMatch: v.task.version, idempotencyKey: ctx.idempotencyKey }),
       ...options,
+      authority: (v) => taskAction(v.task.id, "task.submit"),
     }),
     accept: useDeliveryWrite<{ task: TaskRefs; note: string }, TaskOut>({
       run: (v, ctx) =>
         deliveryApi.acceptTask(projectId, v.task.id, { note: v.note }, { ifMatch: v.task.version, idempotencyKey: ctx.idempotencyKey }),
       ...options,
+      authority: (v) => taskAction(v.task.id, "task.accept"),
     }),
     reopen: useDeliveryWrite<{ task: TaskRefs; reason: string }, TaskOut>({
       run: (v, ctx) =>
         deliveryApi.reopenTask(projectId, v.task.id, { reason: v.reason }, { ifMatch: v.task.version, idempotencyKey: ctx.idempotencyKey }),
       ...options,
+      authority: (v) => taskAction(v.task.id, "task.reopen"),
     }),
     commit: useDeliveryWrite<{ task: TaskRefs; reason: string; on: boolean }, TaskOut>({
       run: (v, ctx) => {
@@ -161,6 +196,9 @@ function useTaskWrites(projectId: number): TaskWrites {
           : deliveryApi.uncommitTask(projectId, v.task.id, { reason: v.reason }, headers);
       },
       ...options,
+      // Commit and uncommit are one write with two directions, so the intent's
+      // own direction picks the action it is authorized by.
+      authority: (v) => taskAction(v.task.id, v.on ? "task.commit" : "task.uncommit"),
     }),
   };
 }
@@ -179,7 +217,15 @@ function WriteNotice({
   onRetry,
   readOnly = false,
 }: {
-  write: { error: unknown; retry: () => unknown };
+  /**
+   * `canRetry` is the authority the Try again control is drawn from: the same
+   * question the launching button asks, re-read from the live record on every
+   * render. Before it, these two panel notices — the board's move/submit
+   * notices and the task record's submit/update/scope notices — called
+   * `write.retry()` with no authority check of any kind, so a 503 followed by a
+   * refetch that withdrew the action left a live control that sent the write.
+   */
+  write: { error: unknown; retry: () => unknown; canRetry: boolean };
   label: string;
   /**
    * What the retry runs instead of the bare `write.retry()`.
@@ -219,9 +265,13 @@ function WriteNotice({
   const held = useRef<ReturnType<typeof deliveryMessage>>(null);
   if (detail) held.current = detail;
   const shown = detail ?? (retrying ? held.current : null);
+  /* Drawn from the live action, and refused on it again in the handler — a
+     retry is the same write once more. `readOnly` takes it too: the compact
+     shell renders no write control, and the message it explains stays. */
+  const offered = write.canRetry && !readOnly;
 
   const again = () => {
-    if (retrying) return;
+    if (retrying || !offered) return;
     setRetrying(true);
     void Promise.resolve(onRetry ? onRetry() : write.retry()).finally(() => setRetrying(false));
   };
@@ -259,7 +309,10 @@ function WriteNotice({
         <>
           <p className="delivery-work__notice-text">{shown.message}</p>
           {shown.hint ? <p className="support">{shown.hint}</p> : null}
-          {shown.retryable && !readOnly ? (
+          {/* `retrying` keeps it mounted through its own request: the keyboard
+              is on this button, and an authority withdrawn mid-flight must not
+              delete the element holding it. */}
+          {shown.retryable && (offered || retrying) ? (
             <button
               type="button"
               className="action action--quiet"
@@ -310,11 +363,19 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
   const milestones = useProjectMilestones(projectId);
   const members = useProjectMembers(projectId);
   const project = useProject(projectId);
-  const writes = useTaskWrites(projectId);
 
   const loaded = tasks.data?.items;
   const byId = (taskId: number | null) =>
     taskId === null ? null : loaded?.find((task) => task.id === taskId) ?? null;
+  /* Every write on this screen — including each "Try again" — is authorized
+     from the board as the last refetch left it, not from the card the press was
+     made on. A new closure each render is the point: the hook reads it through
+     a ref as the request goes out. */
+  const writes = useTaskWrites(projectId, {
+    actionsFor: (taskId) => byId(taskId)?.allowed_actions,
+    create: project.data?.allowed_actions?.["task.create"],
+    readOnly,
+  });
   /**
    * The card a decision dialog is deciding on — and only while the server still
    * offers that decision on it.
@@ -468,7 +529,7 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
         onClose={() => setAcceptingId(null)}
         pending={writes.accept.pending}
         error={writes.accept.error}
-        onRetry={async () => (accepting ? (await writes.accept.retry()).ok : false)}
+        onRetry={writes.accept.canRetry ? async () => (await writes.accept.retry()).ok : undefined}
         onConfirm={async (note) => {
           if (!accepting) return false;
           return (await writes.accept.submit({ task: accepting, note })).ok;
@@ -480,7 +541,7 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
         onClose={() => setReopeningId(null)}
         pending={writes.reopen.pending}
         error={writes.reopen.error}
-        onRetry={async () => (reopening ? (await writes.reopen.retry()).ok : false)}
+        onRetry={writes.reopen.canRetry ? async () => (await writes.reopen.retry()).ok : undefined}
         onConfirm={async (reason) => {
           if (!reopening) return false;
           return (await writes.reopen.submit({ task: reopening, reason })).ok;
@@ -772,7 +833,10 @@ function CreateTaskDialog({
       .then(complete);
   };
 
-  const again = () => (authorized ? write.retry().then(complete) : Promise.resolve());
+  /* `canRetry` rather than the `authorized` prop: the same authority, but read
+     through the write that is actually being re-sent, so it also answers "there
+     is an intent to re-send" and matches the gate the request itself applies. */
+  const again = () => (write.canRetry ? write.retry().then(complete) : Promise.resolve());
 
   return (
     <Dialog
@@ -869,7 +933,7 @@ function CreateTaskDialog({
         </select>
         {fields.assignee_user_id ? <p className="d-field__error">{fields.assignee_user_id}</p> : null}
       </div>
-      <WriteNotice write={write} label="create" onRetry={again} />
+      <WriteNotice write={write} label="create" onRetry={write.canRetry ? again : undefined} />
     </Dialog>
   );
 }
@@ -896,7 +960,14 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
   const milestones = useProjectMilestones(projectId);
   const members = useProjectMembers(projectId);
   const readOnly = useMobileReadOnly();
-  const writes = useTaskWrites(projectId);
+  /* One record rather than a page, so the resolver answers for that one id. A
+     task the read has not produced (loading, concealed, refused) answers
+     `undefined`, and every write and retry on this screen fails closed. */
+  const writes = useTaskWrites(projectId, {
+    actionsFor: (id) => (task.data?.id === id ? task.data.allowed_actions : undefined),
+    create: undefined,
+    readOnly,
+  });
   // The trail names the task, not its id, for as long as this record is open.
   useCrumbTitle(`/projects/${projectId}/work/${taskId}`, task.data?.title);
   const [editing, setEditing] = useState(false);
@@ -1068,7 +1139,7 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
               onClose={() => setAccepting(false)}
               pending={writes.accept.pending}
               error={writes.accept.error}
-              onRetry={async () => (live.accept ? (await writes.accept.retry()).ok : false)}
+              onRetry={writes.accept.canRetry ? async () => (await writes.accept.retry()).ok : undefined}
               onConfirm={async (note) =>
                 live.accept ? (await writes.accept.submit({ task: data, note })).ok : false
               }
@@ -1079,7 +1150,7 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
               onClose={() => setReopening(false)}
               pending={writes.reopen.pending}
               error={writes.reopen.error}
-              onRetry={async () => (live.reopen ? (await writes.reopen.retry()).ok : false)}
+              onRetry={writes.reopen.canRetry ? async () => (await writes.reopen.retry()).ok : undefined}
               onConfirm={async (reason) =>
                 live.reopen ? (await writes.reopen.submit({ task: data, reason })).ok : false
               }
@@ -1329,11 +1400,10 @@ function EditTaskDialog({
         ) : null}
         {editable.size === 0 ? <p className="support">There is nothing on this task you may change.</p> : null}
       </form>
-      <WriteNotice
-        write={write}
-        label="update"
-        onRetry={() => (authorized ? write.retry().then(complete) : Promise.resolve())}
-      />
+      {/* The notice draws its control from `write.canRetry` and the hook
+          refuses the request on the same fact, so the retry only has to carry
+          what *finishing* this intent means. */}
+      <WriteNotice write={write} label="update" onRetry={() => write.retry().then(complete)} />
     </Dialog>
   );
 }
@@ -1422,11 +1492,7 @@ function ScopeDialog({
           onChange={(event) => setReason(event.target.value)}
         />
       </div>
-      <WriteNotice
-        write={write}
-        label="scope"
-        onRetry={() => (authorized ? write.retry().then(complete) : Promise.resolve())}
-      />
+      <WriteNotice write={write} label="scope" onRetry={() => write.retry().then(complete)} />
     </Dialog>
   );
 }

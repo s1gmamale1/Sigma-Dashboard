@@ -78,6 +78,11 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
         : intentTask !== null &&
           isActionLive(intentTask.allowed_actions?.[intent.kind === "commit" ? "task.commit" : "task.uncommit"]);
 
+  /** The task row as the **latest** read holds it, by id — never the intent's
+      snapshot, whose `allowed_actions` were read before the last refetch. */
+  const liveActions = (taskId: number) =>
+    tasks.data?.items.find((task) => task.id === taskId)?.allowed_actions;
+
   const baseline = useDeliveryWrite<{ reason: string }, unknown>({
     run: (body, ctx) =>
       deliveryApi.setBaseline(projectId, body, {
@@ -86,6 +91,8 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
       }),
     invalidate: () => projectReadKeys(projectId),
     projectId,
+    authority: () => project.data?.allowed_actions?.["scope.baseline_set"],
+    blocked: readOnly,
     onSuccess: () => closeDialog(),
   });
 
@@ -98,6 +105,8 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
     },
     invalidate: () => projectReadKeys(projectId),
     projectId,
+    authority: ({ task, commit }) => liveActions(task.id)?.[commit ? "task.commit" : "task.uncommit"],
+    blocked: readOnly,
     onSuccess: () => closeDialog(),
   });
 
@@ -228,9 +237,17 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
             readOnly={pending}
             onChange={(event) => setReason(event.target.value)}
           />
+          {/* Each branch carries its own write's `canRetry`, not the open
+              intent's liveness: the intent and the write being retried are the
+              same thing only while nothing has moved, and the branch is chosen
+              by which write holds the error — which the retry clears. */}
           <WriteNotice
             error={baseline.error ?? scopeTask.error}
-            onRetry={intentLive ? (baseline.error ? baseline.retry : scopeTask.retry) : undefined}
+            onRetry={
+              baseline.error
+                ? baseline.canRetry ? baseline.retry : undefined
+                : scopeTask.canRetry ? scopeTask.retry : undefined
+            }
             pending={pending}
             readOnly={readOnly}
           />

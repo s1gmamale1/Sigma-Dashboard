@@ -163,6 +163,8 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
    * has withdrawn. `isActionLive` is the shared form of that rule — every write
    * surface in the area asks it, so there is one answer rather than seven.
    */
+  /** The task's `allowed_actions` as the latest queue read holds them. */
+  const liveActions = (taskId: number) => byTaskId(taskId)?.task.allowed_actions;
   const decidable = (taskId: number | null, action: "task.accept" | "task.reopen") => {
     const item = byTaskId(taskId);
     if (!item) return null;
@@ -185,6 +187,11 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
     // This queue spans projects, so which project a refusal conceals is the
     // row's, not the screen's.
     projectId: (v) => v.item.project.id,
+    // The row as the *queue* holds it now, by task id: the intent keeps the
+    // record its `If-Match` and key were minted against, while the authority
+    // comes from the latest read. A decided or refused row has left the queue,
+    // which answers `undefined` — closed.
+    authority: (v) => liveActions(v.item.task.id)?.["task.accept"],
   });
   const reopen = useDeliveryWrite<{ item: ReviewItem; reason: string }, TaskOut>({
     run: (v, ctx) =>
@@ -196,6 +203,7 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
       ),
     invalidate: (v) => projectReadKeys(v.item.project.id),
     projectId: (v) => v.item.project.id,
+    authority: (v) => liveActions(v.item.task.id)?.["task.reopen"],
   });
 
   /**
@@ -355,7 +363,7 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
         onClose={() => setAcceptingTaskId(null)}
         pending={accept.pending}
         error={accept.error}
-        onRetry={async () => (accepting ? (await accept.retry()).ok : false)}
+        onRetry={accept.canRetry ? async () => (await accept.retry()).ok : undefined}
         onConfirm={async (note) => {
           if (!accepting) return false;
           return (await accept.submit({ item: accepting, note })).ok;
@@ -367,7 +375,7 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
         onClose={() => setReopeningTaskId(null)}
         pending={reopen.pending}
         error={reopen.error}
-        onRetry={async () => (reopening ? (await reopen.retry()).ok : false)}
+        onRetry={reopen.canRetry ? async () => (await reopen.retry()).ok : undefined}
         onConfirm={async (reason) => {
           if (!reopening) return false;
           return (await reopen.submit({ item: reopening, reason })).ok;

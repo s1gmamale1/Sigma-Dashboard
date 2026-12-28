@@ -13,7 +13,7 @@ import { useNavigate } from "react-router-dom";
 
 import { deliveryApi, deliveryKeys, useDeliveryWrite } from "../../../lib/deliveryApi";
 import type { ActionState, ProjectCreate, ProjectOut } from "../../../lib/deliveryApi";
-import { Dialog, isActionLive } from "../shared";
+import { Dialog, isActionLive, useMobileReadOnly } from "../shared";
 import { WriteNotice } from "./parts";
 
 export interface CreateProjectDialogProps {
@@ -34,12 +34,23 @@ export function CreateProjectDialog({ open, action, onClose }: CreateProjectDial
   const [name, setName] = useState("");
   const [slug, setSlug] = useState("");
   const [description, setDescription] = useState("");
+  const readOnly = useMobileReadOnly();
 
   const create = useDeliveryWrite<ProjectCreate, ProjectOut>({
     run: (body, ctx) => deliveryApi.createProject(body, { idempotencyKey: ctx.idempotencyKey }),
     // The create response carries no `allowed_actions`, so the list is re-read
     // rather than patched from it.
     invalidate: () => [deliveryKeys.projects()],
+    // `project.create` from the live list read the portfolio re-reads on every
+    // render: the create and its retry are refused the moment the server stops
+    // offering it, not only when the portfolio gets round to closing this.
+    authority: () => action,
+    /* The portfolio unmounts this dialog at the compact breakpoint, where the
+       projects screens are read-only, so this gate is never the one a person
+       meets. It is declared anyway: every write in the area answers the same
+       two questions, and a surface whose refusal depends on a parent
+       remembering to unmount it is a surface the next caller can get wrong. */
+    blocked: readOnly,
     onSuccess: (result) => {
       onClose();
       setName("");
@@ -106,7 +117,7 @@ export function CreateProjectDialog({ open, action, onClose }: CreateProjectDial
         />
         <WriteNotice
           error={create.error}
-          onRetry={authorized ? create.retry : undefined}
+          onRetry={create.canRetry ? create.retry : undefined}
           pending={create.pending}
         />
       </form>

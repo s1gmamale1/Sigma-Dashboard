@@ -105,6 +105,9 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
       }),
     invalidate: () => projectReadKeys(projectId),
     projectId,
+    // Both props are the live record as the header re-reads it each render.
+    authority: () => uploadAction,
+    blocked: readOnly,
   });
 
   const remove = useDeliveryWrite<void, DeletedOut>({
@@ -112,7 +115,21 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
       deliveryApi.deleteIcon(projectId, { ifMatch: projectVersion, idempotencyKey: ctx.idempotencyKey }),
     invalidate: () => projectReadKeys(projectId),
     projectId,
+    authority: () => icon?.allowed_actions?.["icon.delete"],
+    blocked: readOnly,
   });
+
+  /**
+   * Which of the two writes this panel's notice is about.
+   *
+   * Recorded when the request is started, never derived from which write is
+   * *carrying* an error: pressing Try again clears that error, so one render
+   * later the derived answer was the other write's retry — or, with no icon yet,
+   * `undefined`, which deleted the button the keyboard was on and dropped focus
+   * to `<body>` mid-upload. With an icon present it was worse than a lost
+   * focus: the upload's Try again became the icon's delete.
+   */
+  const [subject, setSubject] = useState<"upload" | "remove" | null>(null);
 
   const onPick = (file: File | null) => {
     setHint(null);
@@ -125,6 +142,7 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
       if (inputRef.current) inputRef.current.value = "";
       return;
     }
+    setSubject("upload");
     void upload.submit(file);
   };
 
@@ -207,15 +225,29 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
                   /* The button is drawn from the live action; the handler
                      refuses on the same fact, so a press that raced a refetch
                      deletes nothing. */
-                  onClick={() => { if (canRemove && !readOnly) void remove.submit(undefined); }}
+                  onClick={() => {
+                    if (!canRemove || readOnly) return;
+                    setSubject("remove");
+                    void remove.submit(undefined);
+                  }}
                 >
                   Remove icon
                 </ActionButton>
               ) : null}
               {hint ? <p className="support" role="status">{hint}</p> : null}
+              {/* The retry follows the write that was *started*, and that
+                  write's own live authority — not whichever one happens to be
+                  holding an error, which is the thing pressing Try again
+                  clears. */}
               <WriteNotice
                 error={error instanceof ApiError ? error : null}
-                onRetry={upload.error ? (canUpload ? upload.retry : undefined) : canRemove ? remove.retry : undefined}
+                onRetry={
+                  subject === "upload"
+                    ? upload.canRetry ? upload.retry : undefined
+                    : subject === "remove"
+                      ? remove.canRetry ? remove.retry : undefined
+                      : undefined
+                }
                 pending={upload.pending || remove.pending}
                 readOnly={readOnly}
               />

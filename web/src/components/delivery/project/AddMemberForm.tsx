@@ -32,7 +32,7 @@ import {
   useProjectMemberCandidates,
 } from "../../../lib/deliveryApi";
 import type { ActionState, MemberCandidateList, MemberOut } from "../../../lib/deliveryApi";
-import { isActionLive } from "../shared";
+import { isActionLive, useMobileReadOnly } from "../shared";
 import { ScreenState, WriteNotice } from "./parts";
 
 /** One page of the picker. The route allows 1–100; a picker wants a short list. */
@@ -52,6 +52,7 @@ export function AddMemberForm({ projectId, action }: AddMemberFormProps) {
   // rather than `authorized` so an add the server has already ruled out does not
   // get a picker and a candidate read either.
   const authorized = isActionLive(action);
+  const readOnly = useMobileReadOnly();
 
   const [draft, setDraft] = useState("");
   const [q, setQ] = useState("");
@@ -69,6 +70,16 @@ export function AddMemberForm({ projectId, action }: AddMemberFormProps) {
     run: (body, ctx) => deliveryApi.addMember(projectId, body, { idempotencyKey: ctx.idempotencyKey }),
     invalidate: () => projectReadKeys(projectId),
     projectId,
+    // The project record's own `member.add`, re-read by the panel above on
+    // every render. Unmounting this form is what usually answers a withdrawal
+    // (`authorized` below), but the write refuses on the same fact — a press
+    // that raced the refetch, or a retry pressed in the same frame, sends
+    // nothing.
+    authority: () => action,
+    /* The Members panel renders this form only at wide widths, where the
+       projects screens may be written to; the write declares the same gate so
+       it does not depend on that. */
+    blocked: readOnly,
     onSuccess: () => { setUserId(""); setKind("member"); },
   });
 
@@ -210,7 +221,11 @@ export function AddMemberForm({ projectId, action }: AddMemberFormProps) {
         </button>
       </div>
 
-      <WriteNotice error={add.error} onRetry={add.retry} pending={add.pending} />
+      <WriteNotice
+        error={add.error}
+        onRetry={add.canRetry ? add.retry : undefined}
+        pending={add.pending}
+      />
     </div>
   );
 }
