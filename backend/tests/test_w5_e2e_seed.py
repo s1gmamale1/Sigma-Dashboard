@@ -4,19 +4,24 @@ Runs on SQLite (a file under `tmp_path`, because the seed deliberately refuses a
 in-memory target) and, when `SIGMA_TEST_PG_URL` is set, against the session's throwaway
 PostgreSQL database at the Alembic head, through the usual `db_engine` fixture.
 
-Two tests, on purpose. The refusals are cheap and parametrized; everything else is
-asserted against **one** seeded database, because seeding costs a bcrypt hash plus ~70
-real API writes and repeating it per assertion would dominate the suite's runtime.
+Few tests, on purpose. The refusals are cheap and need no seed; everything about the
+fixture is asserted against as few seeded databases as possible, because seeding costs a
+bcrypt hash plus ~70 real API writes and repeating it per assertion would dominate the
+suite's runtime.
 
 What is proved here:
 
-- every refusal path exits nonzero and writes nothing at all;
+- every refusal path exits nonzero and writes nothing at all — including an occupied
+  SQLite file with a partial schema, whose table list must survive the refusal;
 - `SIGMA_E2E_PASSWORD` appears in neither stdout nor stderr;
 - all six accounts sign in through the real platform login;
 - the manifest's project and task ids are the ids the API serves;
 - the three `complete` flags are exactly as specified, including 999/1000;
-- the Reviews queue for the admin and for a manager, self-submission included;
+- the Reviews queue for the admin and for a manager: four rows, three member
+  submissions and exactly one from `e2e_manager`, which cannot self-accept;
 - the outsider sees no projects;
+- `e2e_member` — a viewer with `member` authority — can update and submit its own
+  seeded `in_progress` task, which is the work an E2E run drives;
 - and a full create → scope → work → submit → accept flow still works on top of the
   seed, which is the thing an E2E run actually does.
 """
@@ -169,6 +174,14 @@ def _bad_targets(tmp_path) -> list[tuple[str, str | None, str | None]]:
         ("sqlite_memory_literal", "sqlite:///:memory:", PASSWORD),
         ("sqlite_memory_query", f"sqlite:///{tmp_path / 'm.db'}?mode=memory", PASSWORD),
         ("sqlite_dashboard_db", f"sqlite:///{tmp_path / 'dashboard.db'}", PASSWORD),
+        # URI mode, where the pysqlite dialect hands `url.database` to
+        # `sqlite3.connect(..., uri=True)` verbatim and SQLite reads its own grammar out
+        # of it. Both of these have a pathname that passes the two checks above while
+        # naming something else entirely: the first is genuinely in-memory, the second
+        # opens the app's own `dashboard.db` in the process's working directory.
+        ("sqlite_uri_memory", "sqlite:///file::memory:?uri=true", PASSWORD),
+        ("sqlite_uri_dashboard_db", "sqlite:///file:dashboard.db?uri=true", PASSWORD),
+        ("sqlite_uri_plain_file", f"sqlite:///{tmp_path / 'uri.db'}?uri=true", PASSWORD),
         ("wrong_dialect", f"mysql+pymysql://user@localhost/{tmp_path.name}", PASSWORD),
         ("postgres_without_database", "postgresql+psycopg://postgres@127.0.0.1:55432", PASSWORD),
         ("postgres_dbname_override", "postgresql+psycopg://postgres@127.0.0.1:55432/a?dbname=b", PASSWORD),
@@ -181,6 +194,9 @@ def _bad_targets(tmp_path) -> list[tuple[str, str | None, str | None]]:
 def test_every_refusal_exits_nonzero_and_writes_nothing(tmp_path, monkeypatch, capsys):
     """Each refused target: `SystemExit(2)`, a message naming the variable, and not a
     single file created — the checks all run before any engine is built."""
+    # So that a *relative* target (the URI-mode `file:dashboard.db`) would land inside
+    # `tmp_path` too, and the "nothing was written" assertion below covers it.
+    monkeypatch.chdir(tmp_path)
     for label, url, password in _bad_targets(tmp_path):
         if url is None:
             monkeypatch.delenv(SCRIPT.URL_ENV, raising=False)
@@ -202,6 +218,63 @@ def test_every_refusal_exits_nonzero_and_writes_nothing(tmp_path, monkeypatch, c
             assert password not in captured.err, label
         # Nothing at all was written: no SQLite file was even created.
         assert sorted(p.name for p in tmp_path.iterdir()) == [], label
+
+
+def test_an_occupied_sqlite_file_is_refused_before_any_schema_is_created(
+    tmp_path, monkeypatch, capsys
+):
+    """A populated SQLite file with only *part* of the schema must be refused with its
+    table list intact.
+
+    This is the ordering `create_all` gets wrong on its own: it is `CREATE TABLE IF NOT
+    EXISTS` for every model, so run before the freshness guard it adds two dozen tables
+    to someone's database and the refusal's own "Nothing was written" becomes false. Only
+    `users` exists here, so a guard that checks the whole model list blindly would also
+    have to survive the other tables being absent.
+    """
+    from sqlalchemy import inspect
+
+    path = tmp_path / "occupied.db"
+    engine = create_engine(f"sqlite:///{path}")
+    try:
+        User.__table__.create(bind=engine)
+        with Session(engine) as db:
+            db.add(
+                User(
+                    username="pre_existing_account",
+                    display_name="Pre-existing (not seeded)",
+                    role="admin",
+                    password_hash="not-a-real-hash",
+                    active=True,
+                    must_change_password=False,
+                )
+            )
+            db.commit()
+        before = sorted(inspect(engine).get_table_names())
+    finally:
+        engine.dispose()
+    assert before == ["users"]
+
+    monkeypatch.setenv(SCRIPT.URL_ENV, f"sqlite:///{path}")
+    monkeypatch.setenv(SCRIPT.PASSWORD_ENV, PASSWORD)
+    with pytest.raises(SystemExit) as excinfo:
+        SCRIPT.main()
+    assert excinfo.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "refusing to seed" in captured.err
+    assert "users" in captured.err
+    assert PASSWORD not in captured.err
+
+    engine = create_engine(f"sqlite:///{path}")
+    try:
+        # No DDL ran: the file still has exactly the one table it came with.
+        assert sorted(inspect(engine).get_table_names()) == before
+        with Session(engine) as db:
+            kept = db.scalars(select(User.username)).all()
+            assert kept == ["pre_existing_account"]
+    finally:
+        engine.dispose()
 
 
 def test_a_second_run_refuses_and_leaves_the_first_seed_untouched(
@@ -294,6 +367,12 @@ def test_the_seed_is_what_the_e2e_run_needs(seeded):
     assert tasks["unassigned"]["assignee_user_id"] is None
     assert tasks["uncommitted"]["committed"] is False
     assert tasks["reopened"]["reopen_count"] >= 1
+    # Leonardo's requirement: `e2e_member` owns both the `todo` and the `in_progress`
+    # task, so the account the E2E run works as has something it may update and submit.
+    # `test_the_full_delivery_flow_still_works_on_top_of_the_seed` drives that for real.
+    member_user_id = manifest["users"]["e2e_member"]["id"]
+    assert tasks["todo"]["assignee_user_id"] == member_user_id
+    assert tasks["in_progress"]["assignee_user_id"] == member_user_id
 
     # Milestones: one closed, one already past due on the run date.
     milestones = {
@@ -346,10 +425,28 @@ def test_the_seed_is_what_the_e2e_run_needs(seeded):
     assert manifest["tasks"]["in_review"] in queued_ids
     assert manifest["tasks"]["in_review_submitted_by_manager"] in queued_ids
 
+    # The composition the queue screen is built against: members submit most of it and
+    # **exactly one** row comes from a manager, so the self-accept refusal below is about
+    # an unambiguous row rather than one of several.
+    # One page holds the whole queue, so counting `items` below counts the whole set.
+    assert len(admin_queue["items"]) == admin_queue["total"]
+    assert admin_queue["submitters_total"] == 3
+    manager_ids = {
+        manifest["users"]["e2e_manager"]["id"], manifest["users"]["e2e_manager2"]["id"]
+    }
+    by_manager = [
+        row for row in admin_queue["items"] if row["task"]["submitted_by_user_id"] in manager_ids
+    ]
+    assert len(by_manager) == 1
+    assert by_manager[0]["task"]["id"] == manifest["tasks"]["in_review_submitted_by_manager"]
+    assert by_manager[0]["task"]["submitted_by_user_id"] == manifest["users"]["e2e_manager"]["id"]
+    assert len(admin_queue["items"]) - len(by_manager) >= 3  # the member majority
+
     manager_queue = data_of(client.get(REVIEWS, headers=auth(db, settings, "e2e_manager")))
     assert {row["task"]["id"] for row in manager_queue["items"]} == queued_ids
-    # The manager's own submission is in their queue and is counted as self-submitted.
-    assert manager_queue["summary"]["self_submitted_count"] >= 1
+    # The manager's own submission is in their queue and is counted as self-submitted —
+    # and it is the only one, matching the single manager submission asserted above.
+    assert manager_queue["summary"]["self_submitted_count"] == 1
 
     # …and the API refuses if they try to accept it, which is the case the screen exists for.
     own = tasks["in_review_submitted_by_manager"]
@@ -395,6 +492,51 @@ def test_the_full_delivery_flow_still_works_on_top_of_the_seed(seeded):
 
     def admin(**kwargs):
         return auth(db, settings, "e2e_admin", **kwargs)
+
+    # ---- the member works its own seeded task ------------------------------ #
+    # `e2e_member` is a viewer whose only authority on E2E Atlas is the `member`
+    # membership, so `authorize_task_update` / `authorize_task_submit` reduce to
+    # `assignee_user_id == actor.user_id`. The seed therefore has to assign it the
+    # `in_progress` task, or this is a 404 and the E2E run has no work to drive.
+    atlas_id = manifest["projects"]["e2e-atlas"]
+    seeded_id = manifest["tasks"]["in_progress"]
+    seeded_task = data_of(
+        client.get(f"{PREFIX}/{atlas_id}/tasks/{seeded_id}", headers=auth(db, settings, "e2e_member"))
+    )
+    assert seeded_task["assignee_user_id"] == member_id
+    assert seeded_task["status"] == "in_progress"
+    # A member-authority assignee may send `description` and `status` and nothing else.
+    seeded_task = data_of(
+        client.patch(
+            f"{PREFIX}/{atlas_id}/tasks/{seeded_id}",
+            json={"description": "E2E member update (synthetic)"},
+            headers=auth(
+                db, settings, "e2e_member", key="member-update", if_match=seeded_task["version"]
+            ),
+        )
+    )
+    assert seeded_task["description"] == "E2E member update (synthetic)"
+    seeded_task = data_of(
+        client.post(
+            f"{PREFIX}/{atlas_id}/tasks/{seeded_id}/submit",
+            json={"note": "E2E member submit (synthetic)"},
+            headers=auth(
+                db, settings, "e2e_member", key="member-submit", if_match=seeded_task["version"]
+            ),
+        )
+    )
+    assert seeded_task["status"] == "in_review"
+    assert seeded_task["submitted_by_user_id"] == member_id
+    # The seeded `todo` task is the member's too, and it is the one it moves first.
+    todo_task = data_of(
+        client.get(
+            f"{PREFIX}/{atlas_id}/tasks/{manifest['tasks']['todo']}",
+            headers=auth(db, settings, "e2e_member"),
+        )
+    )
+    assert (todo_task["assignee_user_id"], todo_task["status"]) == (member_id, "todo")
+    assert "in_progress" in todo_task["allowed_status_targets"]
+    assert set(todo_task["editable_fields"]) == {"description", "status"}  # member authority
 
     project = data_of(
         client.post(

@@ -18,8 +18,11 @@ What it writes
   Nearly Done" (accepted 999 of 1000, so a whole-percent display reads 100% while
   `complete` stays false), "E2E Empty" (no tasks, no baseline) and one archived
   project.
-* Four `in_review` tasks across two projects and two submitters, one of them submitted
-  by `e2e_manager` so the no-self-accept case is visible in the Reviews queue.
+* Four `in_review` tasks across two projects and three submitters. Three are submitted
+  by members and **exactly one** by `e2e_manager`, so the no-self-accept case is visible
+  in the Reviews queue and unambiguous about which row it is.
+* `e2e_member` (a viewer with `member` authority) owns the `todo` and `in_progress`
+  Atlas tasks, so the E2E run has work it is actually authorized to update and submit.
 * One generated PNG icon on "E2E Atlas", stored through the icon route.
 * Four synthetic people with attendance for today and the previous three days, so Home
   and Team Tonight are not blank.
@@ -44,7 +47,10 @@ Two target shapes are accepted and nothing else:
   (checked with `bootstrap.require_alembic_applied`; this script never migrates).
 * **File-backed SQLite**, whose schema is created with `Base.metadata.create_all`.
   In-memory SQLite is refused (there would be nothing left to run against), and so is
-  any file named `dashboard.db` — that is the app's own default database.
+  any file named `dashboard.db` — that is the app's own default database. SQLite URI
+  mode (`?uri=true`) is refused outright, because it hands the path to SQLite's own
+  grammar and both of those checks would then be reading a name that is not the database
+  opened.
 
 No error here ever contains the URL, a database password or the account password: a
 connection string carries a credential and this output lands in CI logs. See `_fail`.
@@ -106,6 +112,10 @@ _OVERRIDING_QUERY_KEYS = ("dbname", "service")
 
 #: SQLite query parameters that turn a file URL into an in-memory one.
 _SQLITE_MEMORY_HINTS = ("mode",)
+
+#: The query parameter that hands `url.database` to `sqlite3.connect(..., uri=True)`
+#: verbatim, so SQLite — not this script — decides what it names. See `resolve_target`.
+_SQLITE_URI_KEY = "uri"
 
 
 def _secret_forms(secret: str) -> set[str]:
@@ -243,6 +253,27 @@ def resolve_target() -> tuple[str, str]:
 
     if backend == "sqlite":
         database = (parsed.database or "").strip()
+        # URI mode first, because it invalidates every check below it. With `?uri=true`
+        # the pysqlite dialect passes `url.database` to `sqlite3.connect(..., uri=True)`
+        # *verbatim* — no `os.path.abspath`, no `:memory:` substitution — so SQLite reads
+        # its own URI grammar out of the string and the literal pathname this script can
+        # see stops describing the target. Two probes make that concrete:
+        # `sqlite:///file::memory:?uri=true` is genuinely in-memory while its pathname is
+        # `file::memory:`, and `sqlite:///file:dashboard.db?uri=true` opens the app's own
+        # `dashboard.db` while its pathname is `file:dashboard.db`. Re-deriving the
+        # effective filename would mean reimplementing that grammar (and its `mode=`,
+        # `cache=` and `vfs=` parameters) well enough to be a safety boundary, so the
+        # whole mode is refused instead: a plain path is all an E2E seed ever needs. The
+        # key's presence is what refuses, not its value — the truthiness is SQLAlchemy's
+        # `asbool`, and a spelling this script read as false could still enable it there.
+        if any(key.lower() == _SQLITE_URI_KEY for key in parsed.query):
+            _fail(
+                f"{URL_ENV} asks for SQLite URI mode (?{_SQLITE_URI_KEY}=), which is"
+                " refused: in that mode SQLite interprets the path itself, so this"
+                " script's in-memory and dashboard.db refusals would be checking a"
+                " pathname that is not the database opened. Pass a plain file path"
+                " instead (sqlite:///./e2e.db)."
+            )
         if not database or database == ":memory:":
             _fail(
                 f"{URL_ENV} is an in-memory SQLite URL. An E2E seed has to outlive the"
@@ -372,19 +403,53 @@ class SeedRefusal(RuntimeError):
     """The target is not a fresh database. Raised before the first write."""
 
 
+def _guarded_models() -> tuple[Any, ...]:
+    """Every table whose emptiness makes the target "a fresh database".
+
+    Imported lazily and returned from one place because two callers need it at different
+    times: `_prepare_schema` checks the tables a SQLite file *already* has before it
+    creates the missing ones, and `seed` re-checks all of them once the schema is whole.
+    """
+    from backend.app.models import (
+        AttendanceRecord,
+        AuthSession,
+        DeliveryMilestone,
+        DeliveryProject,
+        DeliveryProjectIcon,
+        DeliveryProjectMember,
+        DeliveryRepoLink,
+        DeliveryScopeBaseline,
+        DeliveryScopeEvent,
+        DeliveryTask,
+        IdempotencyRecord,
+        Person,
+        User,
+    )
+
+    return (
+        User, Person, AttendanceRecord, AuthSession, IdempotencyRecord,
+        DeliveryProject, DeliveryProjectMember, DeliveryMilestone, DeliveryTask,
+        DeliveryScopeBaseline, DeliveryScopeEvent, DeliveryRepoLink, DeliveryProjectIcon,
+    )
+
+
 def _occupancy(db, models) -> list[str]:
     """Which of the guarded tables already hold a row, by table name only.
 
     Names, never values: the rows may belong to a real deployment and this message goes
     to stderr and into CI logs.
     """
-    from sqlalchemy import select
+    from sqlalchemy import literal, select
 
     occupied = []
     for model in models:
-        # Selected off `__table__` rather than a named column: `DeliveryProjectIcon` is
-        # keyed by `project_id`, so there is no one column every model here shares.
-        if db.execute(select(model.__table__).limit(1)).first() is not None:
+        # `SELECT 1 FROM <table> LIMIT 1` — no column is named at all. Selecting the whole
+        # `__table__` would break on a pre-upgrade file that is missing a column the
+        # models now declare, turning "is this database occupied?" into a driver error;
+        # and no single named column exists across these models anyway
+        # (`DeliveryProjectIcon` is keyed by `project_id`).
+        statement = select(literal(1)).select_from(model.__table__).limit(1)
+        if db.execute(statement).first() is not None:
             occupied.append(model.__tablename__)
     return occupied
 
@@ -578,8 +643,13 @@ def build_delivery(api: Api, user_ids: dict[str, int], today: date) -> dict[str,
     member_id, member2_id, manager_id = (
         user_ids["e2e_member"], user_ids["e2e_member2"], user_ids["e2e_manager"],
     )
+    # `todo` and `in_progress` both belong to `e2e_member` — a viewer with `member`
+    # authority — because that is the account the E2E run drives work with: with
+    # `authority = member`, `authorize_task_update` and `authorize_task_submit` both fall
+    # back to `assignee_user_id == actor.user_id`, so a task assigned to anyone else
+    # answers 404 and the member has nothing to update or submit.
     todo = api.task(atlas_id, "E2E task — wire up the settings page", 3, assignee_user_id=member_id, milestone_id=overdue["id"])
-    doing = api.task(atlas_id, "E2E task — draft the migration", 5, assignee_user_id=member2_id, milestone_id=overdue["id"])
+    doing = api.task(atlas_id, "E2E task — draft the migration", 5, assignee_user_id=member_id, milestone_id=overdue["id"])
     reviewing = api.task(atlas_id, "E2E task — review the queue layout", 2, assignee_user_id=member_id, milestone_id=overdue["id"])
     mgr_review = api.task(atlas_id, "E2E task — manager-submitted sample", 2, assignee_user_id=manager_id, milestone_id=ahead["id"])
     accepted = api.task(atlas_id, "E2E task — ship the home cards", 4, assignee_user_id=member_id, milestone_id=done["id"])
@@ -661,19 +731,25 @@ def build_delivery(api: Api, user_ids: dict[str, int], today: date) -> dict[str,
     nearly_id = nearly["id"]
     api.member(nearly_id, user_ids["e2e_manager"], "manager")
     api.member(nearly_id, member_id, "member")
+    # `e2e_member2` is a member here only so it can submit one of the waiting reviews
+    # below; a viewer with no membership would be answered 404 by the project itself.
+    api.member(nearly_id, member2_id, "member")
     bulk = api.commit(nearly_id, api.task(nearly_id, "E2E task — the 999 of it", 999, assignee_user_id=member_id))
     api.accept(
         nearly_id, api.to_in_review(nearly_id, bulk, submitter="e2e_member"), acceptor="e2e_manager",
     )
     api.commit(nearly_id, api.task(nearly_id, "E2E task — the last unit", 1, assignee_user_id=member_id))
     # Two more waiting reviews, uncommitted so the 999/1000 arithmetic is untouched.
+    # Both are submitted by members: the Reviews queue has to show a member majority, and
+    # **exactly one** manager submission in total — Atlas's `mgr_review` is that one, so a
+    # second manager submission here would make the no-self-accept case ambiguous.
     api.to_in_review(
         nearly_id, api.task(nearly_id, "E2E task — awaiting review A", 2, assignee_user_id=member_id),
         submitter="e2e_member",
     )
     api.to_in_review(
-        nearly_id, api.task(nearly_id, "E2E task — awaiting review B", 2, assignee_user_id=manager_id),
-        submitter="e2e_manager",
+        nearly_id, api.task(nearly_id, "E2E task — awaiting review B", 2, assignee_user_id=member2_id),
+        submitter="e2e_member2",
     )
     manifest["projects"]["e2e-nearly-done"] = nearly_id
 
@@ -789,6 +865,28 @@ def _settings():
     )
 
 
+def _require_present_tables_empty(engine) -> None:
+    """Run the freshness guard over the guarded tables the database *already* has.
+
+    This is what keeps "Nothing was written" true on SQLite. `create_all` is the first
+    thing in this script that touches the database, and it is `CREATE TABLE IF NOT
+    EXISTS` for all ~26 tables — so pointed at a populated file with a partial schema it
+    would add two dozen tables *before* `require_empty` could speak. Checking the subset
+    that exists first costs one `SELECT 1` per present table and moves the refusal back
+    in front of the first DDL. The post-`create_all` `require_empty` in `seed` still runs
+    and is still the complete check; this one only has to fire before any write.
+    """
+    from sqlalchemy import inspect
+    from sqlalchemy.orm import Session
+
+    present = set(inspect(engine).get_table_names())
+    models = [model for model in _guarded_models() if model.__tablename__ in present]
+    if not models:
+        return
+    with Session(engine) as db:
+        require_empty(db, models)
+
+
 def _prepare_schema(engine, backend: str) -> None:
     """Make sure the target carries the current schema, or refuse.
 
@@ -796,6 +894,10 @@ def _prepare_schema(engine, backend: str) -> None:
     script never migrates. SQLite is `create_all`'s, exactly as `bootstrap.init_db`
     builds a fresh file — behind the same two refusals, so an older E2E file that
     `create_all` cannot bring forward is named instead of silently half-upgraded.
+
+    Order matters on the SQLite branch: the freshness guard runs before the schema
+    checks, so a populated database is refused as populated whatever state its schema is
+    in, and — see `_require_present_tables_empty` — before `create_all` writes anything.
     """
     from backend.app.bootstrap import require_alembic_applied
     from backend.app.db import (
@@ -809,6 +911,7 @@ def _prepare_schema(engine, backend: str) -> None:
     if backend != "sqlite":
         require_alembic_applied(engine)
         return
+    _require_present_tables_empty(engine)
     stale = missing_audit_delivery_columns(engine)
     if stale:
         raise SeedRefusal(SQLITE_NOT_UPGRADED.format(columns=", ".join(stale)))
@@ -831,27 +934,9 @@ def seed(engine, backend: str, password: str, *, today: date | None = None) -> d
     from backend.app.db import get_db
     from backend.app.main import create_app
     from backend.app.config import get_settings
-    from backend.app.models import (
-        AttendanceRecord,
-        AuthSession,
-        DeliveryMilestone,
-        DeliveryProject,
-        DeliveryProjectIcon,
-        DeliveryProjectMember,
-        DeliveryRepoLink,
-        DeliveryScopeBaseline,
-        DeliveryScopeEvent,
-        DeliveryTask,
-        IdempotencyRecord,
-        Person,
-        User,
-    )
+    from backend.app.models import AuthSession, User
 
-    guarded = (
-        User, Person, AttendanceRecord, AuthSession, IdempotencyRecord,
-        DeliveryProject, DeliveryProjectMember, DeliveryMilestone, DeliveryTask,
-        DeliveryScopeBaseline, DeliveryScopeEvent, DeliveryRepoLink, DeliveryProjectIcon,
-    )
+    guarded = _guarded_models()
     run_date = today or date.today()
     settings = _settings()
 
