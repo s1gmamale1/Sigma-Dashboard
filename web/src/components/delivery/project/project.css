@@ -1,18 +1,237 @@
-/* Projects area layout. Stage 1 is structure only — the Glass Console restyle
-   lands in a later stage, and glass stays on chrome, not on data. */
+/* ============================================================================
+   Projects area — portfolio, the workspace shell, Overview, scope, milestones,
+   activity, members and the icon.
 
-.delivery-workspace { display: grid; gap: 16px; }
-.delivery-workspace__head { display: grid; gap: 4px; }
-.delivery-workspace__tabs { display: flex; gap: 4px; flex-wrap: wrap; }
+   This sheet composes stage 2's shared vocabulary (`.d-card`, `.d-track`,
+   `.d-chart`, `.d-chip`, `.d-form`) and only adds what is genuinely specific to
+   these screens. Everything is built from the role tokens in
+   web/src/design/tokens.css: change a token, not a hex.
 
-.delivery-screen { display: grid; gap: 12px; min-width: 0; }
+   Two invariants it holds:
+   - **Data sits on opaque surfaces.** Nothing here sets a translucent fill or a
+     backdrop filter. Glass belongs to the chrome and to the dialog sheet.
+   - **No horizontal overflow.** Every grid and flex child that can hold an
+     unbreakable string (a slug, a username, a reason) gets `min-inline-size: 0`
+     plus `overflow-wrap: anywhere`, because a `1fr` track keeps a min-content
+     floor until a child says otherwise.
+   ========================================================================== */
 
-/* One unbreakable string (a slug, a path) must not widen the page: a grid
-   track keeps a min-content floor unless the child says otherwise. */
-.delivery-screen > * { min-width: 0; overflow-wrap: anywhere; }
+.delivery-workspace { display: grid; gap: var(--sp-5); min-inline-size: 0; }
 
-/* Read-only below the shell breakpoint: write controls are not rendered at all
-   (useMobileReadOnly), so this is the attribute hook for layout only. */
+/* ---- 1. Workspace header ----------------------------------------------
+   Icon, identity and the project-level actions. The identity column is the
+   flexible one; it is also the one holding the slug and description. */
+.delivery-workspace__head {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--sp-2) var(--sp-4);
+  min-inline-size: 0;
+}
+.delivery-workspace__identity { display: grid; gap: var(--sp-1); min-inline-size: 0; }
+.delivery-workspace__identity > * { min-inline-size: 0; overflow-wrap: anywhere; }
+.delivery-workspace__slug {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: var(--fs-micro);
+  color: var(--secondary);
+}
+.delivery-workspace__meta {
+  display: flex; flex-wrap: wrap; align-items: center;
+  gap: var(--sp-2) var(--sp-3);
+  min-inline-size: 0;
+}
+.delivery-workspace__actions { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+
+/* The sub-nav is chrome, so it is the one surface here that may be glass. */
+.delivery-workspace__tabs {
+  display: flex; flex-wrap: wrap; gap: var(--sp-1);
+  min-inline-size: 0;
+}
+
+.delivery-screen { display: grid; gap: var(--sp-4); min-inline-size: 0; }
+/* One unbreakable string must not widen the page. */
+.delivery-screen > * { min-inline-size: 0; overflow-wrap: anywhere; }
+
+/* ---- 2. The project icon ----------------------------------------------- */
+.delivery-icon { display: grid; gap: var(--sp-2); justify-items: center; }
+.delivery-icon__frame {
+  inline-size: 56px; block-size: 56px;
+  display: grid; place-items: center;
+  overflow: hidden;
+  border: 1px solid var(--card-border);
+  border-radius: var(--r-tile);
+  background: var(--surface-2);
+}
+.delivery-icon__image { inline-size: 100%; block-size: 100%; object-fit: cover; }
+.delivery-icon__monogram {
+  font-size: var(--fs-section); font-weight: 600; color: var(--secondary);
+}
+.delivery-icon__controls { display: flex; flex-wrap: wrap; gap: var(--sp-1); justify-content: center; }
+
+/* ---- 3. Record cards (portfolio projects, milestones) -------------------
+   Cards, not a table: each record carries a progress bar, and a bar inside a
+   table cell reads as a column of unrelated widths. The grid is `auto-fill`
+   with a `min()` floor so one card never forces a horizontal scroll at 390. */
+.delivery-screen__head {
+  display: flex; align-items: baseline; justify-content: space-between;
+  flex-wrap: wrap; gap: var(--sp-2) var(--sp-4);
+  min-inline-size: 0;
+}
+.delivery-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
+  gap: var(--sp-4);
+  margin: 0; padding: 0; list-style: none;
+  min-inline-size: 0;
+}
+.delivery-card {
+  position: relative;
+  display: grid; gap: var(--sp-3); align-content: start;
+  min-inline-size: 0;
+  padding: var(--sp-5);
+  border: 1px solid var(--card-border);
+  border-radius: var(--r-record);
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+}
+.delivery-card__head {
+  display: flex; align-items: baseline; justify-content: space-between;
+  flex-wrap: wrap; gap: var(--sp-2);
+  min-inline-size: 0;
+}
+.delivery-card__title {
+  font-size: var(--fs-section); line-height: var(--lh-section, 1.3);
+  font-weight: 600; letter-spacing: -0.01em;
+  min-inline-size: 0; overflow-wrap: anywhere;
+}
+.delivery-card__description { font-size: var(--fs-support); color: var(--secondary); overflow-wrap: anywhere; }
+.delivery-card__actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
+
+/* ---- 4. Progress ------------------------------------------------------- */
+.delivery-progress { display: grid; gap: var(--sp-2); min-inline-size: 0; }
+.delivery-progress__text {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2);
+  font-size: var(--fs-support);
+}
+.delivery-progress__counts { font-variant-numeric: tabular-nums; font-weight: 600; }
+
+/* ---- 5. Facts, tables and lists ---------------------------------------- */
+.delivery-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+  gap: var(--sp-3);
+  min-inline-size: 0;
+}
+.delivery-fact { display: grid; gap: 2px; min-inline-size: 0; }
+.delivery-fact dt { font-size: var(--fs-micro); color: var(--secondary); }
+.delivery-fact dd {
+  margin: 0; font-size: var(--fs-support); font-variant-numeric: tabular-nums;
+  min-inline-size: 0; overflow-wrap: anywhere;
+}
+
+/* A table is allowed to scroll, but the page is not. */
+.delivery-table { inline-size: 100%; border-collapse: collapse; font-size: var(--fs-support); }
+.delivery-table caption { text-align: start; font-size: var(--fs-micro); color: var(--secondary); padding-block-end: var(--sp-2); }
+.delivery-table th, .delivery-table td {
+  padding: var(--sp-2) var(--sp-3);
+  text-align: start;
+  border-block-end: 1px solid var(--divider);
+  overflow-wrap: anywhere;
+}
+.delivery-table thead th { font-size: var(--fs-micro); color: var(--secondary); font-weight: 600; }
+.delivery-table tbody tr:last-child th, .delivery-table tbody tr:last-child td { border-block-end: 0; }
+.delivery-table td { font-variant-numeric: tabular-nums; }
+/* Not `display: flex` on the cell: that takes it out of table layout and
+   collapses every column into the first one. The wrapper inside it flexes. */
+.delivery-table__actions > * { display: inline-flex; margin-inline-end: var(--sp-2); }
+
+.delivery-list { display: grid; gap: var(--sp-2); margin: 0; padding: 0; list-style: none; min-inline-size: 0; }
+.delivery-list > li { min-inline-size: 0; overflow-wrap: anywhere; font-size: var(--fs-support); }
+.delivery-list--rows > li { padding-block: var(--sp-2); border-block-end: 1px solid var(--divider); }
+.delivery-list--rows > li:last-child { border-block-end: 0; }
+
+.delivery-subhead {
+  font-size: var(--fs-support); font-weight: 600; color: var(--secondary);
+  text-transform: uppercase; letter-spacing: 0.04em;
+}
+
+/* ---- 6. The accepted-weight trend -------------------------------------- */
+.delivery-trend { margin: 0; display: grid; gap: var(--sp-2); min-inline-size: 0; }
+.delivery-trend svg { block-size: 72px; inline-size: 100%; }
+
+/* ---- 7. Milestone timeline --------------------------------------------- */
+.delivery-timeline { display: grid; gap: var(--sp-3); margin: 0; padding: 0; list-style: none; min-inline-size: 0; }
+.delivery-timeline__item {
+  display: grid; gap: 2px; min-inline-size: 0;
+  padding-inline-start: var(--sp-4);
+  border-inline-start: 2px solid var(--divider);
+}
+.delivery-timeline__title {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2);
+  font-weight: 600; min-inline-size: 0; overflow-wrap: anywhere;
+}
+
+/* ---- 7b. Activity feed --------------------------------------------------
+   Newest first, each entry naming its kind, its actor and its reason. The
+   reason is free text from a write, so it wraps anywhere. */
+.delivery-feed { display: grid; gap: var(--sp-3); margin: 0; padding: 0; list-style: none; min-inline-size: 0; }
+.delivery-feed__item {
+  display: grid; gap: 2px; min-inline-size: 0;
+  padding-block-end: var(--sp-3);
+  border-block-end: 1px solid var(--divider);
+}
+.delivery-feed__item:last-child { padding-block-end: 0; border-block-end: 0; }
+.delivery-feed__head {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--sp-2);
+  min-inline-size: 0; font-size: var(--fs-support);
+}
+.delivery-feed__title { font-weight: 600; min-inline-size: 0; overflow-wrap: anywhere; }
+.delivery-feed__reason { font-size: var(--fs-support); color: var(--secondary); overflow-wrap: anywhere; }
+
+/* ---- 8. Scope rows ------------------------------------------------------ */
+.delivery-scope-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: var(--sp-2) var(--sp-3);
+  min-inline-size: 0;
+}
+.delivery-scope-row__title { font-weight: 600; min-inline-size: 0; overflow-wrap: anywhere; }
+.delivery-event__kind { font-weight: 600; text-transform: capitalize; }
+
+/* ---- 9. Forms, filters and the pager ------------------------------------ */
+.delivery-form { display: grid; gap: var(--sp-2); min-inline-size: 0; }
+.delivery-form--inline {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2);
+  min-inline-size: 0;
+}
+.delivery-form--inline .field { min-inline-size: 0; flex: 1 1 180px; }
+.delivery-filters {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-3);
+  min-inline-size: 0;
+}
+.delivery-pager { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
+.delivery-add-member { display: grid; gap: var(--sp-2); min-inline-size: 0; }
+
+/* ---- 10. The write notice ----------------------------------------------
+   Mounted in every state so it is a real live region; when it has nothing to
+   say it leaves the layout entirely, so a gapped grid parent keeps no track
+   for it. */
+.delivery-notice { display: grid; gap: var(--sp-1); min-inline-size: 0; font-size: var(--fs-support); }
+.delivery-notice[data-empty="true"] { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); }
+.delivery-notice__message { font-weight: 600; color: var(--error); }
+
+/* ---- 11. Mobile ---------------------------------------------------------
+   The shell breakpoint. Projects are readable and read-only here: no write
+   control is rendered at all (useMobileReadOnly), so this is layout only. */
 @media (max-width: 860px) {
-  .delivery-workspace__tabs a { min-height: 44px; display: inline-flex; align-items: center; }
+  .delivery-workspace__head { grid-template-columns: auto minmax(0, 1fr); }
+  .delivery-workspace__actions { grid-column: 1 / -1; }
+  .delivery-workspace__tabs a { min-block-size: 44px; display: inline-flex; align-items: center; }
+  .delivery-scope-row { grid-template-columns: minmax(0, 1fr); }
+  .delivery-pager .action { min-block-size: 44px; }
+}
+
+@media (forced-colors: active) {
+  .delivery-icon__frame, .delivery-timeline__item { border-color: CanvasText; }
 }

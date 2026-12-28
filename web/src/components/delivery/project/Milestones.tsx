@@ -1,0 +1,256 @@
+/**
+ * Milestones — `GET`, `POST`, `PATCH` and `DELETE
+ * /projects/{id}/milestones`.
+ *
+ * Create carries an `Idempotency-Key` and no `If-Match` (there is no milestone
+ * row yet); update, close/reopen and delete carry `If-Match` on the **milestone
+ * row's** own version. Closing and reopening are the same `status` patch, so
+ * they are one write with one guard rather than two controls racing each other.
+ *
+ * Every control is the row's `allowed_actions`, never a role: MILESTONE_NOT_EMPTY
+ * is actionable (empty the milestone first), so a delete refused for that reason
+ * stays on screen with the reason.
+ */
+import { useState } from "react";
+
+import {
+  deliveryApi,
+  projectReadKeys,
+  useDeliveryWrite,
+  useProject,
+  useProjectMilestones,
+} from "../../../lib/deliveryApi";
+import type { DeletedOut, MilestoneList, MilestoneOut, MilestonePatch } from "../../../lib/deliveryApi";
+import { formatDate } from "../../w3/primitives";
+import { ActionButton, Dialog, useMobileReadOnly } from "../shared";
+import { Panel, ScreenState, WriteNotice } from "./parts";
+
+type Milestone = MilestoneList["items"][number];
+
+export interface ProjectScreenProps {
+  projectId: number;
+}
+
+export function ProjectMilestones({ projectId }: ProjectScreenProps) {
+  const milestones = useProjectMilestones(projectId);
+  const project = useProject(projectId);
+  const readOnly = useMobileReadOnly();
+  const [editing, setEditing] = useState<Milestone | "new" | null>(null);
+
+  const patch = useDeliveryWrite<{ milestone: Milestone; body: MilestonePatch }, MilestoneOut>({
+    run: ({ milestone, body }, ctx) =>
+      deliveryApi.patchMilestone(projectId, milestone.id, body, {
+        ifMatch: milestone.version,
+        idempotencyKey: ctx.idempotencyKey,
+      }),
+    invalidate: () => projectReadKeys(projectId),
+    onSuccess: () => setEditing(null),
+  });
+
+  const remove = useDeliveryWrite<Milestone, DeletedOut>({
+    run: (milestone, ctx) =>
+      deliveryApi.deleteMilestone(projectId, milestone.id, {
+        ifMatch: milestone.version,
+        idempotencyKey: ctx.idempotencyKey,
+      }),
+    invalidate: () => projectReadKeys(projectId),
+  });
+
+  return (
+    <section className="delivery-screen" aria-label="Milestones">
+      <Panel
+        title="Milestones"
+        actions={
+          readOnly ? null : (
+            <ActionButton
+              action={project.data?.allowed_actions?.["milestone.create"]}
+              onClick={() => setEditing("new")}
+            >
+              New milestone
+            </ActionButton>
+          )
+        }
+      >
+        <ScreenState
+          state={milestones}
+          empty="No milestones on this project."
+          ready={(list: MilestoneList) =>
+            list.items.length === 0 ? (
+              <p className="support">No milestones on this project.</p>
+            ) : (
+              <ul className="delivery-cards">
+                {list.items.map((milestone) => (
+                  <li key={milestone.id}>
+                    <MilestoneCard
+                      milestone={milestone}
+                      readOnly={readOnly}
+                      pending={patch.pending || remove.pending}
+                      onEdit={() => setEditing(milestone)}
+                      onToggle={() =>
+                        void patch.submit({
+                          milestone,
+                          body: { status: milestone.status === "open" ? "closed" : "open" },
+                        })
+                      }
+                      onDelete={() => void remove.submit(milestone)}
+                    />
+                  </li>
+                ))}
+              </ul>
+            )
+          }
+        />
+        <WriteNotice
+          error={patch.error ?? remove.error}
+          onRetry={patch.error ? patch.retry : remove.retry}
+          pending={patch.pending || remove.pending}
+        />
+      </Panel>
+
+      <MilestoneDialog
+        projectId={projectId}
+        target={editing}
+        onClose={() => setEditing(null)}
+        onPatch={(body) => {
+          if (editing && editing !== "new") void patch.submit({ milestone: editing, body });
+        }}
+        patchPending={patch.pending}
+        patchError={patch.error}
+        onPatchRetry={patch.retry}
+      />
+    </section>
+  );
+}
+
+function MilestoneCard({
+  milestone, readOnly, pending, onEdit, onToggle, onDelete,
+}: {
+  milestone: Milestone;
+  readOnly: boolean;
+  pending: boolean;
+  onEdit: () => void;
+  onToggle: () => void;
+  onDelete: () => void;
+}) {
+  const headingId = `milestone-${milestone.id}-title`;
+  const { rollup } = milestone;
+  return (
+    <article className="delivery-card" aria-labelledby={headingId}>
+      <header className="delivery-card__head">
+        <h3 className="delivery-card__title" id={headingId}>{milestone.title}</h3>
+        <span className={`pill ${milestone.status === "open" ? "pill--quiet" : "pill--good"}`}>
+          {milestone.status === "open" ? "Open" : "Closed"}
+        </span>
+      </header>
+      {milestone.description ? <p className="delivery-card__description">{milestone.description}</p> : null}
+      <p className="support">
+        {rollup.accepted_task_count} of {rollup.committed_task_count} committed tasks accepted ·{" "}
+        {rollup.accepted_weight} of {rollup.committed_weight} weight
+        {milestone.due_date ? ` · due ${formatDate(milestone.due_date)}` : ""}
+        {rollup.complete ? " · complete" : ""}
+      </p>
+      {readOnly ? null : (
+        <div className="delivery-card__actions">
+          <ActionButton action={milestone.allowed_actions?.["milestone.update"]} pending={pending} className="action action--quiet" onClick={onEdit}>
+            Edit
+          </ActionButton>
+          <ActionButton action={milestone.allowed_actions?.["milestone.update"]} pending={pending} className="action action--quiet" onClick={onToggle}>
+            {milestone.status === "open" ? "Close" : "Reopen"}
+          </ActionButton>
+          <ActionButton action={milestone.allowed_actions?.["milestone.delete"]} pending={pending} className="action action--quiet" onClick={onDelete}>
+            Delete
+          </ActionButton>
+        </div>
+      )}
+    </article>
+  );
+}
+
+/** One dialog for both create and edit: the same fields, two different writes. */
+function MilestoneDialog({
+  projectId, target, onClose, onPatch, patchPending, patchError, onPatchRetry,
+}: {
+  projectId: number;
+  target: Milestone | "new" | null;
+  onClose: () => void;
+  onPatch: (body: MilestonePatch) => void;
+  patchPending: boolean;
+  patchError: import("../../../lib/api").ApiError | null;
+  onPatchRetry: () => void;
+}) {
+  const creating = target === "new";
+  const existing = target !== null && target !== "new" ? target : null;
+  const [title, setTitle] = useState("");
+  const [description, setDescription] = useState("");
+  const [dueDate, setDueDate] = useState("");
+  const [keyed, setKeyed] = useState<number | "new" | null>(null);
+
+  // Seed the fields from the row being edited, once per target: a refetch under
+  // an open dialog must not throw away what is being typed.
+  const identity = creating ? "new" : existing?.id ?? null;
+  if (identity !== keyed) {
+    setKeyed(identity);
+    setTitle(existing?.title ?? "");
+    setDescription(existing?.description ?? "");
+    setDueDate(existing?.due_date ?? "");
+  }
+
+  const create = useDeliveryWrite<{ title: string; description: string; due_date: string | null; sort_order: number }, MilestoneOut>({
+    run: (body, ctx) => deliveryApi.createMilestone(projectId, body, { idempotencyKey: ctx.idempotencyKey }),
+    invalidate: () => projectReadKeys(projectId),
+    onSuccess: () => onClose(),
+  });
+
+  const pending = creating ? create.pending : patchPending;
+
+  const submit = () => {
+    if (pending) return;
+    if (creating) {
+      void create.submit({
+        title: title.trim(),
+        description: description.trim(),
+        due_date: dueDate.trim() === "" ? null : dueDate.trim(),
+        sort_order: 0,
+      });
+      return;
+    }
+    onPatch({
+      title: title.trim(),
+      description: description.trim(),
+      due_date: dueDate.trim() === "" ? null : dueDate.trim(),
+    });
+  };
+
+  return (
+    <Dialog
+      open={target !== null}
+      title={creating ? "New milestone" : "Edit milestone"}
+      busy={pending}
+      onClose={() => { if (!pending) { create.reset(); onClose(); } }}
+      footer={
+        <>
+          <button type="button" className="action action--quiet" aria-disabled={pending ? true : undefined} onClick={() => { if (!pending) { create.reset(); onClose(); } }}>
+            Cancel
+          </button>
+          <button type="button" className="action" aria-disabled={pending ? true : undefined} onClick={submit}>
+            {creating ? "Create milestone" : "Save milestone"}
+          </button>
+        </>
+      }
+    >
+      <form className="delivery-form" onSubmit={(event) => { event.preventDefault(); submit(); }}>
+        <label className="field-label" htmlFor="milestone-title">Title</label>
+        <input id="milestone-title" className="field" value={title} readOnly={pending} onChange={(event) => setTitle(event.target.value)} />
+        <label className="field-label" htmlFor="milestone-description">Description</label>
+        <textarea id="milestone-description" className="field" rows={3} value={description} readOnly={pending} onChange={(event) => setDescription(event.target.value)} />
+        <label className="field-label" htmlFor="milestone-due">Due date</label>
+        <input id="milestone-due" className="field" type="date" value={dueDate} readOnly={pending} onChange={(event) => setDueDate(event.target.value)} />
+        <WriteNotice
+          error={creating ? create.error : patchError}
+          onRetry={creating ? create.retry : onPatchRetry}
+          pending={pending}
+        />
+      </form>
+    </Dialog>
+  );
+}
