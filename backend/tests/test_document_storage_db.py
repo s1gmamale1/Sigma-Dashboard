@@ -23,7 +23,9 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 
 import pytest
+from sqlalchemy import func, select, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from backend.app import document_storage as storage
@@ -196,6 +198,43 @@ def test_the_read_is_a_plain_column_select_and_builds_no_orm_objects(
     read_revision_content(db, revision_id)
     loaded = {type(instance).__name__ for instance in db.identity_map.values()}
     assert loaded == set(), f"the SELECT materialized ORM instances: {loaded}"
+
+
+def test_the_truncate_guard_is_back_on_after_the_fixture_emptied_the_database(
+    db: Session, world: dict[str, int]
+) -> None:
+    """This file's database *is* truncated between tests, which the W6 tables refuse.
+
+    `_pg_helper.truncate_all` switches the four ``BEFORE TRUNCATE`` guards off and
+    straight back on around its own statement, inside the transaction its database-identity
+    check already guards. "Back on" is the half that could silently rot: a fixture that
+    left them disabled would turn a production guarantee off for the rest of the session
+    and every test asserting it would still pass, because nothing else truncates.
+
+    On this session's **own** connection, inside a savepoint. `world` re-read its rows
+    after committing them, so the fixture session is sitting in a transaction holding
+    ACCESS SHARE on these tables; a TRUNCATE wanting ACCESS EXCLUSIVE from a second
+    connection would wait on it for the length of the run. The savepoint is what lets the
+    refusal be undone without losing the fixture's transaction, and `lock_timeout` bounds
+    any lock this test did not anticipate instead of hanging again.
+    """
+    if not os.environ.get(PG_URL_ENV):
+        pytest.skip("SQLite has no TRUNCATE, so there is no guard to re-enable")
+
+    db.execute(text("SET LOCAL lock_timeout = '5s'"))
+    savepoint = db.begin_nested()
+    with pytest.raises(DBAPIError) as caught:
+        db.execute(text("TRUNCATE TABLE delivery_documents CASCADE"))
+    savepoint.rollback()
+
+    orig = caught.value.orig
+    assert models.DOCUMENT_TRUNCATE_MESSAGE.format(table="delivery_documents") in str(orig)
+    assert getattr(orig, "sqlstate", None) == "P0001", (
+        f"refused as SQLSTATE {getattr(orig, 'sqlstate', None)}, not a trigger's"
+        " RAISE EXCEPTION — a lock timeout would be 55P03"
+    )
+    # And the fixture's own TRUNCATE really did run: `world` is the only document here.
+    assert db.scalar(select(func.count()).select_from(models.DeliveryDocument)) == 1
 
 
 def test_the_engine_under_test_is_the_configured_one(db: Session) -> None:

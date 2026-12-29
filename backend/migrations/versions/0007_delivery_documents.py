@@ -17,6 +17,9 @@ a trigger abort halfway through someone else's statement.
   ``delivery_document_approvals`` share one PL/pgSQL function, which builds its message
   out of ``TG_TABLE_NAME`` and ``TG_OP`` so three tables and two operations need one
   definition and still name themselves accurately;
+* all four tables carry a ``BEFORE TRUNCATE ... FOR EACH STATEMENT`` trigger, because
+  ``TRUNCATE`` empties a table without firing a single row trigger and would otherwise
+  walk straight past everything else here;
 * ``delivery_documents`` is restricted rather than frozen: its ``BEFORE UPDATE`` function
   allows ``version``, ``title``, ``archived_at`` and ``updated_at`` and refuses any change
   to ``id``, ``project_id``, ``created_by_user_id`` or ``created_at`` (``IS DISTINCT
@@ -62,12 +65,23 @@ _APPEND_ONLY_TABLES = (
 #: Columns a ``delivery_documents`` UPDATE may not touch.
 _IMMUTABLE_DOCUMENT_COLUMNS = ("id", "project_id", "created_by_user_id", "created_at")
 
+#: All four tables, parents before children — the order ``upgrade()`` creates
+#: them in. Only the TRUNCATE guard covers all four: ``delivery_documents`` is
+#: restricted rather than append-only, but it is no more truncatable for that.
+_DOCUMENT_TABLES = ("delivery_documents", *_APPEND_ONLY_TABLES)
+
 # The three messages, worded exactly as `backend/app/models.py` words them for SQLite.
 _APPEND_ONLY_MESSAGE = "% is append-only: % is refused"
 _DOCUMENT_UPDATE_MESSAGE = (
     "delivery_documents allows changes to version, title, archived_at and updated_at only"
 )
 _DOCUMENT_DELETE_MESSAGE = "delivery_documents rows are never deleted"
+#: ``DELETE`` is not the only way to empty a table: ``TRUNCATE`` removes every
+#: row without firing a row trigger at all, so the append-only guarantee needs
+#: its own statement-level refusal. Worded from ``TG_TABLE_NAME`` like the
+#: append-only one, and repeated in ``backend/app/models.py`` for the same
+#: reason the other three are — ``_pg_helper`` reads the trigger name from there.
+_TRUNCATE_MESSAGE = "% is never truncated"
 
 #: Dollar-quoting tag, namespaced to this revision like ``0006``'s.
 _DOLLAR = "$sigma_0007$"
@@ -75,6 +89,7 @@ _DOLLAR = "$sigma_0007$"
 _APPEND_ONLY_FUNCTION = "delivery_document_append_only"
 _DOCUMENT_UPDATE_FUNCTION = "delivery_document_update_guard"
 _DOCUMENT_DELETE_FUNCTION = "delivery_document_delete_guard"
+_TRUNCATE_FUNCTION = "delivery_document_truncate_guard"
 
 
 def _refuse_function(name: str, body: str) -> str:
@@ -230,6 +245,24 @@ def upgrade() -> None:
         f" FOR EACH ROW EXECUTE FUNCTION {_DOCUMENT_DELETE_FUNCTION}()"
     )
 
+    # And the statement-level refusal, on all four tables. `TRUNCATE` fires no
+    # row trigger, so none of the guards above sees it; `FOR EACH STATEMENT` is
+    # the only form a TRUNCATE trigger takes. The refusal is unconditional and
+    # covers `TRUNCATE ... CASCADE` reaching these tables from a parent as well,
+    # since a cascaded truncate fires each table's own trigger.
+    op.execute(
+        _refuse_function(
+            _TRUNCATE_FUNCTION,
+            f"    RAISE EXCEPTION '{_TRUNCATE_MESSAGE}', TG_TABLE_NAME;",
+        )
+    )
+    for table in _DOCUMENT_TABLES:
+        op.execute(
+            f"CREATE TRIGGER trg_{table}_no_truncate"
+            f" BEFORE TRUNCATE ON {table}"
+            f" FOR EACH STATEMENT EXECUTE FUNCTION {_TRUNCATE_FUNCTION}()"
+        )
+
 
 def downgrade() -> None:
     # Triggers, then the functions they call, then the indexes, then the tables — the
@@ -237,11 +270,14 @@ def downgrade() -> None:
     # anyway; the *functions* would not, and a leftover `delivery_document_append_only`
     # is what makes a second `upgrade` fail on `CREATE FUNCTION`. Dropping everything by
     # name also keeps the downgrade readable as the reverse of the upgrade.
+    for table in reversed(_DOCUMENT_TABLES):
+        op.execute(f"DROP TRIGGER trg_{table}_no_truncate ON {table}")
     op.execute("DROP TRIGGER trg_delivery_documents_delete_guard ON delivery_documents")
     op.execute("DROP TRIGGER trg_delivery_documents_update_guard ON delivery_documents")
     for table in reversed(_APPEND_ONLY_TABLES):
         op.execute(f"DROP TRIGGER trg_{table}_append_only ON {table}")
     for function in (
+        _TRUNCATE_FUNCTION,
         _DOCUMENT_DELETE_FUNCTION,
         _DOCUMENT_UPDATE_FUNCTION,
         _APPEND_ONLY_FUNCTION,

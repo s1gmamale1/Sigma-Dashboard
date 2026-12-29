@@ -449,13 +449,18 @@ def test_periodic_terminal_failure_keeps_capped_backoff_until_success(db, settin
 # instead (see backend/tests/test_w4_delivery_schema.py). So this round trip
 # compares against the *pre-W4* half of the models and says so, rather than
 # quietly widening to a schema these two revisions never claimed to build.
-#: `delivery_project_icons` is W5 (`0004_project_icons`), not W4, but it is in
-#: this set for the same reason: these two revisions never claimed to build it.
+#: `delivery_project_icons` is W5 (`0004_project_icons`) and the four
+#: `delivery_document*` tables are W6 (`0007_delivery_documents`), not W4, but they
+#: are in this set for the same reason: these two revisions never claimed to build
+#: them. The name has outlived its wave; what it means is "every table the models
+#: carry that `0001` and `0002` do not create".
 _W4_TABLES = frozenset({
     "delivery_projects", "delivery_project_members", "delivery_milestones",
     "delivery_tasks", "delivery_scope_baselines", "delivery_scope_events",
     "delivery_repo_links", "platform_idempotency_keys",
     "delivery_project_icons",
+    "delivery_documents", "delivery_document_revisions",
+    "delivery_document_revision_contents", "delivery_document_approvals",
 })
 _W4_AUDIT_COLUMNS = frozenset({"actor_user_id", "project_id"})
 

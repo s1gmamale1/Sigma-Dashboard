@@ -277,6 +277,51 @@ def _delivery_project_icon(db: Session, **overrides: object) -> models.DeliveryP
     })
 
 
+def _delivery_document(db: Session, **overrides: object) -> models.DeliveryDocument:
+    return models.DeliveryDocument(**{
+        "project_id": _delivery_project_id(db),
+        "title": "CK Document",
+        "created_by_user_id": _user_id(db),
+        **overrides,
+    })
+
+
+def _delivery_document_revision(
+    db: Session, **overrides: object
+) -> models.DeliveryDocumentRevision:
+    # `revision_no` is unique per document, so each row gets a fresh document
+    # rather than a minted number — which leaves `revision_no` free to be the
+    # value under test, including the same one twice.
+    document = _delivery_document(db)
+    db.add(document)
+    db.commit()
+    return models.DeliveryDocumentRevision(**{
+        "document_id": document.id,
+        "revision_no": 1,
+        "content_type": "text/markdown",
+        "size_bytes": 32,
+        "sha256": "0" * 64,
+        "original_filename": "ck-document.md",
+        "created_by_user_id": _user_id(db),
+        **overrides,
+    })
+
+
+def _delivery_document_approval(
+    db: Session, **overrides: object
+) -> models.DeliveryDocumentApproval:
+    # One decision per revision, so each row gets a fresh revision.
+    revision = _delivery_document_revision(db)
+    db.add(revision)
+    db.commit()
+    return models.DeliveryDocumentApproval(**{
+        "revision_id": revision.id,
+        "decision": "approved",
+        "actor_user_id": _user_id(db),
+        **overrides,
+    })
+
+
 def _idempotency_record(db: Session, **overrides: object) -> models.IdempotencyRecord:
     return models.IdempotencyRecord(**{
         "user_id": _user_id(db),
@@ -619,6 +664,46 @@ CASES: tuple[Case, ...] = (
         _delivery_project_icon,
         valid=("0" * 64, "a" * 64, "f" * 64),
         invalid=("", "0" * 63, "0" * 32, "deadbeef"),
+    ),
+    # W6 documents. `delivery_document_revision_contents` is absent because it
+    # carries no CHECK: it is a primary key and a blob, and "one content row per
+    # revision" is the primary key itself.
+    Case(
+        "delivery_documents", "ck_delivery_document_version", "version", _delivery_document,
+        valid=(1, 2, 100),
+        invalid=(0, -1, -100),
+    ),
+    Case(
+        # Monotonic per document from 1, so 0 is the boundary that matters.
+        "delivery_document_revisions", "ck_delivery_document_revision_no", "revision_no",
+        _delivery_document_revision,
+        valid=(1, 2, 100),
+        invalid=(0, -1, -100),
+    ),
+    Case(
+        # The four *stored* types. `image/jpeg` and `image/webp` are declarable on
+        # upload and must still be refused here: every image family re-encodes to
+        # PNG, so neither is ever a stored type (plan §4.1).
+        "delivery_document_revisions", "ck_delivery_document_revision_content_type",
+        "content_type", _delivery_document_revision,
+        valid=models.DELIVERY_DOCUMENT_CONTENT_TYPES,
+        invalid=("", "text/PLAIN", "text/plain ", "image/jpeg", "image/webp", "application/zip"),
+    ),
+    Case(
+        # Of the *stored* bytes, after any re-encode — and an empty file is a
+        # 422 `EMPTY_FILE` long before this, so zero can only be a bug.
+        "delivery_document_revisions", "ck_delivery_document_revision_size_bytes", "size_bytes",
+        _delivery_document_revision,
+        valid=(1, 32, 1024),
+        invalid=(0, -1, -100),
+    ),
+    Case(
+        # Stored and published as these two words, so there is no third state to
+        # mean "pending": an undecided revision simply has no approval row.
+        "delivery_document_approvals", "ck_delivery_document_approval_decision", "decision",
+        _delivery_document_approval,
+        valid=models.DELIVERY_DOCUMENT_DECISIONS,
+        invalid=("", "APPROVED", "Approved", "approved ", "pending", "withdrawn"),
     ),
     Case(
         "platform_idempotency_keys", "ck_platform_idempotency_key_nonblank", "key",

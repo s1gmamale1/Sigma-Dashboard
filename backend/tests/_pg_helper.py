@@ -63,8 +63,9 @@ from alembic.config import Config
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL, Connection, Engine, make_url
 
-# Importing `models` is what registers the tables on Base.metadata.
-from backend.app import models  # noqa: F401
+# Importing `models` is what registers the tables on Base.metadata — and, since the
+# W6 TRUNCATE guards, it is read for the trigger names as well.
+from backend.app import models
 from backend.app.db import Base
 
 PG_URL_ENV = "SIGMA_TEST_PG_URL"
@@ -570,6 +571,48 @@ def make_engine(url: URL) -> Engine:
     return engine_for(url, "could not build an engine for the test database")
 
 
+#: The W6 TRUNCATE guards, by table. Named from `models` rather than spelled
+#: here so a rename in the revision cannot leave this list quietly stale.
+_TRUNCATE_GUARDS: dict[str, str] = {
+    table: models.DOCUMENT_TRUNCATE_TRIGGER.format(table=table)
+    for table in models.DOCUMENT_TABLES
+}
+
+
+def _truncate_guard_triggers(conn: Connection) -> tuple[tuple[str, str], ...]:
+    """``((table, trigger), ...)`` for the W6 TRUNCATE guards present right now.
+
+    The production triggers refuse ``TRUNCATE`` unconditionally, which is the
+    point of them and is exactly what :func:`truncate_all` has to do between
+    tests. ``ALTER TABLE ... DISABLE TRIGGER`` is transactional, so the two
+    statements that bracket the ``TRUNCATE`` leave no window in which the guard
+    is off for anyone else, and this is a test fixture besides — nothing in
+    ``backend/app`` can reach it.
+
+    "Present right now" rather than "always": a database at a revision before
+    ``0007``, or one downgraded past it, has no such trigger and ``ALTER TABLE``
+    would be a hard error on a name that does not exist. The dialect is checked
+    first because this is the one PostgreSQL-only statement in the function, and
+    ``test_db_hardening``'s probe drives :func:`truncate_all` against a SQLite
+    engine wearing a PostgreSQL URL.
+    """
+    if conn.dialect.name != "postgresql":
+        return ()
+    rows = conn.execute(
+        text(
+            "SELECT c.relname, t.tgname FROM pg_trigger t"
+            " JOIN pg_class c ON c.oid = t.tgrelid"
+            " WHERE t.tgname = ANY(:names)"
+        ),
+        {"names": list(_TRUNCATE_GUARDS.values())},
+    ).all()
+    return tuple(
+        (table, trigger)
+        for table, trigger in rows
+        if _TRUNCATE_GUARDS.get(table) == trigger
+    )
+
+
 def truncate_all(engine: Engine, expected_db_name: str) -> None:
     """Return the migrated database to its empty state between tests.
 
@@ -583,13 +626,24 @@ def truncate_all(engine: Engine, expected_db_name: str) -> None:
     answer has to be ``expected_db_name`` exactly — the name this session minted —
     not merely something that starts with a fixture prefix. A ``TRUNCATE`` that
     landed on a developer's own database would be silent and irreversible.
+
+    The four W6 document tables refuse ``TRUNCATE`` outright
+    (``0007_delivery_documents``). That refusal is production's and stays
+    unconditional, so this fixture — and only this fixture, inside the same
+    transaction the identity check above already guards — switches those four
+    triggers off and straight back on again: see :func:`_truncate_guard_triggers`.
     """
     __tracebackhide__ = True
     tables = ", ".join(f'"{name}"' for name in Base.metadata.tables)
     try:
         with engine.begin() as conn:
             require_throwaway_database(conn, expected_db_name)
+            guards = _truncate_guard_triggers(conn)
+            for table, trigger in guards:
+                conn.execute(text(f'ALTER TABLE "{table}" DISABLE TRIGGER "{trigger}"'))
             conn.execute(text(f"TRUNCATE TABLE {tables} RESTART IDENTITY CASCADE"))
+            for table, trigger in guards:
+                conn.execute(text(f'ALTER TABLE "{table}" ENABLE TRIGGER "{trigger}"'))
     except PgFixtureError:
         raise  # Preserve our own database-identity refusal, already safe to print.
     except Exception as exc:  # noqa: BLE001 — driver text can contain credentials

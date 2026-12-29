@@ -3,8 +3,11 @@
 Four new tables: ``delivery_documents`` is mutable in exactly four columns,
 ``delivery_document_revisions``, ``delivery_document_revision_contents`` and
 ``delivery_document_approvals`` are append-only. §3.4 says code-only enforcement is not
-acceptable, so the refusal has to come from the database — and the database is two
-different ones:
+acceptable, so the refusal has to come from the database — every statement that would
+rewrite or erase a row, including the two each engine has that are an INSERT or a DROP in
+disguise: SQLite's ``INSERT OR REPLACE`` (an insert that deletes, §5b below) and
+PostgreSQL's ``TRUNCATE`` (a delete that fires no row trigger, §7 below). And the database
+is two different ones:
 
 * **PostgreSQL** gets the tables *and* the triggers from ``0007_delivery_documents``;
 * **SQLite** never runs Alembic at all (``backend/migrations/env.py`` refuses any non-PG
@@ -75,13 +78,41 @@ DOCUMENT_TABLES = (
     "delivery_document_approvals",
 )
 
-#: The three PL/pgSQL functions `0007` creates. They are what a downgrade would leave
+#: The four PL/pgSQL functions `0007` creates. They are what a downgrade would leave
 #: behind if it only dropped tables, and a leftover one breaks the next upgrade.
 PG_TRIGGER_FUNCTIONS = (
     "delivery_document_append_only",
     "delivery_document_update_guard",
     "delivery_document_delete_guard",
+    "delivery_document_truncate_guard",
 )
+
+#: The statement-level TRUNCATE guard `0007` puts on every one of the four tables.
+#: Named from `models.py` because `backend/tests/_pg_helper.py` reads the same names to
+#: switch them off for the length of its own TRUNCATE.
+PG_TRUNCATE_TRIGGERS = tuple(
+    models.DOCUMENT_TRUNCATE_TRIGGER.format(table=table) for table in DOCUMENT_TABLES
+)
+
+#: table -> every trigger `0007` puts on it. Three on `delivery_documents` (the
+#: restricted update, the refused delete, the refused TRUNCATE) and two on each
+#: append-only table (one `BEFORE UPDATE OR DELETE` row trigger, one TRUNCATE guard).
+#: None of this is in the models: PostgreSQL's trigger DDL exists only in the revision,
+#: which is exactly what :func:`missing_document_triggers` is here to catch.
+PG_DOCUMENT_TRIGGERS: dict[str, tuple[str, ...]] = {
+    "delivery_documents": (
+        "trg_delivery_documents_update_guard",
+        "trg_delivery_documents_delete_guard",
+        models.DOCUMENT_TRUNCATE_TRIGGER.format(table="delivery_documents"),
+    ),
+    **{
+        table: (
+            f"trg_{table}_append_only",
+            models.DOCUMENT_TRUNCATE_TRIGGER.format(table=table),
+        )
+        for table in models.APPEND_ONLY_TABLES
+    },
+}
 
 #: PostgreSQL SQLSTATEs. A trigger's `RAISE EXCEPTION` is P0001 and a CHECK is 23514, so
 #: asserting the code is how "the trigger refused" is told apart from "a constraint did".
@@ -102,9 +133,10 @@ _counter = itertools.count()
 def _unique(prefix: str) -> str:
     """A name no other test in this session has used.
 
-    The PostgreSQL database here is session-scoped and is never truncated — it cannot be,
-    since the triggers refuse every DELETE on three of its four tables — so rows
-    accumulate across tests and every slug and username has to be its own.
+    The PostgreSQL database here is session-scoped and is never emptied — it cannot be,
+    since the triggers refuse every DELETE on three of its four tables and every TRUNCATE
+    on all four — so rows accumulate across tests and every slug and username has to be
+    its own.
     """
     return f"w6-{prefix}-{next(_counter)}"
 
@@ -120,8 +152,10 @@ def pg_documents_url() -> Iterator[URL | None]:
     """A throwaway PostgreSQL database at ``head``, or None when PostgreSQL is off.
 
     Its own database rather than ``conftest.py``'s: that one is truncated before every
-    test, and ``TRUNCATE`` is exactly the statement these tables' triggers do *not* see,
-    so sharing it would mix this file's accumulated rows with everybody else's resets.
+    test, which these tables refuse outright — ``_pg_helper.truncate_all`` gets through
+    only by switching the four guards off around its own statement — so sharing it would
+    mix this file's accumulated rows with everybody else's resets, and would make the
+    TRUNCATE assertions below depend on a fixture that disables what they assert.
     """
     __tracebackhide__ = True
     if pg_url_from_env() is None:
@@ -288,7 +322,14 @@ def _build_world(db: Session) -> World:
 @pytest.fixture
 def world(documents_engine: Engine) -> Iterator[tuple[Engine, World]]:
     with Session(documents_engine) as db:
-        yield documents_engine, _build_world(db)
+        built = _build_world(db)
+        # `_build_world` re-reads its rows after committing them (`expire_on_commit`), so
+        # this session is left in a transaction holding ACCESS SHARE on all four tables.
+        # The TRUNCATE tests below ask a second connection for ACCESS EXCLUSIVE and would
+        # wait on that read for the length of the run, so it ends here. Everything the
+        # tests need is committed and `World` holds plain ids.
+        db.rollback()
+        yield documents_engine, built
 
 
 # --------------------------------------------------------------------------- #
@@ -426,14 +467,13 @@ FORBIDDEN_STATEMENTS: tuple[ForbiddenStatement, ...] = (
 )
 
 
-def _statement(case: ForbiddenStatement, w: World) -> sa.TextClause:
-    """`case` with its parameters bound, typed where the driver needs the type.
+def _bind(sql: str, params: dict[str, object]) -> sa.TextClause:
+    """`sql` with `params` bound, typed where the driver needs the type.
 
     ``created_at`` is the one parameter that cannot travel untyped: pysqlite has adapted
     no ``datetime`` since Python 3.12, so the value has to go through SQLAlchemy's own
     ``DateTime`` bind processor to reach either driver in the spelling it expects.
     """
-    params = case.params(w)
     bind_params = [
         sa.bindparam(
             name,
@@ -442,7 +482,11 @@ def _statement(case: ForbiddenStatement, w: World) -> sa.TextClause:
         )
         for name, value in params.items()
     ]
-    return text(case.sql).bindparams(*bind_params)
+    return text(sql).bindparams(*bind_params)
+
+
+def _statement(case: ForbiddenStatement, w: World) -> sa.TextClause:
+    return _bind(case.sql, case.params(w))
 
 
 def _refusal(engine: Engine, case: ForbiddenStatement, w: World) -> BaseException | None:
@@ -731,6 +775,219 @@ def test_the_four_tables_add_exactly_two_unique_constraints(
 
 
 # --------------------------------------------------------------------------- #
+# 5b. SQLite's REPLACE, which is an INSERT that deletes. `bc-notes/replace.txt`
+#     records all twelve spellings walking past the eight append-only triggers
+#     before `trg_<table>_no_replace` existed: the implicit delete fires no DELETE
+#     trigger unless `PRAGMA recursive_triggers` is on, and a pragma is
+#     per-connection and so no part of the schema.
+# --------------------------------------------------------------------------- #
+
+#: The two spellings. `REPLACE INTO` is not a synonym in the parser's eyes — it is
+#: its own keyword — so blocking one spelling and not the other is a real mistake to
+#: be able to make.
+REPLACE_SPELLINGS = ("INSERT OR REPLACE INTO", "REPLACE INTO")
+
+
+@dataclass(frozen=True)
+class ReplaceCase:
+    """One key a REPLACE could resolve a conflict on, and how to drive it there."""
+
+    table: str
+    #: The key's columns, in the order SQLite names them in its UNIQUE message.
+    columns: Sequence[str]
+    label: str
+    #: An ``INSERT INTO`` whose leading keywords the test rewrites per spelling.
+    sql: str
+    params: Callable[[World], dict[str, object]]
+    #: A SELECT over the row the REPLACE is aimed at; it must read back unchanged.
+    probe: str
+
+
+#: Every key of the four tables: a primary key each, plus the two UNIQUEs §10 calls
+#: the complete list of new ones. Nothing else is unique, so nothing else is a
+#: conflict a REPLACE could resolve.
+REPLACE_CASES: tuple[ReplaceCase, ...] = (
+    ReplaceCase(
+        "delivery_documents", ("id",), "PK",
+        "INSERT INTO delivery_documents"
+        " (id, project_id, title, created_by_user_id, archived_at, version,"
+        " created_at, updated_at)"
+        " VALUES (:document, :project, 'REPLACED', :user, NULL, 99, :stamp, :stamp)",
+        lambda w: {
+            "document": w.document, "project": w.project, "user": w.user_a,
+            "stamp": w.created_at,
+        },
+        "SELECT id, title, version FROM delivery_documents WHERE id = :document",
+    ),
+    ReplaceCase(
+        "delivery_document_revisions", ("id",), "PK",
+        "INSERT INTO delivery_document_revisions"
+        " (id, document_id, revision_no, content_type, size_bytes, sha256,"
+        " original_filename, note, created_by_user_id, created_at)"
+        " VALUES (:revision, :document, 7, 'text/plain', 1, :sha, 'replaced.txt',"
+        " 'REPLACED', :user, :stamp)",
+        lambda w: {
+            "revision": w.revision, "document": w.document, "sha": SYNTHETIC_SHA256,
+            "user": w.user_a, "stamp": w.created_at,
+        },
+        "SELECT id, revision_no, note FROM delivery_document_revisions"
+        " WHERE id = :revision",
+    ),
+    ReplaceCase(
+        "delivery_document_revisions", ("document_id", "revision_no"), "UNIQUE",
+        "INSERT INTO delivery_document_revisions"
+        " (document_id, revision_no, content_type, size_bytes, sha256,"
+        " original_filename, note, created_by_user_id, created_at)"
+        " VALUES (:document, 1, 'text/plain', 1, :sha, 'replaced.txt',"
+        " 'REPLACED', :user, :stamp)",
+        lambda w: {
+            "document": w.document, "sha": SYNTHETIC_SHA256, "user": w.user_a,
+            "stamp": w.created_at,
+        },
+        "SELECT id, note FROM delivery_document_revisions"
+        " WHERE document_id = :document AND revision_no = 1",
+    ),
+    ReplaceCase(
+        "delivery_document_revision_contents", ("revision_id",), "PK",
+        "INSERT INTO delivery_document_revision_contents (revision_id, data)"
+        " VALUES (:revision, :data)",
+        lambda w: {"revision": w.revision, "data": b"REPLACED"},
+        "SELECT revision_id, data FROM delivery_document_revision_contents"
+        " WHERE revision_id = :revision",
+    ),
+    ReplaceCase(
+        "delivery_document_approvals", ("id",), "PK",
+        "INSERT INTO delivery_document_approvals"
+        " (id, revision_id, decision, actor_user_id, note, created_at)"
+        " VALUES (:approval, :revision, 'rejected', :user, 'REPLACED', :stamp)",
+        lambda w: {
+            "approval": w.approval, "revision": w.revision, "user": w.user_a,
+            "stamp": w.created_at,
+        },
+        "SELECT id, decision, note FROM delivery_document_approvals"
+        " WHERE id = :approval",
+    ),
+    ReplaceCase(
+        "delivery_document_approvals", ("revision_id",), "UNIQUE",
+        "INSERT INTO delivery_document_approvals"
+        " (revision_id, decision, actor_user_id, note, created_at)"
+        " VALUES (:revision, 'rejected', :user, 'REPLACED', :stamp)",
+        lambda w: {"revision": w.revision, "user": w.user_a, "stamp": w.created_at},
+        "SELECT id, decision, note FROM delivery_document_approvals"
+        " WHERE revision_id = :revision",
+    ),
+)
+
+
+def _snapshot(engine: Engine, case: ReplaceCase, w: World) -> tuple[object, int]:
+    """What the probe reads and how many rows the table holds, right now.
+
+    The count is half the assertion: a guard that let the insert through without
+    deleting anything would leave the probed row untouched and the table one row
+    longer — which is exactly what the "before" half of ``bc-notes/replace.txt``
+    shows the two UNIQUE cases doing.
+    """
+    # The probe keys on the conflicting key only, so it names a subset of the insert's
+    # parameters; `text()` refuses a binding it has no placeholder for.
+    params = {
+        name: value
+        for name, value in case.params(w).items()
+        if f":{name}" in case.probe
+    }
+    with engine.connect() as conn:
+        rows = conn.execute(_bind(case.probe, params)).fetchall()
+        count = conn.execute(text(f"SELECT COUNT(*) FROM {case.table}")).scalar_one()
+    return rows, count
+
+
+@pytest.mark.parametrize("spelling", REPLACE_SPELLINGS)
+@pytest.mark.parametrize("case", REPLACE_CASES, ids=lambda c: f"{c.table}-{c.label}")
+def test_sqlite_every_replace_spelling_is_refused_and_changes_nothing(
+    world: tuple[Engine, World], case: ReplaceCase, spelling: str
+) -> None:
+    """§3.4 on the one statement SQLite has that is an INSERT and a DELETE at once.
+
+    The refusal is a ``BEFORE INSERT`` trigger rather than a pragma, so it is part of the
+    schema and arrives with the file: a raw ``sqlite3`` connection, a second engine or a
+    ``.dump`` and restore each start with ``recursive_triggers`` off.
+
+    The wording asserted is SQLite's *own* UNIQUE sentence, because the trigger also
+    speaks for an ordinary duplicate — see
+    :func:`test_both_new_unique_constraints_refuse_a_duplicate`, whose §10 assertions this
+    must leave untouched.
+    """
+    engine, w = world
+    if _is_postgres(engine):
+        pytest.skip("INSERT OR REPLACE / REPLACE INTO is SQLite syntax; PostgreSQL has neither")
+
+    before = _snapshot(engine, case, w)
+    sql = case.sql.replace("INSERT INTO", spelling, 1)
+    with engine.connect() as conn, pytest.raises(DBAPIError) as caught, conn.begin():
+        conn.execute(_bind(sql, case.params(w)))
+
+    expected = models.sqlite_unique_message(case.table, tuple(case.columns))
+    assert expected in str(caught.value.orig), str(caught.value.orig)
+    assert _snapshot(engine, case, w) == before, f"{spelling} changed the row or the count"
+
+
+def test_sqlite_the_replace_guard_keys_are_the_keys_the_tables_actually_have(
+    documents_engine: Engine,
+) -> None:
+    """The guard is only as good as its key list, and that list is hand-written.
+
+    Read back off the live schema rather than off ``models.py``: a UNIQUE added later
+    without a matching branch in the trigger is a REPLACE the guard would wave through.
+    """
+    inspector = inspect(documents_engine)
+    found = {
+        table: {
+            tuple(inspector.get_pk_constraint(table)["constrained_columns"]),
+            *(
+                tuple(constraint["column_names"])
+                for constraint in inspector.get_unique_constraints(table)
+            ),
+        }
+        for table in DOCUMENT_TABLES
+    }
+    assert found == {
+        table: set(keys) for table, keys in models.DOCUMENT_CONFLICT_KEYS.items()
+    }
+    # And every one of them is driven above, in both spellings.
+    assert {(case.table, tuple(case.columns)) for case in REPLACE_CASES} == {
+        (table, key) for table, keys in models.DOCUMENT_CONFLICT_KEYS.items() for key in keys
+    }
+
+
+def test_sqlite_an_ordinary_autoincrement_insert_still_works(
+    world: tuple[Engine, World],
+) -> None:
+    """The guard's ``NEW.id IS NOT NULL`` branch, from the other side.
+
+    An autoincrement insert reaches a ``BEFORE INSERT`` trigger with its primary key
+    still NULL, and a NULL key conflicts with nothing — but a guard written without that
+    test would compare NULL to every existing id and either refuse every insert or, worse,
+    refuse none. Appending a third revision through the ORM is the shape every upload
+    takes, so this is the regression that matters.
+    """
+    engine, w = world
+    if _is_postgres(engine):
+        pytest.skip("the REPLACE guard is SQLite-only")
+
+    with Session(engine) as db:
+        third = _revision(w.document, 3, w.user_a)
+        db.add(third)
+        db.commit()
+        assert third.id is not None and third.id != w.revision
+        db.add(models.DeliveryDocumentRevisionContent(revision_id=third.id, data=b"third"))
+        db.add(
+            models.DeliveryDocumentApproval(
+                revision_id=third.id, decision="rejected", actor_user_id=w.user_b, note="no"
+            )
+        )
+        db.commit()
+
+
+# --------------------------------------------------------------------------- #
 # 6. The two halves say the same thing. SQLite's DDL is in `models.py`, PostgreSQL's
 #    function is in the revision, and nothing but a test stops them drifting.
 # --------------------------------------------------------------------------- #
@@ -767,7 +1024,14 @@ def test_the_sqlite_and_postgresql_trigger_messages_are_the_same_sentence() -> N
     assert models.DOCUMENT_DELETE_MESSAGE == revision._DOCUMENT_DELETE_MESSAGE
     # And the two halves guard the same tables and the same columns.
     assert models.APPEND_ONLY_TABLES == revision._APPEND_ONLY_TABLES
+    assert models.DOCUMENT_TABLES == revision._DOCUMENT_TABLES == DOCUMENT_TABLES
     assert models.DOCUMENT_IMMUTABLE_COLUMNS == revision._IMMUTABLE_DOCUMENT_COLUMNS
+    # TRUNCATE has no SQLite half — SQLite has no such statement — but the *message* and
+    # the trigger name are read from `models.py` by `backend/tests/_pg_helper.py`, so the
+    # same drift test applies.
+    assert (
+        models.DOCUMENT_TRUNCATE_MESSAGE.format(table="%") == revision._TRUNCATE_MESSAGE
+    )
     # The CHECK expressions are spelled twice for the reason `0004` spells its twice; the
     # rendering has to match exactly or a vocabulary means two different things.
     assert (
@@ -777,15 +1041,18 @@ def test_the_sqlite_and_postgresql_trigger_messages_are_the_same_sentence() -> N
     assert models.sql_in("decision", models.DELIVERY_DOCUMENT_DECISIONS) == revision._DECISIONS
 
 
-def test_sqlite_creates_eight_triggers_and_a_second_create_all_adds_none(
+def test_sqlite_creates_twelve_triggers_and_a_second_create_all_adds_none(
     tmp_path: Path,
 ) -> None:
     """The ``after_create`` listener, read back out of ``sqlite_master``.
 
-    Eight, not five: SQLite fires a trigger on one event only, so PostgreSQL's three
-    ``BEFORE UPDATE OR DELETE`` triggers are six here. A second ``create_all`` must add
-    none — ``CREATE TRIGGER`` has no ``IF NOT EXISTS`` in the DDL emitted here, so a
-    listener that fired on an already-existing table would raise rather than duplicate.
+    Twelve, not six: SQLite fires a trigger on one event only, so PostgreSQL's three
+    ``BEFORE UPDATE OR DELETE`` triggers are six here, and on top of the two
+    ``delivery_documents`` guards every one of the four tables carries a ``BEFORE INSERT``
+    REPLACE guard — PostgreSQL has no ``INSERT OR REPLACE`` to refuse and needs none. A
+    second ``create_all`` must add none — ``CREATE TRIGGER`` has no ``IF NOT EXISTS`` in
+    the DDL emitted here, so a listener that fired on an already-existing table would
+    raise rather than duplicate.
     """
     engine = create_engine(f"sqlite:///{tmp_path / 'second-create-all.db'}")
     try:
@@ -817,9 +1084,11 @@ def test_sqlite_creates_eight_triggers_and_a_second_create_all_adds_none(
                 for table in models.APPEND_ONLY_TABLES
                 for operation in ("update", "delete")
             ),
+            *(f"trg_{table}_no_replace" for table in DOCUMENT_TABLES),
         ]
     )
     assert first == expected
+    assert len(expected) == 12
     assert second == first
 
 
@@ -894,21 +1163,121 @@ def test_pg_the_revision_round_trips_and_leaves_no_trigger_function_behind(
         alembic_command.upgrade(config, W6_REVISION)
         assert set(DOCUMENT_TABLES) <= set(inspect(engine).get_table_names())
         assert _pg_functions(engine) == set(PG_TRIGGER_FUNCTIONS)
+        assert _pg_triggers(engine, PG_TRUNCATE_TRIGGERS) == set(PG_TRUNCATE_TRIGGERS)
         with Session(engine) as db:
             world = _build_world(db)
         assert world.document
 
         # Down, with rows present: the plan calls the downgrade a plain drop, and a
-        # trigger that refused DELETE must not also refuse DROP.
+        # trigger that refused DELETE must not also refuse DROP. Nor may the TRUNCATE
+        # guard refuse one: `DROP TABLE` is not a TRUNCATE and fires no such trigger.
         alembic_command.downgrade(config, W5_HEAD_REVISION)
         assert set(DOCUMENT_TABLES) & set(inspect(engine).get_table_names()) == set()
         assert _pg_functions(engine) == set(), "a leftover function breaks the next upgrade"
+        assert _pg_triggers(engine, PG_TRUNCATE_TRIGGERS) == set()
 
         alembic_command.upgrade(config, W6_REVISION)
         assert set(DOCUMENT_TABLES) <= set(inspect(engine).get_table_names())
         assert _pg_functions(engine) == set(PG_TRIGGER_FUNCTIONS)
+        assert _pg_triggers(engine, PG_TRUNCATE_TRIGGERS) == set(PG_TRUNCATE_TRIGGERS)
     finally:
         engine.dispose()
+
+
+#: The two TRUNCATE spellings a test database could be emptied with. ``CASCADE`` is the
+#: one that matters: it is how `_pg_helper.truncate_all` writes its statement, and a
+#: cascaded truncate fires each reached table's own trigger rather than only the named
+#: table's.
+TRUNCATE_SPELLINGS = ("TRUNCATE TABLE {table}", "TRUNCATE TABLE {table} CASCADE")
+
+#: Document tables another document table's foreign key points at. PostgreSQL refuses a
+#: ``TRUNCATE`` naming one of these *without* ``CASCADE`` in the parser, before any
+#: trigger fires — SQLSTATE 0A000 rather than the guard's P0001 — so for those two the
+#: no-CASCADE spelling proves the foreign key, and the ``CASCADE`` spelling proves the
+#: trigger. Written down rather than tolerated, since a refusal from the wrong guard
+#: reads identically from a test that only asserts "it was refused".
+FK_REFERENCED_TABLES = ("delivery_documents", "delivery_document_revisions")
+FEATURE_NOT_SUPPORTED = "0A000"
+
+
+@pytest.mark.parametrize("spelling", TRUNCATE_SPELLINGS)
+@pytest.mark.parametrize("table", DOCUMENT_TABLES)
+def test_pg_truncate_is_refused_on_every_document_table(
+    world: tuple[Engine, World], table: str, spelling: str
+) -> None:
+    """``TRUNCATE`` empties a table without firing one row trigger, so none of the guards
+    §3.4 is written as sees it at all.
+
+    All four tables, including ``delivery_documents``: it is restricted rather than
+    append-only, but it is no more truncatable for that — a truncated documents table
+    would orphan every revision in the three below it.
+
+    Two of the eight cases are refused by a foreign key first; see
+    :data:`FK_REFERENCED_TABLES`. Either way the rows survive, which is the guarantee —
+    but which guard spoke is asserted, not assumed.
+    """
+    engine, _ = world  # the fixture's rows are what make the refusal non-vacuous
+    if not _is_postgres(engine):
+        pytest.skip("SQLite has no TRUNCATE; its tables are emptied with DELETE, already refused")
+
+    before = _pg_row_count(engine, table)
+    assert before > 0, "a refusal against an empty table would prove nothing"
+    # `lock_timeout` so a stray transaction holding a conflicting lock fails this test
+    # instead of hanging the run: TRUNCATE waits for ACCESS EXCLUSIVE indefinitely.
+    with pytest.raises(DBAPIError) as caught, engine.connect() as conn, conn.begin():
+        conn.execute(text("SET LOCAL lock_timeout = '5s'"))
+        conn.execute(text(spelling.format(table=table)))
+
+    orig = caught.value.orig
+    sqlstate = getattr(orig, "sqlstate", None)
+    if "CASCADE" not in spelling and table in FK_REFERENCED_TABLES:
+        assert sqlstate == FEATURE_NOT_SUPPORTED, f"{table}: SQLSTATE {sqlstate}"
+        assert "referenced in a foreign key constraint" in str(orig), str(orig)
+    else:
+        assert models.DOCUMENT_TRUNCATE_MESSAGE.format(table=table) in str(orig), str(orig)
+        assert sqlstate == RAISE_EXCEPTION, (
+            f"{table}: refused as SQLSTATE {sqlstate}, not a trigger's RAISE EXCEPTION"
+        )
+    assert _pg_row_count(engine, table) == before
+
+
+def test_pg_a_cascading_truncate_of_a_parent_is_refused_too(
+    world: tuple[Engine, World],
+) -> None:
+    """The gap a per-table test leaves: ``TRUNCATE delivery_projects CASCADE`` never names
+    a document table and still empties all four of them.
+
+    The refusal has to come from the document table's own trigger, which is why the
+    trigger is on each table rather than one guard on the parent.
+    """
+    engine, _ = world
+    if not _is_postgres(engine):
+        pytest.skip("SQLite has no TRUNCATE")
+
+    before = {table: _pg_row_count(engine, table) for table in DOCUMENT_TABLES}
+    with pytest.raises(DBAPIError) as caught, engine.connect() as conn, conn.begin():
+        conn.execute(text("SET LOCAL lock_timeout = '5s'"))
+        conn.execute(text("TRUNCATE TABLE delivery_projects CASCADE"))
+
+    assert "is never truncated" in str(caught.value.orig), str(caught.value.orig)
+    assert {table: _pg_row_count(engine, table) for table in DOCUMENT_TABLES} == before
+
+
+def _pg_row_count(engine: Engine, table: str) -> int:
+    with engine.connect() as conn:
+        return conn.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar_one()
+
+
+def _pg_triggers(engine: Engine, names: Sequence[str]) -> set[str]:
+    """Which of `names` exist as triggers right now, whatever table they sit on."""
+    with engine.connect() as conn:
+        return {
+            row[0]
+            for row in conn.execute(
+                text("SELECT tgname FROM pg_trigger WHERE tgname = ANY(:names)"),
+                {"names": list(names)},
+            )
+        }
 
 
 def _pg_functions(engine: Engine) -> set[str]:
@@ -925,6 +1294,97 @@ def _pg_functions(engine: Engine) -> set[str]:
                 {"names": list(PG_TRIGGER_FUNCTIONS)},
             )
         }
+
+
+def _pg_live_document_triggers(engine: Engine) -> set[tuple[str, str]]:
+    """``(table, trigger)`` for every user trigger on the four tables that will fire.
+
+    ``tgisinternal`` hides the ones PostgreSQL creates to enforce the foreign keys
+    themselves, which are not this revision's. ``tgenabled`` is a mode, not a flag:
+    ``O``/``A`` fire, ``D`` is switched off and ``R`` fires on a replica only — which on
+    the origin these tests run against means it does not fire at all.
+    """
+    with engine.connect() as conn:
+        return {
+            (table, trigger)
+            for table, trigger in conn.execute(
+                text(
+                    "SELECT c.relname, t.tgname FROM pg_trigger t"
+                    " JOIN pg_class c ON c.oid = t.tgrelid"
+                    " JOIN pg_namespace n ON n.oid = c.relnamespace"
+                    " WHERE n.nspname = 'public' AND c.relname = ANY(:tables)"
+                    " AND NOT t.tgisinternal AND t.tgenabled IN ('O', 'A')"
+                ),
+                {"tables": list(DOCUMENT_TABLES)},
+            )
+        }
+
+
+def missing_document_triggers(engine: Engine) -> tuple[str, ...]:
+    """``table.trigger`` for every guard `0007` installs that is absent or disabled.
+
+    Empty means this schema carries all of them. A schema whose tables came from
+    ``Base.metadata.create_all`` instead of the migration gets the entire list back,
+    which is what the probe below asserts so that the empty answer means something.
+    """
+    live = _pg_live_document_triggers(engine)
+    return tuple(
+        f"{table}.{trigger}"
+        for table, triggers in PG_DOCUMENT_TRIGGERS.items()
+        for trigger in triggers
+        if (table, trigger) not in live
+    )
+
+
+def test_pg_the_migrated_schema_carries_every_document_trigger_and_no_other(
+    pg_documents_engine: Engine | None,
+) -> None:
+    """After ``alembic upgrade head``: nothing missing, nothing disabled, nothing extra.
+
+    "Exactly" rather than "at least": an extra trigger on one of these tables is a guard
+    nothing in this file describes, and the set is small enough to own completely.
+    """
+    if pg_documents_engine is None:
+        pytest.skip(f"{PG_URL_ENV} is not set; PostgreSQL-only test skipped")
+    assert pg_documents_engine.dialect.name == "postgresql"
+
+    assert missing_document_triggers(pg_documents_engine) == ()
+    expected = {
+        (table, trigger)
+        for table, triggers in PG_DOCUMENT_TRIGGERS.items()
+        for trigger in triggers
+    }
+    assert _pg_live_document_triggers(pg_documents_engine) == expected
+    assert len(expected) == 9, "three on the document, two on each of the three children"
+
+
+def test_pg_a_create_all_schema_reports_every_document_trigger_missing() -> None:
+    """The probe that makes the check above non-vacuous.
+
+    ``create_all`` builds the four tables from ``Base.metadata`` — columns, CHECKs,
+    UNIQUEs, indexes and foreign keys all present — and not one trigger, because the
+    PostgreSQL DDL lives in `0007_delivery_documents` and the SQLite DDL in `models.py`
+    is ``execute_if(dialect="sqlite")``. So a database built that way is exactly the
+    mistake this guard exists to catch, and the helper has to name all nine.
+
+    Its own throwaway database: the tables have to be absent before ``create_all``, so the
+    session's migrated one cannot be used.
+    """
+    if pg_url_from_env() is None:
+        pytest.skip(f"{PG_URL_ENV} is not set; PostgreSQL-only test skipped")
+
+    with throwaway_database() as url:
+        engine = create_engine(url)
+        try:
+            Base.metadata.create_all(engine)
+            assert set(DOCUMENT_TABLES) <= set(inspect(engine).get_table_names())
+            assert missing_document_triggers(engine) == tuple(
+                f"{table}.{trigger}"
+                for table, triggers in PG_DOCUMENT_TRIGGERS.items()
+                for trigger in triggers
+            )
+        finally:
+            engine.dispose()
 
 
 def test_pg_the_migration_matches_the_models_for_the_new_tables(migration_url: URL) -> None:
@@ -1073,10 +1533,21 @@ def test_the_offline_upgrade_creates_every_table_function_and_trigger(
             trigger
         ), guard
 
+    # The TRUNCATE guard is on all four tables, statement-level because that is the only
+    # form a TRUNCATE trigger takes.
+    for table in DOCUMENT_TABLES:
+        trigger = f"CREATE TRIGGER trg_{table}_no_truncate"
+        assert script.index(f"CREATE TABLE {table}") < script.index(trigger), table
+        assert script.index(
+            "CREATE FUNCTION delivery_document_truncate_guard()"
+        ) < script.index(trigger), table
+        assert f"BEFORE TRUNCATE ON {table} FOR EACH STATEMENT" in script, table
+
     # The messages travel in the script, so the refusal an operator's database gives is
     # the one this file asserts everywhere else.
     assert models.DOCUMENT_UPDATE_MESSAGE in script
     assert models.DOCUMENT_DELETE_MESSAGE in script
+    assert models.DOCUMENT_TRUNCATE_MESSAGE.format(table="%") in script
     # NULL-safe, in the script rather than only in the live path.
     for column in models.DOCUMENT_IMMUTABLE_COLUMNS:
         assert f"NEW.{column} IS DISTINCT FROM OLD.{column}" in script, column
@@ -1110,8 +1581,12 @@ def _drop_triggers() -> tuple[str, ...]:
         f"DROP TRIGGER trg_{table}_append_only ON {table}"
         for table in models.APPEND_ONLY_TABLES
     )
+    truncate = tuple(
+        f"DROP TRIGGER trg_{table}_no_truncate ON {table}" for table in DOCUMENT_TABLES
+    )
     return (
         *append_only,
+        *truncate,
         "DROP TRIGGER trg_delivery_documents_update_guard ON delivery_documents",
         "DROP TRIGGER trg_delivery_documents_delete_guard ON delivery_documents",
     )

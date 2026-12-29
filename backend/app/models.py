@@ -1001,6 +1001,82 @@ APPEND_ONLY_TABLES = (
 #: `version`, `title`, `archived_at`, `updated_at` — is allowed.
 DOCUMENT_IMMUTABLE_COLUMNS = ("id", "project_id", "created_by_user_id", "created_at")
 
+#: All four tables, parents before children.
+DOCUMENT_TABLES = ("delivery_documents", *APPEND_ONLY_TABLES)
+
+#: PostgreSQL-only, and here rather than only in `0007_delivery_documents` for
+#: the reason the three messages above are here: the *name* of the TRUNCATE
+#: guard is read by `backend/tests/_pg_helper.py` as well, so one address beats
+#: three. SQLite has no TRUNCATE at all, so there is no SQLite half to write.
+DOCUMENT_TRUNCATE_TRIGGER = "trg_{table}_no_truncate"
+DOCUMENT_TRUNCATE_MESSAGE = "{table} is never truncated"
+
+
+def sqlite_unique_message(table: str, columns: tuple[str, ...]) -> str:
+    """SQLite's own wording for a UNIQUE violation on ``table(columns)``.
+
+    Reproduced rather than paraphrased because it is a handoff: §10 pins these
+    exact sentences and `concurrency._INTEGRITY_CONFLICTS` maps a losing insert
+    to a 409 by matching the column list in them. The guard below has to raise
+    the *same* sentence SQLite would have raised, because a BEFORE INSERT
+    trigger runs before the UNIQUE index is consulted and therefore speaks in
+    its place for an ordinary duplicate as well as for a REPLACE.
+    """
+    return "UNIQUE constraint failed: " + ", ".join(f"{table}.{column}" for column in columns)
+
+
+#: table -> the keys a REPLACE could resolve a conflict on, primary key first.
+#: Exactly the keys the four tables actually have: a PK each, plus the two
+#: UNIQUEs §10 calls the complete list of new ones. `restored_from_revision_id`
+#: and the rest are indexed, not unique, so no REPLACE can land on them.
+DOCUMENT_CONFLICT_KEYS: dict[str, tuple[tuple[str, ...], ...]] = {
+    "delivery_documents": (("id",),),
+    "delivery_document_revisions": (("id",), ("document_id", "revision_no")),
+    "delivery_document_revision_contents": (("revision_id",),),
+    "delivery_document_approvals": (("id",), ("revision_id",)),
+}
+
+
+def _sqlite_no_replace_trigger(table: str) -> str:
+    """One BEFORE INSERT trigger refusing every spelling of REPLACE on `table`.
+
+    ``INSERT OR REPLACE`` (and its ``REPLACE INTO`` shorthand) resolves a
+    conflict by *deleting* the conflicting row and inserting over it, and that
+    delete is not a DELETE statement: it fires no DELETE trigger unless
+    ``PRAGMA recursive_triggers`` is on. A pragma is per-connection and so no
+    part of the schema — a raw ``sqlite3`` connection, a second engine or a
+    ``.dump``/restore would each arrive with it off — which is why the refusal
+    is a trigger instead. ``bc-notes/replace.txt`` records all twelve spellings
+    walking past the eight append-only triggers before this existed.
+
+    A ``BEFORE INSERT`` trigger runs *before* conflict resolution, so aborting
+    here stops the implicit delete rather than observing it. The cost is that it
+    also speaks for an ordinary duplicate insert, which is why each branch
+    raises :func:`sqlite_unique_message` verbatim: the wording §10 pins is the
+    wording either path produces.
+
+    ``NEW.id IS NOT NULL`` is what keeps ordinary ORM inserts working — an
+    autoincrement insert leaves the primary key NULL in a BEFORE INSERT trigger,
+    and a NULL key conflicts with nothing. The EXISTS behind it is one index
+    lookup per key per insert; these tables are written once per upload.
+    """
+    checks = []
+    for columns in DOCUMENT_CONFLICT_KEYS[table]:
+        not_null = " AND ".join(f"NEW.{column} IS NOT NULL" for column in columns)
+        matches = " AND ".join(f"{column} = NEW.{column}" for column in columns)
+        checks.append(
+            f" SELECT CASE WHEN {not_null}"
+            f" AND EXISTS (SELECT 1 FROM {table} WHERE {matches})"
+            f" THEN RAISE(ABORT, '{sqlite_unique_message(table, columns)}') END;"
+        )
+    return (
+        f"CREATE TRIGGER trg_{table}_no_replace"
+        f" BEFORE INSERT ON {table}"
+        " FOR EACH ROW BEGIN"
+        + "".join(checks)
+        + " END"
+    )
+
 
 def _sqlite_append_only_triggers(table: str) -> tuple[str, ...]:
     """SQLite refuses UPDATE and DELETE on `table` with two `RAISE(ABORT)` triggers.
@@ -1049,9 +1125,17 @@ def _sqlite_document_triggers() -> tuple[str, ...]:
 
 
 #: table name -> the SQLite trigger DDL created right after that table is.
+#: Three per append-only table and three for `delivery_documents`: the two
+#: event-specific guards above plus the one REPLACE guard every table needs.
 SQLITE_DOCUMENT_TRIGGERS: dict[str, tuple[str, ...]] = {
-    "delivery_documents": _sqlite_document_triggers(),
-    **{table: _sqlite_append_only_triggers(table) for table in APPEND_ONLY_TABLES},
+    "delivery_documents": (
+        *_sqlite_document_triggers(),
+        _sqlite_no_replace_trigger("delivery_documents"),
+    ),
+    **{
+        table: (*_sqlite_append_only_triggers(table), _sqlite_no_replace_trigger(table))
+        for table in APPEND_ONLY_TABLES
+    },
 }
 
 
