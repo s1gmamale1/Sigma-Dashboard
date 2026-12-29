@@ -32,6 +32,7 @@ import {
   useDeliveryWrite,
   useVersionFloor,
 } from "../../../lib/deliveryApi";
+import type { WriteTarget } from "../../../lib/deliveryApi";
 import {
   documentsApi,
   readLimits,
@@ -171,6 +172,45 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
     if (!offered) setDialog(null);
   }, [offered]);
 
+  /**
+   * The record every write on this screen is about, named as the header names
+   * it — the §11 copy table supplies the sentence, this supplies the record.
+   *
+   * One component serves every `/projects/:projectId/documents/:documentId`, so
+   * a move between two records is a prop change, not a remount; the write hook
+   * closes its generation on this, which is what used to be four `reset()`
+   * calls below that a fifth write would have had to remember.
+   */
+  const target: WriteTarget = {
+    key: guardKeys.document(projectId, documentId),
+    label: record?.title ?? `Document ${documentId}`,
+  };
+
+  /**
+   * A decision and a restore are about one **revision**, so that is part of
+   * their target too — the document alone is only half of it.
+   *
+   * The audit's repro: reject revision 3, have the dialog close (the compact
+   * breakpoint closes it, and so does a refusal that withdraws the very action
+   * it refused), then open the same operation on revision 4. Revision 4's dialog
+   * inherited 3's sentence and, while 3's action stayed live, 3's Try again.
+   *
+   * `null` between two selections is read as *unchanged*, which is what keeps
+   * the withdrawal case honest: the refusal that closed its own dialog still has
+   * its explanation on the panel notice below.
+   */
+  const revisionTarget = (kind: "decision" | "restore"): WriteTarget => ({
+    key: [
+      ...guardKeys.document(projectId, documentId),
+      "revision",
+      dialog?.kind === kind ? dialog.revision.id : null,
+    ],
+    label:
+      dialog?.kind === kind
+        ? `${record?.title ?? `Document ${documentId}`} revision ${dialog.revision.revision_no}`
+        : target.label,
+  });
+
   const upload = useDeliveryWrite<{ file: File; note: string }, DocumentWithRevision>({
     run: (body, ctx) =>
       documentsApi.uploadRevision(projectId, documentId, body, {
@@ -182,6 +222,10 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
     authority: () => record?.allowed_actions?.["document.upload_revision"],
     guards: () => guardKeys.document(projectId, documentId),
     blocked: held,
+    identity: target,
+    // The same §11 table this screen's notices are drawn from, for the notice
+    // raised on whatever screen a failure that outlived this one lands on.
+    describe: documentMessage,
     staleAfter: documentReadsStale,
     conceals: documentRefusalConceals,
     onSuccess: () => setDialog(null),
@@ -205,6 +249,10 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
       liveRevision(revision.id)?.allowed_actions?.[decision === "approved" ? "revision.approve" : "revision.reject"],
     guards: () => guardKeys.document(projectId, documentId),
     blocked: held,
+    identity: revisionTarget("decision"),
+    // The same §11 table this screen's notices are drawn from, for the notice
+    // raised on whatever screen a failure that outlived this one lands on.
+    describe: documentMessage,
     staleAfter: documentReadsStale,
     conceals: documentRefusalConceals,
     onSuccess: () => setDialog(null),
@@ -224,6 +272,10 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
     authority: ({ revision }) => liveRevision(revision.id)?.allowed_actions?.["revision.restore"],
     guards: () => guardKeys.document(projectId, documentId),
     blocked: held,
+    identity: revisionTarget("restore"),
+    // The same §11 table this screen's notices are drawn from, for the notice
+    // raised on whatever screen a failure that outlived this one lands on.
+    describe: documentMessage,
     staleAfter: documentReadsStale,
     conceals: documentRefusalConceals,
     onSuccess: () => setDialog(null),
@@ -241,6 +293,10 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
       record?.allowed_actions?.[archived ? "document.unarchive" : "document.archive"],
     guards: () => guardKeys.document(projectId, documentId),
     blocked: held,
+    identity: target,
+    // The same §11 table this screen's notices are drawn from, for the notice
+    // raised on whatever screen a failure that outlived this one lands on.
+    describe: documentMessage,
     staleAfter: documentReadsStale,
     conceals: documentRefusalConceals,
   });
@@ -286,16 +342,18 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
    * Adjusted during the render that first sees the new id (React's documented
    * "adjust state while rendering" — no effect, so nothing is drawn from the old
    * record against the new one) rather than afterwards.
+   *
+   * The four writes used to be reset here too. They answer for themselves now:
+   * each one is given this record as its `identity`, and the hook opens a new
+   * generation when that changes, so a fifth write cannot be added without one.
+   * What is left here is what only this screen knows — the open dialog and the
+   * file chosen for it.
    */
-  const identity = `${projectId}/${documentId}`;
-  const [openedOn, setOpenedOn] = useState(identity);
-  if (openedOn !== identity) {
-    setOpenedOn(identity);
+  const openId = `${projectId}/${documentId}`;
+  const [openedOn, setOpenedOn] = useState(openId);
+  if (openedOn !== openId) {
+    setOpenedOn(openId);
     setDialog(null);
-    upload.reset();
-    decide.reset();
-    restore.reset();
-    archive.reset();
     attachment.reset();
   }
 
@@ -384,7 +442,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
           onRetry={archive.canRetry ? archive.retry : undefined}
           pending={archive.pending}
           readOnly={readOnly}
-          identity={identity}
+          identity={openId}
           describe={documentMessage}
         />
         {/* Read-only is per *subject* here: the compact shell keeps a
@@ -398,7 +456,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
           onRetry={attachment.canRetry ? attachment.retry : undefined}
           pending={attachment.pending}
           readOnly={attachment.retryBlocked}
-          identity={identity}
+          identity={openId}
           describe={documentMessage}
         />
         {/* A refusal can withdraw the very action it refused — a 409
@@ -416,7 +474,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
           onRetry={upload.canRetry ? upload.retry : undefined}
           pending={upload.pending}
           readOnly={readOnly}
-          identity={identity}
+          identity={openId}
           describe={documentMessage}
         />
         <WriteNotice
@@ -424,7 +482,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
           onRetry={decide.canRetry ? decide.retry : undefined}
           pending={decide.pending}
           readOnly={readOnly}
-          identity={identity}
+          identity={openId}
           describe={documentMessage}
         />
         <WriteNotice
@@ -432,7 +490,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
           onRetry={restore.canRetry ? restore.retry : undefined}
           pending={restore.pending}
           readOnly={readOnly}
-          identity={identity}
+          identity={openId}
           describe={documentMessage}
         />
       </Panel>

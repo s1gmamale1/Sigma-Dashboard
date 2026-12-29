@@ -23,11 +23,30 @@ export interface MembersPanelProps {
   projectId: number;
   /** `member.add` from the project record. */
   addAction: ActionState | undefined;
+  /**
+   * How a notice names this project after the screen has left it.
+   *
+   * Optional, and neutral when absent, for the same reason the shell's
+   * breadcrumb trail is: an id is not a label, but `Project 12` is at least
+   * true, and the identity this panel's writes turn on is the id either way.
+   */
+  projectName?: string;
 }
 
-export function MembersPanel({ projectId, addAction }: MembersPanelProps) {
+export function MembersPanel({ projectId, addAction, projectName }: MembersPanelProps) {
   const members = useProjectMembers(projectId);
   const readOnly = useMobileReadOnly();
+
+  /**
+   * The record these writes are about: the project whose members these are.
+   *
+   * One mounted panel serves every project — the overview renders it unkeyed,
+   * and a walk to an already-cached sibling re-renders rather than remounts it —
+   * so this is what closes the generation the previous project's notice and
+   * retry belonged to. The member rows live inside it, which is why the project
+   * is the identity and the member row is only the guard.
+   */
+  const identity = { key: guardKeys.project(projectId), label: projectName ?? `Project ${projectId}` };
 
   /**
    * The member row as the **latest** read holds it — looked up by id, never
@@ -51,6 +70,7 @@ export function MembersPanel({ projectId, addAction }: MembersPanelProps) {
       }),
     invalidate: () => projectReadKeys(projectId),
     projectId,
+    identity,
     authority: ({ member }) => liveActions(member.id)?.["member.update"],
     guards: ({ member }) => guardKeys.member(projectId, member.id),
     blocked: readOnly,
@@ -64,6 +84,7 @@ export function MembersPanel({ projectId, addAction }: MembersPanelProps) {
       }),
     invalidate: () => projectReadKeys(projectId),
     projectId,
+    identity,
     authority: (member) => liveActions(member.id)?.["member.delete"],
     guards: (member) => guardKeys.member(projectId, member.id),
     blocked: readOnly,
@@ -139,7 +160,7 @@ export function MembersPanel({ projectId, addAction }: MembersPanelProps) {
         readOnly={readOnly}
       />
       {readOnly ? null : (
-        <AddMemberForm projectId={projectId} action={addAction} />
+        <AddMemberForm projectId={projectId} action={addAction} projectName={projectName} />
       )}
     </Panel>
   );

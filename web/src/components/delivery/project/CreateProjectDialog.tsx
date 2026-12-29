@@ -41,6 +41,10 @@ export function CreateProjectDialog({ open, action, onClose }: CreateProjectDial
     // The create response carries no `allowed_actions`, so the list is re-read
     // rather than patched from it.
     invalidate: () => [deliveryKeys.projects()],
+    /* The portfolio itself: a create has no row yet, and there is no second
+       collection this dialog could be re-pointed at, so this identity never
+       changes — which is the honest answer rather than a missing one. */
+    identity: { key: deliveryKeys.projects(), label: "New project" },
     // `project.create` from the live list read the portfolio re-reads on every
     // render: the create and its retry are refused the moment the server stops
     // offering it, not only when the portfolio gets round to closing this.

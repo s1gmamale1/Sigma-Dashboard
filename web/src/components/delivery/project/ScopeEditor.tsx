@@ -84,6 +84,33 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
   const liveActions = (taskId: number) =>
     tasks.data?.items.find((task) => task.id === taskId)?.allowed_actions;
 
+  /**
+   * The record both writes are about: this project, named as the workspace
+   * names it.
+   *
+   * One mounted editor serves every project — a walk to an already-cached
+   * sibling re-renders it rather than remounting it — so this is what closes the
+   * generation the previous project's notice and retry belonged to. The
+   * baseline is the project's own record, so for that write this is the whole
+   * target.
+   */
+  const identity = { key: guardKeys.project(projectId), label: project.data?.name ?? `Project ${projectId}` };
+
+  /**
+   * A task scope change names the *task* as well — the reason dialog is open on
+   * one row at a time.
+   *
+   * The audit's repro: fail a commit for task X, narrow past the compact
+   * breakpoint (which closes the dialog without resetting the write), widen, and
+   * open task Y's dialog. Y inherited X's sentence and X's Try again. Closing
+   * leaves this member `null`, which the hook reads as *unchanged*, so the
+   * breakpoint closure itself does not erase the explanation.
+   */
+  const taskIdentity = {
+    key: [...guardKeys.project(projectId), "task", intent !== null && intent.kind !== "baseline" ? intent.taskId : null],
+    label: intentTask?.title ?? identity.label,
+  };
+
   const baseline = useDeliveryWrite<{ reason: string }, unknown>({
     run: (body, ctx) =>
       deliveryApi.setBaseline(projectId, body, {
@@ -92,6 +119,7 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
       }),
     invalidate: () => projectReadKeys(projectId),
     projectId,
+    identity,
     authority: () => project.data?.allowed_actions?.["scope.baseline_set"],
     // Guarded on the project row, like the project's own patch.
     guards: () => guardKeys.project(projectId),
@@ -108,6 +136,7 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
     },
     invalidate: () => projectReadKeys(projectId),
     projectId,
+    identity: taskIdentity,
     authority: ({ task, commit }) => liveActions(task.id)?.[commit ? "task.commit" : "task.uncommit"],
     guards: ({ task }) => guardKeys.task(projectId, task.id),
     blocked: readOnly,

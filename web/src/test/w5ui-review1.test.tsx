@@ -114,6 +114,7 @@ function ListAndWrite({ version = 9 }: { version?: number }) {
     // offered so the write reaches the transport and its refusal is handled.
     authority: () => ({ authorized: true, eligible: null, reason: null }),
     guards: () => ["project", 12],
+    identity: { key: ["project", 12], label: "Academy Platform" },
   });
   return (
     <>

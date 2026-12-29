@@ -22,7 +22,7 @@ import {
   useProjectMilestones,
   useVersionFloor,
 } from "../../../lib/deliveryApi";
-import type { ActionState, DeletedOut, MilestoneList, MilestoneOut, MilestonePatch } from "../../../lib/deliveryApi";
+import type { ActionState, DeletedOut, MilestoneList, MilestoneOut, MilestonePatch, WriteTarget } from "../../../lib/deliveryApi";
 import { formatDate } from "../../w3/primitives";
 import {
   ActionButton,
@@ -96,6 +96,38 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
     rows?.find((item) => item.id === milestoneId)?.allowed_actions;
 
   /**
+   * The record this screen's writes are about: the project whose milestones
+   * these are, named as the workspace names it.
+   *
+   * One mounted screen serves every project, so a walk to an already-cached
+   * sibling is a prop change rather than a remount; this is what closes the
+   * generation the previous project's notice and retry belonged to.
+   */
+  const identity = { key: guardKeys.project(projectId), label: project.data?.name ?? `Project ${projectId}` };
+
+  /**
+   * The *edited row*, on top of the project — the patch's full write target.
+   *
+   * `editingId` is the row the dialog is open on (`"new"` belongs to the create,
+   * which is a different write). A patch refused for milestone X, cancelled, and
+   * then opened on Y handed Y's dialog X's sentence and X's Try again, because
+   * this hook belongs to the screen and the screen never changed. Closing the
+   * dialog leaves this member `null`, which the hook reads as *unchanged*: the
+   * sentence survives on the panel notice until another row is really opened.
+   *
+   * A card's Close/Reopen press is not a selection — it *is* the press — so it
+   * writes under whichever row is open, usually none. That is the same shared
+   * notice those presses have always drawn.
+   */
+  const editedIdentity = {
+    key: [...guardKeys.project(projectId), "milestone", typeof editingId === "number" ? editingId : null],
+    label:
+      typeof editingId === "number"
+        ? rows?.find((item) => item.id === editingId)?.title ?? `Milestone ${editingId}`
+        : identity.label,
+  };
+
+  /**
    * `version` travels with the intent instead of being read off `milestone` as
    * the request goes out, because the two callers mean different moments by it.
    * Close/reopen on a card is a press: the version it acts on is the one the
@@ -112,6 +144,11 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
       }),
     invalidate: () => projectReadKeys(projectId),
     projectId,
+    /* The project *and* the edited row — see `editedIdentity`. A walk to a
+       cached sibling project and a move from one open editor to the next are
+       the same mistake at two scales, and this hook belongs to the screen above
+       both. */
+    identity: editedIdentity,
     authority: ({ milestone }) => liveActions(milestone.id)?.["milestone.update"],
     guards: ({ milestone }) => guardKeys.milestone(projectId, milestone.id),
     blocked: readOnly,
@@ -126,6 +163,7 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
       }),
     invalidate: () => projectReadKeys(projectId),
     projectId,
+    identity,
     authority: (milestone) => liveActions(milestone.id)?.["milestone.delete"],
     guards: (milestone) => guardKeys.milestone(projectId, milestone.id),
     blocked: readOnly,
@@ -198,6 +236,7 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
           a desktop width keeps its Save control through a rotation otherwise. */}
       <MilestoneDialog
         projectId={projectId}
+        identity={identity}
         target={readOnly ? null : editing}
         createAction={createAction}
         readOnly={readOnly}
@@ -268,9 +307,12 @@ function MilestoneCard({
 
 /** One dialog for both create and edit: the same fields, two different writes. */
 function MilestoneDialog({
-  projectId, target, createAction, readOnly, refresh, onClose, onPatch, patchPending, patchError, onPatchRetry,
+  projectId, identity, target, createAction, readOnly, refresh, onClose, onPatch, patchPending, patchError, onPatchRetry,
 }: {
   projectId: number;
+  /** The project a create creates into — the screen's own, passed down so the
+      two writes behind this one dialog answer for the same record. */
+  identity: WriteTarget;
   target: Milestone | "new" | null;
   /** `milestone.create`, as the latest read left it — the `ActionState` itself
       rather than a boolean, because the write hook re-asks it as each request
@@ -329,6 +371,11 @@ function MilestoneDialog({
     run: (body, ctx) => deliveryApi.createMilestone(projectId, body, { idempotencyKey: ctx.idempotencyKey }),
     invalidate: () => projectReadKeys(projectId),
     projectId,
+    /* A create has no row of its own yet, so it is named by the collection it
+       creates into: this dialog is mounted for as long as the screen is, and a
+       draft typed under project 41 must not post against 42 or carry 41's
+       refusal onto it. */
+    identity,
     // `createAction` is the project record's own `milestone.create` as the last
     // read left it — the caller re-reads it on every render, so a withdrawal
     // refuses the create *and* its retry here, not only the button above.

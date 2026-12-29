@@ -335,6 +335,8 @@ describe("a write that lands after the screen has navigated", () => {
             if (attempts === 1) throw new ApiError("Gateway", { status: 503, code: "HTTP_ERROR" });
             return { data: { id }, meta: {}, version, replayed: false };
           },
+          // The screen's own record, which is what `rerender` below moves.
+          identity: { key: guardKeys.project(id), label: `Project ${id}` },
           authority: () => ({ authorized: true, eligible: null, reason: null }),
           guards: () => guardKeys.project(id),
         }),
@@ -391,6 +393,7 @@ describe("a write that lands after the screen has navigated", () => {
             await gate.promise;
             return { data: { id }, meta: {}, version, replayed: false };
           },
+          identity: { key: guardKeys.project(id), label: `Project ${id}` },
           authority: () => ({ authorized: true, eligible: null, reason: null }),
           guards: () => guardKeys.project(id),
         }),

@@ -182,6 +182,12 @@ function ok<T>(data: T): DeliveryResponse<T> {
   return { data, meta: {}, version: 7, replayed: false };
 }
 
+/* The record these cases write to. `identity` is required on every write — a
+   surface that cannot say which record its state belongs to is the surface that
+   carried the previous record's error — and none of these cases navigates, so
+   one target stands for the whole file. */
+const TARGET = { key: ["task", 12, 301], label: "Draft the brief" };
+
 describe("useDeliveryWrite", () => {
   it("mints one key per intent and reuses it when the outcome is unknown", async () => {
     const keys: string[] = [];
@@ -192,7 +198,7 @@ describe("useDeliveryWrite", () => {
       return ok({ id: 1 });
     });
 
-    const { result } = renderHook(() => useDeliveryWrite({ run, authority: LIVE, guards: NO_GUARD }), { wrapper });
+    const { result } = renderHook(() => useDeliveryWrite({ run, authority: LIVE, guards: NO_GUARD, identity: TARGET }), { wrapper });
 
     await act(async () => { await result.current.submit({ id: 1 }); });
     expect(result.current.unknown).toBe(true);
@@ -214,7 +220,7 @@ describe("useDeliveryWrite", () => {
       keys.push(ctx.idempotencyKey);
       throw new ApiError("conflict", { status: 409, code: "LAST_MANAGER" });
     });
-    const { result } = renderHook(() => useDeliveryWrite({ run, authority: LIVE, guards: NO_GUARD }), { wrapper });
+    const { result } = renderHook(() => useDeliveryWrite({ run, authority: LIVE, guards: NO_GUARD, identity: TARGET }), { wrapper });
     await act(async () => { await result.current.submit(null); });
     // Nothing was written, so the next attempt is a new intent, not a replay.
     expect(result.current.unknown).toBe(false);
@@ -225,7 +231,7 @@ describe("useDeliveryWrite", () => {
   it("refuses a repeat while the write is in flight", async () => {
     let release: (value: DeliveryResponse<null>) => void = () => {};
     const run = vi.fn(() => new Promise<DeliveryResponse<null>>((resolve) => { release = resolve; }));
-    const { result } = renderHook(() => useDeliveryWrite({ run, authority: LIVE, guards: NO_GUARD }), { wrapper });
+    const { result } = renderHook(() => useDeliveryWrite({ run, authority: LIVE, guards: NO_GUARD, identity: TARGET }), { wrapper });
 
     let second: Awaited<ReturnType<typeof result.current.submit>> | undefined;
     await act(async () => {
@@ -245,7 +251,7 @@ describe("useDeliveryWrite", () => {
       return ok({ id: 301 });
     });
     const { result } = renderHook(
-      () => useDeliveryWrite({ run, authority: LIVE, guards: NO_GUARD, invalidate: invalidate as unknown as () => readonly (readonly unknown[])[] }),
+      () => useDeliveryWrite({ run, authority: LIVE, guards: NO_GUARD, identity: TARGET, invalidate: invalidate as unknown as () => readonly (readonly unknown[])[] }),
       { wrapper },
     );
     await act(async () => { await result.current.submit(null); });
@@ -259,7 +265,7 @@ describe("useDeliveryWrite", () => {
 
   it("reports a replayed receipt and the new version", async () => {
     const run = vi.fn(async () => ({ data: { id: 301 }, meta: {}, version: 8, replayed: true }));
-    const { result } = renderHook(() => useDeliveryWrite({ run, authority: LIVE, guards: NO_GUARD }), { wrapper });
+    const { result } = renderHook(() => useDeliveryWrite({ run, authority: LIVE, guards: NO_GUARD, identity: TARGET }), { wrapper });
     let outcome: unknown;
     await act(async () => { outcome = await result.current.submit(null); });
     expect(outcome).toMatchObject({ ok: true, version: 8, replayed: true });

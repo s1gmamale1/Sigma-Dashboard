@@ -185,6 +185,7 @@ describe("useDeliveryWrite publishes only into the generation that asked", () =>
         auth: useAuth(),
         write: useDeliveryWrite<null, { id: number }>({
           run,
+          identity: { key: guardKeys.document(PROJECT, DOCUMENT), label: "Statement of work" },
           authority: () => allowed(null),
           guards: () => guardKeys.document(PROJECT, DOCUMENT),
           invalidate: () => projectReadKeys(PROJECT),
@@ -364,6 +365,9 @@ describe("a write intent is bound to the record it was minted against", () => {
             inFlight.push(pending);
             return pending.promise;
           },
+          // The record as a prop: this is the navigation, and the hook closes
+          // its generation on it without the screen asking.
+          identity: { key: guardKeys.document(PROJECT, id), label: `Document ${id}` },
           authority: () => allowed(null),
           guards: () => guardKeys.document(PROJECT, id),
           invalidate: () => projectReadKeys(PROJECT),

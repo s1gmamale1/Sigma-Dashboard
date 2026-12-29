@@ -78,6 +78,12 @@ export function ProjectEditDialog({ open, project, version, refresh, onClose }: 
       deliveryApi.patchProject(project.id, body, { ifMatch: draft.version, idempotencyKey: ctx.idempotencyKey }),
     invalidate: () => projectReadKeys(project.id),
     projectId: project.id,
+    /* The record this editor is editing. The workspace renders this dialog
+       without a key, so a walk to an already-cached sibling re-renders it with
+       the sibling's record rather than unmounting it — the same prop change the
+       draft above pins its fields on, and the one that has to close the
+       generation the previous project's notice and retry belonged to. */
+    identity: { key: guardKeys.project(project.id), label: project.name },
     // `project` is the live record the shell re-reads, so this is the authority
     // as the last refetch left it — a manager demoted mid-edit loses the write
     // and its retry together, not just the buttons.

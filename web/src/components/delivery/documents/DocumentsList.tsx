@@ -30,6 +30,7 @@ import {
   useDeliveryWrite,
   useVersionFloor,
 } from "../../../lib/deliveryApi";
+import type { WriteTarget } from "../../../lib/deliveryApi";
 import { documentsApi, readLimits, useProjectDocuments } from "../../../lib/documentsApi";
 import type {
   DocumentList,
@@ -129,6 +130,28 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
   /** Is this row's own state still the one the server answered with? */
   const settled = (documentId: number) => !(wait.waiting && acting === documentId);
 
+  /**
+   * The record both writes are about: this project's document collection,
+   * named as the workspace names the project.
+   *
+   * One component serves every `/projects/:projectId/documents`, so a walk to
+   * another project is a prop change rather than a remount — the create dialog
+   * holding a chosen file stayed open across one, and its submit read the new
+   * project's id. The write hook closes its generation on this now, which is
+   * what the two `reset()` calls below used to do by hand.
+   *
+   * The label is the kind and the id rather than the project's name: this
+   * screen does not read the project record, and adding a read of it only for a
+   * label would hand every documents test a second query — and a refused one
+   * would conceal this tab's own reads. `Project 12` is at least true, which is
+   * the same answer the shell's breadcrumb trail gives for a record it cannot
+   * name yet.
+   */
+  const target: WriteTarget = {
+    key: guardKeys.project(projectId),
+    label: `Project ${projectId}`,
+  };
+
   const create = useDeliveryWrite<{ file: File; title?: string; note: string }, DocumentWithRevision>({
     // A create takes the key and **no** `If-Match`: there is no row yet for a
     // validator to name (§1.4, §10).
@@ -137,6 +160,10 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
     projectId,
     authority: () => documents.data?.allowed_actions?.["document.create"],
     guards: () => null,
+    identity: target,
+    // The same §11 table this screen's notices are drawn from, for the notice
+    // raised on whatever screen a failure that outlived this one lands on.
+    describe: documentMessage,
     staleAfter: documentReadsStale,
     conceals: documentRefusalConceals,
     blocked: readOnly,
@@ -155,6 +182,10 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
     authority: ({ document, archived }) =>
       liveRow(document.id)?.allowed_actions?.[archived ? "document.unarchive" : "document.archive"],
     guards: ({ document }) => guardKeys.document(projectId, document.id),
+    identity: target,
+    // The same §11 table this screen's notices are drawn from, for the notice
+    // raised on whatever screen a failure that outlived this one lands on.
+    describe: documentMessage,
     staleAfter: documentReadsStale,
     conceals: documentRefusalConceals,
     blocked: readOnly,
@@ -229,8 +260,6 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
     setCreating(false);
     setActing(null);
     setOffset(0);
-    create.reset();
-    archive.reset();
     attachment.reset();
   }
 

@@ -27,6 +27,7 @@ import { useMemo, useState } from "react";
 
 import {
   deliveryApi,
+  guardKeys,
   projectReadKeys,
   useDeliveryWrite,
   useProjectMemberCandidates,
@@ -42,9 +43,11 @@ export interface AddMemberFormProps {
   projectId: number;
   /** `member.add` from the project's own `allowed_actions`. */
   action: ActionState | undefined;
+  /** How a notice names this project once the screen has left it. */
+  projectName?: string;
 }
 
-export function AddMemberForm({ projectId, action }: AddMemberFormProps) {
+export function AddMemberForm({ projectId, action, projectName }: AddMemberFormProps) {
   // `authorized: false` renders nothing at all — the contract guarantees no
   // reason there, so there is nothing to explain — and asks for nothing either.
   // Read on every render from the project record the panel re-reads, so a
@@ -70,6 +73,19 @@ export function AddMemberForm({ projectId, action }: AddMemberFormProps) {
     run: (body, ctx) => deliveryApi.addMember(projectId, body, { idempotencyKey: ctx.idempotencyKey }),
     invalidate: () => projectReadKeys(projectId),
     projectId,
+    /**
+     * The project *and the candidate chosen for it*.
+     *
+     * A create has no row of its own, so the project is what navigation
+     * changes — but inside one project this form is also re-pointed by the
+     * picker, and an add refused for candidate X ("that person is already a
+     * member") is not a sentence about candidate Y. Picking another candidate
+     * closes the generation X's message and retry belonged to.
+     */
+    identity: {
+      key: [...guardKeys.project(projectId), "candidate", userId],
+      label: projectName ?? `Project ${projectId}`,
+    },
     // The project record's own `member.add`, re-read by the panel above on
     // every render. Unmounting this form is what usually answers a withdrawal
     // (`authorized` below), but the write refuses on the same fact — a press

@@ -52,6 +52,7 @@ import {
   type TaskPatch,
   type TaskRefs,
   type TaskStatus,
+  type WriteTarget,
 } from "../../../lib/deliveryApi";
 import { formatTimestamp } from "../../w3/primitives";
 import { ScreenState, useWorkspaceContext } from "../project";
@@ -161,6 +162,25 @@ interface TaskAuthority {
 }
 
 /**
+ * Which record each of these writes is about right now.
+ *
+ * Two scales, because the two screens have two: the *screen's* record (the
+ * project, or the one task a record route is showing) is what navigation
+ * changes, and the *selected row* is what a decision dialog changes without any
+ * navigation at all. Both are the same mistake — a hook mounted above the thing
+ * it is writing to — so both are named here rather than left to whichever
+ * surface remembers.
+ */
+interface TaskWriteTargets {
+  /** Patch, create, submit and commit: presses on a row or the collection. */
+  screen: WriteTarget;
+  /** The row the accept dialog is open on — the board picks one card at a time. */
+  accept: WriteTarget;
+  /** The row the reopen dialog is open on. */
+  reopen: WriteTarget;
+}
+
+/**
  * Every write the two screens make, in one place.
  *
  * `If-Match` is always the **task's** own version, because the task row is what
@@ -175,10 +195,21 @@ interface TaskAuthority {
  * gating them one surface at a time is how four of those surfaces ended up with
  * no gate at all.
  */
-function useTaskWrites(projectId: number, live: TaskAuthority): TaskWrites {
+function useTaskWrites(projectId: number, live: TaskAuthority, targets: TaskWriteTargets): TaskWrites {
   const invalidate = () => projectReadKeys(projectId);
-  // Which project a refused write conceals: this one, never the whole area.
-  const options = { invalidate, projectId, blocked: live.readOnly };
+  /* Which project a refused write conceals: this one, never the whole area.
+
+     `targets.screen` is the record the *screen* is about — the project for the
+     board, the one task for the record screen — and it is what the four
+     press-driven writes turn on. Both screens are one mounted component per
+     route pattern, so a walk to an already-cached project or task is a prop
+     change rather than a remount: without it the board kept project 41's notice
+     and its retry while showing 42, and the record screen kept task 41's.
+
+     The two decisions are the surfaces that *also* serve a selection, so they
+     get their own target below — the board's accept dialog opens on one card at
+     a time, and 41's refusal has no business in 42's dialog. */
+  const options = { invalidate, projectId, blocked: live.readOnly, identity: targets.screen };
   const taskAction = (taskId: number, action: keyof TaskRefs["allowed_actions"]) =>
     live.actionsFor(taskId)?.[action];
   return {
@@ -209,6 +240,7 @@ function useTaskWrites(projectId: number, live: TaskAuthority): TaskWrites {
       run: (v, ctx) =>
         deliveryApi.acceptTask(projectId, v.task.id, { note: v.note }, { ifMatch: v.task.version, idempotencyKey: ctx.idempotencyKey }),
       ...options,
+      identity: targets.accept,
       authority: (v) => taskAction(v.task.id, "task.accept"),
       guards: (v) => guardKeys.task(projectId, v.task.id),
     }),
@@ -216,6 +248,7 @@ function useTaskWrites(projectId: number, live: TaskAuthority): TaskWrites {
       run: (v, ctx) =>
         deliveryApi.reopenTask(projectId, v.task.id, { reason: v.reason }, { ifMatch: v.task.version, idempotencyKey: ctx.idempotencyKey }),
       ...options,
+      identity: targets.reopen,
       authority: (v) => taskAction(v.task.id, "task.reopen"),
       guards: (v) => guardKeys.task(projectId, v.task.id),
     }),
@@ -403,11 +436,30 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
      from the board as the last refetch left it, not from the card the press was
      made on. A new closure each render is the point: the hook reads it through
      a ref as the request goes out. */
-  const writes = useTaskWrites(projectId, {
-    actionsFor: (taskId) => byId(taskId)?.allowed_actions,
-    create: project.data?.allowed_actions?.["task.create"],
-    readOnly,
+  /** The card a decision is open on, as its own write target. */
+  const decisionTarget = (taskId: number | null): WriteTarget => ({
+    key: [...guardKeys.project(projectId), "task", taskId],
+    label: taskId === null
+      ? project.data?.name ?? `Project ${projectId}`
+      : byId(taskId)?.title ?? `Task ${taskId}`,
   });
+  const writes = useTaskWrites(
+    projectId,
+    {
+      actionsFor: (taskId) => byId(taskId)?.allowed_actions,
+      create: project.data?.allowed_actions?.["task.create"],
+      readOnly,
+    },
+    {
+      // The board's cards, its create and its moves are the project's.
+      screen: { key: guardKeys.project(projectId), label: project.data?.name ?? `Project ${projectId}` },
+      // Its decisions are one card's. Accepting task 41, failing, cancelling and
+      // then opening Accept on 42 put 41's sentence and 41's Try again in 42's
+      // dialog: the project never changed, and this hook lives above the cards.
+      accept: decisionTarget(acceptingId),
+      reopen: decisionTarget(reopeningId),
+    },
+  );
   /**
    * The card a decision dialog is deciding on — and only while the server still
    * offers that decision on it.
@@ -994,14 +1046,26 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
   const milestones = useProjectMilestones(projectId);
   const members = useProjectMembers(projectId);
   const readOnly = useMobileReadOnly();
+  /* This screen is one task's. `/projects/:p/work/:t` is served by one
+     component, so both ids are part of what it is about — and the decisions
+     here are about that same one task, selection and all, so there is no second
+     scale to name. */
+  const record: WriteTarget = {
+    key: guardKeys.task(projectId, taskId),
+    label: task.data?.title ?? `Task ${taskId}`,
+  };
   /* One record rather than a page, so the resolver answers for that one id. A
      task the read has not produced (loading, concealed, refused) answers
      `undefined`, and every write and retry on this screen fails closed. */
-  const writes = useTaskWrites(projectId, {
-    actionsFor: (id) => (task.data?.id === id ? task.data.allowed_actions : undefined),
-    create: undefined,
-    readOnly,
-  });
+  const writes = useTaskWrites(
+    projectId,
+    {
+      actionsFor: (id) => (task.data?.id === id ? task.data.allowed_actions : undefined),
+      create: undefined,
+      readOnly,
+    },
+    { screen: record, accept: record, reopen: record },
+  );
   // The trail names the task, not its id, for as long as this record is open.
   useCrumbTitle(`/projects/${projectId}/work/${taskId}`, task.data?.title);
   const [editing, setEditing] = useState(false);

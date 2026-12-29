@@ -97,6 +97,16 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
     };
   }, [projectId, stamp]);
 
+  /**
+   * The record both writes are about: this project, named as the header names
+   * it.
+   *
+   * One mounted panel serves every project — a walk to an already-cached
+   * sibling re-renders it rather than remounting it — so this is what closes the
+   * generation the previous project's notice and retry belonged to.
+   */
+  const identity = { key: guardKeys.project(projectId), label: projectName };
+
   const upload = useDeliveryWrite<File, IconUploaded>({
     run: (file, ctx) =>
       deliveryApi.putIcon(projectId, file, file.type, {
@@ -105,6 +115,7 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
       }),
     invalidate: () => projectReadKeys(projectId),
     projectId,
+    identity,
     // Both props are the live record as the header re-reads it each render.
     authority: () => uploadAction,
     // The icon routes are guarded on the **project's** version, not the icon's.
@@ -117,6 +128,7 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
       deliveryApi.deleteIcon(projectId, { ifMatch: projectVersion, idempotencyKey: ctx.idempotencyKey }),
     invalidate: () => projectReadKeys(projectId),
     projectId,
+    identity,
     authority: () => icon?.allowed_actions?.["icon.delete"],
     guards: () => guardKeys.project(projectId),
     blocked: readOnly,

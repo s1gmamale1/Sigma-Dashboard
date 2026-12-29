@@ -176,6 +176,20 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
   const accepting = decidable(acceptingTaskId, "task.accept");
   const reopening = decidable(reopeningTaskId, "task.reopen");
 
+  /**
+   * The decision surface's identity: which decision, on which row, named by the
+   * task the person is looking at.
+   *
+   * The id comes from the dialog's own selection rather than from `decidable`,
+   * which also answers "is the server still offering this": a row whose action
+   * the last refetch withdrew is still the row this notice is about, and
+   * changing identity on a withdrawal would drop the sentence explaining it.
+   */
+  const identityOf = (decision: "accept" | "reopen", taskId: number | null) => ({
+    key: ["reviews", decision, taskId] as const,
+    label: taskId === null ? "this review" : byTaskId(taskId)?.task.title ?? `Task ${taskId}`,
+  });
+
   const accept = useDeliveryWrite<{ item: ReviewItem; note: string }, TaskOut>({
     run: (v, ctx) =>
       deliveryApi.acceptTask(
@@ -190,6 +204,17 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
     // This queue spans projects, so which project a refusal conceals is the
     // row's, not the screen's.
     projectId: (v) => v.item.project.id,
+    /**
+     * The row this queue is deciding on right now.
+     *
+     * This hook belongs to the queue, not to the dialog — one mounted screen
+     * serves every row, every filter and every page — so the selected task is
+     * what its state is *about*: an acceptance refused for task 41, cancelled,
+     * and then opened on 42 put 41's sentence and 41's Try again in 42's
+     * dialog. Nothing is selected between decisions, which is an identity of
+     * its own and no write can start in it.
+     */
+    identity: identityOf("accept", acceptingTaskId),
     // The row as the *queue* holds it now, by task id: the intent keeps the
     // record its `If-Match` and key were minted against, while the authority
     // comes from the latest read. A decided or refused row has left the queue,
@@ -209,6 +234,7 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
       ),
     invalidate: (v) => projectReadKeys(v.item.project.id),
     projectId: (v) => v.item.project.id,
+    identity: identityOf("reopen", reopeningTaskId),
     authority: (v) => liveActions(v.item.task.id)?.["task.reopen"],
     guards: (v) => guardKeys.task(v.item.project.id, v.item.task.id),
   });
