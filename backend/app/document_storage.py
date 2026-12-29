@@ -577,13 +577,18 @@ def _pdf_uninspectable() -> DocumentRejected:
     )
 
 
-def _decode_pdf_name(token: bytes) -> bytes | None:
-    """A name token's bytes with every `#xx` escape decoded, or None if malformed.
+def _decode_pdf_name(token: bytes) -> bytes:
+    """A name token's bytes with every **well-formed** `#xx` escape decoded.
 
     §4.2 step 2: a PDF name may hex-escape any character, so `/J#61vaScript`
-    *is* `/JavaScript` and must be compared decoded. A `#` not followed by two
-    hex digits is a malformed escape, which the caller turns into
-    `PDF_MALFORMED`.
+    *is* `/JavaScript` and must be compared decoded. A `#` that is not followed
+    by two hex digits is not an escape at all — it stays the literal bytes it is,
+    and well-formed escapes elsewhere in the same token still decode.
+
+    Deliberately not a refusal. Every metadata-writing producer puts an XMP
+    namespace URI ending in `#` into a stream, and a decoded name can only ever
+    be *shorter* than its token, so a `#` left literal cannot hide a watched name
+    either — it can only fail to be one.
     """
     if b"#" not in token:
         return token
@@ -592,15 +597,14 @@ def _decode_pdf_name(token: bytes) -> bytes | None:
     length = len(token)
     while index < length:
         byte = token[index]
-        if byte != 0x23:  # '#'
-            out.append(byte)
-            index += 1
-            continue
-        pair = token[index + 1 : index + 3]
-        if len(pair) != 2 or pair[0] not in _HEX_DIGITS or pair[1] not in _HEX_DIGITS:
-            return None
-        out.append(int(pair, 16))
-        index += 3
+        if byte == 0x23:  # '#'
+            pair = token[index + 1 : index + 3]
+            if len(pair) == 2 and pair[0] in _HEX_DIGITS and pair[1] in _HEX_DIGITS:
+                out.append(int(pair, 16))
+                index += 3
+                continue
+        out.append(byte)
+        index += 1
     return bytes(out)
 
 
@@ -614,7 +618,6 @@ class _NameFindings:
     """
 
     encrypted: bool = False
-    malformed: bool = False
     # `active_name`, not `active`: `test_w5_last_admin` collects every write to
     # an attribute called `active` under `backend/app` as a possible account
     # demotion, and this one has nothing to do with accounts.
@@ -623,14 +626,18 @@ class _NameFindings:
 
 
 def _record_name(token: bytes, found: _NameFindings, offset: int = -1) -> None:
-    """Decode one name token and fold it into `found`."""
+    """Decode one name token and fold it into `found`.
+
+    A token at least :data:`_PDF_NAME_CARRY` bytes long is dropped undecoded:
+    decoding shrinks a name by at most 3:1, so 64 bytes cannot become any of the
+    classes below — the longest is `EmbeddedFile` at 12 — and this is what makes
+    the contiguous scan see exactly what the chunked one does, where such a name
+    is walked off rather than buffered.
+    """
     if token in _PDF_INTERESTING:
-        decoded: bytes | None = token
-    elif b"#" in token:
+        decoded = token
+    elif b"#" in token and len(token) < _PDF_NAME_CARRY:
         decoded = _decode_pdf_name(token)
-        if decoded is None:
-            found.malformed = True
-            return
     else:
         return
     if decoded in _PDF_WATCHED_NAMES:
@@ -668,25 +675,27 @@ class _ChunkNameScanner:
       class is `EmbeddedFile`, 37 bytes once every character is `#xx`-escaped,
       so nothing interesting can outgrow the carry.
     * **inside an over-long name** — the partial token is already longer than
-      any class could decode from, so its *content* no longer matters. Its
-      escapes still do, and so does its end: the bytes after the boundary belong
-      to that same name and must not be read as a fresh token, which is how an
-      earlier version let a split name hand `#` and its hex digits to two
-      different passes and validate neither.
+      any class could decode from, so its *content* no longer matters, however
+      its escapes are written. Its **end** still does: the bytes after the
+      boundary belong to that same name and must not be read as a fresh token,
+      which is how an earlier version let a split name hand a `/Launch` to the
+      next pass as if the name had ended. So the name is walked off to its first
+      delimiter and nothing of it is buffered — the state across a boundary stays
+      one flag, whatever the name's length.
     """
 
     def __init__(self, found: _NameFindings) -> None:
         self._found = found
         self._carry = b""
         self._long = False
-        self._tail = b""
 
     def feed(self, chunk: bytes) -> None:
         if self._long:
-            remainder = self._continue_long_name(chunk)
-            if remainder is None:
+            delimiter = _PDF_DELIMITER.search(chunk)
+            if delimiter is None:
                 return
-            chunk = remainder
+            self._long = False
+            chunk = chunk[delimiter.start() :]
         data = self._carry + chunk
         self._carry = b""
         end = len(data)
@@ -695,55 +704,15 @@ class _ChunkNameScanner:
                 if end - match.start() <= _PDF_NAME_CARRY:
                     self._carry = data[match.start() :]
                 else:
-                    self._begin_long_name(match.group(1))
+                    self._long = True
                 return
             _record_name(match.group(1), self._found)
 
     def finish(self) -> None:
-        if self._long:
-            self._end_long_name()
+        self._long = False
         carry, self._carry = self._carry, b""
         for match in _PDF_NAME.finditer(carry):
             _record_name(match.group(1), self._found)
-
-    def _begin_long_name(self, content: bytes) -> None:
-        """Stop buffering a name that can no longer decode to anything watched."""
-        self._long = True
-        self._tail = self._validate_escapes(content)
-
-    def _continue_long_name(self, chunk: bytes) -> bytes | None:
-        """Consume the rest of an over-long name; return what follows it, if any."""
-        delimiter = _PDF_DELIMITER.search(chunk)
-        fragment = chunk if delimiter is None else chunk[: delimiter.start()]
-        self._tail = self._validate_escapes(self._tail + fragment)
-        if delimiter is None:
-            return None
-        self._end_long_name()
-        return chunk[delimiter.start() :]
-
-    def _end_long_name(self) -> None:
-        """A name ending on an unfinished `#xx` is a malformed escape (§4.2.2)."""
-        if self._tail:
-            self._found.malformed = True
-        self._long = False
-        self._tail = b""
-
-    def _validate_escapes(self, content: bytes) -> bytes:
-        """Check every complete `#xx` in `content`; return the unfinished tail.
-
-        The tail is at most ``#`` plus one hex digit, so the state this carries
-        across a boundary stays a constant two bytes however long the name is.
-        """
-        index = content.find(b"#")
-        while index >= 0:
-            pair = content[index + 1 : index + 3]
-            if len(pair) < 2:
-                return content[index:]
-            if pair[0] not in _HEX_DIGITS or pair[1] not in _HEX_DIGITS:
-                self._found.malformed = True
-                return b""
-            index = content.find(b"#", index + 3)
-        return b""
 
 
 def _is_pdf_token(data: bytes, start: int, length: int) -> bool:
@@ -932,10 +901,14 @@ def _dict_entries(items: list[Any]) -> dict[bytes, Any] | None:
     tokens that are one value, which is the one place the alternation needs to
     know about the object grammar.
 
-    ``None`` — an odd number of items, a non-name in key position, a malformed
-    escape or a **duplicate key** — is a refusal. A duplicate key has no defined
-    value, and "the first one wins" is exactly the reading a hidden second
-    `/Type` relies on.
+    ``None`` — an odd number of items, a non-name in key position or a
+    **duplicate key** — is a refusal. A duplicate key has no defined value, and
+    "the first one wins" is exactly the reading a hidden second `/Type` relies
+    on. A key carrying a `#` that does not decode is *not* a refusal: it is a
+    literal key, so it is simply not `/Type` or `/Filter`, and a watched name
+    hiding behind one is still caught by the accounting in
+    :func:`_scan_pdf_streams` — `/Filt#zzer /FlateDecode` leaves a watched name
+    this dictionary cannot account for.
     """
     entries: dict[bytes, Any] = {}
     index = 0
@@ -945,8 +918,6 @@ def _dict_entries(items: list[Any]) -> dict[bytes, Any] | None:
         if not isinstance(key, bytes) or not key.startswith(b"/"):
             return None
         name = _decode_pdf_name(key[1:])
-        if name is None:
-            return None
         index += 1
         if index >= count:
             return None
@@ -1339,8 +1310,12 @@ def _scan_pdf(raw: bytes) -> None:
     Verdict order is §4.2's own, with `/Encrypt` hoisted to the front because
     step 6 says it is refused first — an encrypted file cannot be inspected at
     all, so nothing found afterwards is trustworthy: structure (step 1), then
-    `/Encrypt`, then a malformed name escape (step 2), then the bounded inflate
-    and everything it cannot see into (steps 3-5), then active content (step 6).
+    `/Encrypt`, then the bounded inflate and everything it cannot see into
+    (steps 3-5), then active content (step 6). Step 5 before step 6 is what makes
+    a stream this gate could not decode answer `PDF_UNINSPECTABLE` even in a file
+    that also carries a forbidden token in plain sight: "I could not look" is the
+    honest verdict, and naming a token found elsewhere would dress it up as a
+    finding about the stream.
 
     **The accounting is the backstop on step 5.** Every `/ObjStm`, `/FlateDecode`
     and `/Fl` in the raw file has to fall inside a dictionary this scan actually
@@ -1361,8 +1336,6 @@ def _scan_pdf(raw: bytes) -> None:
     _scan_names(raw, found)
     if found.encrypted:
         raise DocumentRejected("PDF_ENCRYPTED")
-    if found.malformed:
-        raise DocumentRejected("PDF_MALFORMED")
 
     decoded = _NameFindings()
     accounted = _scan_pdf_streams(raw, decoded)
@@ -1370,8 +1343,6 @@ def _scan_pdf(raw: bytes) -> None:
         raise _pdf_uninspectable()
     if decoded.encrypted:
         raise DocumentRejected("PDF_ENCRYPTED")
-    if decoded.malformed:
-        raise DocumentRejected("PDF_MALFORMED")
 
     active = found.active_name or decoded.active_name
     if active is not None:

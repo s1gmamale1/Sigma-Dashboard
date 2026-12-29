@@ -228,18 +228,29 @@ def pdf_inflate_bomb() -> bytes:
     )
 
 
-#: `/` and `#` are the two bytes that make random ballast mean something to the
-#: name scan: `/` starts a name token and `#` inside one is an escape, so a few
-#: kilobytes of pure noise reliably contains a malformed one and the file is
-#: refused as `PDF_MALFORMED` before the bound under test is ever reached.
-#: Mapping both to `_` costs the ballast nothing — it is still 7.9 bits a byte
-#: and still incompressible, which is the only property it is there for.
+#: `/` and `#` are the two bytes that make random ballast mean anything at all to
+#: the name scan: `/` starts a name token and `#` inside one may be an escape.
+#: Mapping both to `_` leaves ballast that cannot produce a name token in the
+#: first place, so a bound measured against it is measured against the bound and
+#: nothing else — and it costs the ballast nothing, since it is still 7.9 bits a
+#: byte and still incompressible, the only property it is there for.
 _BALLAST_SAFE = bytes.maketrans(b"/#", b"__")
 
 
 def flate_ballast(length: int, *, seed: int = NOISE_SEED) -> bytes:
     """`length` bytes deflate cannot shrink and the PDF name scan cannot read."""
     return random.Random(seed).randbytes(length).translate(_BALLAST_SAFE)
+
+
+def byte_noise(length: int, *, seed: int = NOISE_SEED) -> bytes:
+    """`length` bytes of untranslated noise, `/` and `#` included.
+
+    The deliberate opposite of :func:`flate_ballast`: ballast is kept clear of
+    the name scan so that a bound can be measured without it, while this is for
+    the cases that want the scan to meet real binary rubbish — names that are
+    not names and `#` escapes that do not decode.
+    """
+    return random.Random(seed).randbytes(length)
 
 
 def flate_stored_stream(length: int) -> bytes:
@@ -257,17 +268,16 @@ def flate_stored_stream(length: int) -> bytes:
 def name_clean(data: bytes) -> bool:
     """True when `data` holds no name token the §4.2 scan has anything to say about.
 
-    §4.2 step 2 reads the **raw file**, stream bodies included, and compressed
-    bytes are high-entropy: a kilobyte of deflate output quite reliably contains
-    some ``/x#y`` that is a malformed name escape, and the file is then refused
-    as `PDF_MALFORMED` before the bound under test is ever reached. Any fixture
-    that needs a *large* compressed body therefore has to pick bytes that keep
-    clear of that, which is what the seed search below does; this is the check it
-    searches against.
+    §4.2 step 2 reads the **raw file**, stream bodies included, so a fixture
+    built to measure a *bound* has to keep its own ballast clear of the name
+    scan, or it could be refused for its content before the bound under test is
+    ever reached. A malformed `#` escape is no longer one of those ways — it is a
+    literal name — but an accidental `/AA` or `/JS` in a kilobyte of deflate
+    output still is, which is what the seed search below searches against.
     """
     found = storage._NameFindings()
     storage._scan_names(data, found)
-    return not (found.malformed or found.active_name or found.encrypted)
+    return not (found.active_name or found.encrypted)
 
 
 #: How many seeds :func:`pdf_ratio_safe_stream` may try. Roughly one in five

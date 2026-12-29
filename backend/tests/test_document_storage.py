@@ -512,15 +512,38 @@ def test_forbidden_tokens_match_whole_tokens_only() -> None:
         assert validate_upload(raw, "application/pdf", "a.pdf").size_bytes == len(raw), token
 
 
-def test_a_malformed_name_escape_is_malformed_not_active_content() -> None:
-    """§4.2 step 2 decides before step 6: `#` without two hex digits cannot be
-    normalized, so the file is refused as malformed rather than guessed at."""
-    assert _rejects(fixtures.pdf_document(b"1 0 obj<</S/J#6>>endobj"), "application/pdf").code == (
-        "PDF_MALFORMED"
-    )
-    assert _rejects(fixtures.pdf_document(b"1 0 obj<</S/A#zz>>endobj"), "application/pdf").code == (
-        "PDF_MALFORMED"
-    )
+@pytest.mark.parametrize(
+    ("label", "body"),
+    [
+        ("two non-hex digits", b"1 0 obj<</S/A#zz>>endobj"),
+        ("one digit short of an escape", b"1 0 obj<</S/J#6>>endobj"),
+        ("a bare # ending a name", b"1 0 obj<</S/A#>>endobj"),
+        ("a malformed escape in a key", b"1 0 obj<</A#zz 1>>endobj"),
+    ],
+)
+def test_a_malformed_name_escape_is_a_literal_name_not_a_refusal(label: str, body: bytes) -> None:
+    """§4.2 step 2, as ruled: only a well-formed `#xx` decodes. A `#` without two
+    hex digits is not an escape at all — it stays the literal bytes it is — so
+    the name is simply not one of the watched classes and the file is accepted.
+    Real producers write such names (an XMP namespace URI ends in `#`)."""
+    raw = fixtures.pdf_document(body)
+    assert validate_upload(raw, "application/pdf", "a.pdf").size_bytes == len(raw), label
+
+
+def test_a_well_formed_escape_still_decodes_beside_a_malformed_one() -> None:
+    """The two readings are per escape, not per token: `/J#61va#53cript` is
+    `/JavaScript` however the rest of the file is written, and a malformed escape
+    next to it does not buy the forbidden name an exemption."""
+    for body in (
+        b"1 0 obj<</S/J#61va#53cript>>endobj",
+        b"1 0 obj<</K/A#zz/S/J#61vaScript>>endobj",
+        b"1 0 obj<</S/J#61vaScript/K/A#4>>endobj",
+    ):
+        rejection = _rejects(fixtures.pdf_document(body), "application/pdf")
+        assert (rejection.code, rejection.details) == (
+            "PDF_ACTIVE_CONTENT",
+            {"found": "JavaScript"},
+        ), body
 
 
 def test_encrypt_is_refused_before_anything_else_is_believed() -> None:

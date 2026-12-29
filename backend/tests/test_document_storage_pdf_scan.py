@@ -365,6 +365,165 @@ def test_active_content_in_the_last_of_several_streams_is_still_found() -> None:
 
 
 # --------------------------------------------------------------------------- #
+# A `#` that does not decode is a literal, not a refusal (§4.2.2 as ruled).
+# --------------------------------------------------------------------------- #
+
+#: A real XMP packet's namespace URI ends in `#`, and `/22-rdf-syntax-ns#` is a
+#: name token as far as the scan is concerned. Every PDF producer that writes
+#: metadata writes this, so treating it as a malformed escape refused ordinary
+#: files.
+_XMP = (
+    b'<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>\n'
+    b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">\n'
+    b'<rdf:Description rdf:about="" xmlns:pdf="http://ns.adobe.com/pdf/1.3/"/>\n'
+    b'</rdf:RDF>\n<?xpacket end="w"?>'
+)
+
+_LITERAL_HASH: tuple[tuple[str, bytes], ...] = (
+    (
+        "an XMP packet in an uncompressed stream",
+        b"1 0 obj\n<</Type/Metadata/Subtype/XML>>\nstream\n" + _XMP + b"\nendstream\nendobj",
+    ),
+    (
+        "binary noise in an uncompressed stream",
+        b"1 0 obj\n<</Length 4096>>\nstream\n"
+        + fixtures.byte_noise(4096)
+        + b"\nendstream\nendobj",
+    ),
+    (
+        "binary noise inside an inflated object stream",
+        b"1 0 obj\n<</Type/ObjStm/N 1/First 6/Filter/FlateDecode>>\nstream\n"
+        + _flate(b"2 0 <</T/a#zz/K/a#4>>" + fixtures.byte_noise(2048, seed=7))
+        + b"\nendstream\nendobj",
+    ),
+    (
+        "a name that is nothing but a hash",
+        b"1 0 obj\n<</K/#/J#/S#zz>>\nendobj",
+    ),
+)
+
+
+@pytest.mark.parametrize(("label", "body"), _LITERAL_HASH, ids=[c[0] for c in _LITERAL_HASH])
+def test_bytes_that_decode_to_no_name_at_all_are_accepted(label: str, body: bytes) -> None:
+    """Raw and inflated alike: a `#` without two hex digits leaves the name the
+    literal bytes it was, which is simply not a watched class."""
+    _accepts(fixtures.pdf_document(body), label)
+
+
+def test_a_forbidden_name_beside_a_malformed_one_is_still_refused() -> None:
+    """The reading is per escape, not per token, in a stream body as well: the
+    malformed neighbour buys `/J#61vaScript` no exemption."""
+    raw = fixtures.pdf_document(
+        b"1 0 obj\n<</Type/ObjStm/N 1/First 6/Filter/FlateDecode>>\nstream\n"
+        + _flate(b"2 0 <</K/a#zz/S/J#61vaScript>>" + fixtures.byte_noise(2048, seed=11))
+        + b"\nendstream\nendobj"
+    )
+    rejection = _rejects(raw)
+    assert (rejection.code, rejection.details) == ("PDF_ACTIVE_CONTENT", {"found": "JavaScript"})
+
+
+#: The other side of the ruling: a key whose `#` does not decode is a literal
+#: key, so `/Filt#zzer` is **not** this dictionary's filter and `/Typ#zze` is not
+#: its type. That used to be refused as a malformed escape; now it has to fail
+#: closed on the accounting instead, which is what each of these checks — in
+#: every one the watched name the dictionary carries is one no entry it could
+#: read accounts for.
+_HASH_HIDDEN_KEYS: tuple[tuple[str, bytes], ...] = (
+    (
+        "a flate filter behind a literal key, on an object stream",
+        b"1 0 obj\n<</Type/ObjStm/N 1/Filt#zzer/FlateDecode>>\nstream\n"
+        + _flate(b"2 0 <</S/Launch>>")
+        + b"\nendstream\nendobj",
+    ),
+    (
+        "a flate filter behind a literal key",
+        b"1 0 obj\n<</Filt#zzer/FlateDecode>>\nstream\n"
+        + _flate(b"2 0 <</S/Launch>>")
+        + b"\nendstream\nendobj",
+    ),
+    (
+        "an /ObjStm type behind a literal key, beside a filter that is read",
+        b"1 0 obj\n<</Typ#zze/ObjStm/N 1/Filter/FlateDecode>>\nstream\n"
+        + _flate(b"2 0 <</T/P>>")
+        + b"\nendstream\nendobj",
+    ),
+    (
+        "a duplicate /Type written as a literal twin",
+        (
+            b"1 0 obj\n<</Type/Page/Typ#zze/ObjStm/Filter/LZWDecode>>\n"
+            b"stream\nsynthetic-opaque\nendstream\nendobj"
+        ),
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("label", "body"), _HASH_HIDDEN_KEYS, ids=[c[0] for c in _HASH_HIDDEN_KEYS]
+)
+def test_a_watched_name_behind_a_literal_hash_key_still_fails_closed(
+    label: str, body: bytes
+) -> None:
+    assert _rejects(fixtures.pdf_document(body), label).code == "PDF_UNINSPECTABLE", label
+
+
+def test_a_literal_hash_on_slash_f_means_the_body_is_inflated_after_all() -> None:
+    """`/F` is refused because an external body is not in this file to inflate.
+    `/F#zz` is not `/F`, so the body *is* this file's: it is inflated, scanned,
+    and the `/Launch` hidden in it is found. The literal reading inspects more
+    here, not less."""
+    raw = fixtures.pdf_document(
+        b"1 0 obj\n<</Filter/FlateDecode/F#zz(synthetic.bin)>>\nstream\n"
+        + _flate(b"2 0 <</S/Launch>>")
+        + b"\nendstream\nendobj"
+    )
+    rejection = _rejects(raw)
+    assert (rejection.code, rejection.details) == ("PDF_ACTIVE_CONTENT", {"found": "Launch"})
+
+
+# --------------------------------------------------------------------------- #
+# A filter chain is uninspectable, never active content (§4.2.5 before step 6).
+# --------------------------------------------------------------------------- #
+
+_FILTER_CHAINS: tuple[tuple[str, bytes], ...] = (
+    (
+        "an /ObjStm chain hiding /Launch",
+        b"1 0 obj\n<</Type/ObjStm/N 1/First 6/Filter[/ASCII85Decode/FlateDecode]>>\nstream\n"
+        + _flate(b"2 0 <</S/Launch>>")
+        + b"\nendstream\nendobj",
+    ),
+    (
+        "a chain on an ordinary stream hiding /JavaScript",
+        b"1 0 obj\n<</Filter[/FlateDecode/DCTDecode]>>\nstream\n"
+        + _flate(b"4 0 <</S/JavaScript>>")
+        + b"\nendstream\nendobj",
+    ),
+)
+
+
+@pytest.mark.parametrize(("label", "body"), _FILTER_CHAINS, ids=[c[0] for c in _FILTER_CHAINS])
+def test_a_filter_chain_answers_uninspectable_not_active_content(label: str, body: bytes) -> None:
+    """A chain is a stream this gate did not decode, so what it does or does not
+    contain is not something the refusal may claim to know."""
+    rejection = _rejects(fixtures.pdf_document(body), label)
+    assert rejection.code == "PDF_UNINSPECTABLE", label
+    assert rejection.details == fixtures.INFLATE_DETAILS, label
+
+
+def test_a_chain_outranks_a_forbidden_token_in_the_raw_bytes() -> None:
+    """Step 5 decides before step 6 even when step 6 has something to say: the
+    file carries `/JavaScript` in plain sight *and* a stream the gate could not
+    decode, and "I could not look" is the honest answer of the two."""
+    raw = fixtures.pdf_document(
+        b"1 0 obj\n<</Type/Action/S/JavaScript>>\nendobj\n"
+        + b"2 0 obj\n<</Filter[/FlateDecode/DCTDecode]>>\nstream\n"
+        + _flate(b"synthetic")
+        + b"\nendstream\nendobj"
+    )
+    assert b"/JavaScript" in raw
+    assert _rejects(raw).code == "PDF_UNINSPECTABLE"
+
+
+# --------------------------------------------------------------------------- #
 # The ratio's denominator is what zlib consumed (§4.2.3).
 # --------------------------------------------------------------------------- #
 
@@ -461,37 +620,42 @@ def test_the_total_budget_is_inclusive_end_to_end(monkeypatch: pytest.MonkeyPatc
 # The chunked name scan sees exactly what a contiguous one sees (§4.2.2).
 # --------------------------------------------------------------------------- #
 
-#: Samples chosen around :data:`storage._PDF_NAME_CARRY`: a name longer than the
-#: carry cannot decode to any forbidden class, but its escapes still have to be
-#: validated and the bytes after it must not be read as a fresh token. `/Encrypt`
-#: is last in its sample because the contiguous scan stops at it.
+#: Samples chosen around :data:`storage._PDF_NAME_CARRY`: a name at least that
+#: long cannot decode to any forbidden class however its escapes are written, so
+#: its content no longer matters — but its *end* does, because the bytes after
+#: the boundary are the same name and must not be read as a fresh token.
+#: `/Encrypt` is last in its sample because the contiguous scan stops at it.
 _SCAN_SAMPLES: tuple[bytes, ...] = (
     b"/Type/Page/Launch 2 0 R",
     b"/J#61vaScript",
+    b"/J#61va#53cript",
+    b"/a#zz/J#61vaScript",
     b"/" + b"A" * 70 + b"#4A /Launch",
     b"/" + b"A" * 70 + b"#4",
     b"/" + b"A" * 70 + b"#zz /Launch",
     b"/" + b"B" * 200 + b"/AA",
     b"/" + b"C" * 64 + b"#41#42#43 /EmbeddedFile",
+    b"/22-rdf-syntax-ns#/Type",
+    b"http://www.w3.org/1999/02/22-rdf-syntax-ns# /Launch",
     b"/Type/Catalog/Encrypt",
     b"/AAPL/JSON/Launcher",
     b"2 0 obj<</S/SubmitForm>>endobj",
 )
 
 
-def _contiguous(data: bytes) -> tuple[bool, bool, bytes | None]:
+def _contiguous(data: bytes) -> tuple[bool, bytes | None]:
     found = storage._NameFindings()
     storage._scan_names(data, found)
-    return found.encrypted, found.malformed, found.active_name
+    return found.encrypted, found.active_name
 
 
-def _chunked(data: bytes, size: int) -> tuple[bool, bool, bytes | None]:
+def _chunked(data: bytes, size: int) -> tuple[bool, bytes | None]:
     found = storage._NameFindings()
     scanner = storage._ChunkNameScanner(found)
     for start in range(0, len(data), size):
         scanner.feed(data[start : start + size])
     scanner.finish()
-    return found.encrypted, found.malformed, found.active_name
+    return found.encrypted, found.active_name
 
 
 @pytest.mark.parametrize("sample", _SCAN_SAMPLES, ids=range(len(_SCAN_SAMPLES)))
@@ -500,16 +664,17 @@ def test_the_chunked_name_scan_matches_the_contiguous_one(sample: bytes, size: i
     assert _chunked(sample, size) == _contiguous(sample), (sample, size)
 
 
-def test_an_escape_split_across_a_chunk_boundary_is_still_validated() -> None:
-    """The case the carry exists for, and the case it used to lose: a name too
-    long to be interesting still has to have its escapes checked, because the
-    bytes after the boundary are the same name and not a new token."""
+def test_a_name_split_across_a_chunk_boundary_ends_where_it_ends() -> None:
+    """The case the carry exists for: an over-long name's own bytes are not read
+    as a fresh token — whatever escapes they hold — and the *next* name after it
+    still is. A malformed escape inside it is a literal, not a refusal."""
     long_name = b"/" + b"A" * 70
     assert len(long_name) > storage._PDF_NAME_CARRY
     for size in (1, 8, 64, 70, 71, 72):
-        assert _chunked(long_name + b"#4A/Launch", size)[2] == b"Launch", size
-        assert _chunked(long_name + b"#zz", size)[1] is True, size
-        assert _chunked(long_name + b"#4", size)[1] is True, size
+        assert _chunked(long_name + b"#4A/Launch", size)[1] == b"Launch", size
+        assert _chunked(long_name + b"#zz", size) == (False, None), size
+        assert _chunked(long_name + b"#4", size) == (False, None), size
+        assert _chunked(long_name + b"#zz/Launch", size)[1] == b"Launch", size
 
 
 def test_active_content_after_a_very_long_name_inside_an_objstm_is_found() -> None:
