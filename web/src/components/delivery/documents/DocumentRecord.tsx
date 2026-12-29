@@ -376,16 +376,21 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
 
         <DraftWaiting waiting={wait.waiting} stalled={wait.stalled} onRetry={() => document.refetch()} />
 
+        {/* `identity` is the other half of the reset above: the held sentence
+            and the callback behind its Try again are this component's own
+            state, so the screen cannot clear them from out here. */}
         <WriteNotice
           error={archive.error}
           onRetry={archive.canRetry ? archive.retry : undefined}
           pending={archive.pending}
           readOnly={readOnly}
+          identity={identity}
           describe={documentMessage}
         />
         {/* Read-only is per *subject* here: the compact shell keeps a
             single-revision download and draws no export control at all
-            (§5.8, D10), so the notice follows the held subject rather than the
+            (§5.8, D10), and an action the server has withdrawn is drawn
+            nowhere, so the notice follows the held subject rather than the
             screen — a blanket `false` left an export's Try again focusable at
             860 px for as long as its own retry was in flight. */}
         <WriteNotice
@@ -393,6 +398,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
           onRetry={attachment.canRetry ? attachment.retry : undefined}
           pending={attachment.pending}
           readOnly={attachment.retryBlocked}
+          identity={identity}
           describe={documentMessage}
         />
         {/* A refusal can withdraw the very action it refused — a 409
@@ -410,6 +416,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
           onRetry={upload.canRetry ? upload.retry : undefined}
           pending={upload.pending}
           readOnly={readOnly}
+          identity={identity}
           describe={documentMessage}
         />
         <WriteNotice
@@ -417,6 +424,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
           onRetry={decide.canRetry ? decide.retry : undefined}
           pending={decide.pending}
           readOnly={readOnly}
+          identity={identity}
           describe={documentMessage}
         />
         <WriteNotice
@@ -424,6 +432,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
           onRetry={restore.canRetry ? restore.retry : undefined}
           pending={restore.pending}
           readOnly={readOnly}
+          identity={identity}
           describe={documentMessage}
         />
       </Panel>

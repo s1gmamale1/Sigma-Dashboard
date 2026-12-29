@@ -184,6 +184,23 @@ export interface WriteNoticeProps {
    * notice component.
    */
   describe?: (error: unknown) => DeliveryMessage | null;
+  /**
+   * What the retained message is **about** — the record, or whatever identity
+   * the screen above serves many of through one mounted component.
+   *
+   * The pair below outlives the error on purpose: it is what keeps the focused
+   * button mounted through its own retry. What it must not outlive is the
+   * subject. One component serves every `/projects/:projectId/documents/:id`,
+   * so moving between two records is a prop change, not a remount: a failed
+   * export on document 41 whose Try again was in flight carried "The document
+   * was busy" — and the callback that re-sends 41's request — onto document 42,
+   * where the hook's own held subject had already been cleared.
+   *
+   * Unset means "this notice is only ever about one thing", which is true of
+   * every surface that is itself remounted per record (a dialog) or mounted
+   * once per screen (the W5 panels).
+   */
+  identity?: string;
 }
 
 /**
@@ -195,7 +212,7 @@ export interface WriteNoticeProps {
  * is absolutely positioned when it has nothing to say) so a gapped grid parent
  * keeps no track for it.
  */
-export function WriteNotice({ error, onRetry, pending = false, readOnly = false, describe = deliveryMessage }: WriteNoticeProps) {
+export function WriteNotice({ error, onRetry, pending = false, readOnly = false, describe = deliveryMessage, identity }: WriteNoticeProps) {
   const detail = describe(error);
   /**
    * The retry this notice itself started.
@@ -221,6 +238,24 @@ export function WriteNotice({ error, onRetry, pending = false, readOnly = false,
    * flight keeps running the callback it was started with.
    */
   const held = useRef<{ detail: DeliveryMessage; retry: WriteNoticeProps["onRetry"] } | null>(null);
+  /**
+   * The identity that pair belongs to.
+   *
+   * Dropped during the render that first sees a new one (React's documented
+   * "adjust state while rendering" — never an effect, so nothing is committed
+   * holding the old record's sentence against the new one). The screen resets
+   * its own writes on the same render; this is the half of that reset that
+   * lives in here, because `retrying` and the held pair are this component's
+   * state and no caller can reach them. The retry already in flight still
+   * settles — it is the request it always was — it simply has nowhere to
+   * report, which is the same rule the binary read's generation keeps.
+   */
+  const [shownFor, setShownFor] = useState(identity);
+  if (shownFor !== identity) {
+    setShownFor(identity);
+    held.current = null;
+    setRetrying(false);
+  }
   if (detail) held.current = { detail, retry: onRetry };
   const message = detail ?? (retrying ? held.current?.detail ?? null : null);
   const retry = detail ? onRetry : retrying ? held.current?.retry : undefined;

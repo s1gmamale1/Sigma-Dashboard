@@ -370,12 +370,18 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
 
         {/* One notice per write path, each with its own held retry: a retry is
             the same request once more, so the callback cannot be the other
-            write's. The documents vocabulary is §11's, not W5's. */}
+            write's. The documents vocabulary is §11's, not W5's.
+
+            `identity` is the half of the reset above that this screen cannot
+            reach: the held sentence and the callback behind its Try again are
+            the notice's own state, and this tab is the same mounted component
+            on every project. */}
         <WriteNotice
           error={archive.error}
           onRetry={archive.canRetry ? archive.retry : undefined}
           pending={archive.pending}
           readOnly={readOnly}
+          identity={String(projectId)}
           describe={documentMessage}
         />
         <WriteNotice
@@ -390,6 +396,7 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
              focusable at 860 px for as long as its own retry was in flight,
              which is the one window the message's `canRetry` cannot speak for. */
           readOnly={attachment.retryBlocked}
+          identity={String(projectId)}
           describe={documentMessage}
         />
         {/* A refusal can withdraw the action it refused, which closes the dialog
@@ -401,6 +408,7 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
           onRetry={create.canRetry ? create.retry : undefined}
           pending={create.pending}
           readOnly={readOnly}
+          identity={String(projectId)}
           describe={documentMessage}
         />
 

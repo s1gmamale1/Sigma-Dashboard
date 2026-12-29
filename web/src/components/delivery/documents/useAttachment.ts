@@ -94,6 +94,15 @@ export interface AttachmentState {
    * one outlives the error while the notice's own retry is in flight — which is
    * the window where narrowing past 860 px left a pending export's Try again
    * keyboard-reachable on a shell that renders no export control.
+   *
+   * It answers for the **live authority** as well as for the viewport, and for
+   * the same reason: every control on this tab is drawn from `allowed_actions`
+   * and nothing else (§5.2, §6), so a refetch that withdraws `document.export`
+   * has to take the retry out of the DOM, not merely refuse the press. During
+   * that one window the error is cleared, so `canRetry` — which reads the
+   * error's subject — has nothing to speak for, and the withdrawn export's Try
+   * again stayed keyboard-focusable next to an Export control the same refetch
+   * had already removed.
    */
   retryBlocked: boolean;
   reset: () => void;
@@ -212,10 +221,14 @@ export function useAttachment(projectId: number, resolve: AttachmentResolve): At
   const canRetry =
     retryTarget !== null && !retryTarget.blocked && isActionLive(retryTarget.authority());
   /* The same question for the *held* subject, which the notice keeps through
-     its own retry. A subject the screen no longer resolves counts as blocked:
-     there is no control for it either way. */
+     its own retry — the live viewport and the live authority both, since a
+     control drawn from an action the server has taken back is a control this
+     screen may not draw at all. A subject the screen no longer resolves counts
+     as blocked: there is no control for it either way. */
   const heldTarget = held === null ? null : resolve(held);
-  const retryBlocked = held !== null && (heldTarget === null || heldTarget.blocked === true);
+  const retryBlocked =
+    held !== null &&
+    (heldTarget === null || heldTarget.blocked === true || !isActionLive(heldTarget.authority()));
 
   return {
     pendingSubject,
