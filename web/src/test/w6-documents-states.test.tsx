@@ -1,0 +1,290 @@
+/**
+ * W6 — the §12.3 tab gate: **every** forceable error state, as a rendered screen.
+ *
+ * Plan §12.3 holds the Documents tab to the 43 states of §11 (its 33 rows minus
+ * row 27, plus row 27's 11 `DOCUMENT_REJECTED` reasons) at **1440 / 390 / 320 px**,
+ * **light and dark** — 258 screens, "each driven by a mocked response carrying
+ * that exact status, code and `details.reason`", because "an unexplained blank
+ * panel is the failure these prevent".
+ *
+ * `w6-documents-api.test.ts` proves the *copy* exists for all 43 and that no two
+ * of the eleven reasons share a sentence. This file proves the other half: that
+ * each state reaches the **DOM**, at each viewport and in each theme, with the
+ * reader's sentence and without the raw identifier.
+ *
+ * **How each state is forced.** Every row is driven through the surface that is
+ * reachable at *all three widths*, because at ≤ 860 px this tab renders no write
+ * control at all (§5.8, D10) and a matrix that forced an upload refusal there
+ * would be testing a control that is absent by design:
+ *
+ * - **The list read** carries 42 of the 43. A read refusal's body is parsed for
+ *   every status except the three eager ones (401/403/404, `EAGER_REFUSAL_STATUSES`),
+ *   so the code and `details.reason` arrive exactly as §11 writes them.
+ * - **The single-revision download** carries row 8, whose code sits *on* a 403:
+ *   on an eagerly-refused read the status is the whole answer and the body is
+ *   never parsed, so `APPROVAL_REQUIRES_HUMAN_SESSION` could not arrive that
+ *   way. A download is the one write-adjacent action the compact shell keeps
+ *   (§5.8), and `fetchAttachment` does parse its refusal body.
+ *
+ * Rows 5 and 6 are two different facts the server tells apart by its own
+ * sentence, which an eagerly-refused read never receives — so on this surface
+ * both render the generic 403 state, which is the honest screen for "the server
+ * refused this and did not say why". Row 7 is not copy at all: the
+ * password-change 403 is recognised from `X-Sigma-Auth-State` and routed away
+ * before any sentence is chosen, so its forced state is that obligation being
+ * recorded, which the probe below reads off the auth context.
+ */
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { AuthProvider, useAuth } from "../lib/auth";
+import { DOCUMENT_REJECTED_REASONS } from "../lib/documentTypes";
+import { ProjectDocuments } from "../components/delivery/documents";
+import { serverAreas } from "./serverFixtures";
+import { envelope } from "./deliveryFixtures";
+import { documentList, documentMeta } from "./documentFixtures";
+
+const ADMIN = {
+  username: "synth_admin",
+  display_name: "Synthetic Admin",
+  role: "admin",
+  must_change_password: false,
+  areas: serverAreas("admin"),
+};
+
+const PROJECT = 12;
+/** The fixture's only document and the id of its latest revision. */
+const REVISION = 301;
+
+function json(status: number, body: unknown, headers: Record<string, string> = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json", ...headers },
+  });
+}
+
+let routes: { path: string; method?: string; answer: () => Response }[] = [];
+
+/** Matched on the whole pathname: `/documents` is a prefix of its own children. */
+function route(path: string, answer: () => Response, method?: string) {
+  routes.unshift({ path, method, answer });
+}
+
+const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+  const path = new URL(String(input), "http://localhost").pathname;
+  const method = (init?.method ?? "GET").toUpperCase();
+  if (path.endsWith("/auth/session")) return json(200, envelope(ADMIN));
+  const hit = routes.find((entry) => entry.path === path && (entry.method === undefined || entry.method === method));
+  if (hit) return hit.answer();
+  return json(404, { data: null, meta: {}, error: { code: "HTTP_ERROR", message: "Not found" } });
+});
+
+/** The media query the read-only rule reads. jsdom has no matchMedia at all. */
+function setViewport(width: number) {
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: query.includes("860") && width <= 860,
+    media: query,
+    onchange: null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+    dispatchEvent: () => false,
+  }));
+}
+
+/** What the auth context recorded, for the one state that is not a sentence. */
+function AuthProbe() {
+  const { passwordChangeRequired } = useAuth();
+  return <p data-testid="auth-probe">{passwordChangeRequired ? "password-change-owed" : "no-obligation"}</p>;
+}
+
+function mount(theme: string) {
+  document.documentElement.setAttribute("data-theme", theme);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+  return render(
+    <QueryClientProvider client={client}>
+      <AuthProvider>
+        <MemoryRouter initialEntries={[`/projects/${PROJECT}/documents`]}>
+          <Routes>
+            <Route path="*" element={<ProjectDocuments projectId={PROJECT} />} />
+          </Routes>
+        </MemoryRouter>
+        <AuthProbe />
+      </AuthProvider>
+    </QueryClientProvider>,
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* The 43 states of §11                                                         */
+/* -------------------------------------------------------------------------- */
+
+interface StateRow {
+  /** The §11 row, so a failure names the line of the plan it broke. */
+  row: string;
+  status: number;
+  code: string;
+  details?: Record<string, unknown>;
+  headers?: Record<string, string>;
+  /** `read` (default) or the single-revision download the compact shell keeps. */
+  via?: "download";
+  /** The sentence a reader must see, or `password-change` for row 7. */
+  shows: RegExp | "password-change";
+}
+
+const REASON_COPY: Record<(typeof DOCUMENT_REJECTED_REASONS)[number], RegExp> = {
+  EMPTY_FILE: /That file is empty/,
+  TYPE_MISMATCH: /do not match the kind of file it was sent as/,
+  TEXT_NOT_UTF8: /not valid UTF-8/,
+  TEXT_CONTAINS_NUL: /contains a NUL byte/,
+  IMAGE_DECODE_FAILED: /That image could not be read/,
+  IMAGE_TOO_MANY_PIXELS: /too many pixels to process/,
+  IMAGE_ANIMATED: /more than one frame/,
+  PDF_MALFORMED: /damaged or incomplete/,
+  PDF_ACTIVE_CONTENT: /carries active content/,
+  PDF_ENCRYPTED: /That PDF is encrypted/,
+  PDF_UNINSPECTABLE: /Part of that PDF could not be inspected/,
+};
+
+const STATES: StateRow[] = [
+  { row: "1", status: 400, code: "IF_MATCH_INVALID", shows: /named a version the server could not read/ },
+  { row: "2", status: 400, code: "IDEMPOTENCY_KEY_REQUIRED", shows: /did not carry a request key/ },
+  { row: "3", status: 400, code: "IDEMPOTENCY_KEY_INVALID", details: { max_length: 200 }, shows: /request key could not be read/ },
+  /* Rows 4, 5, 6 and 9 are the eagerly-refused statuses: the body is never
+     parsed and a denial does not fail the query — `useScopedQuery` buries the
+     records and answers `concealed`. The screen says they were refused, which
+     is all the client is told; "no documents on this project" was the false
+     claim this matrix found. */
+  { row: "4", status: 401, code: "HTTP_ERROR", shows: /These documents are not available/ },
+  { row: "5", status: 403, code: "HTTP_ERROR", shows: /These documents are not available/ },
+  { row: "6", status: 403, code: "HTTP_ERROR", shows: /These documents are not available/ },
+  {
+    row: "7",
+    status: 403,
+    code: "HTTP_ERROR",
+    headers: { "X-Sigma-Auth-State": "password-change-required" },
+    shows: "password-change",
+  },
+  {
+    row: "8",
+    status: 403,
+    code: "APPROVAL_REQUIRES_HUMAN_SESSION",
+    via: "download",
+    shows: /signed-in browser session/,
+  },
+  { row: "9", status: 404, code: "HTTP_ERROR", shows: /These documents are not available/ },
+  { row: "10", status: 408, code: "DOCUMENT_UPLOAD_TIMEOUT", details: { max_seconds: 30 }, shows: /did not finish uploading in time/ },
+  { row: "11", status: 409, code: "DOCUMENT_ARCHIVED", shows: /This document is archived/ },
+  { row: "12", status: 409, code: "DOCUMENT_NOT_ARCHIVED", shows: /nothing to unarchive/ },
+  { row: "13", status: 409, code: "DOCUMENT_REVISION_LIMIT_REACHED", details: { max_revisions: 500 }, shows: /as many revisions as it can hold/ },
+  { row: "14", status: 409, code: "REVISION_NOT_LATEST", shows: /only be recorded on the latest revision/ },
+  { row: "15", status: 409, code: "REVISION_ALREADY_DECIDED", shows: /already carries a decision/ },
+  { row: "16", status: 409, code: "REVISION_ALREADY_LATEST", shows: /already the latest/ },
+  { row: "17", status: 409, code: "SELF_APPROVAL_FORBIDDEN", shows: /a revision you uploaded yourself/ },
+  { row: "18", status: 409, code: "REVISION_SEQUENCE_CONFLICT", shows: /Another revision landed first/ },
+  { row: "19", status: 409, code: "EXPORT_EMPTY", shows: /nothing here to export/ },
+  { row: "20", status: 409, code: "IDEMPOTENCY_KEY_REUSED", shows: /already used for a different change/ },
+  { row: "21", status: 409, code: "IDEMPOTENCY_IN_PROGRESS", shows: /still being saved/ },
+  { row: "22", status: 412, code: "VERSION_CONFLICT", details: { current_version: 7 }, shows: /changed while you were working on it/ },
+  { row: "23", status: 413, code: "DOCUMENT_TOO_LARGE", details: { max_bytes: 1_048_576 }, shows: /larger than this document type accepts/ },
+  { row: "23b", status: 413, code: "REQUEST_TOO_LARGE", details: { request_max_bytes: 21_037_056 }, shows: /whole upload was larger than the server accepts/ },
+  { row: "24", status: 413, code: "DOCUMENT_REENCODE_TOO_LARGE", details: { max_bytes: 20_971_520 }, shows: /re-encoded as PNG/ },
+  {
+    row: "25",
+    status: 413,
+    code: "EXPORT_TOO_LARGE",
+    details: { max_documents: 500, max_revisions: 500, max_bytes: 524_288_000 },
+    shows: /larger than the server will assemble/,
+  },
+  {
+    row: "26",
+    status: 415,
+    code: "DOCUMENT_TYPE_UNSUPPORTED",
+    details: { allowed_media_types: ["text/plain", "application/pdf"] },
+    shows: /not accepted here/,
+  },
+  ...DOCUMENT_REJECTED_REASONS.map((reason): StateRow => ({
+    row: `27/${reason}`,
+    status: 422,
+    code: "DOCUMENT_REJECTED",
+    details: { reason, ...(reason === "PDF_ACTIVE_CONTENT" ? { found: "/JavaScript" } : {}) },
+    shows: REASON_COPY[reason],
+  })),
+  { row: "28", status: 422, code: "MULTIPART_INVALID", details: { errors: [] }, shows: /not formed the way the server expects/ },
+  { row: "29", status: 422, code: "VALIDATION_ERROR", details: { errors: [] }, shows: /could not be saved/ },
+  { row: "30", status: 428, code: "IF_MATCH_REQUIRED", shows: /did not name the version it was replacing/ },
+  { row: "31", status: 500, code: "INTERNAL_ERROR", shows: /Something went wrong on the server/ },
+  { row: "32", status: 503, code: "WRITE_CONFLICT_RETRY", details: { attempts: 3 }, shows: /The document was busy/ },
+];
+
+it("counts the 43 states §12.3 holds this tab to", () => {
+  // 33 rows (1–32 plus 23b) minus row 27, plus row 27's 11 reasons.
+  expect(STATES).toHaveLength(43);
+  expect(new Set(STATES.map((state) => state.row)).size).toBe(43);
+});
+
+/* -------------------------------------------------------------------------- */
+/* The matrix: 43 states x 3 viewports x 2 themes = 258 screens                 */
+/* -------------------------------------------------------------------------- */
+
+const VIEWPORTS = [1440, 390, 320];
+const THEMES = ["light", "dark"];
+
+const combinations = VIEWPORTS.flatMap((width) => THEMES.map((theme) => ({ width, theme })));
+
+beforeEach(() => {
+  routes = [];
+  fetchMock.mockClear();
+  vi.stubGlobal("fetch", fetchMock);
+  // A blob URL and a synthetic click are what `saveBlob` does; jsdom has
+  // neither, and a refused download never reaches them anyway.
+  vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: () => "blob:x", revokeObjectURL: () => {} }));
+});
+
+afterEach(() => {
+  document.documentElement.removeAttribute("data-theme");
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe.each(combinations)("§11 states at $width px, $theme", ({ width, theme }) => {
+  it.each(STATES)("row $row — $status $code", async (state: StateRow) => {
+    setViewport(width);
+    const answer = () =>
+      json(
+        state.status,
+        { data: null, meta: {}, error: { code: state.code, message: "Refused", ...(state.details ? { details: state.details } : {}) } },
+        state.headers ?? {},
+      );
+
+    if (state.via === "download") {
+      route(`/api/v1/platform/projects/${PROJECT}/documents`, () => json(200, envelope(documentList(), documentMeta())), "GET");
+      route(`/api/v1/platform/projects/${PROJECT}/documents/41/revisions/${REVISION}/content`, answer, "GET");
+      mount(theme);
+      const download = await screen.findByRole("button", { name: `Download r3` });
+      download.click();
+    } else {
+      route(`/api/v1/platform/projects/${PROJECT}/documents`, answer, "GET");
+      mount(theme);
+    }
+
+    if (state.shows === "password-change") {
+      // Not a sentence: the obligation is recorded and the router sends the
+      // visitor to /change-password before any documents copy is chosen.
+      await waitFor(() => expect(screen.getByTestId("auth-probe")).toHaveTextContent("password-change-owed"));
+      return;
+    }
+
+    const said = await screen.findByText(state.shows);
+    expect(said).toBeInTheDocument();
+    // The raw identifier never reaches a reader — the §12.3 failure is an
+    // unexplained panel, and a code dump is the other half of that.
+    const body = document.body.textContent ?? "";
+    expect(body).not.toContain(state.code);
+    const reason = state.details?.reason;
+    if (typeof reason === "string") expect(body).not.toContain(reason);
+  });
+});

@@ -150,7 +150,13 @@ export function UploadDialog({
   const typeLimit = declared !== null && isDeclaredMediaType(declared) ? limits?.limits[declared] ?? null : null;
   const tooLarge = file !== null && typeLimit !== null && file.size > typeLimit.max_bytes;
   const titleMax = limits?.max_title_length ?? null;
-  const titleOver = titleMax !== null && title.trim().length > titleMax;
+  /**
+   * §11 counts the title in **characters**, so this does too: `.length` is
+   * UTF-16 code units, which reads 101 emoji as 202 and refuses a title well
+   * inside the contract before anything is sent.
+   */
+  const titleLength = [...title.trim()].length;
+  const titleOver = titleMax !== null && titleLength > titleMax;
   const noteOver = limits !== null && noteByteLength(note) > limits.max_note_bytes;
   const titleMissing = mode === "create" && title.trim() === "";
 
@@ -218,7 +224,7 @@ export function UploadDialog({
             <p className="support" id="document-title-hint">
               {titleMax === null
                 ? "A short name for this document."
-                : `${title.trim().length} of ${titleMax} characters.`}
+                : `${titleLength} of ${titleMax} characters.`}
               {titleOver ? " Too long to send." : null}
             </p>
           </>

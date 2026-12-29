@@ -54,6 +54,7 @@ import { UploadDialog } from "./dialogs";
 import { documentMessage } from "./errors";
 import { ArchivedChip, DecisionChip, StoredFile, historyText, latestRevisionText } from "./parts";
 import { useAttachment } from "./useAttachment";
+import type { AttachmentTarget } from "./useAttachment";
 import "./documents.css";
 
 /** `limit` 1–100, default 50 (§5.0). 25 is this screen's page. */
@@ -138,7 +139,49 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
     blocked: readOnly,
   });
 
-  const attachment = useAttachment();
+  /**
+   * What each download subject means in *this* render (§5.7, §8).
+   *
+   * Rebuilt every render on purpose: the viewport, the live row and its
+   * `allowed_actions` are all read here, so a retry after a refetch — or after
+   * the window narrowed past 860 px, where this screen renders no export at all
+   * — is refused on what is true now rather than on what the press was drawn
+   * from. A subject with no row left to name resolves to `null`.
+   */
+  const resolveAttachment = (subject: string): AttachmentTarget | null => {
+    if (subject === "export:project") {
+      return {
+        fetch: () => documentsApi.exportProject(projectId),
+        authority: () => documents.data?.allowed_actions?.["documents.export"],
+        blocked: readOnly,
+      };
+    }
+    const exported = /^export:document:(\d+)$/.exec(subject);
+    if (exported) {
+      const id = Number(exported[1]);
+      if (!liveRow(id)) return null;
+      return {
+        fetch: () => documentsApi.exportDocument(projectId, id),
+        authority: () => liveRow(id)?.allowed_actions?.["document.export"],
+        blocked: readOnly,
+      };
+    }
+    const revision = /^revision:(\d+)$/.exec(subject);
+    if (revision) {
+      const id = Number(revision[1]);
+      // A row is named here by the revision it is showing: that is the one this
+      // list can download, and a new revision replaces the subject rather than
+      // re-sending the old one.
+      const row = rows?.find((item) => item.latest_revision.id === id);
+      if (!row) return null;
+      return {
+        fetch: () => documentsApi.revisionContent(projectId, row.id, row.latest_revision),
+        authority: () => row.latest_revision.allowed_actions?.["revision.download"],
+      };
+    }
+    return null;
+  };
+  const attachment = useAttachment(projectId, resolveAttachment);
 
   return (
     <section className="delivery-screen docs" aria-label="Documents">
@@ -158,14 +201,7 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
                 action={documents.data?.allowed_actions?.["documents.export"]}
                 className="action action--quiet"
                 pending={attachment.pendingSubject === "export:project"}
-                onClick={() =>
-                  void attachment.start({
-                    subject: "export:project",
-                    fetch: () => documentsApi.exportProject(projectId),
-                    authority: () => documents.data?.allowed_actions?.["documents.export"],
-                    blocked: readOnly,
-                  })
-                }
+                onClick={() => void attachment.start("export:project")}
               >
                 Export all (ZIP)
               </ActionButton>
@@ -209,6 +245,13 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
           ) : null}
         </div>
 
+        {/* A concealed read is not an empty project: a 401/403/404 is answered
+            eagerly, the records are buried and `data` is withheld, so the empty
+            line would claim this project has no documents when the server only
+            refused to say (§1.2, §12.3). */}
+        {documents.denied ? (
+          <p className="support">These documents are not available.</p>
+        ) : (
         <ScreenState
           state={documents}
           empty="No documents on this project."
@@ -243,22 +286,9 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
                         archivePending={archive.pending}
                         downloadingSubject={attachment.pendingSubject}
                         onDownloadLatest={() =>
-                          void attachment.start({
-                            subject: `revision:${document.latest_revision.id}`,
-                            fetch: () =>
-                              documentsApi.revisionContent(projectId, document.id, document.latest_revision),
-                            authority: () =>
-                              liveRow(document.id)?.latest_revision.allowed_actions?.["revision.download"],
-                          })
+                          void attachment.start(`revision:${document.latest_revision.id}`)
                         }
-                        onExport={() =>
-                          void attachment.start({
-                            subject: `export:document:${document.id}`,
-                            fetch: () => documentsApi.exportDocument(projectId, document.id),
-                            authority: () => liveRow(document.id)?.allowed_actions?.["document.export"],
-                            blocked: readOnly,
-                          })
-                        }
+                        onExport={() => void attachment.start(`export:document:${document.id}`)}
                         onArchive={(archived) => {
                           setActing(document.id);
                           void archive.submit({ document, archived });
@@ -271,6 +301,7 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
             )
           }
         />
+        )}
 
         {/* The list has moved under this screen because of a write of its own.
             Same wait, same three exits, as an edit draft's — see

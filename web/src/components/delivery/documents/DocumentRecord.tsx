@@ -62,6 +62,7 @@ import { DecisionDialog, RestoreDialog, UploadDialog } from "./dialogs";
 import { documentMessage, documentReasonText, isExplainedReason } from "./errors";
 import { ApprovalLine, ArchivedChip, DecisionChip, Fact, Sha256, StoredFile } from "./parts";
 import { useAttachment } from "./useAttachment";
+import type { AttachmentTarget } from "./useAttachment";
 import "./documents.css";
 
 /** One page of history. `limit` is 1–100 with 50 the default (§5.0). */
@@ -198,7 +199,32 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
     blocked: held,
   });
 
-  const attachment = useAttachment();
+  /**
+   * What each download subject means in *this* render (§5.7, §8) — see
+   * `DocumentsList`, where the same resolver carries the same reason: a retry
+   * reads the live revision, the live action and the live viewport, not the
+   * render its press was drawn in.
+   */
+  const resolveAttachment = (subject: string): AttachmentTarget | null => {
+    if (subject === "export:document") {
+      return {
+        fetch: () => documentsApi.exportDocument(projectId, documentId),
+        authority: () => document.data?.allowed_actions?.["document.export"],
+        blocked: readOnly,
+      };
+    }
+    const match = /^revision:(\d+)$/.exec(subject);
+    if (match) {
+      const revision = liveRevision(Number(match[1]));
+      if (!revision) return null;
+      return {
+        fetch: () => documentsApi.revisionContent(projectId, documentId, revision),
+        authority: () => liveRevision(revision.id)?.allowed_actions?.["revision.download"],
+      };
+    }
+    return null;
+  };
+  const attachment = useAttachment(projectId, resolveAttachment);
 
   // A refused document is indistinguishable from a missing one by contract
   // (§1.2), so the page is the generic not-found, decided before anything else.
@@ -227,14 +253,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
                 action={record.allowed_actions?.["document.export"]}
                 className="action action--quiet"
                 pending={attachment.pendingSubject === "export:document"}
-                onClick={() =>
-                  void attachment.start({
-                    subject: "export:document",
-                    fetch: () => documentsApi.exportDocument(projectId, documentId),
-                    authority: () => document.data?.allowed_actions?.["document.export"],
-                    blocked: readOnly,
-                  })
-                }
+                onClick={() => void attachment.start("export:document")}
               >
                 Export document (ZIP)
               </ActionButton>
@@ -325,13 +344,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
                   held={held}
                   downloadingSubject={attachment.pendingSubject}
                   pending={decide.pending || restore.pending}
-                  onDownload={() =>
-                    void attachment.start({
-                      subject: `revision:${revision.id}`,
-                      fetch: () => documentsApi.revisionContent(projectId, documentId, revision),
-                      authority: () => liveRevision(revision.id)?.allowed_actions?.["revision.download"],
-                    })
-                  }
+                  onDownload={() => void attachment.start(`revision:${revision.id}`)}
                   onDecide={(decision) => setDialog({ kind: "decision", revision, decision })}
                   onRestore={() => setDialog({ kind: "restore", revision })}
                 />
