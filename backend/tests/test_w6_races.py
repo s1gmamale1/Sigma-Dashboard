@@ -18,6 +18,15 @@ never a result. Threads are `daemon=True` and every `wait`/`join` carries a time
 On PostgreSQL the two lanes hold two sessions on the same database. On SQLite they
 serialize on the engine write lock *after* the barrier, and that serialization is asserted
 from the checkpoint log as the outcome rather than skipped or inferred from an abort.
+
+**Commits, not counts.** Every arm records each insert as it is flushed and both sides of
+every `COMMIT` (`write.flushed(...)`, `write.commit_issued`, `write.committed`), so "one
+revision row and one receipt" is attributed to the lane that wrote them rather than
+counted at the end — a `COUNT(*)` of 1 cannot tell a winner from a lane that never ran.
+And where an arm claims one lane was *held back* by another's lock, the held statement is
+issued while the other is parked and proved still uncommitted before the park is released,
+because releasing first makes "it landed afterwards" indistinguishable from the scheduler
+having simply run it later.
 """
 
 from __future__ import annotations
@@ -107,84 +116,48 @@ def race_env(file_env):
     return client, factory, settings, project["id"]
 
 
-def test_row2b_two_concurrent_identical_uploads_create_one_revision(race_env, monkeypatch):
+def test_row2b_two_concurrent_identical_uploads_create_one_revision(race_env, lane_hooks):
+    """One revision, one receipt, **attributed to one lane by its own commit** (I9).
+
+    Round 2 asserted the end state (one document, one revision, one receipt row) and the
+    checkpoint counts. Neither says *which* lane wrote those rows, and the end state is
+    equally consistent with the second lane having written nothing because it never ran.
+    This arm now records every insert as it is flushed and the commit on either side of
+    the `COMMIT`, and asserts the ordering §10 requires from those records: the loser
+    wrote no revision and no receipt, and it replayed (or, had the unique insert lost the
+    race the other way, answered 409) only after the winner's commit was issued.
+    """
     client, factory, settings, pid = race_env
     log = CheckpointLog()
     barrier = threading.Barrier(2)
-    lanes: dict[int, str] = {}
-    real_lock_users = concurrency.lock_users
-    real_run_write = documents_routes.run_write
-
-    def hooked_run_write(**kwargs):
-        """Registers the lane on the thread that will take the locks.
-
-        `run_write` and `lock_users` are one synchronous call stack, so the thread that
-        enters here is the thread that reaches position 1 — which the request thread is
-        not, because `_store_document` is handed to the threadpool.
-        """
-        lane = kwargs["request"].headers.get(LANE_HEADER)
-        if lane is not None:
-            lanes[threading.get_ident()] = lane
-        return real_run_write(**kwargs)
-
-    monkeypatch.setattr(documents_routes, "run_write", hooked_run_write)
-
-    def hooked_lock_users(db, user_ids, *, mode="share"):
-        """Position 1 of the lock order, hooked on its way in.
-
-        The barrier sits *before* the first locking statement and after `_attempt_write`'s
-        opening `db.rollback()`, which is a point both engines reach — so this arm never
-        depends on an interleaving SQLite cannot give. One wait per lane: a contention
-        retry calls this again, and a second wait would deadlock against a barrier
-        nobody else is entering.
-        """
-        lane = lanes.get(threading.get_ident())
-        if lane is not None and "barrier.entered" not in log.events(lane):
-            log.record(lane, "auth.read_rolled_back")
-            log.record(lane, "barrier.entered")
-            barrier.wait(timeout=BARRIER_TIMEOUT)
-        result = real_lock_users(db, user_ids, mode=mode)
-        if lane is not None:
-            log.record(lane, "write.locks_acquired")
-        return result
-
-    monkeypatch.setattr(concurrency, "lock_users", hooked_lock_users)
+    # The barrier sits *before* `lock_users` (position 1) and after `_attempt_write`'s
+    # opening `db.rollback()` — a point both engines reach, so this arm never depends on
+    # an interleaving SQLite cannot give, and both lanes are past the *pre-lock* receipt
+    # lookup before either commits, which is what exercises the in-transaction recheck.
+    lane_hooks(log, barrier, "pre_lock")
 
     body, content_type = multipart(
         b"concurrent bytes", filename="race.txt", media_type="text/plain", title="Race"
     )
     results: dict[str, object] = {}
 
-    def run(lane: str):
+    def call(lane: str):
         sent = upload_headers(settings, "admin", content_type=content_type, key="one-key")
         sent[LANE_HEADER] = lane
-        try:
-            response = client.post(f"{PREFIX}/{pid}/documents", content=body, headers=sent)
-            results[lane] = response
-            log.record(lane, f"lane.finished({response.status_code})")
-        except BaseException as exc:  # noqa: BLE001 - recorded, then asserted on
-            results[lane] = exc
-            log.record(lane, f"lane.finished({type(exc).__name__})")
+        return client.post(f"{PREFIX}/{pid}/documents", content=body, headers=sent)
 
     threads = [
-        threading.Thread(target=run, args=(name,), daemon=True) for name in ("a", "b")
+        threading.Thread(
+            target=_run_lane,
+            args=(log, results, lane, lambda lane=lane: call(lane)),
+            daemon=True,
+        )
+        for lane in ("a", "b")
     ]
-    try:
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=JOIN_TIMEOUT)
-            assert not thread.is_alive(), "a lane never finished"
-    finally:
-        barrier.abort()
-
+    _join(threads, log, barrier)
     # §12.2: a broken barrier is a failure, not evidence.
-    finished = log.finished()
-    assert set(finished) == {"a", "b"}, finished
+    finished = _assert_lanes_clean(log, results, ("a", "b"))
     for lane in ("a", "b"):
-        assert not isinstance(results[lane], BaseException), results[lane]
-        assert "BrokenBarrierError" not in finished[lane], finished
-        assert "barrier.entered" in log.events(lane), log.events(lane)
         assert "write.locks_acquired" in log.events(lane), log.events(lane)
 
     statuses = sorted(int(value) for value in finished.values())
@@ -193,13 +166,14 @@ def test_row2b_two_concurrent_identical_uploads_create_one_revision(race_env, mo
         lane for lane in ("a", "b") if results[lane].headers.get("Idempotency-Replayed") == "true"
     ]
     assert len(replayed) == 1, {lane: dict(results[lane].headers) for lane in ("a", "b")}
-    winner = next(lane for lane in ("a", "b") if lane not in replayed)
+    loser = replayed[0]
+    winner = next(lane for lane in ("a", "b") if lane != loser)
     assert results[winner].status_code == 201
-    assert results[replayed[0]].status_code == 201, "a replay carries the original status"
-    assert results[replayed[0]].headers["ETag"] == results[winner].headers["ETag"] == '"1"'
+    assert results[loser].status_code == 201, "a replay carries the original status"
+    assert results[loser].headers["ETag"] == results[winner].headers["ETag"] == '"1"'
     # Semantically identical JSON, never byte-identical: the receipt is serialized with
     # `sort_keys=True` while the original preserves insertion order (§10).
-    assert results[replayed[0]].json() == results[winner].json()
+    assert results[loser].json() == results[winner].json()
 
     with factory() as db:
         assert db.scalar(select(func.count()).select_from(DeliveryDocument)) == 1
@@ -215,13 +189,45 @@ def test_row2b_two_concurrent_identical_uploads_create_one_revision(race_env, mo
         document = db.scalars(select(DeliveryDocument)).one()
         assert document.version == 1, "version bumped once — a create inserts at 1"
 
-    # Both lanes were inside before either locked, which is the interleaving under test;
-    # the lock order itself is asserted from the log rather than from the clock.
+    # Both lanes were inside before either locked, which is the interleaving under test.
     assert log.order("barrier.entered") in (["a", "b"], ["b", "a"])
-    locks = log.order("write.locks_acquired")
-    assert len(locks) >= 2, locks
-    entered_count = len(log.order("barrier.entered"))
-    assert entered_count == 2, log.entries
+    assert len(log.order("barrier.entered")) == 2, log.entries
+
+    # --- The commits, not the checkpoint counts (I9) --------------------------------
+    #
+    # The winner's transaction is the one that inserted the aggregate; the loser's wrote
+    # neither the revision nor the receipt, which is the row-level statement of "exactly
+    # one revision, one receipt" that a `COUNT(*)` cannot make.
+    assert {
+        "DeliveryDocument",
+        "DeliveryDocumentRevision",
+        "DeliveryDocumentRevisionContent",
+        "IdempotencyRecord",
+        "AuditLog",
+    } == _flushed(log, winner), log.entries
+    # Exact, not an exclusion list: the loser's transaction inserted **nothing**, and it
+    # is the only other lane — so "one revision row, one receipt" is attributed rather
+    # than counted. (The loser did reach the write transaction: `_assert_lanes_clean`
+    # plus the `write.locks_acquired` check above are what rule out "it never ran".)
+    assert {lane for lane in ("a", "b") if _flushed(log, lane)} == {winner}, log.entries
+    assert "write.committed" in log.events(winner), log.entries
+    # Against `write.commit_issued`, never `write.committed`: a lane blocked on the
+    # winner's transaction unblocks at the same instant `after_commit` fires, so the two
+    # Python timestamps would be a scheduling coin toss. `commit_issued` is taken before
+    # the `COMMIT` is sent, so anything recorded after it genuinely followed the write.
+    assert _strictly_before(
+        log, (winner, "write.commit_issued"), (loser, f"lane.finished({finished[loser]})")
+    ), log.entries
+
+    if _dialect(factory) == "sqlite":
+        # Explicit serialization: there are no row locks here, so the two write
+        # transactions cannot overlap at all — the loser's own first locking statement
+        # (the no-op `UPDATE users`) could not complete until the winner's transaction
+        # was gone, and the loser then re-read the receipt and replayed.
+        assert _strictly_before(
+            log, (winner, "write.commit_issued"), (loser, "write.locks_acquired")
+        ), log.entries
+        assert log.order("write.committed")[0] == winner, log.entries
 
 
 def test_row2b_two_different_keys_really_do_create_two_revisions(race_env):
@@ -322,7 +328,7 @@ class LaneHooks:
     def lane(self) -> str | None:
         return self.lanes.get(threading.get_ident())
 
-    #: Set by `install` so the fixture can take the two global `Session` listeners off
+    #: Set by `install` so the fixture can take the global `Session` listeners off
     #: again: a leaked listener would record checkpoints for every later test.
     _listener = None
 
@@ -370,15 +376,32 @@ class LaneHooks:
             if lane is not None:
                 self.log.record(lane, "write.committed")
 
+        def after_flush(session, _flush_context):
+            """**Which rows** this lane's transaction wrote, not just that it committed.
+
+            `session.new` is still populated in `after_flush` (the session's state is
+            swept afterwards), so this attributes each insert to the lane that made it —
+            which is what turns "exactly one revision row exists" into "exactly one lane
+            wrote one". Counting rows at the end cannot tell a winner from a loser.
+            """
+            lane = self.lane()
+            if lane is None:
+                return
+            inserted = sorted({type(obj).__name__ for obj in session.new})
+            if inserted:
+                self.log.record(lane, f"write.flushed({','.join(inserted)})")
+
         event.listen(Session, "before_commit", before_commit)
         event.listen(Session, "after_commit", after_commit)
-        self._listener = (before_commit, after_commit)
+        event.listen(Session, "after_flush", after_flush)
+        self._listener = (before_commit, after_commit, after_flush)
 
     def remove(self) -> None:
         if self._listener is not None:
-            before_commit, after_commit = self._listener
+            before_commit, after_commit, after_flush = self._listener
             event.remove(Session, "before_commit", before_commit)
             event.remove(Session, "after_commit", after_commit)
+            event.remove(Session, "after_flush", after_flush)
             self._listener = None
 
     def _park(self, lane: str) -> None:
@@ -448,6 +471,15 @@ def _assert_lanes_clean(log: CheckpointLog, results: dict, lanes: tuple[str, ...
         assert "BrokenBarrierError" not in finished[lane], finished
         assert "barrier.entered" in log.events(lane), log.events(lane)
     return finished
+
+
+def _flushed(log: CheckpointLog, lane: str) -> set[str]:
+    """Every model class this lane inserted, read off its `write.flushed(...)` events."""
+    names: set[str] = set()
+    for event_name in log.events(lane):
+        if event_name.startswith("write.flushed("):
+            names.update(event_name.partition("(")[2].rstrip(")").split(","))
+    return names
 
 
 def _version_five_document(client, settings, pid):
@@ -726,6 +758,49 @@ def _revision_upload(client, pid, document_id, *, version, key, lane, csrf=None,
     )
 
 
+#: How long the revoking statement must *fail* to commit while the write holds the lock
+#: before the arm accepts "it is blocked". Short on purpose: the pass is the timeout, so a
+#: long one would only slow the suite down, and the claim it makes is one-sided — a
+#: statement that commits inside this window definitely was not held back.
+BLOCKED_PROBE_SECONDS = 0.6
+
+
+def _blocking_revocation(
+    factory, kind: str, *, pid: int, uid: int, log: CheckpointLog, issued, committed
+) -> None:
+    """Issue the revoking statements from a second connection and record both moments.
+
+    Round 2 released the parked write *first* and only then issued this SQL, so "the
+    revocation landed after the write" was equally consistent with the scheduler simply
+    running it later — the review's I9 finding. It is now issued **while the write is
+    parked and holding positions 1-3**, and the caller proves it is still uncommitted
+    before releasing the write.
+
+    On SQLite the first act has to be `BEGIN IMMEDIATE`, not the `UPDATE` itself: a
+    deferred transaction takes SHARED to read before it asks for RESERVED, while a writer
+    trying to `COMMIT` needs EXCLUSIVE — each then holds what the other wants and SQLite
+    answers both with `SQLITE_BUSY` instead of queueing. `BEGIN IMMEDIATE` releases SHARED
+    on a failed attempt and holds nothing while it retries, so this genuinely queues
+    behind the write. On PostgreSQL the `UPDATE` blocks on the row lock directly and holds
+    nothing the write needs, so no such care is required.
+    """
+    statements, _status = REVOCATIONS[kind]
+    with factory() as rival:
+        connection = rival.connection()  # The pool checkout, before the blocking act.
+        dialect = rival.get_bind().dialect.name
+        log.record("revoke", "revoke.sql_issued")
+        issued.set()
+        if dialect == "sqlite" and not connection.connection.driver_connection.in_transaction:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+        for statement in statements:
+            rival.execute(
+                text(statement), {"now": utc_now(), "uid": uid, "pid": pid, "off": False}
+            )
+        rival.commit()
+    log.record("revoke", "revoke.committed")
+    committed.set()
+
+
 def _write_effects(factory, document_id: int, key: str) -> dict:
     """Everything §12.2 says must be absent when a pre-lock revocation refuses a write."""
     with factory() as db:
@@ -846,6 +921,13 @@ def test_s12_2_5b_a_late_revocation_is_serialized_behind_the_write(
     would mean the lock does not hold what §12.2 claims, and this fails rather than
     adapting.
 
+    The construction is what makes that an observation rather than a hope (I9). The
+    revoking statement is issued from a second connection **while the write is parked**,
+    and the arm then waits `BLOCKED_PROBE_SECONDS` for it to commit and requires that it
+    does **not** before releasing the write — so "the revocation landed afterwards"
+    cannot be the scheduler having simply run it later, which is what releasing the write
+    first could never rule out.
+
     On PostgreSQL the logout arm is the one exception §12.2 spells out — `auth_sessions`
     is held by nothing in positions 1-3 — so the expectation is asserted **by dialect**
     and a silent SQLite fallback cannot pass as the PostgreSQL case.
@@ -867,12 +949,14 @@ def test_s12_2_5b_a_late_revocation_is_serialized_behind_the_write(
     results: dict[str, object] = {}
 
     # **Which side of the gate the revocation sits on is the engine's answer, not a
-    # convenience.** Where the locks serialize it, the gate is set *first* so the
-    # revoking statement is provably in flight while the write holds positions 1-3 and
-    # still lands after it — the serialization §12.2 claims. Where they do not (a logout
-    # on PostgreSQL writes only `auth_sessions`, which positions 1-3 do not hold), the
-    # revocation is committed *before* the gate opens, which is the only way to drive the
-    # window `lock_credential` exists to close rather than racing for it.
+    # convenience.** Where the locks serialize it, the revoking statement is issued while
+    # the write is still parked and *proved* to be stuck before the write is released —
+    # that is the serialization §12.2 claims, and it is the half round 2 was missing
+    # (releasing first made "it landed afterwards" indistinguishable from the scheduler
+    # running it later). Where they do not (a logout on PostgreSQL writes only
+    # `auth_sessions`, which positions 1-3 do not hold), the revocation is committed
+    # *before* the gate opens, which is the only way to drive the window
+    # `lock_credential` exists to close rather than racing for it.
     revoke_first = not serialized
 
     def revoke():
@@ -884,9 +968,34 @@ def test_s12_2_5b_a_late_revocation_is_serialized_behind_the_write(
             gate.set()
             log.record("revoke", "lane.finished(0)")
             return
+        issued = threading.Event()
+        committed = threading.Event()
+        applier = threading.Thread(
+            target=_blocking_revocation,
+            args=(factory, kind),
+            kwargs={
+                "pid": pid,
+                "uid": manager_id,
+                "log": log,
+                "issued": issued,
+                "committed": committed,
+            },
+            daemon=True,
+        )
+        applier.start()
+        if not issued.wait(timeout=BARRIER_TIMEOUT):
+            log.record("revoke", "revoke.never_issued")
+        # **The probe, and the whole point of the arm.** The revoking statement is in
+        # flight and the write is still parked holding positions 1-3. A `committed` that
+        # fires inside this window means the lock does not hold what §12.2 claims, so the
+        # timeout is the pass and the event is the failure — recorded either way, then
+        # asserted, so a different valid outcome fails loudly instead of hanging.
+        blocked = not committed.wait(timeout=BLOCKED_PROBE_SECONDS)
+        log.record("revoke", f"revoke.blocked({blocked})")
         gate.set()
-        _apply_revocation(factory, kind, pid=pid, uid=manager_id)
-        log.record("revoke", "revoke.committed")
+        applier.join(timeout=JOIN_TIMEOUT)
+        if applier.is_alive():
+            log.record("revoke", "revoke.applier_alive")
         log.record("revoke", "lane.finished(0)")
 
     threads = [
@@ -931,6 +1040,14 @@ def test_s12_2_5b_a_late_revocation_is_serialized_behind_the_write(
         # (SQLAlchemy's `before_commit`, fired before the `COMMIT` is sent): a statement
         # that was still blocked then cannot have committed before it.
         assert "write.committed" in log.events("write"), log.entries
+        # The revoking SQL really was in flight while this write held the lock...
+        assert "revoke.never_issued" not in log.events("revoke"), log.entries
+        assert "revoke.applier_alive" not in log.events("revoke"), log.entries
+        assert "revoke.blocked(True)" in log.events("revoke"), log.entries
+        assert _strictly_before(
+            log, ("revoke", "revoke.sql_issued"), ("write", "write.commit_issued")
+        ), log.entries
+        # ...and only landed once the write's own `COMMIT` was on its way.
         assert _strictly_before(
             log, ("write", "write.commit_issued"), ("revoke", "revoke.committed")
         ), log.entries
