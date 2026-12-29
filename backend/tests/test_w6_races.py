@@ -287,9 +287,12 @@ class LaneHooks:
 
     One object so every arm records the *same* events in the same places. The round-1
     review's finding was that the only race in this file counted checkpoints without
-    recording commits; `write.perform_done` and `write.committed` are recorded here, the
-    second from SQLAlchemy's own `after_commit`, so "it committed" is the engine saying so
-    rather than the test inferring it from a status code.
+    recording commits; `write.perform_done`, `write.commit_issued` and `write.committed`
+    are recorded here, the last two from SQLAlchemy's own `before_commit`/`after_commit`,
+    so "it committed" is the engine saying so rather than the test inferring it from a
+    status code. Orderings against a lane that was *blocked* are asserted against
+    `write.commit_issued`, because a blocked statement unblocks at the same instant
+    `after_commit` fires and the two Python timestamps are then a scheduling race.
     """
 
     #: Where the barrier sits. `pre_lock` is before `lock_users` (position 1, which every
@@ -319,8 +322,8 @@ class LaneHooks:
     def lane(self) -> str | None:
         return self.lanes.get(threading.get_ident())
 
-    #: Set by `install` so the fixture can take the global `after_commit` listener off
-    #: again: a leaked `Session` listener would record checkpoints for every later test.
+    #: Set by `install` so the fixture can take the two global `Session` listeners off
+    #: again: a leaked listener would record checkpoints for every later test.
     _listener = None
 
     def install(self, monkeypatch) -> None:
@@ -357,17 +360,25 @@ class LaneHooks:
         monkeypatch.setattr(concurrency, "lock_users", hooked_lock_users)
         monkeypatch.setattr(concurrency, "lock_credential", hooked_lock_credential)
 
+        def before_commit(session):
+            lane = self.lane()
+            if lane is not None:
+                self.log.record(lane, "write.commit_issued")
+
         def after_commit(session):
             lane = self.lane()
             if lane is not None:
                 self.log.record(lane, "write.committed")
 
+        event.listen(Session, "before_commit", before_commit)
         event.listen(Session, "after_commit", after_commit)
-        self._listener = after_commit
+        self._listener = (before_commit, after_commit)
 
     def remove(self) -> None:
         if self._listener is not None:
-            event.remove(Session, "after_commit", self._listener)
+            before_commit, after_commit = self._listener
+            event.remove(Session, "before_commit", before_commit)
+            event.remove(Session, "after_commit", after_commit)
             self._listener = None
 
     def _park(self, lane: str) -> None:
@@ -538,9 +549,14 @@ def test_s12_2_1_approve_and_reject_racing_on_one_validator(race_env, lane_hooks
     assert log.order("write.committed") == [winner], log.entries
     assert log.order("barrier.entered") in (["approve", "reject"], ["reject", "approve"])
     if _dialect(factory) == "sqlite":
-        assert _strictly_before(log, (winner, "write.committed"), (loser, "write.locks_acquired")), (
-            log.entries
-        )
+        # Against `write.commit_issued` rather than `write.committed`: the loser's no-op
+        # `UPDATE users` unblocks the instant the winner's `COMMIT` lands on the engine,
+        # so comparing two Python timestamps taken on either side of that same moment is
+        # a scheduling race. `commit_issued` is before the `COMMIT` is sent, so a lane
+        # that was still blocked then was genuinely serialized behind this one.
+        assert _strictly_before(
+            log, (winner, "write.commit_issued"), (loser, "write.locks_acquired")
+        ), log.entries
 
 
 def _dialect(factory) -> str:
@@ -825,9 +841,10 @@ def test_s12_2_5b_a_late_revocation_is_serialized_behind_the_write(
     On SQLite every one of the four — logout included — sits behind the engine write
     lock, so the revoking statement **waits until this write commits**: the write succeeds
     (one revision, one audit row, `version` bumped once), the revocation lands immediately
-    after and the *next* request from that caller is refused. The log must show
-    `write.committed` before `revoke.committed`; a revocation that committed first would
-    mean the lock does not hold what §12.2 claims, and this fails rather than adapting.
+    after and the *next* request from that caller is refused. The log must show this
+    write's commit **issued** before `revoke.committed`; a revocation that committed first
+    would mean the lock does not hold what §12.2 claims, and this fails rather than
+    adapting.
 
     On PostgreSQL the logout arm is the one exception §12.2 spells out — `auth_sessions`
     is held by nothing in positions 1-3 — so the expectation is asserted **by dialect**
@@ -904,8 +921,18 @@ def test_s12_2_5b_a_late_revocation_is_serialized_behind_the_write(
 
     if serialized:
         assert results["write"].status_code == 200, results["write"].text
+        # **The ordering has to be a database fact, not a thread-scheduling race.**
+        # `write.committed` and `revoke.committed` are both recorded by Python *after*
+        # their `COMMIT`s return, and the blocked revoking statement unblocks the instant
+        # this write's `COMMIT` lands on the server — so their relative timestamps are a
+        # coin toss under load, and asserting on them made this arm flaky on PostgreSQL.
+        # What the lock actually guarantees is that the revocation could not commit
+        # **inside the window**, so the fixed point is `write.commit_issued`
+        # (SQLAlchemy's `before_commit`, fired before the `COMMIT` is sent): a statement
+        # that was still blocked then cannot have committed before it.
+        assert "write.committed" in log.events("write"), log.entries
         assert _strictly_before(
-            log, ("write", "write.committed"), ("revoke", "revoke.committed")
+            log, ("write", "write.commit_issued"), ("revoke", "revoke.committed")
         ), log.entries
         with factory() as db:
             assert (
