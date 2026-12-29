@@ -211,6 +211,27 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
         : target.label,
   });
 
+  /**
+   * Does this answer still belong to the dialog that is open?
+   *
+   * Every write on this screen closes the *same* dialog on success, and that
+   * dialog serves three operations — so "my request landed" is not on its own a
+   * licence to close whatever is on screen now. The generation answers it
+   * wherever the key can see the move (revision 3's decision to revision 4's),
+   * but `null` between two selections is read as unchanged on purpose, so it
+   * cannot see a move from one *kind* to another: an upload left hanging, the
+   * compact breakpoint closing its dialog, the window widened and a decision
+   * opened on revision 4 — the upload lands and takes that confirmation with it.
+   *
+   * Asked here rather than keyed into `identity`, because the key is also what
+   * holds the sentence: making every kind of dialog a new episode would clear a
+   * refusal's own explanation off the panel notice the moment the person opened
+   * something else. This closes the dialog only when it is still the one the
+   * request was pressed in, and keeps everything else exactly as it was.
+   */
+  const stillOpenOn = (kind: "revision" | "decision" | "restore", revisionId?: number) =>
+    dialog !== null && dialog.kind === kind && (dialog.kind === "revision" || dialog.revision.id === revisionId);
+
   const upload = useDeliveryWrite<{ file: File; note: string }, DocumentWithRevision>({
     run: (body, ctx) =>
       documentsApi.uploadRevision(projectId, documentId, body, {
@@ -228,7 +249,9 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
     describe: documentMessage,
     staleAfter: documentReadsStale,
     conceals: documentRefusalConceals,
-    onSuccess: () => setDialog(null),
+    /* Only the dialog this upload was pressed in — see `stillOpenOn`. Its key
+       is the document, which cannot see a move to a decision or a restore. */
+    onSuccess: () => { if (stillOpenOn("revision")) setDialog(null); },
   });
 
   const decide = useDeliveryWrite<
@@ -255,7 +278,9 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
     describe: documentMessage,
     staleAfter: documentReadsStale,
     conceals: documentRefusalConceals,
-    onSuccess: () => setDialog(null),
+    /* The dialog may have moved to another kind on the same revision, which the
+       key reads as unchanged — see `stillOpenOn`. */
+    onSuccess: (_result, { revision }) => { if (stillOpenOn("decision", revision.id)) setDialog(null); },
   });
 
   const restore = useDeliveryWrite<{ revision: RevisionRead; note: string }, DocumentWithRevision>({
@@ -278,7 +303,9 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
     describe: documentMessage,
     staleAfter: documentReadsStale,
     conceals: documentRefusalConceals,
-    onSuccess: () => setDialog(null),
+    /* As the decision above: this dialog serves three operations and the key
+       sees a move only within one of them — see `stillOpenOn`. */
+    onSuccess: (_result, { revision }) => { if (stillOpenOn("restore", revision.id)) setDialog(null); },
   });
 
   const archive = useDeliveryWrite<{ archived: boolean }, DocumentOnly>({

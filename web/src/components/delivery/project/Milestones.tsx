@@ -396,6 +396,40 @@ function MilestoneDialog({
   const existing = target !== null && target !== "new" ? target : null;
 
   /**
+   * Which selection this one dialog is open on — the create's target as much as
+   * the project is.
+   *
+   * A create names the collection it creates into, and that is still true; what
+   * it left out is that its completion acts on *this dialog*, which serves the
+   * edit of every milestone as well. The audit's repro: press Create milestone,
+   * leave the response hanging, let the compact breakpoint close the editor,
+   * widen the window again, open milestone 51 and start typing. The create was
+   * still in the generation it was pressed in, because the project never
+   * changed — so its `onSuccess`, which is `onClose()`, closed 51's editor over
+   * the person's own draft, exactly as the symmetrical case closed the create
+   * dialog before `editedIdentity` named the edited row.
+   *
+   * `null` — no dialog at all — is read as *unchanged*, like every other absent
+   * selection: the breakpoint closure is not the person navigating, and a
+   * refusal that withdrew the action it refused closed this dialog itself.
+   * Pressing New milestone again is `"new"` once more, which is the same
+   * generation deliberately: the dialog it reopens is busy for as long as the
+   * first create is out (`pending` below holds the fields read-only and refuses
+   * Save), so there is no second draft of a person's for a late answer to close.
+   */
+  const selection: number | "new" | null = target === null ? null : creating ? "new" : existing?.id ?? null;
+  /**
+   * The create's own target: the project, and the dialog it belongs to.
+   *
+   * The label stays the project's — a create has no row of its own to be named
+   * by, and this is what a notice on a screen it outlives calls it.
+   */
+  const createIdentity: WriteTarget = {
+    key: [...identity.key, "milestone", selection],
+    label: identity.label,
+  };
+
+  /**
    * The draft, seeded from the row being edited and pinned to the version that
    * row was at — once per target, so a refetch under an open dialog throws away
    * neither what is being typed nor the version it was typed against.
@@ -431,11 +465,12 @@ function MilestoneDialog({
     run: (body, ctx) => deliveryApi.createMilestone(projectId, body, { idempotencyKey: ctx.idempotencyKey }),
     invalidate: () => projectReadKeys(projectId),
     projectId,
-    /* A create has no row of its own yet, so it is named by the collection it
-       creates into: this dialog is mounted for as long as the screen is, and a
-       draft typed under project 41 must not post against 42 or carry 41's
-       refusal onto it. */
-    identity,
+    /* The collection it creates into *and* the dialog it was pressed in — see
+       `createIdentity`. This dialog is mounted for as long as the screen is, so
+       a draft typed under project 41 must not post against 42 or carry 41's
+       refusal onto it, and a create still out when the editor moves to a
+       milestone must not close that editor when it lands. */
+    identity: createIdentity,
     // `createAction` is the project record's own `milestone.create` as the last
     // read left it — the caller re-reads it on every render, so a withdrawal
     // refuses the create *and* its retry here, not only the button above.

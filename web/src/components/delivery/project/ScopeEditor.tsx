@@ -105,13 +105,39 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
    * open task Y's dialog. Y inherited X's sentence and X's Try again. Closing
    * leaves this member `null`, which the hook reads as *unchanged*, so the
    * breakpoint closure itself does not erase the explanation.
+   *
+   * `"baseline"` is a selection of its **own**, not that absence. Folding the
+   * two together left a task's write in the generation it was pressed in while
+   * the dialog had moved on to the baseline: start task 311's scope change,
+   * narrow past the breakpoint, widen, open Set baseline — and 311's answer
+   * arrives into a live generation, where its `onSuccess` (`closeDialog()`)
+   * closes the baseline dialog the person is writing a reason in.
    */
+  const dialogSelection: number | "baseline" | null =
+    intent === null ? null : intent.kind === "baseline" ? "baseline" : intent.taskId;
+
   const taskIdentity = {
-    key: [...guardKeys.project(projectId), "task", intent !== null && intent.kind !== "baseline" ? intent.taskId : null],
+    key: [...guardKeys.project(projectId), "scope", dialogSelection],
     /* The project *and* the task, like the key. A bare task title has nothing
        to place it against on the screen a failure outlives, and a bare project
        name is true of every press this editor makes. */
     label: intentTask ? rowLabel(identity.label, intentTask.title) : identity.label,
+  };
+
+  /**
+   * The baseline's target: the project it is taken on, and the dialog it was
+   * pressed in.
+   *
+   * The baseline *is* the project's own record — that is what `If-Match` and
+   * `guards` name, and the label stays the project's because there is no row to
+   * name it by. The key carries the dialog selection for the reason
+   * `taskIdentity` does: this write's completion closes a dialog that by then
+   * may be collecting a reason for a task. The mirror of the repro above is the
+   * same sentence with the names swapped.
+   */
+  const baselineIdentity = {
+    key: [...guardKeys.project(projectId), "scope", dialogSelection],
+    label: identity.label,
   };
 
   const baseline = useDeliveryWrite<{ reason: string }, unknown>({
@@ -122,7 +148,7 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
       }),
     invalidate: () => projectReadKeys(projectId),
     projectId,
-    identity,
+    identity: baselineIdentity,
     authority: () => project.data?.allowed_actions?.["scope.baseline_set"],
     // Guarded on the project row, like the project's own patch.
     guards: () => guardKeys.project(projectId),

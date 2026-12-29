@@ -18,7 +18,7 @@
  * delivery read, a 403/404 buries the projects area, a pending password change
  * routes away, and a session change clears the cache exactly as it does for W3.
  */
-import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { QueryClient } from "@tanstack/react-query";
 
@@ -1850,8 +1850,24 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
    * object the request named, which is still a fact however far the screen has
    * since navigated — the same rule the documents binary read's generation
    * keeps.
+   *
+   * This ref is the **committed** generation, which is the only one a request
+   * in flight may be measured against: it moves in `reset()`, which is an event
+   * and therefore a thing that happened, and otherwise only in the layout
+   * effect below, once the render that opened the new episode has committed.
+   * See `episode`.
    */
   const generationRef = useRef(0);
+  /**
+   * Where a new generation's number comes from.
+   *
+   * An allocator rather than an increment of the committed one, because a
+   * render may ask for a number and then never commit — React replays a render
+   * it threw away, and a transition render may be abandoned altogether. Those
+   * numbers are simply never used by anything; what a generation has to be is
+   * *different*, never consecutive.
+   */
+  const nextGenerationRef = useRef(0);
   // Read through refs so `submit` stays stable across renders: a control that
   // holds focus while pending must not be re-created mid-press.
   const runRef = useRef(run);
@@ -1923,14 +1939,24 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
    * would clear, because the comparison now says there is nothing to clear.
    * Through state, the new record and the dropped display commit together or not
    * at all. `DocumentRecord` pins its open dialog the same way.
+   *
+   * The **generation travels with it, in the same state**, for the half of that
+   * reason that is easier still to get wrong. A render that asks for a new
+   * episode may never commit: React throws a render away and replays it, and a
+   * transition render that suspends may be abandoned entirely — the person
+   * started walking to record 42, the walk never happened, and they are still
+   * reading 41. A generation written into a ref during that render survives the
+   * render that produced it, so the save still out on 41 came back to a hook
+   * that had moved on without it: its answer was discarded as superseded and
+   * `status` stayed `pending` for good, with Save disabled on a record nothing
+   * was saving. So the number is allocated here and *published* to the requests
+   * in flight only by the layout effect below, which runs when this render
+   * commits and not otherwise.
    */
-  const [target, setTarget] = useState(identity.key);
-  const resolvedTarget = resolveTarget(target, identity.key);
-  if (!sameTarget(target, resolvedTarget)) {
-    setTarget(resolvedTarget);
-    /* Re-bumped if this render is discarded and replayed, which is harmless:
-       what a generation has to be is *different*, not consecutive. */
-    generationRef.current += 1;
+  const [episode, setEpisode] = useState(() => ({ target: identity.key, generation: 0 }));
+  const resolvedTarget = resolveTarget(episode.target, identity.key);
+  if (!sameTarget(episode.target, resolvedTarget)) {
+    setEpisode({ target: resolvedTarget, generation: (nextGenerationRef.current += 1) });
     setStatus("idle");
     setError(null);
     setData(null);
@@ -1939,6 +1965,17 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
        under a Try again that would re-send that record's request. */
     setOutcomes([]);
   }
+  /**
+   * The new episode, told to the requests in flight — once it has committed.
+   *
+   * A layout effect rather than an ordinary one: effects that run after paint
+   * are scheduled, and a response settling in between would be published into
+   * the display this render has just cleared. The commit phase is one
+   * synchronous block, so nothing can settle between the render above and this.
+   */
+  useLayoutEffect(() => {
+    if (episode.generation !== generationRef.current) generationRef.current = episode.generation;
+  }, [episode.generation]);
 
   const scope = readScope(DELIVERY_NAMESPACE, user, preview, "projects");
   const floors = floorsOf(client);
@@ -2212,8 +2249,13 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
 
   const reset = useCallback(() => {
     // Whatever is already in flight belongs to the state being cleared, so it
-    // loses its right to publish here — see `generationRef`.
-    generationRef.current += 1;
+    // loses its right to publish here — see `generationRef`. Published to the
+    // requests in flight at once, unlike an identity change: this is an event,
+    // so it is a thing that happened rather than a render that may yet be
+    // thrown away, and a response may settle before React has re-rendered.
+    const opened = (nextGenerationRef.current += 1);
+    generationRef.current = opened;
+    setEpisode((prev) => ({ target: prev.target, generation: opened }));
     intentRef.current = null;
     setStatus("idle");
     setError(null);
@@ -2230,6 +2272,13 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
    * safe here because nothing else ever sees it: the intent is written in the
    * same tick as the `status`/`error` change that caused this render, so there
    * is no state this could be a frame behind.
+   *
+   * The generation it compares against is this render's — `episode.generation`,
+   * not the committed `generationRef` — because this is a statement about what
+   * the render it belongs to would draw. During the render that first sees a new
+   * record the two differ by design: the committed one still belongs to the
+   * request in flight on the record that has left, and this one already belongs
+   * to the record on screen. A render that never commits draws nothing.
    */
   const canRetry =
     !blocked &&
@@ -2238,7 +2287,7 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
     // is still about the record it named — but the *offer* does not travel with
     // it. A Try again on project 42 that re-sends project 41's `PATCH` under
     // 41's key is not a press 42's reader may be invited to make.
-    intentRef.current.generation === generationRef.current &&
+    intentRef.current.generation === episode.generation &&
     isActionLive(authority(intentRef.current.vars));
 
   /**
@@ -2264,7 +2313,7 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
     retry: () => perform(entry.intent),
     canRetry:
       !blocked &&
-      entry.intent.generation === generationRef.current &&
+      entry.intent.generation === episode.generation &&
       isActionLive(authority(entry.intent.vars)),
   }));
 
