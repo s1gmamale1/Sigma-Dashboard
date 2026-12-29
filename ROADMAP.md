@@ -584,14 +584,11 @@ export work, and nothing can be silently rewritten.
 
 ### Deliverables
 
-- `backend/app/platform/documents/` — revisions, approvals, restore, download, export and the
-  published `allowed_actions` map (Leonardo, **Built**), plus the `contracts/` regeneration and the
-  Documents section of `docs/API.md` (**Built**).
-- `backend/app/document_storage.py` + models + migration `0007` — upload validation, re-encoding and
-  ZIP serialization (Donatello, **Built**).
-- Documents tab in the project workspace (Michelangelo, **Spec-only**).
-- Retention and export format in `docs/plans/w6-documents.md` §8-§9 (**Built** as implemented;
-  purge stays Spec-only per owner decision D7).
+- `backend/app/platform/documents/` — revisions, approvals, restore, export (Leonardo, new,
+  proposed path).
+- Storage layer + upload validation and re-encoding (Donatello, new, proposed path).
+- Documents tab in the project workspace (Michelangelo, new, proposed path).
+- Retention/export format note in `docs/plans/w6-documents.md` (new, proposed path).
 
 ### Why now
 
@@ -601,10 +598,8 @@ as blocked on P3 plus scoped service clients (`docs/platform/STATUS.md:38`).
 
 ### Scope
 
-1. **Leonardo** — immutable revision model: new revisions append, never mutate, and the latest
-   revision is `MAX(revision_no)` rather than a mutable pointer (the plan's §3.1 dropped the
-   pointer, which removes every race on it). Approvals are recorded against a specific revision id,
-   never against "the document".
+1. **Leonardo** — immutable revision model: new revisions append, never mutate; the current revision
+   is a pointer. Approvals are recorded against a specific revision id, never against "the document".
 2. **Leonardo** — restore creates a new revision that reinstates old content rather than deleting
    history; export produces a verifiable bundle.
 3. **Leonardo** — every approval, restore and export is audited with actor, revision and timestamp,
