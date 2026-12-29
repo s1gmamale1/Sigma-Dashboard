@@ -31,6 +31,7 @@ import pytest
 from starlette.requests import Request
 
 from backend.app import document_storage as storage
+from backend.app.platform.delivery.errors import DeliveryError
 from backend.app.platform.documents import limits
 from backend.app.platform.documents import multipart as multipart_mod
 from backend.tests._w4_helpers import (  # noqa: PLC0414 -- pytest fixture exports
@@ -612,8 +613,15 @@ class FixedChunks(LazyBody):
             yield self.payload[offset : offset + self.chunk_size]
 
 
-def _crossing_body(*, preamble: int, filler: int) -> bytes:
-    """One envelope whose `file` part carries `filler` bytes behind `preamble` junk.
+def _crossing_frame(*, preamble: int = 0) -> tuple[bytes, bytes]:
+    """The framing **before** the `file` part's body, and the framing after it.
+
+    Split rather than returned whole because the two limits are measured from different
+    places: the per-type cap counts from the first body byte, so the envelope ceiling has
+    to be expressed relative to `len(before)` and **never** include the closing framing
+    (r3 I1 — the earlier arithmetic charged the 23 closing bytes to the body, which put
+    the part's crossing byte four bytes *ahead* of the envelope's in the arm that claimed
+    the opposite).
 
     The RFC 2046 preamble — everything before the first delimiter — is discarded by the
     parser but **counted** toward the envelope total, so it is the one knob that moves
@@ -623,19 +631,28 @@ def _crossing_body(*, preamble: int, filler: int) -> bytes:
     head, _ = multipart(
         b"", filename="payload.bin", media_type="text/plain", title=None, closing=False
     )
+    # `multipart(b"", closing=False)` ends with the empty body plus its CRLF; dropping
+    # that CRLF leaves the framing that ends exactly where the body begins.
     assert head.endswith(b"\r\n")
-    return (
-        b"P" * preamble
-        + head[:-2]
-        + b"\x20" * filler
-        + b"\r\n"
-        + f"--{BOUNDARY}--\r\n".encode()
-    )
+    return b"P" * preamble + head[:-2], b"\r\n" + f"--{BOUNDARY}--\r\n".encode()
+
+
+def _crossing_body(*, preamble: int, filler: int) -> bytes:
+    """One envelope whose `file` part carries `filler` bytes behind `preamble` junk."""
+    before, after = _crossing_frame(preamble=preamble)
+    return before + b"\x20" * filler + after
 
 
 #: The `text/plain` cap both I1 arms run under. Small enough that a one-byte-at-a-time
 #: arm is instant; the arithmetic is the 20 MiB / 21037056 pair's, scaled down.
 TINY_CAP = 100
+
+#: The delimiter the parser matches on, and the chunk sizes every I1 arm is driven at.
+#: `len(needle) ± 1` is in the list because the old parser withheld exactly `len(needle)`
+#: bytes: a chunk that straddles that length is where a fixed-tail bug shows.
+_NEEDLE_BYTES = len(b"\r\n--" + BOUNDARY.encode())
+CHUNK_SIZES = (1, 7, _NEEDLE_BYTES - 1, _NEEDLE_BYTES + 1, 10_000)
+CHUNK_IDS = ("one", "odd", "needle-1", "needle+1", "whole")
 
 
 def _tiny_caps(monkeypatch, *, slack: int) -> tuple[int, int]:
@@ -643,52 +660,258 @@ def _tiny_caps(monkeypatch, *, slack: int) -> tuple[int, int]:
 
     Both numbers are read at call time — `storage.MAX_INPUT_BYTES` in `_begin_part`,
     `limits.REQUEST_MAX_BYTES` in `feed` — so this moves the two crossing points relative
-    to each other without touching the parser. The ceiling is measured **from the end of
-    the framing**, because the framing itself is already ~112 bytes: a ceiling quoted as
-    a bare number would silently put the envelope's byte first in both arms.
+    to each other without touching the parser.
+
+    **The ceiling is measured from the first body byte**, so `slack` *is* the distance
+    between the two crossing points: the part's refusal fires on body byte `cap + 1`,
+    i.e. request byte `len(before) + cap + 1`, and the envelope's on request byte
+    `len(before) + cap + slack + 1`. So `slack <= 0` means the envelope's byte comes
+    first (at `slack == 0` they fall on the same byte, and `feed` hands the parser only
+    the bytes at or below the ceiling, so the part never sees its crossing byte) and
+    `slack >= 1` means the part's does. Both arms below drive the boundary case.
     """
     monkeypatch.setitem(storage.MAX_INPUT_BYTES, "text/plain", TINY_CAP)
-    envelope_cap = len(_crossing_body(preamble=0, filler=0)) + TINY_CAP + slack
+    before, _after = _crossing_frame()
+    envelope_cap = len(before) + TINY_CAP + slack
     monkeypatch.setattr(limits, "REQUEST_MAX_BYTES", envelope_cap)
     return TINY_CAP, envelope_cap
 
 
-@pytest.mark.parametrize("chunk_size", [1, 7, 10_000], ids=["one", "odd", "whole"])
+@pytest.mark.parametrize("chunk_size", CHUNK_SIZES, ids=CHUNK_IDS)
+@pytest.mark.parametrize("slack", [-20, -1, 0], ids=["far", "one", "tie"])
 def test_i1_the_envelope_wins_when_its_byte_comes_first_whatever_the_chunking(
-    upload_env, streamed, monkeypatch, chunk_size
+    upload_env, streamed, monkeypatch, chunk_size, slack
 ):
-    """The envelope's 151st byte precedes the part's 101st, so the answer is
-    `REQUEST_TOO_LARGE` — **and stays it** when the whole body arrives in one chunk.
+    """The envelope's refused byte is at or before the part's, so the answer is
+    `REQUEST_TOO_LARGE` — **and stays it** at every chunk size, one byte at a time
+    included.
 
-    Before the fix, `feed` drained an entire chunk before judging the envelope, so a
-    single large chunk let the later per-type refusal overtake the earlier envelope
-    overflow and the same bytes answered `DOCUMENT_TOO_LARGE`.
+    Before the round-2 fix, `feed` drained an entire chunk before judging the envelope,
+    so a single large chunk let the later per-type refusal overtake the earlier envelope
+    overflow. `slack = -1` and `slack = 0` are the crossing point itself: one byte either
+    way flips the expected code, which is what makes the pair an ordering test rather than
+    a restatement of whichever code the parser happens to produce.
     """
     client, _db, settings, pid = upload_env
-    # The envelope ends 20 bytes *before* the part cap would be crossed.
-    cap, envelope_cap = _tiny_caps(monkeypatch, slack=-20)
-    payload = _crossing_body(preamble=0, filler=cap + 40)
+    cap, envelope_cap = _tiny_caps(monkeypatch, slack=slack)
+    payload = _crossing_body(preamble=0, filler=cap + 100)
     body = FixedChunks(payload, chunk_size)
-    response = _send(client, settings, pid, streamed, body, key=f"i1-env-{chunk_size}")
+    response = _send(client, settings, pid, streamed, body, key=f"i1-env-{slack}-{chunk_size}")
     refusal = envelope(response, 413, code="REQUEST_TOO_LARGE")
     assert refusal["error"]["details"] == {"request_max_bytes": envelope_cap}
     assert response.headers.get("Connection") == "close"
 
 
-@pytest.mark.parametrize("chunk_size", [1, 7, 10_000], ids=["one", "odd", "whole"])
+@pytest.mark.parametrize("chunk_size", CHUNK_SIZES, ids=CHUNK_IDS)
+@pytest.mark.parametrize("slack", [1, 40], ids=["one", "far"])
 def test_i1_the_per_type_cap_still_wins_when_its_byte_comes_first(
-    upload_env, streamed, monkeypatch, chunk_size
+    upload_env, streamed, monkeypatch, chunk_size, slack
 ):
     """The mirror arm, so the fix cannot be "always prefer the envelope": here the
-    envelope sits 40 bytes past the part cap, so the part's own `cap + 1` byte arrives
-    first and the answer is `DOCUMENT_TOO_LARGE`, again at every chunk size."""
+    envelope sits past the part cap, so the part's own `cap + 1` byte arrives first and
+    the answer is `DOCUMENT_TOO_LARGE`, again at every chunk size.
+
+    `slack = 1` is the regression: a parser that withholds a fixed `len(needle)` tail
+    charges the part 21 bytes late, so **it answers `REQUEST_TOO_LARGE` here** — the
+    envelope byte it had not yet reached when the part cap was already crossed.
+    """
     client, _db, settings, pid = upload_env
-    cap, _envelope_cap = _tiny_caps(monkeypatch, slack=40)
-    payload = _crossing_body(preamble=0, filler=cap + 80)
+    cap, _envelope_cap = _tiny_caps(monkeypatch, slack=slack)
+    payload = _crossing_body(preamble=0, filler=cap + 100)
     body = FixedChunks(payload, chunk_size)
-    response = _send(client, settings, pid, streamed, body, key=f"i1-cap-{chunk_size}")
+    response = _send(client, settings, pid, streamed, body, key=f"i1-cap-{slack}-{chunk_size}")
     refusal = envelope(response, 413, code="DOCUMENT_TOO_LARGE")
     assert refusal["error"]["details"] == {"max_bytes": cap}
+    assert response.headers.get("Connection") == "close"
+
+
+# --------------------------------------------------------------------------- #
+# Round-3 I1/I2 — the scanner itself, at every chunk size, with no route in the way
+# --------------------------------------------------------------------------- #
+
+
+def _scan(payload: bytes, chunk_size: int, *, allow_title: bool = True) -> str | None:
+    """Feed one byte sequence to a fresh scanner and return the refusal code, or `None`.
+
+    Driven straight at `MultipartScanner` rather than through the route: the property
+    under test is a property of the parser (the same bytes produce the same refusal at
+    every chunk size), and a route-level arm also pays for authorization, a project and a
+    database on every one of them.
+    """
+    scanner = multipart_mod.MultipartScanner(BOUNDARY.encode(), allow_title=allow_title)
+    try:
+        for offset in range(0, len(payload), chunk_size):
+            scanner.feed(payload[offset : offset + chunk_size])
+        scanner.finish()
+    except DeliveryError as exc:
+        return exc.code
+    return None
+
+
+def test_i1_the_part_cap_fires_on_the_byte_that_crosses_it(monkeypatch):
+    """**The regression for "do not withhold bytes already identifiable as content".**
+
+    Fed one byte at a time, the refusal must land on body byte `cap + 1` — not `cap + 1 +
+    len(needle)`, which is where a parser holding a fixed delimiter-length tail back
+    charges it. The spaces in this body can never begin `\\r\\n--boundary`, so every one
+    of them is identifiable as content the moment it arrives.
+    """
+    monkeypatch.setitem(storage.MAX_INPUT_BYTES, "text/plain", TINY_CAP)
+    before, after = _crossing_frame()
+    payload = before + b"\x20" * (TINY_CAP + 60) + after
+    scanner = multipart_mod.MultipartScanner(BOUNDARY.encode(), allow_title=True)
+
+    fed = 0
+    with pytest.raises(DeliveryError) as refusal:
+        for index in range(len(payload)):
+            # Counted *before* the call, so the byte the refusal was raised on is
+            # included: it is the one the assertion below is about.
+            fed += 1
+            scanner.feed(payload[index : index + 1])
+    assert refusal.value.code == "DOCUMENT_TOO_LARGE"
+    assert refusal.value.details == {"max_bytes": TINY_CAP}
+    assert fed == len(before) + TINY_CAP + 1, (
+        f"refused after {fed - len(before)} body bytes, expected {TINY_CAP + 1}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("what", "slack", "expected"),
+    [
+        ("envelope first", -1, "REQUEST_TOO_LARGE"),
+        ("same byte", 0, "REQUEST_TOO_LARGE"),
+        ("part cap first", 1, "DOCUMENT_TOO_LARGE"),
+        ("part cap well first", 40, "DOCUMENT_TOO_LARGE"),
+    ],
+)
+def test_i1_the_refusal_is_identical_at_every_chunk_size(monkeypatch, what, slack, expected):
+    """§5.4's chunk-invariance, stated as the property it is: one byte sequence, five
+    chunk sizes — 1, an odd number, `len(needle) ± 1` and the whole body — and **one**
+    refusal code. A parser whose withheld tail is a fixed length answers differently at
+    the sizes that straddle it."""
+    cap, _envelope_cap = _tiny_caps(monkeypatch, slack=slack)
+    payload = _crossing_body(preamble=0, filler=cap + 100)
+    answers = {size: _scan(payload, size) for size in CHUNK_SIZES}
+    assert set(answers.values()) == {expected}, (what, answers)
+
+
+def test_i1_a_body_ending_in_a_delimiter_prefix_is_still_charged_once_it_is_content():
+    """The other half of "minimal": a trailing run that *could* still be the delimiter is
+    legitimately withheld, and is charged the instant the next byte says it is not.
+
+    Four tails — none, `\\r`, `\\r\\n`, `\\r\\n--` — each followed by the one byte that
+    crosses the cap. The cap is set so that the crossing byte is the last one, so a
+    parser that withheld too much would never charge it at all and the body would be
+    accepted.
+    """
+    before, after = _crossing_frame()
+    for tail in (b"", b"\r", b"\r\n", b"\r\n--"):
+        payload = before + b"\x20" * 8 + tail + b"\x20" + after
+        # Exactly one byte under what this body carries before its closing delimiter.
+        cap = 8 + len(tail)
+        for size in CHUNK_SIZES:
+            scanner = multipart_mod.MultipartScanner(BOUNDARY.encode(), allow_title=True)
+            original = dict(storage.MAX_INPUT_BYTES)
+            storage.MAX_INPUT_BYTES["text/plain"] = cap
+            try:
+                refusal = None
+                try:
+                    for offset in range(0, len(payload), size):
+                        scanner.feed(payload[offset : offset + size])
+                    scanner.finish()
+                except DeliveryError as exc:
+                    refusal = exc.code
+            finally:
+                storage.MAX_INPUT_BYTES.clear()
+                storage.MAX_INPUT_BYTES.update(original)
+            assert refusal == "DOCUMENT_TOO_LARGE", (tail, size, refusal)
+
+
+# --------------------------------------------------------------------------- #
+# Round-3 I2 — `MAX_PART_HEADER_BYTES` binds a complete header too
+# --------------------------------------------------------------------------- #
+
+#: The bound both I2 arms run under, so the payloads stay a few hundred bytes. Read at
+#: call time in `_drain`, exactly as the two size caps are.
+HEADER_BOUND = 200
+
+
+def _headered_body(header_bytes: int, *, media_type: str = "text/plain") -> bytes:
+    """One envelope whose `file` part header block is **exactly** `header_bytes` long.
+
+    "The header block" is what the parser measures: every header line joined by CRLF,
+    *without* the trailing CRLF that belongs to the `\\r\\n\\r\\n` terminator. The padding
+    rides on an extra header rather than on the filename, so the length is a property of
+    the block and not of §4.4's filename rules.
+    """
+    lines = [
+        'Content-Disposition: form-data; name="file"; filename="payload.bin"',
+        f"Content-Type: {media_type}",
+        "X-Pad: ",
+    ]
+    raw = "\r\n".join(lines)
+    padding = header_bytes - len(raw)
+    assert padding >= 0, f"{header_bytes} is shorter than the minimum header block"
+    raw += "p" * padding
+    assert len(raw) == header_bytes
+    return (
+        f"--{BOUNDARY}\r\n".encode()
+        + raw.encode()
+        + b"\r\n\r\n"
+        + b"body"
+        + b"\r\n"
+        + f"--{BOUNDARY}--\r\n".encode()
+    )
+
+
+def test_i2_an_over_long_part_header_is_refused_whole_as_well_as_split(monkeypatch):
+    """**The I2 regression.** The bound used to be checked only while the terminator was
+    still absent, so a header delivered **complete** walked straight past it while the
+    identical header split across two reads was refused — a result that depended on the
+    client's chunking, which §5.4 forbids outright. One byte over the bound is
+    `MULTIPART_INVALID` at every chunk size, the whole body included."""
+    monkeypatch.setattr(limits, "MAX_PART_HEADER_BYTES", HEADER_BOUND)
+    payload = _headered_body(HEADER_BOUND + 1)
+    answers = {size: _scan(payload, size) for size in CHUNK_SIZES}
+    assert set(answers.values()) == {"MULTIPART_INVALID"}, answers
+
+
+def test_i2_a_part_header_at_the_bound_is_accepted_at_every_chunk_size(monkeypatch):
+    """The other direction, and the other half of the same chunk-dependence: a header of
+    exactly `MAX_PART_HEADER_BYTES` is inside the bound, so it must be **accepted** — and
+    it used to be refused when fed one byte at a time, because the incomplete-header
+    check counted the terminator's own bytes against the header's bound."""
+    monkeypatch.setattr(limits, "MAX_PART_HEADER_BYTES", HEADER_BOUND)
+    payload = _headered_body(HEADER_BOUND)
+    answers = {size: _scan(payload, size) for size in CHUNK_SIZES}
+    assert set(answers.values()) == {None}, answers
+
+
+def test_i2_the_route_answers_the_framing_422_for_a_complete_over_long_header(
+    upload_env, monkeypatch
+):
+    """The same refusal through the route, since `TestClient` hands the whole body over
+    in one message — which is precisely the path that bypassed the bound."""
+    client, _db, settings, pid = upload_env
+    monkeypatch.setattr(limits, "MAX_PART_HEADER_BYTES", HEADER_BOUND)
+    response = client.post(
+        f"{PREFIX}/{pid}/documents",
+        content=_headered_body(HEADER_BOUND + 1),
+        headers=upload_headers(
+            settings,
+            "admin",
+            content_type=f"multipart/form-data; boundary={BOUNDARY}",
+            key="i2-complete",
+        ),
+    )
+    refusal = envelope(response, 422, code="MULTIPART_INVALID")
+    assert refusal["error"]["details"]["errors"] == [
+        {
+            "loc": ["body", "file"],
+            "msg": "a multipart part header is too long",
+            "type": "multipart.framing",
+        }
+    ]
     assert response.headers.get("Connection") == "close"
 
 

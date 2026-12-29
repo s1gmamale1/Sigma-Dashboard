@@ -105,6 +105,22 @@ def parse_content_type(raw: str | None) -> bytes:
         ) from exc
 
 
+def _partial_prefix(buffer: bytearray | bytes, needle: bytes) -> int:
+    """Length of the longest suffix of `buffer` that is a **proper** prefix of `needle`.
+
+    The one piece of arithmetic behind both "first observed wins" rules (I1, I2): those
+    trailing bytes are the only ones a later byte could still turn into `needle`, so they
+    are the only ones that may be withheld from the part's size or from the part-header
+    bound. A full match is never considered here — the caller searched for one first and
+    would have consumed it.
+    """
+    limit = min(len(needle) - 1, len(buffer))
+    for size in range(limit, 0, -1):
+        if buffer[len(buffer) - size :] == needle[:size]:
+            return size
+    return 0
+
+
 def _framing_error(message: str) -> Exception:
     return limits.multipart_invalid(
         [limits.multipart_field_error(FILE_PART, message, "multipart.framing")]
@@ -126,9 +142,13 @@ class MultipartScanner:
 
     State machine over one buffer: *preamble* (discard until the first delimiter),
     *delimiter* (decide `--` end vs `\\r\\n` next part), *headers* (to the blank
-    line), *body* (to `\\r\\n--boundary`). In the body state the buffer always keeps
-    the last `len(delimiter) + 1` bytes back, because a delimiter can be split across
-    two chunks and a body byte emitted early can never be taken back.
+    line), *body* (to `\\r\\n--boundary`). In the body state the buffer withholds
+    exactly the **minimal possible delimiter prefix** — the longest trailing run that
+    could still turn into `\\r\\n--boundary` — because a body byte emitted early can
+    never be taken back, while a byte withheld that is already identifiable as content
+    delays the limit it should have been charged against (I1). The part-header bound is
+    the same arithmetic (I2): a byte that cannot still be the header terminator is a
+    header byte, whether the terminator has arrived or not.
     """
 
     def __init__(self, boundary: bytes, *, allow_title: bool) -> None:
@@ -216,9 +236,20 @@ class MultipartScanner:
             elif self._state == "headers":
                 index = self._buffer.find(_HEADER_TERMINATOR)
                 if index < 0:
-                    if len(self._buffer) > limits.MAX_PART_HEADER_BYTES:
+                    # Only the bytes that cannot still *be* the terminator are header
+                    # bytes; the rest are withheld exactly as a body's are (I2).
+                    pending = len(self._buffer) - _partial_prefix(
+                        self._buffer, _HEADER_TERMINATOR
+                    )
+                    if pending > limits.MAX_PART_HEADER_BYTES:
                         raise _framing_error("a multipart part header is too long")
                     return
+                # **The same bound on a complete header** (I2). Checking it only while
+                # the terminator was absent meant a header delivered whole bypassed the
+                # cap while the identical header split across two reads was refused,
+                # which is precisely the chunk-dependence §5.4 forbids.
+                if index > limits.MAX_PART_HEADER_BYTES:
+                    raise _framing_error("a multipart part header is too long")
                 raw = bytes(self._buffer[:index])
                 del self._buffer[: index + len(_HEADER_TERMINATOR)]
                 self._begin_part(raw)
@@ -227,7 +258,16 @@ class MultipartScanner:
                 needle = _CRLF + self._delimiter
                 index = self._buffer.find(needle)
                 if index < 0:
-                    keep = len(needle)
+                    # **Withhold the minimal possible delimiter prefix, never a fixed
+                    # tail** (I1). Holding `len(needle)` bytes back unconditionally
+                    # delayed the per-type cap by up to that many bytes, which let a
+                    # later envelope overflow overtake a part refusal the parser could
+                    # already identify — the ordering §5.4b settles the other way. Only
+                    # a suffix that could still begin `\r\n--boundary` is unidentifiable;
+                    # everything before it is content and is emitted (and therefore
+                    # charged) now. The withheld length is a function of the byte
+                    # sequence alone, so the answer is the same at every chunk size.
+                    keep = _partial_prefix(self._buffer, needle)
                     if len(self._buffer) > keep:
                         emit = len(self._buffer) - keep
                         self._write(bytes(self._buffer[:emit]))
