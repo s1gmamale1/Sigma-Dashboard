@@ -567,11 +567,48 @@ def test_an_xref_stream_pdf_with_no_trailer_keyword_is_accepted() -> None:
     assert validate_upload(raw, "application/pdf", "xref.pdf").content_type == "application/pdf"
 
 
-def test_a_pdf_two_point_zero_header_is_refused_as_malformed() -> None:
-    """Built exactly to §4.2 step 1, which says `%PDF-1.<digit>`. Recorded here
-    because it is a deliberate false positive, not an oversight."""
+@pytest.mark.parametrize(
+    "header",
+    [b"%PDF-1.0", b"%PDF-1.4", b"%PDF-1.7", b"%PDF-1.9", b"%PDF-2.0"],
+)
+def test_pdf_header_versions_one_point_zero_through_two_point_zero_are_accepted(
+    header: bytes,
+) -> None:
+    """The ruling accepts 1.0 through 2.0, so every `%PDF-1.<digit>` and `%PDF-2.0`
+    passes step 1; `%PDF-2.0` is no longer the deliberate false positive it was."""
+    raw = fixtures.pdf_document(b"1 0 obj<</Type/Catalog>>endobj", header=header)
+    assert validate_upload(raw, "application/pdf", "v.pdf").content_type == "application/pdf"
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        b"%PDF-0.9",
+        b"%PDF-2.1",
+        b"%PDF-2.9",
+        b"%PDF-3.0",
+        b"%PDF-1",
+        b"%PDF-1,5",
+        b"%PDF-.5",
+        b"%pdf-1.5",
+        b"%PDF-",
+    ],
+)
+def test_pdf_header_versions_outside_one_point_zero_through_two_point_zero_are_malformed(
+    header: bytes,
+) -> None:
+    """Everything outside the accepted band — an older version, a newer one, or a
+    malformed version token — stays `PDF_MALFORMED`."""
+    raw = fixtures.pdf_document(b"1 0 obj<</Type/Catalog>>endobj", header=header)
+    assert _rejects(raw, "application/pdf").code == "PDF_MALFORMED", header
+
+
+def test_a_pdf_two_point_zero_declared_as_text_is_still_a_type_mismatch() -> None:
+    """Accepting the 2.0 header in the validator must not soften the sniff: the
+    magic table keys on `%PDF-`, so text declaring a PDF of any version is caught
+    by `TYPE_MISMATCH` before the PDF validator ever runs."""
     raw = fixtures.pdf_document(b"1 0 obj<</Type/Catalog>>endobj", header=b"%PDF-2.0")
-    assert _rejects(raw, "application/pdf").code == "PDF_MALFORMED"
+    assert _rejects(raw, "text/plain", "notes.txt").code == "TYPE_MISMATCH"
 
 
 # --------------------------------------------------------------------------- #

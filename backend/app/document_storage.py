@@ -410,9 +410,10 @@ def _stored_filename(raw: str, stored_type: str) -> str:
 # --------------------------------------------------------------------------- #
 
 #: The four families whose signature this module recognises, as
-#: ``(family, ((offset, prefix), ...))``. `%PDF-` rather than `%PDF-1.` so that
-#: a PDF 2.0 declared as an image is still a *mismatch* rather than a decode
-#: failure; the stricter header check belongs to the PDF validator.
+#: ``(family, ((offset, prefix), ...))``. `%PDF-` rather than a version prefix so
+#: that a PDF of *any* version declared as text or as an image is still a
+#: *mismatch* rather than a decode failure; the version check belongs to the PDF
+#: validator, which accepts 1.0 through 2.0.
 _MAGIC_FAMILIES: tuple[tuple[str, tuple[tuple[int, bytes], ...]], ...] = (
     ("pdf", ((0, b"%PDF-"),)),
     ("png", ((0, b"\x89PNG\r\n\x1a\n"),)),
@@ -445,8 +446,10 @@ def _sniff_family(raw: bytes) -> str | None:
 # PDF — a bounded decoding scan, fail closed (§4.2).
 # --------------------------------------------------------------------------- #
 
-#: `%PDF-1.<digit>` at offset 0, literally as §4.2 step 1 writes it.
-_PDF_HEADER = re.compile(rb"%PDF-1\.[0-9]")
+#: The header versions the ruling accepts at offset 0: PDF 1.0 through 2.0, i.e.
+#: `%PDF-1.<digit>` and `%PDF-2.0`. Every other version — `%PDF-0.9`, `%PDF-2.1`,
+#: `%PDF-3.0` — and anything malformed stays `PDF_MALFORMED`.
+_PDF_HEADER = re.compile(rb"%PDF-(?:1\.[0-9]|2\.0)")
 
 #: `%%EOF` must appear in this many trailing bytes. A classic `trailer` keyword
 #: is deliberately **not** demanded: an xref-stream PDF — the kind that holds
