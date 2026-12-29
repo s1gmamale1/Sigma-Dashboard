@@ -45,7 +45,9 @@
  * - **It failed.** Nothing is coming, and falling back to a record this app
  *   knows is stale would hide that. The draft says so and offers Try again.
  * - **It never came back at all.** `DRAFT_WAIT_LIMIT_MS` bounds the spinner
- *   whatever the read is doing, and ends in the same Try again.
+ *   whatever the read is doing — a hung connection, or an offline browser
+ *   holding the request back with no idea when it will send it — and ends in
+ *   the same Try again, which asks again the moment there is a connection.
  */
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 
@@ -134,7 +136,19 @@ export interface PinnedDraftOptions<S, R> {
  * `retry` would leave the person nothing to press.
  */
 export interface DraftRefresh {
-  /** A read that could answer with the newer record is in flight. */
+  /**
+   * A read that could answer with the newer record is out — on the wire, or
+   * waiting for a connection to put it there.
+   *
+   * The second half is not a detail. React Query has two axes: a query is
+   * `pending`/`success`/`error` *and* `fetching`/`paused`/`idle`, and with the
+   * default `networkMode` a refetch started while the browser is offline is
+   * **paused** — no request, no error, and `isFetching === false`. Read through
+   * `isFetching` alone that is indistinguishable from "the read answered", so
+   * the draft would open on the record its own save replaced, pin the version
+   * that save moved past, and be refused with a 412 nobody else caused the
+   * moment the connection came back.
+   */
   pending: boolean;
   /** The last read failed, and nothing newer has answered since. */
   failed: boolean;
@@ -150,14 +164,22 @@ export interface DraftRefresh {
   retry: () => unknown;
 }
 
-/** `DraftRefresh` from a delivery read: the three facts, off the one query. */
+/**
+ * `DraftRefresh` from a delivery read: the three facts, off the one query.
+ *
+ * `fetchStatus` rather than `isFetching`, because `isFetching` is only its
+ * `"fetching"` member: a read the browser is holding back for want of a
+ * connection is `"paused"`, which is every bit as much "no answer yet" as a
+ * request in flight — see `DraftRefresh.pending`. `"idle"` is the only value
+ * that means nothing is coming.
+ */
 export function draftRefresh(query: {
-  isFetching: boolean;
+  fetchStatus: "fetching" | "paused" | "idle";
   error: unknown;
   refetch: () => unknown;
 }): DraftRefresh {
   return {
-    pending: query.isFetching,
+    pending: query.fetchStatus !== "idle",
     failed: query.error !== null && query.error !== undefined,
     retry: () => query.refetch(),
   };

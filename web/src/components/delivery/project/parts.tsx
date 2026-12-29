@@ -6,12 +6,12 @@
  * rounded percentage is what makes 99.6% read as finished; completion is
  * `complete`, a field, and it is the only thing that says "Complete".
  */
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 
 import type { ApiError } from "../../../lib/api";
 import type { ProgressOut, ProjectSummary } from "../../../lib/deliveryApi";
-import { deliveryMessage, type DeliveryMessage } from "../shared";
+import { deliveryMessage, useRetryControl, type DeliveryMessage } from "../shared";
 
 /** The contract's `Ratio`, named through the summary that carries it. */
 export type Ratio = ProjectSummary["progress"]["ratio"];
@@ -63,40 +63,11 @@ export interface ReadState<T> {
  * for a box with nothing in it.
  */
 export function ScreenState<T>({ state, empty, ready }: { state: ReadState<T>; empty: string; ready: (data: T) => ReactNode }) {
-  const host = useRef<HTMLDivElement | null>(null);
-  const retryControl = useRef<HTMLButtonElement | null>(null);
-  /** The visitor pressed Retry, so their focus is this component's to look after. */
-  const pressedRetry = useRef(false);
-  /**
-   * ...and the read they asked for is still out. Held by `refetch`'s own
-   * promise rather than by the query's pending flags: React Query notifies its
-   * observers from a scheduler, so the render right after the press still reads
-   * the old values — and refetching a query that failed with no data resets
-   * `error` to null and `status` to pending (query-core's `fetchState`), which
-   * is the bare "Loading records…" paragraph that would otherwise replace the
-   * button mid-press.
-   */
-  const [retrying, setRetrying] = useState(false);
-  // Layout effect: focus is restored before paint, so nothing renders a frame
-  // with the keyboard sitting on the document. Runs after every render, because
-  // what it watches for is the render the control disappeared in.
-  useLayoutEffect(() => {
-    if (!pressedRetry.current || retryControl.current) return;
-    pressedRetry.current = false;
-    // `<body>` is the signature of a focus dropped by an unmount. Anywhere else
-    // is a place the visitor went, and may not be taken from them.
-    if (document.activeElement === document.body) host.current?.focus();
-  });
+  /* The press-holding and the focus park are `useRetryControl`'s, shared with
+     the Reviews queue, which renders its own read states beside this one. */
+  const { host, control: retryControl, retrying, retry } = useRetryControl(state.refetch);
   const failed = state.error !== null && state.error !== undefined;
   const canRetry = (retrying || failed) && !state.denied && !state.concealed && !!state.refetch;
-  const retry = () => {
-    if (retrying) return;
-    pressedRetry.current = true;
-    setRetrying(true);
-    // `refetch` settles with a result object either way — it rejects nothing —
-    // so this is the read's own end, not a guess about when it ended.
-    void Promise.resolve(state.refetch?.()).finally(() => setRetrying(false));
-  };
   const notice = state.preview ? (
     <p className="support">Sign in to see delivery records.</p>
   ) : /* A retry the visitor started outranks the query's own pending state:

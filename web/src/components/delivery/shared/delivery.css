@@ -118,6 +118,23 @@
 .d-filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); min-inline-size: 0; }
 .d-filters label { display: inline-flex; align-items: center; gap: var(--sp-2); font-size: var(--fs-support); color: var(--secondary); }
 
+/* ---- 4b. The read state ------------------------------------------------
+   What a screen says while its records are loading, unavailable or absent, and
+   the Retry that asks again. Shared because two screens render it: the projects
+   screens through `ScreenState`, which replaces their subtree, and the Reviews
+   queue through its own `QueueState`, which sits beside rows that screen lays
+   out itself. A live region in every state, out of the layout while the records
+   themselves are what is on screen, and focusable without a ring so the
+   keyboard can park here when a Retry it was standing on is replaced by the
+   rows it asked for. Clipped rather than hidden: `display: none` or
+   `visibility: hidden` would take it out of the accessibility tree. */
+.delivery-read-state { display: grid; gap: var(--sp-1); min-inline-size: 0; }
+.delivery-read-state[data-empty="true"] { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); }
+.delivery-read-state:focus { outline: none; }
+/* The message fills the column so a long one wraps in it; the control does not —
+   a grid item stretches by default, which would draw Retry a whole panel wide. */
+.delivery-read-state > .action { justify-self: start; }
+
 /* ---- 5. Dialog (a sheet — the one place glass is allowed here) ---------- */
 .d-dialog__backdrop {
   position: fixed; inset: 0; z-index: 60;

@@ -13,6 +13,8 @@ export type { DialogProps } from "./Dialog";
 export { DRAFT_WAIT_LIMIT_MS, DraftConflict, DraftWaiting, draftRefresh, usePinnedDraft } from "./draft";
 export type { DraftConflictProps, DraftRefresh, DraftWaitingProps, PinnedDraft, PinnedDraftOptions } from "./draft";
 export { MOBILE_QUERY, useCloseWhenReadOnly, useCompactShell, useMobileReadOnly } from "./useMobileReadOnly";
+export { useRetryControl } from "./useRetryControl";
+export type { RetryControl } from "./useRetryControl";
 export { Pagination, lastPageOffset, useLastValidPage } from "./Pagination";
 export type { LastValidPageOptions, PaginationProps } from "./Pagination";
 export { AcceptDialog, ReopenDialog, ACCEPT_NOTE_MAX, REOPEN_REASON_MAX } from "./TaskDecisionDialogs";

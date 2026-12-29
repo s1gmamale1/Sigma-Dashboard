@@ -325,6 +325,34 @@ h1, h2, h3 { margin: 0; }
   border: 1px solid var(--field-edge); border-radius: var(--r-field);
   background: var(--surface); color: var(--ink);
 }
+
+/* A `<select>` is sized by the browser to its *longest option* — exactly — with
+   the dropdown arrow drawn inside that same content box. So a select whose
+   selected option is also its longest one sits flush against its own arrow: the
+   board's Commitment filter ("Committed and not") had 0.5px to spare at 1440
+   and 1280, which reads as a cut-off label and clips outright wherever the font
+   measures a hair wider than it does here. Padding cannot buy that gap back —
+   the browser adds padding to the intrinsic width, so the text keeps exactly the
+   room it had.
+   Drawing the caret ourselves is what puts the gap under our control:
+   `appearance: none` gives up the reserved strip, the inline-end padding
+   replaces it, and the caret is painted into that padding — so the label always
+   clears it by the difference, whatever the option says and whatever the font
+   does. Two gradients rather than an SVG, because `currentColor` then follows
+   the field's own ink in both themes and in the refused state, with no second
+   copy of the mark to keep in step. */
+select.field,
+select.field.is-invalid,
+select.field[aria-invalid="true"] {
+  appearance: none;
+  padding-inline-end: var(--sp-6);
+  background-image:
+    linear-gradient(45deg, transparent 50%, currentColor 50%),
+    linear-gradient(135deg, currentColor 50%, transparent 50%);
+  background-size: 6px 6px;
+  background-position: right 15px center, right 9px center;
+  background-repeat: no-repeat;
+}
 .filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
 .filters label { display: inline-flex; align-items: center; gap: var(--sp-2); font-size: var(--fs-support); color: var(--secondary); }
 
@@ -510,9 +538,12 @@ tbody tr.is-selected th { box-shadow: inset 3px 0 0 var(--link); }
    submitted is out cannot take the real attribute, because disabling the
    focused element blurs it. It keeps its focus and its place in the tab order,
    cannot be typed into, and has to look refused too. */
+/* `background-color`, not the `background` shorthand: a select's caret is drawn
+   with `background-image` (see `select.field`), and the shorthand would reset it
+   to none on every refused select. */
 .field[disabled],
 .field[readonly],
-.field.is-disabled { background: var(--surface-wash); color: var(--secondary); border-color: var(--divider); cursor: not-allowed; }
+.field.is-disabled { background-color: var(--surface-wash); color: var(--secondary); border-color: var(--divider); cursor: not-allowed; }
 .field-row { display: grid; gap: var(--sp-1); }
 .field-row > label { font-size: var(--fs-support); font-weight: 600; }
 .field-error { display: flex; align-items: center; gap: var(--sp-1); font-size: var(--fs-support); color: var(--error); }

@@ -50,6 +50,7 @@ import {
   ReopenDialog,
   useCompactShell,
   useLastValidPage,
+  useRetryControl,
 } from "../shared";
 import "./reviews.css";
 
@@ -319,22 +320,18 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
 
       <div className="delivery-reviews__body">
         <div className="delivery-reviews__queue">
-          {loading ? (
-            <p className="support" role="status">
-              Loading the queue…
-            </p>
-          ) : null}
-          {unavailable ? (
-            <p className="support" role="status">
-              The queue is unavailable right now.
-            </p>
-          ) : null}
-          {/* Not while the window is past the end: an empty page 2 of a queue of
-              fifty is a page that drained, not an empty queue, and the step-back
-              above is already on its way. */}
-          {answered && !unavailable && !pastEnd && items.length === 0 ? (
-            <p className="support">Nothing is waiting for a decision.</p>
-          ) : null}
+          <QueueState
+            loading={loading}
+            unavailable={unavailable}
+            /* A refusal is the server's answer, not an outage: re-asking a
+               concealed read would be a 403 on a loop. Same rule, and the same
+               wording, as `ScreenState` on the projects screens. */
+            refetch={reviews.error != null && !reviews.denied && !reviews.concealed ? reviews.refetch : undefined}
+            /* Not while the window is past the end: an empty page 2 of a queue
+               of fifty is a page that drained, not an empty queue, and the
+               step-back above is already on its way. */
+            empty={answered && !unavailable && !pastEnd && items.length === 0}
+          />
           {items.length > 0 ? (
             <ul className="delivery-reviews__rows" aria-label="Review queue, oldest first">
               {items.map((item) => (
@@ -440,6 +437,80 @@ function useProjectFilterOptions(data: ReviewList | undefined): {
     const total = typeof projects.data?.total === "number" ? projects.data.total : options.length;
     return { options, listed: listed?.length ?? options.length, total: Math.max(total, options.length) };
   }, [listed, rows, projects.data]);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Read state                                                                  */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * What the queue says when it has no rows to show, and what can be done about
+ * it — the projects screens' `ScreenState`, for a screen that renders its rows
+ * itself.
+ *
+ * The queue is not rendered through `ScreenState`: that component *replaces*
+ * the subtree below it, and this screen's rows, pagination and decision panel
+ * are laid out around this notice rather than inside it. What it does share is
+ * the part that matters — a failed read that offers nothing to press is a dead
+ * end whose only way out is a browser reload, and this is the one delivery
+ * screen a person is expected to use from a phone. Same copy, same control,
+ * same `action--quiet` styling, same held press and focus park
+ * (`useRetryControl`).
+ *
+ * Mounted in every state with only its contents conditional: a `role="status"`
+ * that arrives with its text is not reliably announced, and the Retry is the
+ * element the keyboard is on when the rows it asked for finally render, so this
+ * host is where that focus parks. Empty, the sheet takes it out of flow so the
+ * queue's own grid pays no track for it.
+ */
+function QueueState({
+  loading,
+  unavailable,
+  empty,
+  refetch,
+}: {
+  loading: boolean;
+  unavailable: boolean;
+  empty: boolean;
+  /** Ask the queue again, or `undefined` when there is nothing to re-ask. */
+  refetch?: () => unknown;
+}) {
+  const { host, control, retrying, retry } = useRetryControl(refetch);
+  /* A retry the visitor started outranks the query's own pending state: that
+     state is what takes the control away from under their keyboard. */
+  const notice =
+    retrying || unavailable ? (
+      <>
+        <p className="support">{retrying ? "Asking again…" : "The queue is unavailable right now."}</p>
+        {refetch || retrying ? (
+          <button
+            type="button"
+            className="action action--quiet"
+            ref={control}
+            aria-disabled={retrying || undefined}
+            onClick={retry}
+          >
+            Retry
+          </button>
+        ) : null}
+      </>
+    ) : loading ? (
+      <p className="support">Loading the queue…</p>
+    ) : empty ? (
+      <p className="support">Nothing is waiting for a decision.</p>
+    ) : null;
+
+  return (
+    <div
+      className="delivery-read-state"
+      role="status"
+      data-empty={notice ? undefined : "true"}
+      ref={host}
+      tabIndex={-1}
+    >
+      {notice}
+    </div>
+  );
 }
 
 /* -------------------------------------------------------------------------- */
