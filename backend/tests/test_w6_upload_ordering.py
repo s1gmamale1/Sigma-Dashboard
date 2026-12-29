@@ -218,7 +218,7 @@ def _assert_stopped(response, body, *, at_most: int):
 def test_row3_an_oversized_body_from_an_unauthenticated_caller_is_401_unread(
     upload_env, streamed
 ):
-    client, db, settings, pid = upload_env
+    client, _db, settings, pid = upload_env
     body = body_for(media_type="application/pdf", filler=PDF_CAP + 1)
     response = _send(client, settings, pid, streamed, body, key="anon", anonymous=True)
     envelope(response, 401)
@@ -226,7 +226,7 @@ def test_row3_an_oversized_body_from_an_unauthenticated_caller_is_401_unread(
 
 
 def test_row3_an_oversized_body_without_csrf_is_403_unread(upload_env, streamed):
-    client, db, settings, pid = upload_env
+    client, _db, settings, pid = upload_env
     cookie_login(client, "admin")
     body = body_for(media_type="application/pdf", filler=PDF_CAP + 1)
     response = _send(client, settings, pid, streamed, body, key="nocsrf", cookie=True)
@@ -242,7 +242,7 @@ def test_row3_an_oversized_body_without_csrf_is_403_unread(upload_env, streamed)
 def test_row3_an_oversized_body_from_a_caller_who_may_not_write_is_404_unread(
     upload_env, streamed, actor, why
 ):
-    client, db, settings, pid = upload_env
+    client, _db, settings, pid = upload_env
     body = body_for(media_type="application/pdf", filler=PDF_CAP + 1)
     response = _send(client, settings, pid, streamed, body, actor=actor, key=f"denied-{actor}")
     assert response.status_code == 404, (why, response.text)
@@ -258,7 +258,7 @@ def test_row3_an_oversized_body_from_a_caller_who_may_not_write_is_404_unread(
 def test_row3b_a_declared_length_over_the_envelope_is_refused_before_any_byte(
     upload_env, streamed, parser_spy
 ):
-    client, db, settings, pid = upload_env
+    client, _db, settings, pid = upload_env
     body = body_for(media_type="application/pdf", filler=25 * 1024 * 1024)
     response = _send(client, settings, pid, streamed, body, key="declared", declared=True)
     refusal = envelope(response, 413, code="REQUEST_TOO_LARGE")
@@ -270,7 +270,7 @@ def test_row3b_a_declared_length_over_the_envelope_is_refused_before_any_byte(
 
 def test_an_honest_declared_length_inside_the_envelope_is_not_refused(upload_env, streamed):
     """The gate refuses on a size the server has not seen, so it must not over-refuse."""
-    client, db, settings, pid = upload_env
+    client, _db, settings, pid = upload_env
     payload, _ = multipart(b"hello", filename="a.txt", media_type="text/plain", title="Small")
     body = LazyBody(payload, 0, b"")
     response = _send(client, settings, pid, streamed, body, key="small", declared=True)
@@ -283,7 +283,7 @@ def test_an_honest_declared_length_inside_the_envelope_is_not_refused(upload_env
 
 
 def test_row3b_a_chunked_pdf_past_its_cap_is_document_too_large(upload_env, streamed, parser_spy):
-    client, db, settings, pid = upload_env
+    client, _db, settings, pid = upload_env
     body = body_for(media_type="application/pdf", filler=25 * 1024 * 1024)
     response = _send(client, settings, pid, streamed, body, key="chunked-pdf")
     refusal = envelope(response, 413, code="DOCUMENT_TOO_LARGE")
@@ -294,7 +294,7 @@ def test_row3b_a_chunked_pdf_past_its_cap_is_document_too_large(upload_env, stre
 
 
 def test_row3b_a_chunked_text_part_past_its_cap_is_document_too_large(upload_env, streamed):
-    client, db, settings, pid = upload_env
+    client, _db, settings, pid = upload_env
     body = body_for(media_type="text/plain", filler=25 * 1024 * 1024, filename="big.txt")
     response = _send(client, settings, pid, streamed, body, key="chunked-text")
     refusal = envelope(response, 413, code="DOCUMENT_TOO_LARGE")
@@ -307,7 +307,7 @@ def test_row3b_a_chunked_text_part_past_its_cap_is_document_too_large(upload_env
 def test_row3b_an_unsupported_declared_type_is_415_at_the_part_header(
     upload_env, streamed, parser_spy
 ):
-    client, db, settings, pid = upload_env
+    client, _db, settings, pid = upload_env
     body = body_for(media_type="application/zip", filler=25 * 1024 * 1024, filename="payload.zip")
     response = _send(client, settings, pid, streamed, body, key="chunked-zip")
     refusal = envelope(response, 415, code="DOCUMENT_TYPE_UNSUPPORTED")
@@ -324,7 +324,7 @@ def test_row3b_a_pdf_at_exactly_cap_plus_one_is_document_too_large_not_request_t
 ):
     """The envelope total is still under its ceiling at that moment, so the per-type cap
     is the first limit observed."""
-    client, db, settings, pid = upload_env
+    client, _db, settings, pid = upload_env
     body = body_for(media_type="application/pdf", filler=PDF_CAP + 1)
     assert body.declared_length < ENVELOPE_CAP, "the envelope must not be reachable here"
     response = _send(client, settings, pid, streamed, body, key="exact-pdf")
@@ -336,7 +336,7 @@ def test_row3b_a_pdf_inside_its_cap_plus_framing_past_the_envelope_is_request_to
     upload_env, streamed
 ):
     """No per-type cap was exceeded: the non-file bytes pushed the running total over."""
-    client, db, settings, pid = upload_env
+    client, _db, settings, pid = upload_env
     # The padding is **framing**, not part body: 80 KiB of RFC 2046 preamble, the bytes
     # before the first boundary, which a parser discards. Putting it in the `file` part
     # instead would breach the per-type cap and prove the opposite of this arm.
@@ -356,7 +356,7 @@ def test_row3b_a_pdf_inside_its_cap_plus_framing_past_the_envelope_is_request_to
 
 
 def test_row3b_two_file_parts_are_multipart_invalid(upload_env):
-    client, db, settings, pid = upload_env
+    client, _db, settings, pid = upload_env
     payload, content_type = multipart(
         b"first",
         filename="a.txt",
@@ -377,7 +377,7 @@ def test_row3b_two_file_parts_are_multipart_invalid(upload_env):
 
 
 def test_row3b_a_repeated_text_part_and_an_unknown_field_are_multipart_invalid(upload_env):
-    client, db, settings, pid = upload_env
+    client, _db, settings, pid = upload_env
     repeated, content_type = multipart(
         b"x",
         filename="a.txt",
@@ -424,7 +424,7 @@ def test_row3b_a_repeated_text_part_and_an_unknown_field_are_multipart_invalid(u
 
 def test_a_title_part_on_the_revision_route_is_an_unknown_field(upload_env):
     """`PUT …/revisions` takes multipart **minus `title`**: renaming is not a revision."""
-    client, db, settings, pid = upload_env
+    client, _db, settings, pid = upload_env
     from backend.tests.test_w6_documents_api import create_document
 
     created, _ = create_document(client, settings, pid, key="titled")
@@ -450,7 +450,7 @@ def test_a_title_part_on_the_revision_route_is_an_unknown_field(upload_env):
 
 
 def test_row3b_a_missing_file_part_and_a_malformed_envelope_are_multipart_invalid(upload_env):
-    client, db, settings, pid = upload_env
+    client, _db, settings, pid = upload_env
     only_text = (
         f"--{BOUNDARY}\r\n"
         'Content-Disposition: form-data; name="title"\r\n\r\n'
@@ -498,7 +498,7 @@ def test_row3b_a_missing_file_part_and_a_malformed_envelope_are_multipart_invali
 def test_row3b_a_complete_in_cap_part_that_fails_validation_is_document_rejected(upload_env):
     """The last refusal in arrival order: content cannot be judged until the part is
     complete, which is why it comes after every size and type check."""
-    client, db, settings, pid = upload_env
+    client, _db, settings, pid = upload_env
     from backend.tests._w6_document_fixtures import invalid_utf8_text
 
     payload, content_type = multipart(
@@ -519,7 +519,7 @@ def test_row3b_a_complete_in_cap_part_that_fails_validation_is_document_rejected
 def test_an_over_long_title_is_a_pydantic_validation_error(upload_env):
     """§11 row 29: the §11 `title` limit is the model's, so it renders as
     `VALIDATION_ERROR` with `details.errors`, not as a multipart framing refusal."""
-    client, db, settings, pid = upload_env
+    client, _db, settings, pid = upload_env
     payload, content_type = multipart(
         b"x", filename="a.txt", media_type="text/plain", title="t" * 201
     )
@@ -537,7 +537,7 @@ def test_an_over_long_title_is_a_pydantic_validation_error(upload_env):
 
 def test_an_over_long_note_is_measured_in_bytes_not_characters(upload_env):
     """`note` is <= 2000 **bytes** of UTF-8 (§11), so 1001 two-byte characters is over."""
-    client, db, settings, pid = upload_env
+    client, _db, settings, pid = upload_env
     payload, content_type = multipart(
         b"x", filename="a.txt", media_type="text/plain", title="Note", note="é" * 1001
     )
@@ -560,7 +560,7 @@ def test_an_over_long_note_is_measured_in_bytes_not_characters(upload_env):
 
 def test_a_body_that_never_finishes_arriving_is_408(upload_env, streamed, monkeypatch):
     """Read at call time, so the deadline can be shortened instead of waited out."""
-    client, db, settings, pid = upload_env
+    client, _db, settings, pid = upload_env
     monkeypatch.setattr(limits, "UPLOAD_READ_DEADLINE_SECONDS", 0.05)
 
     class Stalling(LazyBody):
@@ -583,3 +583,193 @@ def test_a_body_that_never_finishes_arriving_is_408(upload_env, streamed, monkey
     refusal = envelope(response, 408, code="DOCUMENT_UPLOAD_TIMEOUT")
     assert refusal["error"]["details"] == {"max_seconds": 0.05}
     assert response.headers.get("Connection") == "close"
+
+
+# --------------------------------------------------------------------------- #
+# Round-2 I1 — the envelope ceiling is a byte position, not a per-chunk verdict
+# --------------------------------------------------------------------------- #
+
+
+class FixedChunks(LazyBody):
+    """A fully materialized body replayed in fixed-size pieces.
+
+    `LazyBody` always yields in 64 KiB blocks, which is exactly what hides a
+    chunk-boundary bug: the point of these arms is to drive the *same* byte sequence at
+    chunk sizes 1, an odd number and one piece, and get the same answer every time.
+    """
+
+    def __init__(self, payload: bytes, chunk_size: int) -> None:
+        super().__init__(payload, 0, b"")
+        self.payload = payload
+        self.chunk_size = chunk_size
+
+    @property
+    def declared_length(self) -> int:
+        return len(self.payload)
+
+    async def chunks(self):
+        for offset in range(0, len(self.payload), self.chunk_size):
+            yield self.payload[offset : offset + self.chunk_size]
+
+
+def _crossing_body(*, preamble: int, filler: int) -> bytes:
+    """One envelope whose `file` part carries `filler` bytes behind `preamble` junk.
+
+    The RFC 2046 preamble — everything before the first delimiter — is discarded by the
+    parser but **counted** toward the envelope total, so it is the one knob that moves
+    the envelope's crossing byte relative to the part body's, without touching either
+    limit.
+    """
+    head, _ = multipart(
+        b"", filename="payload.bin", media_type="text/plain", title=None, closing=False
+    )
+    assert head.endswith(b"\r\n")
+    return (
+        b"P" * preamble
+        + head[:-2]
+        + b"\x20" * filler
+        + b"\r\n"
+        + f"--{BOUNDARY}--\r\n".encode()
+    )
+
+
+#: The `text/plain` cap both I1 arms run under. Small enough that a one-byte-at-a-time
+#: arm is instant; the arithmetic is the 20 MiB / 21037056 pair's, scaled down.
+TINY_CAP = 100
+
+
+def _tiny_caps(monkeypatch, *, slack: int) -> tuple[int, int]:
+    """Shrink the `text/plain` cap and place the envelope ceiling `slack` bytes past it.
+
+    Both numbers are read at call time — `storage.MAX_INPUT_BYTES` in `_begin_part`,
+    `limits.REQUEST_MAX_BYTES` in `feed` — so this moves the two crossing points relative
+    to each other without touching the parser. The ceiling is measured **from the end of
+    the framing**, because the framing itself is already ~112 bytes: a ceiling quoted as
+    a bare number would silently put the envelope's byte first in both arms.
+    """
+    monkeypatch.setitem(storage.MAX_INPUT_BYTES, "text/plain", TINY_CAP)
+    envelope_cap = len(_crossing_body(preamble=0, filler=0)) + TINY_CAP + slack
+    monkeypatch.setattr(limits, "REQUEST_MAX_BYTES", envelope_cap)
+    return TINY_CAP, envelope_cap
+
+
+@pytest.mark.parametrize("chunk_size", [1, 7, 10_000], ids=["one", "odd", "whole"])
+def test_i1_the_envelope_wins_when_its_byte_comes_first_whatever_the_chunking(
+    upload_env, streamed, monkeypatch, chunk_size
+):
+    """The envelope's 151st byte precedes the part's 101st, so the answer is
+    `REQUEST_TOO_LARGE` — **and stays it** when the whole body arrives in one chunk.
+
+    Before the fix, `feed` drained an entire chunk before judging the envelope, so a
+    single large chunk let the later per-type refusal overtake the earlier envelope
+    overflow and the same bytes answered `DOCUMENT_TOO_LARGE`.
+    """
+    client, _db, settings, pid = upload_env
+    # The envelope ends 20 bytes *before* the part cap would be crossed.
+    cap, envelope_cap = _tiny_caps(monkeypatch, slack=-20)
+    payload = _crossing_body(preamble=0, filler=cap + 40)
+    body = FixedChunks(payload, chunk_size)
+    response = _send(client, settings, pid, streamed, body, key=f"i1-env-{chunk_size}")
+    refusal = envelope(response, 413, code="REQUEST_TOO_LARGE")
+    assert refusal["error"]["details"] == {"request_max_bytes": envelope_cap}
+    assert response.headers.get("Connection") == "close"
+
+
+@pytest.mark.parametrize("chunk_size", [1, 7, 10_000], ids=["one", "odd", "whole"])
+def test_i1_the_per_type_cap_still_wins_when_its_byte_comes_first(
+    upload_env, streamed, monkeypatch, chunk_size
+):
+    """The mirror arm, so the fix cannot be "always prefer the envelope": here the
+    envelope sits 40 bytes past the part cap, so the part's own `cap + 1` byte arrives
+    first and the answer is `DOCUMENT_TOO_LARGE`, again at every chunk size."""
+    client, _db, settings, pid = upload_env
+    cap, _envelope_cap = _tiny_caps(monkeypatch, slack=40)
+    payload = _crossing_body(preamble=0, filler=cap + 80)
+    body = FixedChunks(payload, chunk_size)
+    response = _send(client, settings, pid, streamed, body, key=f"i1-cap-{chunk_size}")
+    refusal = envelope(response, 413, code="DOCUMENT_TOO_LARGE")
+    assert refusal["error"]["details"] == {"max_bytes": cap}
+    assert response.headers.get("Connection") == "close"
+
+
+# --------------------------------------------------------------------------- #
+# Round-2 M1 — `title` and `note` are capped as they stream, with the model's own code
+# --------------------------------------------------------------------------- #
+
+
+def test_m1_an_over_long_note_is_refused_before_the_file_body_is_read(
+    upload_env, streamed
+):
+    """§5.4 step 4: a `note` past its 2000-byte §11 bound cannot satisfy the model, so it
+    is refused **on the byte that crosses it** rather than after a 20 MiB PDF has been
+    read — and with the same `VALIDATION_ERROR` the model answers, not a framing code."""
+    client, _db, settings, pid = upload_env
+    head, _ = multipart(
+        b"",
+        filename="payload.bin",
+        media_type="application/pdf",
+        title="Long note",
+        note="n" * (limits.MAX_NOTE_BYTES + 1),
+        closing=False,
+    )
+    assert head.endswith(b"\r\n")
+    body = LazyBody(head[:-2], PDF_CAP, b"\r\n" + f"--{BOUNDARY}--\r\n".encode())
+    response = _send(client, settings, pid, streamed, body, key="m1-note")
+    refusal = envelope(response, 422, code="VALIDATION_ERROR")
+    assert refusal["error"]["details"]["errors"] == [
+        {
+            "type": "value_error",
+            "loc": ["body", "note"],
+            "msg": f"Value error, must be at most {limits.MAX_NOTE_BYTES} bytes of UTF-8",
+        }
+    ]
+    assert response.headers.get("Connection") == "close"
+    # The file part never started: the whole refusal happened inside the `note` part.
+    _assert_stopped(response, body, at_most=len(head) + CHUNK)
+
+
+def test_m1_an_over_long_title_is_refused_while_streaming_with_the_models_code(
+    upload_env, streamed
+):
+    """A `title` cannot be 200 characters once it is past 800 bytes, so the streaming
+    bound refuses it with the identical `string_too_long` the model would."""
+    client, _db, settings, pid = upload_env
+    head, _ = multipart(
+        b"",
+        filename="payload.bin",
+        media_type="application/pdf",
+        title="t" * (limits.MAX_TITLE_PART_BYTES + 1),
+        closing=False,
+    )
+    assert head.endswith(b"\r\n")
+    body = LazyBody(head[:-2], PDF_CAP, b"\r\n" + f"--{BOUNDARY}--\r\n".encode())
+    response = _send(client, settings, pid, streamed, body, key="m1-title")
+    refusal = envelope(response, 422, code="VALIDATION_ERROR")
+    assert refusal["error"]["details"]["errors"] == [
+        {
+            "type": "string_too_long",
+            "loc": ["body", "title"],
+            "msg": f"String should have at most {limits.MAX_TITLE_LENGTH} characters",
+        }
+    ]
+    assert response.headers.get("Connection") == "close"
+
+
+def test_m1_a_title_inside_the_streaming_bound_is_still_refused_by_the_model(upload_env):
+    """201 characters is under the 800-byte streaming bound, so the *model* refuses it —
+    and the two refusals are indistinguishable, which is the point of M1."""
+    client, _db, settings, pid = upload_env
+    payload, content_type = multipart(
+        b"x", filename="a.txt", media_type="text/plain", title="t" * 201
+    )
+    refusal = envelope(
+        client.post(
+            f"{PREFIX}/{pid}/documents",
+            content=payload,
+            headers=upload_headers(settings, "admin", content_type=content_type, key="m1-model"),
+        ),
+        422,
+        code="VALIDATION_ERROR",
+    )
+    assert refusal["error"]["details"]["errors"][0]["type"] == "string_too_long"
+    assert refusal["error"]["details"]["errors"][0]["loc"] == ["body", "title"]

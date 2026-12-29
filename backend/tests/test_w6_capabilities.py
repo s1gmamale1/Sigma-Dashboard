@@ -48,8 +48,22 @@ from backend.tests.test_w6_documents_api import (
 )
 
 
-def _capabilities(client, settings, pid, document_id, *, actor="admin"):
-    """`(document.allowed_actions, {revision_no: revision.allowed_actions})`."""
+def _capabilities(client, settings, pid, document_id, *, actor="admin", session=False):
+    """`(document.allowed_actions, {revision_no: revision.allowed_actions})`.
+
+    `session=True` reads over the **cookie session the caller already opened** instead of
+    a bearer token, which is what every assertion about `revision.approve` /
+    `revision.reject` needs: those two keys are gated on the credential kind (§5.5), so a
+    bearer read answers `authorized: false, reason: null` whatever the document's state.
+    It deliberately does not call `cookie_login` itself — that would mint a fresh CSRF
+    token and invalidate the one the test is about to write with.
+    """
+    if session:
+        document = data_of(client.get(f"{PREFIX}/{pid}/documents/{document_id}"), 200)
+        revisions = data_of(
+            client.get(f"{PREFIX}/{pid}/documents/{document_id}/revisions"), 200
+        )["items"]
+        return document, {row["revision_no"]: row for row in revisions}
     document, _ = read_document(client, settings, pid, document_id, actor=actor)
     revisions = data_of(
         client.get(
@@ -181,8 +195,12 @@ def test_a_decision_publishes_each_refusal_in_turn_and_the_write_agrees(capabili
     client, db, settings, pid, document, revision = capability_env
     csrf = cookie_login(client, "manager")
 
-    # 1. Undecided latest revision uploaded by somebody else → eligible.
-    _read, revisions = _capabilities(client, settings, pid, document["id"], actor="manager")
+    # 1. Undecided latest revision uploaded by somebody else → eligible. Read over the
+    # cookie session just opened, because `revision.approve`/`revision.reject` are gated
+    # on the credential kind (§5.5) and a bearer read is `authorized: false` by contract.
+    _read, revisions = _capabilities(
+        client, settings, pid, document["id"], actor="manager", session=True
+    )
     for key in ("revision.approve", "revision.reject"):
         assert revisions[1]["allowed_actions"][key] == {
             "authorized": True,
@@ -201,7 +219,9 @@ def test_a_decision_publishes_each_refusal_in_turn_and_the_write_agrees(capabili
         key="cap-dec",
     )
     # 2. Already decided.
-    _read, revisions = _capabilities(client, settings, pid, document["id"], actor="manager")
+    _read, revisions = _capabilities(
+        client, settings, pid, document["id"], actor="manager", session=True
+    )
     assert revisions[1]["allowed_actions"]["revision.approve"]["reason"] == "REVISION_ALREADY_DECIDED"
     decide(
         client,
@@ -220,7 +240,9 @@ def test_a_decision_publishes_each_refusal_in_turn_and_the_write_agrees(capabili
     second, _ = upload_revision(
         client, settings, pid, document["id"], decided["document"]["version"], key="cap-rev2"
     )
-    _read, revisions = _capabilities(client, settings, pid, document["id"], actor="manager")
+    _read, revisions = _capabilities(
+        client, settings, pid, document["id"], actor="manager", session=True
+    )
     assert revisions[1]["allowed_actions"]["revision.reject"]["reason"] == "REVISION_NOT_LATEST"
     decide(
         client,
@@ -245,9 +267,11 @@ def test_self_approval_is_published_to_the_uploader_only(capability_env):
         client, settings, pid, actor="manager", title="Manager's", key="cap-self"
     )
     document_id = uploaded["document"]["id"]
-    _read, mine = _capabilities(client, settings, pid, document_id, actor="manager")
-    assert mine[1]["allowed_actions"]["revision.approve"]["reason"] == "SELF_APPROVAL_FORBIDDEN"
     csrf = cookie_login(client, "manager")
+    _read, mine = _capabilities(
+        client, settings, pid, document_id, actor="manager", session=True
+    )
+    assert mine[1]["allowed_actions"]["revision.approve"]["reason"] == "SELF_APPROVAL_FORBIDDEN"
     decide(
         client,
         settings,
@@ -261,7 +285,10 @@ def test_self_approval_is_published_to_the_uploader_only(capability_env):
         code="SELF_APPROVAL_FORBIDDEN",
     )
     # A Global Admin is exempt (D5's `[Proposed]` default), and publishes that.
-    _read, theirs = _capabilities(client, settings, pid, document_id, actor="admin")
+    cookie_login(client, "admin")
+    _read, theirs = _capabilities(
+        client, settings, pid, document_id, actor="admin", session=True
+    )
     assert theirs[1]["allowed_actions"]["revision.approve"] == {
         "authorized": True,
         "eligible": True,
@@ -293,7 +320,10 @@ def test_an_archived_document_with_a_superseded_revision_publishes_the_document_
         ),
         200,
     )["data"]["document"]
-    _read, revisions = _capabilities(client, settings, pid, document["id"], actor="manager")
+    cookie_login(client, "manager")
+    _read, revisions = _capabilities(
+        client, settings, pid, document["id"], actor="manager", session=True
+    )
     assert revisions[1]["allowed_actions"]["revision.approve"]["reason"] == "DOCUMENT_ARCHIVED"
     assert revisions[1]["allowed_actions"]["revision.reject"]["reason"] == "DOCUMENT_ARCHIVED"
     assert revisions[1]["allowed_actions"]["revision.restore"]["reason"] == "DOCUMENT_ARCHIVED"
@@ -346,7 +376,10 @@ def test_a_decided_revision_uploaded_by_the_actor_publishes_already_decided(capa
         csrf=admin_csrf,
         key="both-dec",
     )
-    _read, revisions = _capabilities(client, settings, pid, document_id, actor="manager")
+    cookie_login(client, "manager")
+    _read, revisions = _capabilities(
+        client, settings, pid, document_id, actor="manager", session=True
+    )
     assert revisions[1]["allowed_actions"]["revision.approve"]["reason"] == "REVISION_ALREADY_DECIDED"
     manager_csrf = cookie_login(client, "manager")
     decide(

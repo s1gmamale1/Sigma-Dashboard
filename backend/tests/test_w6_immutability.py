@@ -22,6 +22,9 @@ from sqlalchemy.exc import DatabaseError
 
 from backend.app.main import create_app
 from backend.app.models import (
+    APPEND_ONLY_MESSAGE,
+    DOCUMENT_DELETE_MESSAGE,
+    DOCUMENT_UPDATE_MESSAGE,
     DeliveryDocument,
     DeliveryDocumentApproval,
     DeliveryDocumentRevision,
@@ -176,38 +179,70 @@ def test_row1_the_documents_router_declares_no_mutating_verb_on_history(history)
 # --------------------------------------------------------------------------- #
 
 
-def _statements(document_id: int, revision_id: int, approval_id: int) -> list[tuple[str, str]]:
-    """The 9 statements of row 1b, each as `(label, sql)`."""
+def _append_only(table: str, operation: str) -> str:
+    """The exact sentence both engines raise for an append-only table.
+
+    PostgreSQL fills `%` from `TG_TABLE_NAME`/`TG_OP` and SQLite interpolates the same
+    two values into its `RAISE(ABORT, …)`, so one expectation covers both — which is the
+    point of asserting the message at all (M3): "some `DatabaseError`" also matches a
+    PostgreSQL type error from the statement's own literal, and that would pass this gate
+    while the trigger was missing.
+    """
+    return APPEND_ONLY_MESSAGE.format(table=table, operation=operation)
+
+
+def _statements(
+    document_id: int, revision_id: int, approval_id: int
+) -> list[tuple[str, str, str]]:
+    """The 9 statements of row 1b, each as `(label, sql, expected message)`."""
     return [
         (
             "update revision",
             f"UPDATE delivery_document_revisions SET note = 'tampered' WHERE id = {revision_id}",
+            _append_only("delivery_document_revisions", "UPDATE"),
         ),
-        ("delete revision", f"DELETE FROM delivery_document_revisions WHERE id = {revision_id}"),
+        (
+            "delete revision",
+            f"DELETE FROM delivery_document_revisions WHERE id = {revision_id}",
+            _append_only("delivery_document_revisions", "DELETE"),
+        ),
         (
             "update content",
             "UPDATE delivery_document_revision_contents SET data = x'00' "
             f"WHERE revision_id = {revision_id}",
+            _append_only("delivery_document_revision_contents", "UPDATE"),
         ),
         (
             "delete content",
             f"DELETE FROM delivery_document_revision_contents WHERE revision_id = {revision_id}",
+            _append_only("delivery_document_revision_contents", "DELETE"),
         ),
         (
             "update approval",
             f"UPDATE delivery_document_approvals SET decision = 'approved' WHERE id = {approval_id}",
+            _append_only("delivery_document_approvals", "UPDATE"),
         ),
-        ("delete approval", f"DELETE FROM delivery_document_approvals WHERE id = {approval_id}"),
+        (
+            "delete approval",
+            f"DELETE FROM delivery_document_approvals WHERE id = {approval_id}",
+            _append_only("delivery_document_approvals", "DELETE"),
+        ),
         (
             "repoint document project",
             f"UPDATE delivery_documents SET project_id = project_id + 1 WHERE id = {document_id}",
+            DOCUMENT_UPDATE_MESSAGE,
         ),
         (
             "repoint document author",
             f"UPDATE delivery_documents SET created_by_user_id = created_by_user_id + 1 "
             f"WHERE id = {document_id}",
+            DOCUMENT_UPDATE_MESSAGE,
         ),
-        ("delete document", f"DELETE FROM delivery_documents WHERE id = {document_id}"),
+        (
+            "delete document",
+            f"DELETE FROM delivery_documents WHERE id = {document_id}",
+            DOCUMENT_DELETE_MESSAGE,
+        ),
     ]
 
 
@@ -219,17 +254,24 @@ def test_row1b_nine_raw_statements_are_refused_by_the_database(history):
     before = _snapshot(db)
     engine = db.get_bind().dialect.name
     allowed: list[str] = []
-    for label, sql in _statements(document_id, revision_id, approval_id):
+    wrong: list[tuple[str, str]] = []
+    for label, sql, expected in _statements(document_id, revision_id, approval_id):
         db.rollback()
         try:
             db.execute(text(sql))
             db.commit()
-        except DatabaseError:
+        except DatabaseError as exc:
             db.rollback()
+            # **The trigger's own sentence, not "some DatabaseError"** (M3). A
+            # PostgreSQL type error from the statement's own literal is a `DatabaseError`
+            # too, and accepting it would let this gate pass with the trigger missing.
+            if expected not in str(getattr(exc, "orig", exc)):
+                wrong.append((label, str(getattr(exc, "orig", exc))))
             continue
         allowed.append(label)
     db.rollback()
     assert allowed == [], f"{engine} allowed: {allowed}"
+    assert wrong == [], f"{engine} refused for the wrong reason: {wrong}"
     assert _snapshot(db) == before, "a refused statement still changed a row"
 
 

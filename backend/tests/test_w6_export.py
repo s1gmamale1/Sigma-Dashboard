@@ -28,11 +28,13 @@ import zipfile
 
 import pytest
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from backend.app import document_storage as storage
 from backend.app.db import utc_now
 from backend.app.models import AuditLog, DeliveryDocument, DeliveryDocumentRevision
+from backend.app.platform.delivery.concurrency import is_write_contention
 from backend.app.platform.documents import audited
 from backend.app.platform.documents import export as export_mod
 from backend.app.platform.documents import limits
@@ -273,6 +275,22 @@ def test_row6_the_preflight_measures_encoded_manifest_bytes_not_characters(expor
     assert len(encoded) > 3 * naive_characters, (len(encoded), naive_characters)
 
     monkeypatch.setattr(limits, "EXPORT_MAX_BYTES", plan.stored_bytes + 1024)
+    # Both halves of the preflight are over the lowered ceiling, and they have to be
+    # asserted separately: the published count-based bound (§5.2) is checked first and
+    # dominates, so a 413 alone would no longer tell you the *measured* manifest was
+    # charged at all — which is the thing this test is named after.
+    assert (
+        limits.export_size_bound(
+            document_count=plan.document_count,
+            revision_count=plan.revision_count,
+            stored_bytes=plan.stored_bytes,
+        )
+        > limits.EXPORT_MAX_BYTES
+    )
+    assert plan.stored_bytes + len(encoded) > limits.EXPORT_MAX_BYTES, (
+        plan.stored_bytes,
+        len(encoded),
+    )
     envelope(
         client.get(
             f"{PREFIX}/{pid}/documents/{document_id}/export", headers=headers(settings, "admin")
@@ -368,7 +386,12 @@ def test_row6_the_bundle_is_consistent_with_one_point_in_time(file_env):
 
     def hooked(plan, spool):
         entered.set()
-        release.wait(timeout=10)
+        # **The wait's result is the assertion** (M3): a timed-out wait would let the
+        # export run on anyway and the rival's outcome below would describe a window
+        # that had already closed, so a passing test would prove nothing.
+        released = release.wait(timeout=10)
+        outcome["released"] = released
+        assert released, "the export was never released; the window had already closed"
         return real(plan, spool)
 
     from backend.app.platform.documents import routes as documents_routes
@@ -400,8 +423,13 @@ def test_row6_the_bundle_is_consistent_with_one_point_in_time(file_env):
                 )
                 rival.commit()
                 outcome["rename"] = "committed"
-            except Exception:  # noqa: BLE001 - the serialized outcome on SQLite
+            except OperationalError as exc:
+                # **Serialization, specifically** (M3): only SQLite's own busy/locked
+                # error counts. Catching every exception would have read a typo, a
+                # missing column or a trigger refusal as "the engine serialized us",
+                # which is the one thing this arm is supposed to establish.
                 rival.rollback()
+                assert is_write_contention(exc), str(getattr(exc, "orig", exc))
                 outcome["rename"] = "serialized"
     finally:
         release.set()
@@ -410,6 +438,7 @@ def test_row6_the_bundle_is_consistent_with_one_point_in_time(file_env):
         assert not worker.is_alive(), "the export thread never finished"
 
     assert "error" not in outcome, outcome.get("error")
+    assert outcome.get("released") is True, outcome
     response = outcome["response"]
     assert response.status_code == 200, response.text
     with zipfile.ZipFile(io.BytesIO(response.content)) as bundle:

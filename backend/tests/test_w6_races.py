@@ -26,11 +26,16 @@ import threading
 import time
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select, text
+from sqlalchemy.orm import Session
 
+from backend.app.db import utc_now
 from backend.app.models import (
+    AuditLog,
     DeliveryDocument,
+    DeliveryDocumentApproval,
     DeliveryDocumentRevision,
+    DeliveryDocumentRevisionContent,
     IdempotencyRecord,
     User,
 )
@@ -38,10 +43,20 @@ from backend.app.platform.delivery import concurrency
 from backend.app.platform.documents import routes as documents_routes
 from backend.tests._w4_helpers import (  # noqa: PLC0414 -- pytest fixture exports
     PREFIX,
+    add_member,
+    envelope,
     file_env as file_env,
+    headers,
     make_project,
+    user_id,
 )
-from backend.tests.test_w6_documents_api import multipart, upload_headers
+from backend.tests.conftest import cookie_login
+from backend.tests.test_w6_documents_api import (
+    create_document,
+    multipart,
+    upload_headers,
+    upload_revision,
+)
 
 BARRIER_TIMEOUT = 10.0
 JOIN_TIMEOUT = 30.0
@@ -260,3 +275,710 @@ def test_an_idempotency_key_cannot_replay_across_accounts(race_env):
     assert second.headers.get("Idempotency-Replayed") is None
     with factory() as db:
         assert db.scalar(select(func.count()).select_from(DeliveryDocument)) == 2
+
+
+# --------------------------------------------------------------------------- #
+# §12.2 — the shared barrier machinery, reused by every arm below
+# --------------------------------------------------------------------------- #
+
+
+class LaneHooks:
+    """Lane registration, the barrier position and the four write checkpoints.
+
+    One object so every arm records the *same* events in the same places. The round-1
+    review's finding was that the only race in this file counted checkpoints without
+    recording commits; `write.perform_done` and `write.committed` are recorded here, the
+    second from SQLAlchemy's own `after_commit`, so "it committed" is the engine saying so
+    rather than the test inferring it from a status code.
+    """
+
+    #: Where the barrier sits. `pre_lock` is before `lock_users` (position 1, which every
+    #: engine reaches); `post_perform` is inside `lock_credential` (position 4, after
+    #: `perform` and while positions 1-3 are still held).
+    POSITIONS = ("pre_lock", "post_perform")
+
+    def __init__(
+        self,
+        log: CheckpointLog,
+        barrier: threading.Barrier,
+        position: str,
+        *,
+        gate: threading.Event | None = None,
+    ) -> None:
+        assert position in self.POSITIONS, position
+        self.log = log
+        self.barrier = barrier
+        self.position = position
+        #: A second, bounded handshake the parked lane waits on **after** the barrier.
+        #: Not a sleep: the late-revocation arms use it so the revoking statement is
+        #: provably in flight before the write is allowed to commit, which is the
+        #: difference between "the revocation landed afterwards" and "the lock held it".
+        self.gate = gate
+        self.lanes: dict[int, str] = {}
+
+    def lane(self) -> str | None:
+        return self.lanes.get(threading.get_ident())
+
+    #: Set by `install` so the fixture can take the global `after_commit` listener off
+    #: again: a leaked `Session` listener would record checkpoints for every later test.
+    _listener = None
+
+    def install(self, monkeypatch) -> None:
+        real_run_write = documents_routes.run_write
+        real_lock_users = concurrency.lock_users
+        real_lock_credential = concurrency.lock_credential
+
+        def hooked_run_write(**kwargs):
+            lane = kwargs["request"].headers.get(LANE_HEADER)
+            if lane is not None:
+                self.lanes[threading.get_ident()] = lane
+            return real_run_write(**kwargs)
+
+        def hooked_lock_users(db, user_ids, *, mode="share"):
+            lane = self.lane()
+            if lane is not None:
+                self.log.record(lane, "auth.read_rolled_back")
+                if self.position == "pre_lock":
+                    self._park(lane)
+            result = real_lock_users(db, user_ids, mode=mode)
+            if lane is not None:
+                self.log.record(lane, "write.locks_acquired")
+            return result
+
+        def hooked_lock_credential(db, credential):
+            lane = self.lane()
+            if lane is not None:
+                self.log.record(lane, "write.perform_done")
+                if self.position == "post_perform":
+                    self._park(lane)
+            return real_lock_credential(db, credential)
+
+        monkeypatch.setattr(documents_routes, "run_write", hooked_run_write)
+        monkeypatch.setattr(concurrency, "lock_users", hooked_lock_users)
+        monkeypatch.setattr(concurrency, "lock_credential", hooked_lock_credential)
+
+        def after_commit(session):
+            lane = self.lane()
+            if lane is not None:
+                self.log.record(lane, "write.committed")
+
+        event.listen(Session, "after_commit", after_commit)
+        self._listener = after_commit
+
+    def remove(self) -> None:
+        if self._listener is not None:
+            event.remove(Session, "after_commit", self._listener)
+            self._listener = None
+
+    def _park(self, lane: str) -> None:
+        """One wait per lane: a contention retry re-enters the hook, and a second wait
+        would deadlock against a barrier nobody else is going to enter."""
+        if "barrier.entered" in self.log.events(lane):
+            return
+        self.log.record(lane, "barrier.entered")
+        self.barrier.wait(timeout=BARRIER_TIMEOUT)
+        if self.gate is not None and not self.gate.wait(timeout=BARRIER_TIMEOUT):
+            self.log.record(lane, "gate.timeout")
+
+
+@pytest.fixture
+def lane_hooks(monkeypatch):
+    """Build and install one `LaneHooks`, and always take its listener off again."""
+    built: list[LaneHooks] = []
+
+    def make(
+        log: CheckpointLog,
+        barrier: threading.Barrier,
+        position: str,
+        *,
+        gate: threading.Event | None = None,
+    ) -> LaneHooks:
+        hooks = LaneHooks(log, barrier, position, gate=gate)
+        hooks.install(monkeypatch)
+        built.append(hooks)
+        return hooks
+
+    try:
+        yield make
+    finally:
+        for hooks in built:
+            hooks.remove()
+
+
+def _run_lane(log: CheckpointLog, results: dict, lane: str, call):
+    """Drive one lane's request and record how it ended, exception included."""
+    try:
+        response = call()
+        results[lane] = response
+        log.record(lane, f"lane.finished({response.status_code})")
+    except BaseException as exc:  # noqa: BLE001 - recorded, then asserted on
+        results[lane] = exc
+        log.record(lane, f"lane.finished({type(exc).__name__})")
+
+
+def _join(threads, log: CheckpointLog, barrier: threading.Barrier) -> None:
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=JOIN_TIMEOUT)
+            assert not thread.is_alive(), "a lane never finished"
+    finally:
+        # Cleanup, never a result: §12.2 is explicit that a broken barrier proves nothing.
+        barrier.abort()
+
+
+def _assert_lanes_clean(log: CheckpointLog, results: dict, lanes: tuple[str, ...]) -> dict:
+    """§12.2's four failure conditions, checked before any arm-specific assertion."""
+    finished = log.finished()
+    assert set(finished) == set(lanes), finished
+    for lane in lanes:
+        assert not isinstance(results.get(lane), BaseException), results.get(lane)
+        assert "BrokenBarrierError" not in finished[lane], finished
+        assert "barrier.entered" in log.events(lane), log.events(lane)
+    return finished
+
+
+def _version_five_document(client, settings, pid):
+    """A document at **`version = 5`** with latest revision r3, exactly as §12.2 states.
+
+    `create` lands at 1, two revision uploads make it 3, and an archive/unarchive pair
+    makes it 5 without adding a fourth revision — so r3 really is the latest and really is
+    undecided when the race starts.
+    """
+    created, _ = create_document(client, settings, pid, key="race5-create")
+    document_id = created["document"]["id"]
+    _second, _ = upload_revision(client, settings, pid, document_id, 1, key="race5-r2")
+    third, _ = upload_revision(client, settings, pid, document_id, 2, key="race5-r3")
+    archived = envelope(
+        client.post(
+            f"{PREFIX}/{pid}/documents/{document_id}/archive",
+            headers=upload_headers(settings, "admin", content_type="application/json", if_match=3),
+        ),
+        200,
+    )["data"]["document"]
+    restored = envelope(
+        client.post(
+            f"{PREFIX}/{pid}/documents/{document_id}/unarchive",
+            headers=upload_headers(
+                settings, "admin", content_type="application/json", if_match=archived["version"]
+            ),
+        ),
+        200,
+    )["data"]["document"]
+    assert restored["version"] == 5, restored["version"]
+    assert restored["archived_at"] is None
+    return document_id, third["revision"]["id"]
+
+
+# --------------------------------------------------------------------------- #
+# §12.2 arm 1 — approve and reject racing on r3 under one original `If-Match: "5"`
+# --------------------------------------------------------------------------- #
+
+
+def test_s12_2_1_approve_and_reject_racing_on_one_validator(race_env, lane_hooks):
+    """The winner's CAS bumps 5 → 6 and answers 200; the loser's CAS matches 0 rows and
+    answers **412 `VERSION_CONFLICT`**, not 409 — §10 puts a stale version ahead of every
+    business refusal. Exactly **1** approval row.
+
+    The two requests carry **distinct `Idempotency-Key` values**: a shared key would make
+    the loser a replay of the winner and test nothing.
+    """
+    client, factory, settings, pid = race_env
+    document_id, revision_id = _version_five_document(client, settings, pid)
+    csrf = cookie_login(client, "admin")
+
+    log = CheckpointLog()
+    barrier = threading.Barrier(2)
+    lane_hooks(log, barrier, "pre_lock")
+    results: dict[str, object] = {}
+
+    def call(lane: str, decision: str):
+        sent = {
+            "If-Match": '"5"',
+            "Idempotency-Key": f"race-{lane}",
+            "X-CSRF-Token": csrf,
+            LANE_HEADER: lane,
+        }
+        return client.post(
+            f"{PREFIX}/{pid}/documents/{document_id}/revisions/{revision_id}/decision",
+            json={"decision": decision, "note": "racing" if decision == "rejected" else ""},
+            headers=sent,
+        )
+
+    threads = [
+        threading.Thread(
+            target=_run_lane,
+            args=(log, results, lane, lambda lane=lane, d=d: call(lane, d)),
+            daemon=True,
+        )
+        for lane, d in (("approve", "approved"), ("reject", "rejected"))
+    ]
+    _join(threads, log, barrier)
+    finished = _assert_lanes_clean(log, results, ("approve", "reject"))
+
+    statuses = sorted(int(value) for value in finished.values())
+    assert statuses == [200, 412], finished
+    winner = next(lane for lane in ("approve", "reject") if finished[lane] == "200")
+    loser = next(lane for lane in ("approve", "reject") if lane != winner)
+    envelope(results[loser], 412, code="VERSION_CONFLICT")
+    assert results[winner].headers["ETag"] == '"6"'
+
+    with factory() as db:
+        assert db.scalar(select(func.count()).select_from(DeliveryDocumentApproval)) == 1
+        approval = db.scalars(select(DeliveryDocumentApproval)).one()
+        assert approval.revision_id == revision_id
+        assert approval.decision == ("approved" if winner == "approve" else "rejected")
+        document = db.get(DeliveryDocument, document_id)
+        assert document.version == 6, "the CAS bumped once, not twice"
+
+    # **Commits, not checkpoint counts** (I9). Exactly one lane committed, it is the
+    # winner, and on SQLite the loser did not even reach the locks until after that
+    # commit — which is the engine's write lock serializing them, asserted from the log.
+    assert log.order("write.committed") == [winner], log.entries
+    assert log.order("barrier.entered") in (["approve", "reject"], ["reject", "approve"])
+    if _dialect(factory) == "sqlite":
+        assert _strictly_before(log, (winner, "write.committed"), (loser, "write.locks_acquired")), (
+            log.entries
+        )
+
+
+def _dialect(factory) -> str:
+    with factory() as db:
+        return db.get_bind().dialect.name
+
+
+def _strictly_before(log: CheckpointLog, first, second) -> bool:
+    """Is `(lane, event)` recorded strictly before `(lane, event)`? Log order only."""
+    entries = log.entries
+    try:
+        left = next(i for i, row in enumerate(entries) if (row[0], row[1]) == first)
+        right = next(i for i, row in enumerate(entries) if (row[0], row[1]) == second)
+    except StopIteration:
+        return False
+    return left < right
+
+
+# --------------------------------------------------------------------------- #
+# §12.2 arms 2-4 — the three refusals that are deliberately **not** races
+# --------------------------------------------------------------------------- #
+
+
+def test_s12_2_2_a_second_decision_with_a_refreshed_validator_is_already_decided(race_env):
+    """Re-read the document (now `version = 6`), decide r3 again with `If-Match: "6"` →
+    409 `REVISION_ALREADY_DECIDED`, still exactly 1 approval row."""
+    client, factory, settings, pid = race_env
+    document_id, revision_id = _version_five_document(client, settings, pid)
+    csrf = cookie_login(client, "admin")
+    first = _decide(client, pid, document_id, revision_id, version=5, csrf=csrf, key="arm2-a")
+    envelope(first, 200)
+    again = _decide(client, pid, document_id, revision_id, version=6, csrf=csrf, key="arm2-b")
+    envelope(again, 409, code="REVISION_ALREADY_DECIDED")
+    with factory() as db:
+        assert db.scalar(select(func.count()).select_from(DeliveryDocumentApproval)) == 1
+
+
+def test_s12_2_3_a_superseded_revision_is_not_latest(race_env):
+    """Upload r4 (`version` → 7), then decide the superseded r3 with `If-Match: "7"` →
+    409 `REVISION_NOT_LATEST`."""
+    client, _factory, settings, pid = race_env
+    document_id, revision_id = _version_five_document(client, settings, pid)
+    csrf = cookie_login(client, "admin")
+    envelope(_decide(client, pid, document_id, revision_id, version=5, csrf=csrf, key="arm3-a"), 200)
+    upload_revision(client, settings, pid, document_id, 6, key="arm3-r4")
+    refused = _decide(client, pid, document_id, revision_id, version=7, csrf=csrf, key="arm3-b")
+    envelope(refused, 409, code="REVISION_NOT_LATEST")
+
+
+def test_s12_2_4_a_replayed_key_with_a_different_body_is_key_reuse(race_env):
+    """Same key, different decision → 409 `IDEMPOTENCY_KEY_REUSED`, no second row."""
+    client, factory, settings, pid = race_env
+    document_id, revision_id = _version_five_document(client, settings, pid)
+    csrf = cookie_login(client, "admin")
+    envelope(
+        _decide(client, pid, document_id, revision_id, version=5, csrf=csrf, key="arm4"), 200
+    )
+    reused = _decide(
+        client,
+        pid,
+        document_id,
+        revision_id,
+        version=6,
+        csrf=csrf,
+        key="arm4",
+        decision="rejected",
+        note="different body",
+    )
+    envelope(reused, 409, code="IDEMPOTENCY_KEY_REUSED")
+    with factory() as db:
+        assert db.scalar(select(func.count()).select_from(DeliveryDocumentApproval)) == 1
+
+
+def _decide(
+    client,
+    pid,
+    document_id,
+    revision_id,
+    *,
+    version,
+    csrf,
+    key,
+    decision="approved",
+    note="",
+):
+    return client.post(
+        f"{PREFIX}/{pid}/documents/{document_id}/revisions/{revision_id}/decision",
+        json={"decision": decision, "note": note},
+        headers={"If-Match": f'"{version}"', "Idempotency-Key": key, "X-CSRF-Token": csrf},
+    )
+
+
+# --------------------------------------------------------------------------- #
+# §12.2 item 5 — authorization revoked mid-write, at both barrier positions
+# --------------------------------------------------------------------------- #
+
+#: The four revocations, each as the statement that applies it and the status the write
+#: must answer once it re-resolves against the revoked state (`authorize_attempt`).
+#: `logout` is the only 401: the credential itself is gone. The other three leave the
+#: credential live and fail the account/area/authority checks, all of which are the
+#: generic 404 (§1.2) — a revoked *authority* must not be distinguishable from a document
+#: that was never there.
+REVOCATIONS = {
+    "logout": ("UPDATE auth_sessions SET revoked_at = :now WHERE user_id = :uid", 401),
+    "deactivate": ("UPDATE users SET active = :off WHERE id = :uid", 404),
+    "demote": ("UPDATE users SET role = 'viewer' WHERE id = :uid", 404),
+    "membership": (
+        "DELETE FROM delivery_project_members WHERE project_id = :pid AND user_id = :uid",
+        404,
+    ),
+}
+
+
+@pytest.fixture
+def revocation_env(file_env):
+    """A project the `manager` account manages **by membership**, with one document.
+
+    Membership rather than the global admin on purpose: `membership` is one of the four
+    revocations, and an admin keeps its authority whatever the membership table says.
+    """
+    client, factory, settings = file_env
+    project = make_project(client, settings, "admin", slug="revoke")
+    pid = project["id"]
+    with factory() as db:
+        manager_id = user_id(db, "manager")
+    add_member(client, settings, pid, manager_id, kind="manager", key="rv-member")
+    created, _ = create_document(client, settings, pid, key="rv-doc")
+    return client, factory, settings, pid, created["document"], manager_id
+
+
+def _apply_revocation(factory, kind: str, *, pid: int, uid: int) -> None:
+    statement, _status = REVOCATIONS[kind]
+    with factory() as rival:
+        rival.execute(
+            text(statement),
+            {"now": utc_now(), "uid": uid, "pid": pid, "off": False},
+        )
+        rival.commit()
+
+
+def _revision_upload(client, pid, document_id, *, version, key, lane, csrf=None, bearer=None):
+    body, content_type = multipart(
+        b"revoked-window revision", filename="rv.txt", media_type="text/plain"
+    )
+    sent = {
+        "Content-Type": content_type,
+        "If-Match": f'"{version}"',
+        "Idempotency-Key": key,
+        LANE_HEADER: lane,
+    }
+    if csrf is not None:
+        sent["X-CSRF-Token"] = csrf
+    if bearer is not None:
+        sent.update(bearer)
+    return client.put(
+        f"{PREFIX}/{pid}/documents/{document_id}/revisions", content=body, headers=sent
+    )
+
+
+def _write_effects(factory, document_id: int, key: str) -> dict:
+    """Everything §12.2 says must be absent when a pre-lock revocation refuses a write."""
+    with factory() as db:
+        revisions = db.scalar(
+            select(func.count())
+            .select_from(DeliveryDocumentRevision)
+            .where(DeliveryDocumentRevision.document_id == document_id)
+        )
+        contents = db.scalar(
+            select(func.count()).select_from(DeliveryDocumentRevisionContent)
+        )
+        receipts = db.scalar(
+            select(func.count())
+            .select_from(IdempotencyRecord)
+            .where(IdempotencyRecord.key == key)
+        )
+        audits = db.scalar(
+            select(func.count())
+            .select_from(AuditLog)
+            .where(AuditLog.action == "delivery.document.revision_added")
+        )
+        version = db.get(DeliveryDocument, document_id).version
+        return {
+            "revisions": revisions,
+            "contents": contents,
+            "receipts": receipts,
+            "audits": audits,
+            "version": version,
+        }
+
+
+@pytest.mark.parametrize("kind", sorted(REVOCATIONS))
+def test_s12_2_5a_a_pre_lock_revocation_refuses_and_commits_nothing(
+    revocation_env, lane_hooks, kind
+):
+    """**(a) Pre-lock revocation — both engines, same expectation.**
+
+    The write lane parks *before* `lock_users`: its authorization read has rolled back and
+    position 1 is not yet taken, a point every engine reaches, so this arm never depends
+    on an interleaving SQLite cannot give. The revoking statement commits, the lane is
+    released, takes the locks and re-resolves against the revoked state → 401/403/404 per
+    the recheck contract, with **nothing committed**.
+    """
+    client, factory, _settings, pid, document, manager_id = revocation_env
+    document_id = document["id"]
+    csrf = cookie_login(client, "manager")
+    before = _write_effects(factory, document_id, f"rv-{kind}")
+
+    log = CheckpointLog()
+    barrier = threading.Barrier(2)
+    gate = threading.Event()
+    lane_hooks(log, barrier, "pre_lock", gate=gate)
+    results: dict[str, object] = {}
+
+    def revoke():
+        # The barrier first, so the write lane is provably **parked** — a revocation
+        # applied before it even started would be refused by the area dependency, which
+        # is a different test. Then the revocation commits, and only the gate releases
+        # the lane: the ordering §12.2(a) names is produced by construction, not hoped for.
+        barrier.wait(timeout=BARRIER_TIMEOUT)
+        _apply_revocation(factory, kind, pid=pid, uid=manager_id)
+        log.record("revoke", "revoke.committed")
+        gate.set()
+        log.record("revoke", "lane.finished(0)")
+
+    threads = [
+        threading.Thread(
+            target=_run_lane,
+            args=(
+                log,
+                results,
+                "write",
+                lambda: _revision_upload(
+                    client,
+                    pid,
+                    document_id,
+                    version=document["version"],
+                    key=f"rv-{kind}",
+                    lane="write",
+                    csrf=csrf,
+                ),
+            ),
+            daemon=True,
+        ),
+        threading.Thread(target=revoke, daemon=True),
+    ]
+    _join(threads, log, barrier)
+
+    finished = log.finished()
+    assert set(finished) == {"write", "revoke"}, finished
+    assert "BrokenBarrierError" not in finished["write"], finished
+    assert not isinstance(results["write"], BaseException), results["write"]
+    assert "gate.timeout" not in log.events("write"), log.entries
+
+    expected = REVOCATIONS[kind][1]
+    assert results["write"].status_code == expected, results["write"].text
+    assert finished["write"] == str(expected), finished
+
+    # The ordering §12.2(a) names, from the log and never from the clock.
+    assert _strictly_before(log, ("revoke", "revoke.committed"), ("write", "write.locks_acquired")), (
+        log.entries
+    )
+    assert log.order("write.committed") == [], log.entries
+    assert _write_effects(factory, document_id, f"rv-{kind}") == before
+
+
+@pytest.mark.parametrize("kind", sorted(REVOCATIONS))
+def test_s12_2_5b_a_late_revocation_is_serialized_behind_the_write(
+    revocation_env, lane_hooks, kind
+):
+    """**(b) Late revocation — parked after `perform`, before `lock_credential`.**
+
+    On SQLite every one of the four — logout included — sits behind the engine write
+    lock, so the revoking statement **waits until this write commits**: the write succeeds
+    (one revision, one audit row, `version` bumped once), the revocation lands immediately
+    after and the *next* request from that caller is refused. The log must show
+    `write.committed` before `revoke.committed`; a revocation that committed first would
+    mean the lock does not hold what §12.2 claims, and this fails rather than adapting.
+
+    On PostgreSQL the logout arm is the one exception §12.2 spells out — `auth_sessions`
+    is held by nothing in positions 1-3 — so the expectation is asserted **by dialect**
+    and a silent SQLite fallback cannot pass as the PostgreSQL case.
+    """
+    client, factory, _settings, pid, document, manager_id = revocation_env
+    document_id = document["id"]
+    dialect = _dialect(factory)
+    csrf = cookie_login(client, "manager")
+
+    log = CheckpointLog()
+    barrier = threading.Barrier(2)
+    gate = threading.Event()
+    lane_hooks(log, barrier, "post_perform", gate=gate)
+    results: dict[str, object] = {}
+
+    def revoke():
+        barrier.wait(timeout=BARRIER_TIMEOUT)
+        log.record("revoke", "revoke.attempted")
+        # The write lane is released by this, and only after the statement below is
+        # genuinely in flight — so "it landed afterwards" is about the lock, not about
+        # which thread happened to get there first.
+        gate.set()
+        _apply_revocation(factory, kind, pid=pid, uid=manager_id)
+        log.record("revoke", "revoke.committed")
+        log.record("revoke", "lane.finished(0)")
+
+    threads = [
+        threading.Thread(
+            target=_run_lane,
+            args=(
+                log,
+                results,
+                "write",
+                lambda: _revision_upload(
+                    client,
+                    pid,
+                    document_id,
+                    version=document["version"],
+                    key=f"late-{kind}",
+                    lane="write",
+                    csrf=csrf,
+                ),
+            ),
+            daemon=True,
+        ),
+        threading.Thread(target=revoke, daemon=True),
+    ]
+    _join(threads, log, barrier)
+
+    finished = log.finished()
+    assert set(finished) == {"write", "revoke"}, finished
+    assert "BrokenBarrierError" not in finished["write"], finished
+    assert not isinstance(results["write"], BaseException), results["write"]
+    assert "gate.timeout" not in log.events("write"), log.entries
+    assert "revoke.committed" in log.events("revoke"), log.entries
+
+    serialized = dialect == "sqlite" or kind != "logout"
+    if serialized:
+        assert results["write"].status_code == 200, results["write"].text
+        assert _strictly_before(
+            log, ("write", "write.committed"), ("revoke", "revoke.committed")
+        ), log.entries
+        with factory() as db:
+            assert (
+                db.scalar(
+                    select(func.count())
+                    .select_from(DeliveryDocumentRevision)
+                    .where(DeliveryDocumentRevision.document_id == document_id)
+                )
+                == 2
+            )
+            assert (
+                db.scalar(
+                    select(func.count())
+                    .select_from(AuditLog)
+                    .where(AuditLog.action == "delivery.document.revision_added")
+                )
+                == 1
+            )
+            assert db.get(DeliveryDocument, document_id).version == document["version"] + 1
+        # And the **next** request from that caller is refused.
+        follow_up = _revision_upload(
+            client,
+            pid,
+            document_id,
+            version=document["version"] + 1,
+            key=f"late-{kind}-next",
+            lane="after",
+            csrf=csrf,
+        )
+        # 401/403/404 — the exact one depends on which gate catches it first: a
+        # deactivated account is the auth dependency's own 403 ("Account is disabled"),
+        # a demoted or unmembered one is the generic 404, a revoked session a 401. §12.2
+        # names the set, not one code, and none of the three leaks whether the document
+        # exists.
+        assert follow_up.status_code in (401, 403, 404), follow_up.text
+    else:  # pragma: no cover - PostgreSQL only
+        # `take_credential_lock`'s conditional no-op `UPDATE` matches 0 rows.
+        assert results["write"].status_code == 401, results["write"].text
+        assert log.order("write.committed") == [], log.entries
+        with factory() as db:
+            assert (
+                db.scalar(
+                    select(func.count())
+                    .select_from(DeliveryDocumentRevision)
+                    .where(DeliveryDocumentRevision.document_id == document_id)
+                )
+                == 1
+            )
+            assert db.get(DeliveryDocument, document_id).version == document["version"]
+
+
+def test_s12_2_5b_a_bearer_lane_has_no_session_row_and_needs_none(
+    revocation_env, lane_hooks
+):
+    """§12.2's last bullet: a bearer credential has no `auth_sessions` row to lock, so a
+    logout cannot touch it and its expectation is the serialized one on **both** engines.
+    """
+    client, factory, settings, pid, document, manager_id = revocation_env
+    document_id = document["id"]
+
+    log = CheckpointLog()
+    barrier = threading.Barrier(2)
+    gate = threading.Event()
+    lane_hooks(log, barrier, "post_perform", gate=gate)
+    results: dict[str, object] = {}
+
+    def revoke():
+        barrier.wait(timeout=BARRIER_TIMEOUT)
+        log.record("revoke", "revoke.attempted")
+        gate.set()
+        _apply_revocation(factory, "logout", pid=pid, uid=manager_id)
+        log.record("revoke", "revoke.committed")
+        log.record("revoke", "lane.finished(0)")
+
+    threads = [
+        threading.Thread(
+            target=_run_lane,
+            args=(
+                log,
+                results,
+                "write",
+                lambda: _revision_upload(
+                    client,
+                    pid,
+                    document_id,
+                    version=document["version"],
+                    key="bearer-late",
+                    lane="write",
+                    bearer=headers(settings, "manager"),
+                ),
+            ),
+            daemon=True,
+        ),
+        threading.Thread(target=revoke, daemon=True),
+    ]
+    _join(threads, log, barrier)
+
+    finished = log.finished()
+    assert set(finished) == {"write", "revoke"}, finished
+    assert "BrokenBarrierError" not in finished["write"], finished
+    assert results["write"].status_code == 200, results["write"].text
+    assert log.order("write.committed") == ["write"], log.entries
