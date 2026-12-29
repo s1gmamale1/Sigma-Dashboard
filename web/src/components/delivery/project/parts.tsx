@@ -244,14 +244,31 @@ export function WriteNotice({ error, onRetry, pending = false, readOnly = false,
    */
   const host = useRef<HTMLDivElement | null>(null);
   const wasShowing = useRef(false);
+  const wasOffering = useRef(false);
   const showing = message !== null;
+  /**
+   * Whether the retry control is drawn at all.
+   *
+   * `retry` is the held pair's callback, so it is defined for the length of a
+   * retry this notice started — which is what keeps the focused button mounted
+   * through its own request. What it must **not** survive is the callback going
+   * away: a surface that draws no control for this request (the compact shell
+   * and an export, §5.8/D10) or an action the server withdrew has to leave the
+   * button out of the DOM, not merely refuse the press, and `retrying` alone
+   * kept it keyboard-reachable through exactly that transition.
+   */
+  const offering = message !== null && message.retryable && Boolean(retry) && !readOnly;
   useEffect(() => {
-    const went = wasShowing.current && !showing;
+    // The button can go while the message stays — its action was withdrawn, or
+    // the window narrowed onto a shell that renders no control for it — and the
+    // element deleted is the one the keyboard was on either way.
+    const went = (wasShowing.current && !showing) || (wasOffering.current && !offering);
     wasShowing.current = showing;
+    wasOffering.current = offering;
     if (!went) return;
     if (document.activeElement !== document.body) return;
     host.current?.focus();
-  }, [showing]);
+  }, [showing, offering]);
 
   return (
     <div
@@ -268,11 +285,12 @@ export function WriteNotice({ error, onRetry, pending = false, readOnly = false,
           {Object.entries(message.fields).map(([field, text]) => (
             <p className="support" key={field}>{field}: {text}</p>
           ))}
-          {/* `retrying` keeps it mounted through its own request: the keyboard
-              is on this button, and letting it go because `onRetry` turned
-              `undefined` mid-flight is the focus drop the whole held pair
-              above exists to prevent. */}
-          {message.retryable && (retry || retrying) && !readOnly ? (
+          {/* The held pair is what keeps this mounted through its own request:
+              `retry` stays defined for the length of the retry it started, so
+              the keyboard keeps its button. It is not kept on `retrying`
+              alone — a callback that has become unavailable is a control this
+              surface may not draw, and the effect above hands the focus back. */}
+          {offering ? (
             <button
               type="button"
               className="action action--quiet"

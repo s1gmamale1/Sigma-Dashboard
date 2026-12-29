@@ -204,6 +204,36 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
   };
   const attachment = useAttachment(projectId, resolveAttachment);
 
+  /**
+   * The project this tab's open form and held messages belong to.
+   *
+   * One component serves every `/projects/:projectId/documents`, and the
+   * workspace shell above it stays mounted, so moving between two projects is a
+   * **prop change, not a remount** — the same finding the record screen already
+   * carries, one level up. A create dialog holding a title and a chosen file
+   * stayed open across a navigation while its submit read the *new* `projectId`
+   * (§5.3's route is the project's own collection), so a file picked for 12 was
+   * one press away from being POSTed to 13; a held message's Try again, which
+   * re-sends the request the error is about, would have followed it there.
+   *
+   * Adjusted during the render that first sees the new id (React's documented
+   * "adjust state while rendering" — no effect, so no control is ever committed
+   * with the old project's state against the new one). The page goes back to the
+   * first with it, because an offset is about the list it was paged through;
+   * `order` and "Include archived" stay, since those are what the reader asked
+   * this tab to show.
+   */
+  const [openedOn, setOpenedOn] = useState(projectId);
+  if (openedOn !== projectId) {
+    setOpenedOn(projectId);
+    setCreating(false);
+    setActing(null);
+    setOffset(0);
+    create.reset();
+    archive.reset();
+    attachment.reset();
+  }
+
   return (
     <section className="delivery-screen docs" aria-label="Documents">
       <Panel
@@ -352,10 +382,14 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
           error={attachment.error}
           onRetry={attachment.canRetry ? attachment.retry : undefined}
           pending={attachment.pending}
-          /* A single-revision download is the one action the compact shell
-             keeps, so its notice keeps its retry there too; an export's
-             `blocked` request refuses itself before this is reached. */
-          readOnly={false}
+          /* Read-only is per *subject*, not per screen: a single-revision
+             download is the one action the compact shell keeps (§5.8, D10), so
+             its notice keeps its retry there, while an export's — which this
+             shell draws no control for — leaves the DOM with every other write
+             control. A blanket `false` here kept an export's Try again
+             focusable at 860 px for as long as its own retry was in flight,
+             which is the one window the message's `canRetry` cannot speak for. */
+          readOnly={attachment.retryBlocked}
           describe={documentMessage}
         />
         {/* A refusal can withdraw the action it refused, which closes the dialog

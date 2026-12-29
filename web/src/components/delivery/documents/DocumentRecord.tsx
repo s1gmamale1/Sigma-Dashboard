@@ -383,11 +383,16 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
           readOnly={readOnly}
           describe={documentMessage}
         />
+        {/* Read-only is per *subject* here: the compact shell keeps a
+            single-revision download and draws no export control at all
+            (§5.8, D10), so the notice follows the held subject rather than the
+            screen — a blanket `false` left an export's Try again focusable at
+            860 px for as long as its own retry was in flight. */}
         <WriteNotice
           error={attachment.error}
           onRetry={attachment.canRetry ? attachment.retry : undefined}
           pending={attachment.pending}
-          readOnly={false}
+          readOnly={attachment.retryBlocked}
           describe={documentMessage}
         />
         {/* A refusal can withdraw the very action it refused — a 409
