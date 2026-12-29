@@ -198,12 +198,26 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
    * `null` between two selections is read as *unchanged*, which is what keeps
    * the withdrawal case honest: the refusal that closed its own dialog still has
    * its explanation on the panel notice below.
+   *
+   * **Which decision** is part of that selection, not a detail of it. Approve
+   * and Reject are two opposite requests about one revision through one hook, so
+   * a key naming only the revision read a move from one to the other as no move
+   * at all: fail Approve r3, have the dialog close (the compact breakpoint, or a
+   * refusal that withdraws the very action it refused), then open Reject on that
+   * same r3 — and Reject's dialog inherited Approve's sentence over a Try again
+   * that re-sent `{decision: "approved"}`. The press recorded the opposite of
+   * what it said. With the decision in the key that switch is a new episode: the
+   * retained intent stops being offered, and the sentence it was filed under goes
+   * with the generation it belonged to.
    */
   const revisionTarget = (kind: "decision" | "restore"): WriteTarget => ({
     key: [
       ...guardKeys.document(projectId, documentId),
       "revision",
       dialog?.kind === kind ? dialog.revision.id : null,
+      // A restore has one shape, so this member is always `null` there — read as
+      // unchanged, so it never opens an episode of its own.
+      kind === "decision" && dialog?.kind === "decision" ? dialog.decision : null,
     ],
     label:
       dialog?.kind === kind

@@ -52,6 +52,12 @@ import {
   useLastValidPage,
   useRetryControl,
 } from "../shared";
+/* The shared outcome list rather than a second implementation: this queue's
+   decisions need exactly what every project panel needs — one entry per row,
+   each naming its own task and re-sending its own request. See
+   `WriteNoticeList`; `.delivery-notice` is `project.css`'s, which is in the
+   same bundle (the projects routes are not lazy). */
+import { WriteNoticeList } from "../project/parts";
 import "./reviews.css";
 
 const PAGE_SIZE = 50;
@@ -240,6 +246,31 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
   });
 
   /**
+   * Every decision this queue is still waiting on an answer for — one entry per
+   * task and decision, shown beside the queue rather than inside a dialog.
+   *
+   * A dialog is the wrong — and often the only — place a decision's outcome can
+   * be read. `accepting` is the **live row and its live authority**, so the
+   * dialog closes on its own whenever the queue stops holding that row: every
+   * write refetches the queue, and the decided, refused or handed-over row is
+   * exactly the row that leaves it. Start a retry on task X, let that refetch
+   * take X out of the queue, and X's second failure had nowhere to be: the
+   * dialog had gone, the queue has no panel notice, and `acceptingTaskId` was
+   * still X — so the hook's identity had not moved either, which is what routes
+   * a failure to the shell's outlived notice. The press simply disappeared.
+   *
+   * Only while the dialog that owns it is shut: while it is open the sentence
+   * belongs in it, and rendering both would say it twice. Each entry carries the
+   * task's own name, resolved when its request went out, and offers a retry only
+   * while the queue still holds that task's own action — never a Try again
+   * aimed at whichever row is selected now.
+   */
+  const outcomes = [
+    ...(accepting === null ? accept.outstanding : []),
+    ...(reopening === null ? reopen.outstanding : []),
+  ].sort((a, b) => a.at - b.at);
+
+  /**
    * "Nothing is waiting" is a claim about the server's answer, so it waits for
    * one. Before the first answer the read may be idle rather than loading — the
    * scoped query asks nothing until the visitor is known — and an empty `items`
@@ -390,6 +421,14 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
 
         {compact ? null : panel}
       </div>
+
+      {/* Where a decision's outcome lives once its dialog has closed on its own.
+          One entry per task and decision, each naming the task it is about, each
+          with its own re-send — and no re-send at all for a task whose action
+          the queue no longer offers. This screen is usable on a phone (§ the
+          header), so there is no read-only gate here: a decision waiting on
+          someone has to be recoverable from the same place it was made. */}
+      <WriteNoticeList outcomes={outcomes} pending={accept.pending || reopen.pending} />
 
       <Pagination
         label="Reviews"

@@ -25,7 +25,7 @@ import {
 import type { ProgressOut, TaskOut, TaskRefs } from "../../../lib/deliveryApi";
 import { formatTimestamp } from "../../w3/primitives";
 import { ActionButton, Dialog, isActionLive, rowLabel, useCloseWhenReadOnly, useMobileReadOnly } from "../shared";
-import { Panel, WriteNotice } from "./parts";
+import { Panel, WriteNotice, WriteNoticeList } from "./parts";
 
 const HISTORY_LIMIT = 5;
 
@@ -180,6 +180,29 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
   useCloseWhenReadOnly(readOnly, closeDialog);
 
   const pending = baseline.pending || scopeTask.pending;
+  /** Is the reason dialog actually on screen? The same expression it is drawn with. */
+  const dialogOpen = intentLive && !readOnly;
+  /**
+   * Every scope change still waiting on an answer, shown on the panel rather
+   * than only inside the reason dialog.
+   *
+   * The dialog closes on things that are not the person reading the sentence:
+   * `useCloseWhenReadOnly` closes it when the window narrows past the compact
+   * breakpoint, and `intentLive` closes it the moment a refetch withdraws the
+   * action — which is exactly what a refusal of that action tends to cause.
+   * Start a retry on task X, narrow the window, and X's second failure had
+   * nowhere to be: the dialog had gone, and because closing leaves the identity
+   * member `null` (read as *unchanged*, deliberately), the hook did not route it
+   * to the shell's outlived notice either. The press disappeared.
+   *
+   * Only the write whose outcome the dialog is not already showing: while the
+   * dialog is open it shows the write it is open *on*, and saying it twice is
+   * the duplicate the milestones panel avoids the same way.
+   */
+  const outcomes = [
+    ...(dialogOpen && intent?.kind === "baseline" ? [] : baseline.outstanding),
+    ...(dialogOpen && intent !== null && intent.kind !== "baseline" ? [] : scopeTask.outstanding),
+  ].sort((a, b) => a.at - b.at);
 
   const submit = () => {
     // Refused closed on the live action, not only on the record: the row may
@@ -246,6 +269,13 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
           ))}
         </ul>
       )}
+
+      {/* Where a scope change's outcome lives once its dialog has closed on its
+          own — one entry per task and operation, each naming its own row, each
+          offering a re-send only while the server still offers that change. A
+          retry is a write, so the compact shell takes its control and leaves the
+          sentence. */}
+      <WriteNoticeList outcomes={outcomes} pending={pending} readOnly={readOnly} />
 
       <h3 className="delivery-subhead">Scope history</h3>
       {(history.data?.items.length ?? 0) === 0 ? (

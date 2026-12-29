@@ -1868,51 +1868,49 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
    * *different*, never consecutive.
    */
   const nextGenerationRef = useRef(0);
-  // Read through refs so `submit` stays stable across renders: a control that
-  // holds focus while pending must not be re-created mid-press.
+  /**
+   * The options as the **committed** render left them.
+   *
+   * Read through refs so `submit` and `retry` stay stable across renders — a
+   * control that holds focus while pending must not be re-created mid-press —
+   * and, for `authority`, `blocked` and `guards`, because a ref is what makes
+   * the lookup *live*: a closure captured once would answer with the read as it
+   * was when the person pressed, while a ref answers with the read as the last
+   * refetch left it.
+   *
+   * Every one of them is published by the commit-phase effect below, beside the
+   * generation, and never during the render itself. React throws renders away —
+   * it replays one it discarded, and it abandons a transition render that
+   * suspends — and a ref written during a render that never commits keeps the
+   * write. Record 41 was still on screen, a transition to 42 had run and been
+   * abandoned, and `runRef`/`onSuccessRef` already held 42's closures: Save sent
+   * **42's** request from 41's screen, and the write already in flight on 41
+   * completed through 42's `onSuccess`. Nothing of 42 was ever drawn.
+   *
+   * So the options travel with the generation, which is the other half of the
+   * same fact: the committed render is the one the person is looking at, and the
+   * callbacks a press runs have to be that render's. `useRef(...)` seeds them
+   * from the first render, which is a render that does commit before anything
+   * can press anything.
+   */
   const runRef = useRef(run);
-  runRef.current = run;
   const invalidateRef = useRef(invalidate);
-  invalidateRef.current = invalidate;
   const onSuccessRef = useRef(onSuccess);
-  onSuccessRef.current = onSuccess;
-  // Through a ref like the rest: `submit` stays stable across renders, because
-  // a control that holds focus while pending must not be re-created mid-press.
   const refusal = useDeliveryRefusal();
   const refusalRef = useRef(refusal);
-  refusalRef.current = refusal;
   const projectIdRef = useRef(projectId);
-  projectIdRef.current = projectId;
-  /**
-   * The live authority, and whether this surface may write at all.
-   *
-   * Through refs for the same reason as everything above — `submit` and `retry`
-   * stay stable across renders, because a control that holds focus while
-   * pending must not be re-created mid-press — and, more importantly, because a
-   * ref is what makes the lookup *live*. A closure captured once would answer
-   * with the read as it was when the person pressed; this answers with the read
-   * as the last refetch left it.
-   */
   const authorityRef = useRef(authority);
-  authorityRef.current = authority;
   const blockedRef = useRef(blocked);
-  blockedRef.current = blocked;
   const guardsRef = useRef(guards);
-  guardsRef.current = guards;
-  // Both read inside the handler, after the response: refs for the same reason
-  // as everything above — `submit` and `retry` stay stable across renders.
   const staleAfterRef = useRef(staleAfter);
-  staleAfterRef.current = staleAfter;
   const concealsRef = useRef(conceals);
-  concealsRef.current = conceals;
   // The name travels with the intent, so the notice a failure raises on another
   // screen says what this screen called the record while it was here. A function
   // is read as the request goes out, which is when a submit-time row is known —
-  // see `WriteTarget.label`.
+  // see `WriteTarget.label`. Published at commit with the rest: the name of a
+  // record a render only considered is not this screen's name for anything.
   const labelRef = useRef(identity.label);
-  labelRef.current = identity.label;
   const describeRef = useRef(describe);
-  describeRef.current = describe;
 
   /**
    * The identity change, handled where no caller can forget it.
@@ -1966,16 +1964,38 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
     setOutcomes([]);
   }
   /**
-   * The new episode, told to the requests in flight — once it has committed.
+   * The new episode **and the options it came with**, told to the requests in
+   * flight and to the next press — once this render has committed.
    *
    * A layout effect rather than an ordinary one: effects that run after paint
    * are scheduled, and a response settling in between would be published into
    * the display this render has just cleared. The commit phase is one
    * synchronous block, so nothing can settle between the render above and this.
+   *
+   * No dependency array, because the options are not a dependency of anything
+   * here — they are what is being published, and every commit is a new answer to
+   * "what is on screen now". A render React threw away publishes nothing: that
+   * is the whole point. Before this, the generation waited for the commit and
+   * the callbacks did not, so an abandoned transition to record 42 left `run`,
+   * `onSuccess`, `authority`, `guards` and the rest describing 42 while 41 was
+   * still the record on screen and 41's own write was still in flight — see
+   * `runRef`.
    */
   useLayoutEffect(() => {
     if (episode.generation !== generationRef.current) generationRef.current = episode.generation;
-  }, [episode.generation]);
+    runRef.current = run;
+    invalidateRef.current = invalidate;
+    onSuccessRef.current = onSuccess;
+    refusalRef.current = refusal;
+    projectIdRef.current = projectId;
+    authorityRef.current = authority;
+    blockedRef.current = blocked;
+    guardsRef.current = guards;
+    staleAfterRef.current = staleAfter;
+    concealsRef.current = conceals;
+    labelRef.current = identity.label;
+    describeRef.current = describe;
+  });
 
   const scope = readScope(DELIVERY_NAMESPACE, user, preview, "projects");
   const floors = floorsOf(client);
@@ -2186,6 +2206,14 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
           // on this screen, by the screen. A second notice naming a record they
           // may not see would be the one claim this module has no standing to
           // make.
+          //
+          // Which includes the outcome filed above, under the row's own name:
+          // the entry was filed before the refusal was classified, because until
+          // `refusal` has answered this is an ordinary failure. Panels draw their
+          // notices from this list, so leaving the entry in it would put the
+          // refused record's title back on a screen the burial has just taken it
+          // off — `w5ui-review2.test.tsx` pins that it does not.
+          if (!outlivedScreen) clearOutcome(target);
           return { ok: false, error: apiError, unknown: false };
         }
         // 412/428 mean the record moved on: refetch so the screen stops showing
