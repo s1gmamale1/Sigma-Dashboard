@@ -353,6 +353,24 @@ select.field[aria-invalid="true"] {
   background-position: right 15px center, right 9px center;
   background-repeat: no-repeat;
 }
+/* Forced colors (Windows High Contrast) replaces every background image with
+   none, so the caret we painted above simply is not there — and `appearance:
+   none` has already given up the arrow the browser would have drawn, leaving a
+   select that looks like a text field. Hand the mark back to the platform:
+   `appearance: auto` restores the native arrow in the user's own colours, and
+   dropping our two gradients means no second caret wherever a UA does keep
+   background images. The inline-end padding stays, so the clearance the
+   Commitment filter needed at 1440/1280 survives — the native arrow sits in the
+   strip the browser reserves inside the content box, and this padding is room on
+   top of it, never less. */
+@media (forced-colors: active) {
+  select.field,
+  select.field.is-invalid,
+  select.field[aria-invalid="true"] {
+    appearance: auto;
+    background-image: none;
+  }
+}
 .filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
 .filters label { display: inline-flex; align-items: center; gap: var(--sp-2); font-size: var(--fs-support); color: var(--secondary); }
 
