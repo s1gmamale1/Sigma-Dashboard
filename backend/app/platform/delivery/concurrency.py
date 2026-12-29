@@ -722,7 +722,7 @@ def _json_response(status_code: int, body: dict, headers: dict[str, str] | None 
 
 
 def _read_receipt(
-    db: Session, user_id: int, key: str, fingerprint: str, version_key: str | None = None
+    db: Session, user_id: int, key: str, fingerprint: str
 ) -> tuple[JSONResponse, dict] | None:
     """One stored receipt → the verbatim original response, or the reuse refusal.
 
@@ -749,10 +749,30 @@ def _read_receipt(
     body = json.loads(record.response_body_json)
     headers = {IDEMPOTENCY_REPLAYED_HEADER: "true"}
     stored = body.get("data")
-    version = _data_version(stored, version_key) if isinstance(stored, dict) else None
+    version = _data_version(stored) if isinstance(stored, dict) else None
     if version is not None:
         headers[ETAG_HEADER] = etag(version)
     return _json_response(record.response_status, body, headers), body
+
+
+def _retag_replay(replay: JSONResponse, body: dict, version_key: str) -> None:
+    """The `version_key` half of a replay's `ETag` (§5.2), applied to the parsed receipt.
+
+    **Why here and not inside `_read_receipt`.** That function has to keep *exactly one
+    call site and exactly its Built four-argument call shape*: one structural gate counts
+    how many times that function's name appears followed by an open parenthesis, to prove
+    no receipt is ever returned unauthorized — so a sentence naming it here would itself
+    break the count — and two existing regressions monkeypatch it with four-parameter
+    stubs to force the
+    `IntegrityError` rollback path. An extra argument broke both. The effect is identical
+    — the replay carries the `ETag` the original carried — because both are read from the
+    same stored body, and a receipt whose body resolves no keyed version is left exactly
+    as `_read_receipt` built it.
+    """
+    stored = body.get("data")
+    version = _data_version(stored, version_key) if isinstance(stored, dict) else None
+    if version is not None:
+        replay.headers[ETAG_HEADER] = etag(version)
 
 
 def authorize_attempt(
@@ -862,10 +882,12 @@ def authorized_replay(
         area_write=area_write,
         route_authorize=route_authorize,
     )
-    found = _read_receipt(db, actor_id, key, fingerprint, version_key)
+    found = _read_receipt(db, actor_id, key, fingerprint)
     if found is None:
         return None
     replay, body = found
+    if version_key is not None:
+        _retag_replay(replay, body, version_key)
     if project_id is None:
         # Project creation is the one write with no project row to authorize against
         # before the fact (§3.0.3), so the stored receipt is the only thing that names

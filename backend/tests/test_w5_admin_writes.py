@@ -686,7 +686,15 @@ def test_an_offset_past_the_bound_is_a_422_on_both_engines(env):
         method, path = label.split(" ", 1)
         assert method == "GET", label
         # Concrete ids for the templated segments; the 422 must beat every lookup.
-        concrete = path.replace("{project_id}", "1").replace("{task_id}", "1")
+        # `{document_id}` joined the list with W6: `GET …/documents/{document_id}/revisions`
+        # is a paginated read, so a literal brace left here would make the 422 carry a
+        # second `["path", "document_id"]` entry and the assertion below fail for a reason
+        # that has nothing to do with the offset bound this test is about.
+        concrete = (
+            path.replace("{project_id}", "1")
+            .replace("{task_id}", "1")
+            .replace("{document_id}", "1")
+        )
         response = client.get(
             concrete,
             params={"offset": str(2**63)},
