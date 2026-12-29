@@ -1054,6 +1054,10 @@ export interface paths {
          *     Refusals in §5.2 precedence: `DOCUMENT_ARCHIVED` → `REVISION_NOT_LATEST` →
          *     `REVISION_ALREADY_DECIDED` → `SELF_APPROVAL_FORBIDDEN`, the last of which does not
          *     apply to a Global Admin (D5's `[Proposed]` default).
+         *
+         *     The body is declared for the document and parsed by hand so that **containment comes
+         *     first** (§3.6): the credential kind, then project authority, then both ids, then the
+         *     body's 422 and the runner's idempotency 400/428.
          */
         post: operations["decide_revision_api_v1_platform_projects__project_id__documents__document_id__revisions__revision_id__decision_post"];
         delete?: never;
@@ -1080,6 +1084,8 @@ export interface paths {
          *     append-only, so the copy is a single `INSERT … SELECT` into the contents table.
          *     History is untouched — the restored-from revision stays where it was and keeps its
          *     approval.
+         *
+         *     Containment first, then the body, for the reason `decide_revision` states (§3.6).
          */
         post: operations["restore_revision_api_v1_platform_projects__project_id__documents__document_id__revisions__revision_id__restore_post"];
         delete?: never;
@@ -2119,19 +2125,6 @@ export interface components {
             today_attendance: components["schemas"]["AttendanceOut"][];
             /** Weekly Summary */
             weekly_summary: components["schemas"]["WeeklySummaryRow"][];
-        };
-        /** DecisionCreate */
-        DecisionCreate: {
-            /**
-             * Decision
-             * @enum {string}
-             */
-            decision: "approved" | "rejected";
-            /**
-             * Note
-             * @default
-             */
-            note: string;
         };
         /**
          * DecisionWritten
@@ -4005,14 +3998,6 @@ export interface components {
             /** Temp Password */
             temp_password: string;
         };
-        /** RestoreCreate */
-        RestoreCreate: {
-            /**
-             * Note
-             * @default
-             */
-            note: string;
-        };
         /** ReviewItem */
         ReviewItem: {
             project: components["schemas"]["ProjectRef"];
@@ -4888,7 +4873,6 @@ export type SchemaChasePatchRequest = components['schemas']['ChasePatchRequest']
 export type SchemaChatRequest = components['schemas']['ChatRequest'];
 export type SchemaCollectionActions = components['schemas']['CollectionActions'];
 export type SchemaDashboardOverview = components['schemas']['DashboardOverview'];
-export type SchemaDecisionCreate = components['schemas']['DecisionCreate'];
 export type SchemaDecisionWritten = components['schemas']['DecisionWritten'];
 export type SchemaDeletedOut = components['schemas']['DeletedOut'];
 export type SchemaDeliveryErrorBody = components['schemas']['DeliveryErrorBody'];
@@ -5027,7 +5011,6 @@ export type SchemaRepoLinkDetail = components['schemas']['RepoLinkDetail'];
 export type SchemaRepoLinkOut = components['schemas']['RepoLinkOut'];
 export type SchemaReportOut = components['schemas']['ReportOut'];
 export type SchemaResetPasswordRequest = components['schemas']['ResetPasswordRequest'];
-export type SchemaRestoreCreate = components['schemas']['RestoreCreate'];
 export type SchemaReviewItem = components['schemas']['ReviewItem'];
 export type SchemaReviewList = components['schemas']['ReviewList'];
 export type SchemaReviewSummary = components['schemas']['ReviewSummary'];
@@ -7408,9 +7391,21 @@ export interface operations {
             };
             cookie?: never;
         };
+        /** @description The decision and its note. A `rejected` revision requires a non-blank `note`. */
         requestBody: {
             content: {
-                "application/json": components["schemas"]["DecisionCreate"];
+                "application/json": {
+                    /**
+                     * Decision
+                     * @enum {string}
+                     */
+                    decision: "approved" | "rejected";
+                    /**
+                     * Note
+                     * @default
+                     */
+                    note?: string;
+                };
             };
         };
         responses: {
@@ -7526,9 +7521,16 @@ export interface operations {
             };
             cookie?: never;
         };
+        /** @description An optional note describing why the revision is being restored. */
         requestBody: {
             content: {
-                "application/json": components["schemas"]["RestoreCreate"];
+                "application/json": {
+                    /**
+                     * Note
+                     * @default
+                     */
+                    note?: string;
+                };
             };
         };
         responses: {

@@ -721,29 +721,6 @@
         "title": "DashboardOverview",
         "type": "object"
       },
-      "DecisionCreate": {
-        "additionalProperties": false,
-        "properties": {
-          "decision": {
-            "enum": [
-              "approved",
-              "rejected"
-            ],
-            "title": "Decision",
-            "type": "string"
-          },
-          "note": {
-            "default": "",
-            "title": "Note",
-            "type": "string"
-          }
-        },
-        "required": [
-          "decision"
-        ],
-        "title": "DecisionCreate",
-        "type": "object"
-      },
       "DecisionWritten": {
         "additionalProperties": false,
         "description": "`POST …/decision`.",
@@ -6011,18 +5988,6 @@
           "temp_password"
         ],
         "title": "ResetPasswordRequest",
-        "type": "object"
-      },
-      "RestoreCreate": {
-        "additionalProperties": false,
-        "properties": {
-          "note": {
-            "default": "",
-            "title": "Note",
-            "type": "string"
-          }
-        },
-        "title": "RestoreCreate",
         "type": "object"
       },
       "ReviewItem": {
@@ -12089,7 +12054,7 @@
     },
     "/api/v1/platform/projects/{project_id}/documents/{document_id}/revisions/{revision_id}/decision": {
       "post": {
-        "description": "A decision is about a **revision**, never \"the document\", and it is not reversible\n— a reversal is a new revision (§3.5, D2).\n\nRefusals in §5.2 precedence: `DOCUMENT_ARCHIVED` → `REVISION_NOT_LATEST` →\n`REVISION_ALREADY_DECIDED` → `SELF_APPROVAL_FORBIDDEN`, the last of which does not\napply to a Global Admin (D5's `[Proposed]` default).",
+        "description": "A decision is about a **revision**, never \"the document\", and it is not reversible\n— a reversal is a new revision (§3.5, D2).\n\nRefusals in §5.2 precedence: `DOCUMENT_ARCHIVED` → `REVISION_NOT_LATEST` →\n`REVISION_ALREADY_DECIDED` → `SELF_APPROVAL_FORBIDDEN`, the last of which does not\napply to a Global Admin (D5's `[Proposed]` default).\n\nThe body is declared for the document and parsed by hand so that **containment comes\nfirst** (§3.6): the credential kind, then project authority, then both ids, then the\nbody's 422 and the runner's idempotency 400/428.",
         "operationId": "decide_revision_api_v1_platform_projects__project_id__documents__document_id__revisions__revision_id__decision_post",
         "parameters": [
           {
@@ -12124,10 +12089,30 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/DecisionCreate"
+                "additionalProperties": false,
+                "properties": {
+                  "decision": {
+                    "enum": [
+                      "approved",
+                      "rejected"
+                    ],
+                    "title": "Decision",
+                    "type": "string"
+                  },
+                  "note": {
+                    "default": "",
+                    "title": "Note",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "decision"
+                ],
+                "type": "object"
               }
             }
           },
+          "description": "The decision and its note. A `rejected` revision requires a non-blank `note`.",
           "required": true
         },
         "responses": {
@@ -12263,7 +12248,7 @@
     },
     "/api/v1/platform/projects/{project_id}/documents/{document_id}/revisions/{revision_id}/restore": {
       "post": {
-        "description": "A **new** revision whose stored bytes, type, size, digest and filename are copied\nfrom the named one, with `restored_from_revision_id` set.\n\n**No bytes are re-uploaded or re-validated**: they already passed §4.1 and are\nappend-only, so the copy is a single `INSERT … SELECT` into the contents table.\nHistory is untouched — the restored-from revision stays where it was and keeps its\napproval.",
+        "description": "A **new** revision whose stored bytes, type, size, digest and filename are copied\nfrom the named one, with `restored_from_revision_id` set.\n\n**No bytes are re-uploaded or re-validated**: they already passed §4.1 and are\nappend-only, so the copy is a single `INSERT … SELECT` into the contents table.\nHistory is untouched — the restored-from revision stays where it was and keeps its\napproval.\n\nContainment first, then the body, for the reason `decide_revision` states (§3.6).",
         "operationId": "restore_revision_api_v1_platform_projects__project_id__documents__document_id__revisions__revision_id__restore_post",
         "parameters": [
           {
@@ -12298,10 +12283,19 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/RestoreCreate"
+                "additionalProperties": false,
+                "properties": {
+                  "note": {
+                    "default": "",
+                    "title": "Note",
+                    "type": "string"
+                  }
+                },
+                "type": "object"
               }
             }
           },
+          "description": "An optional note describing why the revision is being restored.",
           "required": true
         },
         "responses": {

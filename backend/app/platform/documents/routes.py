@@ -35,13 +35,15 @@ as a `document_id` and answered 422 instead of serving the project export.
 from __future__ import annotations
 
 import hashlib
+import json
 import tempfile
+from typing import TypeVar
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import func, insert, literal, select
 from sqlalchemy.orm import Session
 
@@ -174,6 +176,76 @@ def _multipart_body(*, with_title: bool) -> dict:
 
 UPLOAD_REQUEST_BODY = _multipart_body(with_title=True)
 REVISION_REQUEST_BODY = _multipart_body(with_title=False)
+
+_BodyModel = TypeVar("_BodyModel", bound=BaseModel)
+
+
+def _json_body_schema(model: type[BaseModel], description: str) -> dict:
+    """A JSON body declared **for the document only**, exactly as the uploads are (§3.6).
+
+    The two body-carrying writes stopped declaring a FastAPI body parameter in round 3:
+    FastAPI reads and JSON-parses a declared body *before* it solves dependencies and
+    validates it inside the same pass that resolves them, so no dependency, however
+    ordered, can put containment ahead of a 422 — only declaring no body can. The schema
+    is inlined rather than `$ref`-ed because FastAPI collects `components.schemas` from
+    declared body and response fields alone, and a dangling reference would not type-check
+    on the client side. `model_json_schema()` is the same schema the component carried.
+    """
+    schema = model.model_json_schema()
+    assert "$defs" not in schema, model  # neither body model nests another
+    schema.pop("title", None)
+    return {
+        "requestBody": {
+            "required": True,
+            "description": description,
+            "content": {"application/json": {"schema": schema}},
+        }
+    }
+
+
+def _json_body(model: type[_BodyModel], raw: bytes) -> _BodyModel:
+    """Validate the raw body **after** containment, with FastAPI's own refusals.
+
+    Each branch reproduces what FastAPI would have answered for a declared body: a missing
+    body is `missing` at `("body",)`, unparseable bytes are `json_invalid` at the decoder's
+    own position, and a schema failure is pydantic's own error list with `loc` prefixed by
+    `body` — the same conversion `_validated_fields` already does for the multipart text
+    parts, and the only error class `main.validation_exception_handler` renders into the
+    envelope's `details.errors`.
+    """
+    if not raw.strip():
+        raise RequestValidationError(
+            [{"type": "missing", "loc": ("body",), "msg": "Field required", "input": None}]
+        )
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RequestValidationError(
+            [
+                {
+                    "type": "json_invalid",
+                    "loc": ("body", exc.pos),
+                    "msg": "JSON decode error",
+                    "input": {},
+                    "ctx": {"error": exc.msg},
+                }
+            ]
+        ) from None
+    try:
+        return model.model_validate(data)
+    except ValidationError as exc:
+        raise RequestValidationError(
+            [{**error, "loc": ("body", *error.get("loc", ()))} for error in exc.errors()]
+        ) from None
+
+
+DECISION_REQUEST_BODY = _json_body_schema(
+    DecisionCreate,
+    "The decision and its note. A `rejected` revision requires a non-blank `note`.",
+)
+RESTORE_REQUEST_BODY = _json_body_schema(
+    RestoreCreate, "An optional note describing why the revision is being restored."
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -734,7 +806,11 @@ def download_revision(
 
 
 def _require_document_write_authority(
-    db: Session, user: User, project_id: int, document_id: int | None = None
+    db: Session,
+    user: User,
+    project_id: int,
+    document_id: int | None = None,
+    revision_id: int | None = None,
 ) -> int:
     """Step 2: object authority **and containment**, before the body. Returns the actor's id.
 
@@ -750,6 +826,15 @@ def _require_document_write_authority(
     could be told apart by *which* refusal came back and at what cost, and the one answer
     §1.2 promises for "no access or no such object" was not the one they got.
 
+    Round 3 made it **every** document write's first act, not just the two uploads': it now
+    also resolves the revision id when the route names one, and the four JSON writes call
+    it before they parse a body and before `run_write` — which resolves the idempotency
+    header at `concurrency.py:960`, i.e. ahead of anything a route's `perform` can check.
+    A missing or cross-project document is therefore the generic 404 whatever the request
+    carried: an invalid body, a blank or over-long `Idempotency-Key`, a stale `If-Match`
+    or none at all. `perform` keeps its own containment reads, which are the race-safe
+    ones; this pair is advisory in exactly the sense every pre-lock read is.
+
     It ends by **ending its own transaction**: the body read that follows can last up to
     `UPLOAD_READ_DEADLINE_SECONDS`, and holding a transaction across it would pin a
     PostgreSQL snapshot — and, on SQLite, a shared read lock the write then has to
@@ -763,7 +848,9 @@ def _require_document_write_authority(
     if project_authority(db, user, project) not in _WRITE_AUTHORITY:
         raise not_found()
     if document_id is not None:
-        _load_document(db, project.id, document_id)
+        document = _load_document(db, project.id, document_id)
+        if revision_id is not None:
+            _load_revision(db, document.id, revision_id)
     actor_id = user.id
     db.rollback()
     return actor_id
@@ -1162,13 +1249,13 @@ def _require_human_session(ctx: WriteContext, request: Request) -> None:
     "/{project_id}/documents/{document_id}/revisions/{revision_id}/decision",
     summary="Approve or reject one revision",
     responses=write_envelope(DecisionWritten),
+    openapi_extra=DECISION_REQUEST_BODY,
 )
-def decide_revision(
+async def decide_revision(
     request: Request,
     project_id: int,
     document_id: int,
     revision_id: int,
-    payload: DecisionCreate,
     user: User = Depends(human_session_user),
     db: Session = Depends(get_db),
 ):
@@ -1178,7 +1265,31 @@ def decide_revision(
     Refusals in §5.2 precedence: `DOCUMENT_ARCHIVED` → `REVISION_NOT_LATEST` →
     `REVISION_ALREADY_DECIDED` → `SELF_APPROVAL_FORBIDDEN`, the last of which does not
     apply to a Global Admin (D5's `[Proposed]` default).
+
+    The body is declared for the document and parsed by hand so that **containment comes
+    first** (§3.6): the credential kind, then project authority, then both ids, then the
+    body's 422 and the runner's idempotency 400/428.
     """
+    actor_id = await run_in_threadpool(
+        _require_document_write_authority, db, user, project_id, document_id, revision_id
+    )
+    raw = await request.body()
+    return await run_in_threadpool(
+        _decide, request, db, actor_id, project_id, document_id, revision_id, raw
+    )
+
+
+def _decide(
+    request: Request,
+    db: Session,
+    actor_id: int,
+    project_id: int,
+    document_id: int,
+    revision_id: int,
+    raw: bytes,
+):
+    payload = _json_body(DecisionCreate, raw)
+    user = _actor_or_401(request, db, actor_id)
 
     def perform(ctx: WriteContext) -> tuple[int, DecisionWritten]:
         assert ctx.project is not None
@@ -1277,13 +1388,13 @@ class RestoreContentsMissing(RuntimeError):
     status_code=201,
     summary="Restore a revision as a new revision",
     responses=write_envelope(DocumentWritten, 201),
+    openapi_extra=RESTORE_REQUEST_BODY,
 )
-def restore_revision(
+async def restore_revision(
     request: Request,
     project_id: int,
     document_id: int,
     revision_id: int,
-    payload: RestoreCreate,
     user: User = Depends(write_user),
     db: Session = Depends(get_db),
 ):
@@ -1294,7 +1405,29 @@ def restore_revision(
     append-only, so the copy is a single `INSERT … SELECT` into the contents table.
     History is untouched — the restored-from revision stays where it was and keeps its
     approval.
+
+    Containment first, then the body, for the reason `decide_revision` states (§3.6).
     """
+    actor_id = await run_in_threadpool(
+        _require_document_write_authority, db, user, project_id, document_id, revision_id
+    )
+    raw = await request.body()
+    return await run_in_threadpool(
+        _restore, request, db, actor_id, project_id, document_id, revision_id, raw
+    )
+
+
+def _restore(
+    request: Request,
+    db: Session,
+    actor_id: int,
+    project_id: int,
+    document_id: int,
+    revision_id: int,
+    raw: bytes,
+):
+    payload = _json_body(RestoreCreate, raw)
+    user = _actor_or_401(request, db, actor_id)
 
     def perform(ctx: WriteContext) -> tuple[int, DocumentWritten]:
         assert ctx.project is not None
@@ -1408,7 +1541,13 @@ def _archive_write(
     the only write allowed to target an archived document, or archiving would be
     irreversible — and the exemption lives in `eligible_document_unarchive`, not in
     reading order.
+
+    Neither carries a body, but both enter `run_write` with `idempotency="optional"`,
+    which still refuses an over-long `Idempotency-Key` with a 400 before `perform` runs —
+    so containment is resolved here too (§3.6).
     """
+    actor_id = _require_document_write_authority(db, user, project_id, document_id)
+    user = _actor_or_401(request, db, actor_id)
 
     def perform(ctx: WriteContext) -> tuple[int, DocumentState]:
         assert ctx.project is not None

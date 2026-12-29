@@ -106,14 +106,53 @@ def test_row12_every_documents_route_is_in_the_published_contract(snapshot):
         assert method in snapshot["paths"][path], (method, path)
 
 
-def test_row12_the_two_upload_routes_declare_a_multipart_body_and_no_body_parameter():
-    """`openapi_extra` puts the body in the document while the handler still declares
-    none, which is what keeps "authorize before any byte is read" true (§5.4)."""
-    uploads = [
+def _declared_bodies() -> list:
+    return [
         route
         for route in documents_routes.router.routes
         if {"POST", "PUT"} & getattr(route, "methods", set())
         and getattr(route, "openapi_extra", None) is not None
+    ]
+
+
+def test_row12_no_document_write_declares_a_body_parameter():
+    """`openapi_extra` puts the body in the document while the handler still declares
+    none, which is what keeps "authorize before any byte is read" true (§5.4) — and, since
+    round 3, what keeps containment ahead of a 422 on the two JSON writes (§3.6): FastAPI
+    reads and parses a *declared* body before it solves dependencies, so no dependency can
+    be ordered in front of it.
+
+    Four routes, not two: the uploads plus `decision` and `restore`.
+    """
+    declared = _declared_bodies()
+    assert len(declared) == 4, [route.path for route in declared]
+    for route in declared:
+        assert route.body_field is None, route.path
+    assert {
+        tuple(sorted(route.openapi_extra["requestBody"]["content"])) for route in declared
+    } == {("multipart/form-data",), ("application/json",)}
+
+
+def test_row12_the_two_json_writes_publish_the_schema_their_model_validates():
+    """The inlined schema has to *be* the model's, or the document and the handler would
+    drift — the one thing a `$ref` to a generated component used to guarantee."""
+    from backend.app.platform.documents.schemas import DecisionCreate, RestoreCreate
+
+    for constant, model in (
+        (documents_routes.DECISION_REQUEST_BODY, DecisionCreate),
+        (documents_routes.RESTORE_REQUEST_BODY, RestoreCreate),
+    ):
+        schema = constant["requestBody"]["content"]["application/json"]["schema"]
+        expected = model.model_json_schema()
+        expected.pop("title", None)
+        assert schema == expected, model
+
+
+def test_row12_the_two_upload_routes_declare_a_multipart_body_and_no_body_parameter():
+    uploads = [
+        route
+        for route in _declared_bodies()
+        if "multipart/form-data" in route.openapi_extra["requestBody"]["content"]
     ]
     assert len(uploads) == 2, [route.path for route in uploads]
     for route in uploads:
