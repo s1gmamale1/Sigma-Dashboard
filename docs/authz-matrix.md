@@ -215,12 +215,15 @@ A candidate carries exactly four fields — `user_id`, `username`, `display_name
 directory fact reserved to `admin`, and `can_manage` already answers the only question
 about it a project manager may ask.
 
-## Documents (W6) — **Proposed, Spec-only**
+## Documents (W6) — **Built**
 
-Nothing in this section is Built. It is the authorization half of
-`docs/plans/w6-documents.md` §6, recorded here so the proposal can be reviewed against
-the rest of the matrix, and it becomes contract only when W6 merges. The routes it
-describes do not exist at `a74c770`.
+This section is the authorization half of `docs/plans/w6-documents.md` §6, and the table
+below is **rendered from `MATRIX` in `backend/tests/test_w6_authz.py`** — every cell is
+one parametrized test driving the real route, and
+`test_row9_the_doc_mirrors_this_table_verbatim` asserts this file contains the rendered
+table verbatim, so it cannot drift from the enforced behaviour. The three `[Proposed]`
+owner decisions the rows depend on (D1 validate-only PDFs, D5 self-approval, D6 audited
+downloads) are **built against their defaults**, pending sign-off before merge.
 
 The columns are the same seven as the main table, and the rules are the same rules:
 project authority is resolved per request from the live `users.role` **and** the
@@ -260,22 +263,26 @@ gate therefore drives **861 px and 860 px** on both sides of the boundary and th
 real write with the UI bypassed at each width, asserting the **server answers identically**
 — a read-only mobile UI must never be the only thing preventing a write.
 
-Seven rules this proposal adds, each of which is a test in the W6 plan's test
-contract, `docs/plans/w6-documents-tests.md` §12:
+Seven rules this surface adds, each of which is a test in the W6 plan's test contract,
+`docs/plans/w6-documents-tests.md` §12:
 
 1. **Approval requires a cookie session**, enforced by a named dependency rather than
    inferred. `X-Viper-Token` does not authenticate a platform route at all, but a *user
    bearer JWT* does — `require_area` resolves through `require_view` →
-   `get_current_user` (`backend/app/auth.py:199-253`), which accepts a bearer token as
-   readily as a cookie — so "no Viper token" is **not** "human session". The decision
-   routes therefore add `require_human_session`, which reads `RequestCredential.kind`
-   (`backend/app/auth.py:67-68`, recorded by the auth dependency itself) and refuses
-   anything but `"session"` with **403 `APPROVAL_REQUIRES_HUMAN_SESSION`**. Two
-   properties are part of the rule: the check runs **before any object is looked up**, so
-   a bearer-holding project manager and a bearer-holding stranger get the identical 403
-   and membership is never disclosed; and an idempotent **replay re-checks the kind**,
-   because the credential is captured by the route's `route_authorize` closure, which
-   `authorize_attempt` calls on every replay exit.
+   `get_current_user`, which accepts a bearer token as readily as a cookie — so "no Viper
+   token" is **not** "human session". The decision route therefore depends on
+   `human_session_user` (`backend/app/platform/documents/routes.py`), which reads
+   `RequestCredential.kind` (recorded by the auth dependency itself) and refuses anything
+   but `"session"` with **403 `APPROVAL_REQUIRES_HUMAN_SESSION`**. Three properties are
+   part of the rule. It depends on `require_view` — authentication and the
+   password-change gate — and **not** on the area gate, then re-applies the area's write
+   authority itself: otherwise a `viewer` holding a bearer token would be refused 404
+   while a `manager` holding one got 403, which would make the refusal depend on the
+   caller's role. It runs **before any object is looked up**, so a bearer-holding project
+   manager and a bearer-holding stranger get the identical 403 and membership is never
+   disclosed. And an idempotent **replay re-checks the kind**, because the credential is
+   captured by the route's `route_authorize` closure, which `authorize_attempt` calls on
+   every replay exit.
 2. **A decision is never the uploader's.** The account that uploaded a revision is
    proposed to be refused **409 `SELF_APPROVAL_FORBIDDEN`** on deciding it, mirroring "an
    assignee can submit but cannot accept". That self-refusal is a 409 and not a 404 for
@@ -335,26 +342,27 @@ contract, `docs/plans/w6-documents-tests.md` §12:
    that code, and row 10 of `docs/plans/w6-documents-tests.md` drives the real write at
    the cap to prove the two agree (plan §5.2, §5.6, §11).
 
-Four mechanical notes for whoever implements this:
+Four mechanical notes, each of which is now a landed edit rather than a plan:
 
 - The table above is deliberately **not** part of the main table at the top of this file.
   That one is rendered from `MATRIX` in `backend/tests/test_w4_authz_matrix.py` and pinned
   verbatim by `test_the_doc_mirrors_this_table_verbatim`, so editing it without editing the
-  test breaks the gate. When W6 lands, the W6 rows get their own `MATRIX`-style fixture and
-  their own mirror test.
+  test breaks the gate. The W6 rows therefore have their own `MATRIX`, their own renderer
+  and their own mirror test, in `backend/tests/test_w6_authz.py`.
 - A new route under `/api/v1/platform/projects` meets **two** route-enumerating gates, and
-  they do not behave alike. `test_every_delivery_route_is_covered_by_the_matrix:588` walks
-  `app.routes` filtered on that prefix, so it **does** fail closed and will fail until
-  `MATRIX_ROUTE_COVERAGE:465` is extended. `test_every_delivery_get_route_is_walked:345` in
-  `backend/tests/test_w5_timestamps.py` enumerates **only the two named modules**
-  `(delivery_routes, delivery_tasks)`, so it does **not** discover a documents router and a
-  new read route would silently pass it by: that module tuple must be extended explicitly,
-  in both of its comprehensions, in the same commit as the routes.
+  they do not behave alike. `test_every_delivery_route_is_covered_by_the_matrix` walks
+  `app.routes` filtered on that prefix, so it **does** fail closed; `MATRIX_ROUTE_COVERAGE`
+  has been extended with all thirteen document routes.
+  `test_every_delivery_get_route_is_walked` in `backend/tests/test_w5_timestamps.py`
+  enumerates **only named modules**, so it does **not** discover a new router and a new read
+  route would silently pass it by: that module tuple has been extended with the documents
+  router in both of its comprehensions, and
+  `test_row9_the_timestamps_walk_extension_is_not_vacuous` proves the extension is real by
+  removing one documents GET from the walked set and watching the comparison fail.
 - The 403 of rule 1 is the one refusal on these routes that is neither a generic 404 nor a
   business conflict, so `DELIVERY_ERROR_RESPONSES`
-  (`backend/app/platform/delivery/routes.py:110-125`) — which today declares
-  400/409/412/422/428/503 only — must gain 403, alongside the 408/413/415 the upload and
-  export routes add. The 401, the generic 403/404 and the 500 stay **undeclared**: the
+  (`backend/app/platform/delivery/routes.py`) — which declared 400/409/412/422/428/503 only
+  — has gained 403, alongside the 408/413/415 the upload and export routes add. The 401, the generic 403/404 and the 500 stay **undeclared**: the
   first three carry `HTTP_ERROR` (`backend/app/main.py:169`) and the 500 carries
   **`INTERNAL_ERROR`**, which the platform middleware emits for any unhandled failure
   (`backend/app/main.py:243`) — neither is a member of `DeliveryErrorCode`
@@ -363,6 +371,7 @@ Four mechanical notes for whoever implements this:
 - The two UNIQUE constraints W6 adds — `uq_delivery_document_revision_number` and
   `uq_delivery_document_approval_revision` — are both mapped in
   `_INTEGRITY_CONFLICTS`, with the PostgreSQL constraint name *and* the SQLite column
-  wording, so `test_w4_review1_fixes.py:425` needs **no new structural exemption**. With
+  wording, so `test_w4_review1_fixes.py`'s mapping gate needs **no new structural
+  exemption**. With
   no current-revision pointer there is no containment UNIQUE, and the contents table keys
   on a primary key rather than a `UniqueConstraint`.

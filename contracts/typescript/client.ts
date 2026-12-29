@@ -120,10 +120,25 @@ export type ApiRequestBody<P extends ApiRoute, M extends ApiMethod<P>> = OpReque
   Operation<P, M>
 >;
 
-/** The image media types this lane moves as raw bytes. `openapi-typescript` renders a
- *  `format: binary` string as `string`, which is not what a caller holds, so only the
- *  *presence* of these keys is read — the value type is deliberately ignored. */
-export type BinaryMediaType = "image/png" | "image/jpeg" | "image/webp";
+/** The media types this platform moves as raw bytes rather than as an envelope.
+ *  `openapi-typescript` renders a `format: binary` string as `string`, which is not what
+ *  a caller holds, so only the *presence* of these keys is read — the value type is
+ *  deliberately ignored.
+ *
+ *  The first three are the icon lane's. W6 documents add four more: `application/pdf`
+ *  and `text/plain` are what a revision download serves (text is always served as
+ *  `text/plain`, never as `text/markdown`), `application/zip` is an export bundle, and
+ *  `multipart/form-data` is a document upload — a body the caller assembles itself,
+ *  which the JSON client would otherwise omit entirely, because `ApiRequestBody` only
+ *  ever looks at `application/json` and reports "no body" for anything else. */
+export type BinaryMediaType =
+  | "image/png"
+  | "image/jpeg"
+  | "image/webp"
+  | "application/pdf"
+  | "text/plain"
+  | "application/zip"
+  | "multipart/form-data";
 
 /** The binary media types the operation accepts as a request body (`never` if none). */
 type OpBinaryRequestBody<Op> = Op extends { requestBody?: infer RB }
@@ -168,6 +183,17 @@ export type ApiBinaryDownloadRoute = {
     : P;
 }[ApiRoutesWith<"get">];
 
+/** The routes whose `POST` takes a non-JSON body. `ApiBinaryUploadRoute` looks at `put`
+ *  only, because `putBinary` is the helper it types; this exists so `ApiBinaryRoute`
+ *  below — and therefore the runtime refusal keyed on it — also covers a *create* that
+ *  moves bytes, which `POST /documents` is. Without it a caller reaching `create()`
+ *  through `any` would send a multipart upload with no body at all. */
+export type ApiBinaryBodyRoute = {
+  [P in ApiRoutesWith<"post">]: [OpBinaryRequestBody<OperationFor<P, "post">>] extends [never]
+    ? never
+    : P;
+}[ApiRoutesWith<"post">];
+
 /** True when *either* half of this operation moves raw bytes. Both halves matter and for
  *  different reasons: a binary **response** handed to the JSON client parses a PNG as
  *  JSON and throws `SyntaxError`, and a binary **request body** sent through it is
@@ -201,7 +227,10 @@ export type ApiJsonRoutesWith<M extends HttpMethod> = {
 }[ApiRoute];
 
 /** Every route with at least one binary operation. */
-export type ApiBinaryRoute = ApiBinaryUploadRoute | ApiBinaryDownloadRoute;
+export type ApiBinaryRoute =
+  | ApiBinaryUploadRoute
+  | ApiBinaryDownloadRoute
+  | ApiBinaryBodyRoute;
 
 type OpSuccessEnvelope<Op> = Op extends { responses: infer R }
   ? R extends { 200: { content: { "application/json": infer E } } }
@@ -447,6 +476,14 @@ const BINARY_OPERATIONS: {
   readonly [P in ApiBinaryRoute]: { readonly [M in ApiBinaryMethod<P>]: true };
 } = {
   "/api/v1/platform/projects/{project_id}/icon": { get: true, put: true },
+  // W6 documents. The *type* of this map is computed from the snapshot, so a new binary
+  // operation is a compile error here rather than a silent runtime hole.
+  "/api/v1/platform/projects/{project_id}/documents": { post: true },
+  "/api/v1/platform/projects/{project_id}/documents/export": { get: true },
+  "/api/v1/platform/projects/{project_id}/documents/{document_id}/export": { get: true },
+  "/api/v1/platform/projects/{project_id}/documents/{document_id}/revisions": { put: true },
+  "/api/v1/platform/projects/{project_id}/documents/{document_id}/revisions/{revision_id}/content":
+    { get: true },
 };
 
 /** The JSON client's runtime refusal, thrown **before** anything is sent.
@@ -459,7 +496,7 @@ function refuseBinaryOperation(method: string, path: string): void {
   const binary = (BINARY_OPERATIONS as Record<string, Record<string, true> | undefined>)[path];
   if (binary?.[method.toLowerCase()]) {
     throw new Error(
-      `${method.toUpperCase()} ${path} moves raw image bytes, not JSON: ` +
+      `${method.toUpperCase()} ${path} moves raw bytes, not JSON: ` +
         "use putBinary()/getBinary() instead of the JSON client",
     );
   }

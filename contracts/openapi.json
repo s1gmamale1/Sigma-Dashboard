@@ -113,6 +113,24 @@
                   "ICON_DIMENSIONS_EXCEEDED",
                   "ICON_ANIMATED",
                   "ICON_UPLOAD_TIMEOUT",
+                  "APPROVAL_REQUIRES_HUMAN_SESSION",
+                  "DOCUMENT_UPLOAD_TIMEOUT",
+                  "DOCUMENT_ARCHIVED",
+                  "DOCUMENT_NOT_ARCHIVED",
+                  "DOCUMENT_REVISION_LIMIT_REACHED",
+                  "REVISION_NOT_LATEST",
+                  "REVISION_ALREADY_DECIDED",
+                  "REVISION_ALREADY_LATEST",
+                  "SELF_APPROVAL_FORBIDDEN",
+                  "REVISION_SEQUENCE_CONFLICT",
+                  "EXPORT_EMPTY",
+                  "DOCUMENT_TOO_LARGE",
+                  "REQUEST_TOO_LARGE",
+                  "DOCUMENT_REENCODE_TOO_LARGE",
+                  "EXPORT_TOO_LARGE",
+                  "DOCUMENT_TYPE_UNSUPPORTED",
+                  "DOCUMENT_REJECTED",
+                  "MULTIPART_INVALID",
                   "USER_HAS_DELIVERY_HISTORY",
                   "WRITE_CONFLICT_RETRY"
                 ],
@@ -196,6 +214,50 @@
           "count"
         ],
         "title": "AgeBucket",
+        "type": "object"
+      },
+      "ApprovalOut": {
+        "additionalProperties": false,
+        "description": "One decision, about one revision. Nothing here is nullable.",
+        "properties": {
+          "actor": {
+            "$ref": "#/components/schemas/UserRef"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "decision": {
+            "enum": [
+              "approved",
+              "rejected"
+            ],
+            "title": "Decision",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "note": {
+            "title": "Note",
+            "type": "string"
+          },
+          "revision_id": {
+            "title": "Revision Id",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "revision_id",
+          "decision",
+          "actor",
+          "note",
+          "created_at"
+        ],
+        "title": "ApprovalOut",
         "type": "object"
       },
       "AttendanceCell": {
@@ -595,6 +657,24 @@
         "title": "ChatRequest",
         "type": "object"
       },
+      "CollectionActions": {
+        "additionalProperties": false,
+        "description": "The documents collection's own capabilities, in a typed `data` field and never\nin `meta`: `Envelope.meta` is an unrestricted `dict[str, Any]` that generates as\n`[key: string]: unknown`, so anything placed there gets no field-level typing.",
+        "properties": {
+          "document.create": {
+            "$ref": "#/components/schemas/ActionState"
+          },
+          "documents.export": {
+            "$ref": "#/components/schemas/ActionState"
+          }
+        },
+        "required": [
+          "document.create",
+          "documents.export"
+        ],
+        "title": "CollectionActions",
+        "type": "object"
+      },
       "DashboardOverview": {
         "additionalProperties": false,
         "properties": {
@@ -639,6 +719,47 @@
           "stale_project_topics"
         ],
         "title": "DashboardOverview",
+        "type": "object"
+      },
+      "DecisionCreate": {
+        "additionalProperties": false,
+        "properties": {
+          "decision": {
+            "enum": [
+              "approved",
+              "rejected"
+            ],
+            "title": "Decision",
+            "type": "string"
+          },
+          "note": {
+            "default": "",
+            "title": "Note",
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision"
+        ],
+        "title": "DecisionCreate",
+        "type": "object"
+      },
+      "DecisionWritten": {
+        "additionalProperties": false,
+        "description": "`POST …/decision`.",
+        "properties": {
+          "approval": {
+            "$ref": "#/components/schemas/ApprovalOut"
+          },
+          "document": {
+            "$ref": "#/components/schemas/DocumentRead"
+          }
+        },
+        "required": [
+          "document",
+          "approval"
+        ],
+        "title": "DecisionWritten",
         "type": "object"
       },
       "DeletedOut": {
@@ -694,6 +815,24 @@
               "ICON_DIMENSIONS_EXCEEDED",
               "ICON_ANIMATED",
               "ICON_UPLOAD_TIMEOUT",
+              "APPROVAL_REQUIRES_HUMAN_SESSION",
+              "DOCUMENT_UPLOAD_TIMEOUT",
+              "DOCUMENT_ARCHIVED",
+              "DOCUMENT_NOT_ARCHIVED",
+              "DOCUMENT_REVISION_LIMIT_REACHED",
+              "REVISION_NOT_LATEST",
+              "REVISION_ALREADY_DECIDED",
+              "REVISION_ALREADY_LATEST",
+              "SELF_APPROVAL_FORBIDDEN",
+              "REVISION_SEQUENCE_CONFLICT",
+              "EXPORT_EMPTY",
+              "DOCUMENT_TOO_LARGE",
+              "REQUEST_TOO_LARGE",
+              "DOCUMENT_REENCODE_TOO_LARGE",
+              "EXPORT_TOO_LARGE",
+              "DOCUMENT_TYPE_UNSUPPORTED",
+              "DOCUMENT_REJECTED",
+              "MULTIPART_INVALID",
               "USER_HAS_DELIVERY_HISTORY",
               "WRITE_CONFLICT_RETRY"
             ],
@@ -738,6 +877,180 @@
           "error"
         ],
         "title": "DeliveryErrorEnvelope",
+        "type": "object"
+      },
+      "DocumentActions": {
+        "additionalProperties": false,
+        "properties": {
+          "document.archive": {
+            "$ref": "#/components/schemas/ActionState"
+          },
+          "document.export": {
+            "$ref": "#/components/schemas/ActionState"
+          },
+          "document.unarchive": {
+            "$ref": "#/components/schemas/ActionState"
+          },
+          "document.upload_revision": {
+            "$ref": "#/components/schemas/ActionState"
+          }
+        },
+        "required": [
+          "document.upload_revision",
+          "document.archive",
+          "document.unarchive",
+          "document.export"
+        ],
+        "title": "DocumentActions",
+        "type": "object"
+      },
+      "DocumentList": {
+        "additionalProperties": false,
+        "properties": {
+          "allowed_actions": {
+            "$ref": "#/components/schemas/CollectionActions"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/DocumentRead"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "allowed_actions"
+        ],
+        "title": "DocumentList",
+        "type": "object"
+      },
+      "DocumentRead": {
+        "additionalProperties": false,
+        "properties": {
+          "allowed_actions": {
+            "$ref": "#/components/schemas/DocumentActions"
+          },
+          "approvals_total": {
+            "title": "Approvals Total",
+            "type": "integer"
+          },
+          "archived_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Archived At"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "created_by": {
+            "$ref": "#/components/schemas/UserRef"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "latest_decision": {
+            "enum": [
+              "none",
+              "approved",
+              "rejected"
+            ],
+            "title": "Latest Decision",
+            "type": "string"
+          },
+          "latest_revision": {
+            "$ref": "#/components/schemas/RevisionRead"
+          },
+          "latest_revision_no": {
+            "title": "Latest Revision No",
+            "type": "integer"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "integer"
+          },
+          "revision_count": {
+            "title": "Revision Count",
+            "type": "integer"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "project_id",
+          "title",
+          "archived_at",
+          "version",
+          "latest_revision_no",
+          "revision_count",
+          "approvals_total",
+          "latest_decision",
+          "created_by",
+          "created_at",
+          "updated_at",
+          "latest_revision",
+          "allowed_actions"
+        ],
+        "title": "DocumentRead",
+        "type": "object"
+      },
+      "DocumentState": {
+        "additionalProperties": false,
+        "description": "`POST …/archive` and `…/unarchive`.",
+        "properties": {
+          "document": {
+            "$ref": "#/components/schemas/DocumentRead"
+          }
+        },
+        "required": [
+          "document"
+        ],
+        "title": "DocumentState",
+        "type": "object"
+      },
+      "DocumentWritten": {
+        "additionalProperties": false,
+        "description": "`POST /documents`, `PUT …/revisions` and `POST …/restore`.",
+        "properties": {
+          "document": {
+            "$ref": "#/components/schemas/DocumentRead"
+          },
+          "revision": {
+            "$ref": "#/components/schemas/RevisionRead"
+          }
+        },
+        "required": [
+          "document",
+          "revision"
+        ],
+        "title": "DocumentWritten",
         "type": "object"
       },
       "Envelope": {
@@ -900,6 +1213,38 @@
         "title": "Envelope[DashboardOverview]",
         "type": "object"
       },
+      "Envelope_DecisionWritten_": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DecisionWritten"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorBody"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "meta": {
+            "additionalProperties": true,
+            "title": "Meta",
+            "type": "object"
+          }
+        },
+        "title": "Envelope[DecisionWritten]",
+        "type": "object"
+      },
       "Envelope_DeletedOut_": {
         "additionalProperties": false,
         "properties": {
@@ -930,6 +1275,134 @@
           }
         },
         "title": "Envelope[DeletedOut]",
+        "type": "object"
+      },
+      "Envelope_DocumentList_": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DocumentList"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorBody"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "meta": {
+            "additionalProperties": true,
+            "title": "Meta",
+            "type": "object"
+          }
+        },
+        "title": "Envelope[DocumentList]",
+        "type": "object"
+      },
+      "Envelope_DocumentRead_": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DocumentRead"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorBody"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "meta": {
+            "additionalProperties": true,
+            "title": "Meta",
+            "type": "object"
+          }
+        },
+        "title": "Envelope[DocumentRead]",
+        "type": "object"
+      },
+      "Envelope_DocumentState_": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DocumentState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorBody"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "meta": {
+            "additionalProperties": true,
+            "title": "Meta",
+            "type": "object"
+          }
+        },
+        "title": "Envelope[DocumentState]",
+        "type": "object"
+      },
+      "Envelope_DocumentWritten_": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DocumentWritten"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorBody"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "meta": {
+            "additionalProperties": true,
+            "title": "Meta",
+            "type": "object"
+          }
+        },
+        "title": "Envelope[DocumentWritten]",
         "type": "object"
       },
       "Envelope_EvaluationOut_": {
@@ -1666,6 +2139,70 @@
           }
         },
         "title": "Envelope[ReviewList]",
+        "type": "object"
+      },
+      "Envelope_RevisionList_": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RevisionList"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorBody"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "meta": {
+            "additionalProperties": true,
+            "title": "Meta",
+            "type": "object"
+          }
+        },
+        "title": "Envelope[RevisionList]",
+        "type": "object"
+      },
+      "Envelope_RevisionRead_": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RevisionRead"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorBody"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "meta": {
+            "additionalProperties": true,
+            "title": "Meta",
+            "type": "object"
+          }
+        },
+        "title": "Envelope[RevisionRead]",
         "type": "object"
       },
       "Envelope_SheetSyncResult_": {
@@ -5476,6 +6013,18 @@
         "title": "ResetPasswordRequest",
         "type": "object"
       },
+      "RestoreCreate": {
+        "additionalProperties": false,
+        "properties": {
+          "note": {
+            "default": "",
+            "title": "Note",
+            "type": "string"
+          }
+        },
+        "title": "RestoreCreate",
+        "type": "object"
+      },
       "ReviewItem": {
         "additionalProperties": false,
         "properties": {
@@ -5599,6 +6148,150 @@
           "age_buckets"
         ],
         "title": "ReviewSummary",
+        "type": "object"
+      },
+      "RevisionActions": {
+        "additionalProperties": false,
+        "properties": {
+          "revision.approve": {
+            "$ref": "#/components/schemas/ActionState"
+          },
+          "revision.download": {
+            "$ref": "#/components/schemas/ActionState"
+          },
+          "revision.reject": {
+            "$ref": "#/components/schemas/ActionState"
+          },
+          "revision.restore": {
+            "$ref": "#/components/schemas/ActionState"
+          }
+        },
+        "required": [
+          "revision.download",
+          "revision.approve",
+          "revision.reject",
+          "revision.restore"
+        ],
+        "title": "RevisionActions",
+        "type": "object"
+      },
+      "RevisionList": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RevisionRead"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total"
+        ],
+        "title": "RevisionList",
+        "type": "object"
+      },
+      "RevisionRead": {
+        "additionalProperties": false,
+        "properties": {
+          "allowed_actions": {
+            "$ref": "#/components/schemas/RevisionActions"
+          },
+          "approval": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApprovalOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "content_type": {
+            "enum": [
+              "text/plain",
+              "text/markdown",
+              "application/pdf",
+              "image/png"
+            ],
+            "title": "Content Type",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "created_by": {
+            "$ref": "#/components/schemas/UserRef"
+          },
+          "document_id": {
+            "title": "Document Id",
+            "type": "integer"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "is_latest": {
+            "title": "Is Latest",
+            "type": "boolean"
+          },
+          "note": {
+            "title": "Note",
+            "type": "string"
+          },
+          "original_filename": {
+            "title": "Original Filename",
+            "type": "string"
+          },
+          "restored_from_revision_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Restored From Revision Id"
+          },
+          "revision_no": {
+            "title": "Revision No",
+            "type": "integer"
+          },
+          "sha256": {
+            "title": "Sha256",
+            "type": "string"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "document_id",
+          "revision_no",
+          "content_type",
+          "size_bytes",
+          "sha256",
+          "original_filename",
+          "note",
+          "restored_from_revision_id",
+          "is_latest",
+          "created_by",
+          "created_at",
+          "approval",
+          "allowed_actions"
+        ],
+        "title": "RevisionRead",
         "type": "object"
       },
       "ScopeChanges": {
@@ -9971,6 +10664,26 @@
             },
             "description": "Malformed `If-Match` or `Idempotency-Key`."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time."
+          },
           "409": {
             "content": {
               "application/json": {
@@ -9990,6 +10703,26 @@
               }
             },
             "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`."
           },
           "422": {
             "content": {
@@ -10131,6 +10864,26 @@
             },
             "description": "Malformed `If-Match` or `Idempotency-Key`."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time."
+          },
           "409": {
             "content": {
               "application/json": {
@@ -10150,6 +10903,26 @@
               }
             },
             "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`."
           },
           "422": {
             "content": {
@@ -10290,6 +11063,1533 @@
         ]
       }
     },
+    "/api/v1/platform/projects/{project_id}/documents": {
+      "get": {
+        "description": "Archived documents are hidden by default and never withheld (§9).\n\n`meta.limits` travels on this read and on the detail read, and nowhere else: a write\nbody *is* its stored idempotency receipt, so threading limits through the runner\nwould freeze a replay's limits at write time for no gain.",
+        "operationId": "list_documents_api_v1_platform_projects__project_id__documents_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_archived",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Archived",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "order",
+            "required": false,
+            "schema": {
+              "default": "-updated_at",
+              "enum": [
+                "-updated_at",
+                "title",
+                "created_at"
+              ],
+              "title": "Order",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "maximum": 2147483647,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_DocumentList_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                }
+              }
+            },
+            "description": "Query validation: a bound on `limit`, `offset` or `q` was exceeded."
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List project documents",
+        "tags": [
+          "Delivery"
+        ]
+      },
+      "post": {
+        "description": "`Idempotency-Key` **required**, no `If-Match`: a create has no prior version to\ncompare and the project lock is the whole serialization (§1.4, §10).\n\nThe document, its first revision, that revision's content, the audit row and the\nreceipt all land in one transaction, so the receipt cannot exist without the\ndocument or the document without the receipt.",
+        "operationId": "create_document_api_v1_platform_projects__project_id__documents_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "properties": {
+                  "file": {
+                    "description": "The document bytes. The part's own `Content-Type` must be one of ['application/pdf', 'image/jpeg', 'image/png', 'image/webp', 'text/markdown', 'text/plain'] and decides which size cap applies.",
+                    "format": "binary",
+                    "type": "string"
+                  },
+                  "note": {
+                    "description": "At most 2000 bytes of UTF-8.",
+                    "type": "string"
+                  },
+                  "title": {
+                    "maxLength": 200,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "file",
+                  "title"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "`multipart/form-data` with exactly one `file` part. A second `file` part, a repeated text part or any field outside the ones below is 422 `MULTIPART_INVALID`.",
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_DocumentWritten_"
+                }
+              }
+            },
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 Create Document Api V1 Platform Projects  Project Id  Documents Post"
+                }
+              }
+            },
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Create a document from an uploaded file",
+        "tags": [
+          "Delivery"
+        ]
+      }
+    },
+    "/api/v1/platform/projects/{project_id}/documents/export": {
+      "get": {
+        "description": "Every document the project carries, **archived ones included** (§9): hiding\nevidence from the people who may see it is the opposite of custody.",
+        "operationId": "export_project_documents_api_v1_platform_projects__project_id__documents_export_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/zip": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The bundle: `manifest.json`, `SHA256SUMS` and one member per revision. `X-Sigma-Manifest-SHA256` carries the manifest's own digest, because verifying it against a line inside the file it would have to trust proves nothing on its own."
+          },
+          "404": {
+            "description": "No access **or** no such object — one indistinguishable response."
+          },
+          "409": {
+            "description": "`EXPORT_EMPTY` — nothing was selected to export."
+          },
+          "413": {
+            "description": "`EXPORT_TOO_LARGE` — the snapshot preflight or the assembled spool exceeded the ceiling. Nothing is sent."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "503": {
+            "description": "`WRITE_CONFLICT_RETRY` — the export could not be audited."
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Export every document in a project",
+        "tags": [
+          "Delivery"
+        ]
+      }
+    },
+    "/api/v1/platform/projects/{project_id}/documents/{document_id}": {
+      "get": {
+        "description": "`ETag` is the document's `version` — the token every write's `If-Match` carries.",
+        "operationId": "read_document_api_v1_platform_projects__project_id__documents__document_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "document_id",
+            "required": true,
+            "schema": {
+              "title": "Document Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_DocumentRead_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Read one document",
+        "tags": [
+          "Delivery"
+        ]
+      }
+    },
+    "/api/v1/platform/projects/{project_id}/documents/{document_id}/archive": {
+      "post": {
+        "description": "`If-Match` required (428 without it, 412 when stale); `Idempotency-Key` optional.\n\nA **repeat `archive` is 409 `DOCUMENT_ARCHIVED`** — the same code every other write\non an archived document gets. There is no second \"already archived\" code.",
+        "operationId": "archive_document_api_v1_platform_projects__project_id__documents__document_id__archive_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "document_id",
+            "required": true,
+            "schema": {
+              "title": "Document Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_DocumentState_"
+                }
+              }
+            },
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 Archive Document Api V1 Platform Projects  Project Id  Documents  Document Id  Archive Post"
+                }
+              }
+            },
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Archive a document",
+        "tags": [
+          "Delivery"
+        ]
+      }
+    },
+    "/api/v1/platform/projects/{project_id}/documents/{document_id}/export": {
+      "get": {
+        "description": "One document and all of its revisions, in the same bundle format (§8).",
+        "operationId": "export_document_api_v1_platform_projects__project_id__documents__document_id__export_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "document_id",
+            "required": true,
+            "schema": {
+              "title": "Document Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/zip": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The bundle: `manifest.json`, `SHA256SUMS` and one member per revision. `X-Sigma-Manifest-SHA256` carries the manifest's own digest, because verifying it against a line inside the file it would have to trust proves nothing on its own."
+          },
+          "404": {
+            "description": "No access **or** no such object — one indistinguishable response."
+          },
+          "409": {
+            "description": "`EXPORT_EMPTY` — nothing was selected to export."
+          },
+          "413": {
+            "description": "`EXPORT_TOO_LARGE` — the snapshot preflight or the assembled spool exceeded the ceiling. Nothing is sent."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "503": {
+            "description": "`WRITE_CONFLICT_RETRY` — the export could not be audited."
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Export one document",
+        "tags": [
+          "Delivery"
+        ]
+      }
+    },
+    "/api/v1/platform/projects/{project_id}/documents/{document_id}/revisions": {
+      "get": {
+        "description": "Newest first, paginated — **metadata only**, never content (§5.3).\n\nThe separate contents table is what makes that structural rather than a promise\nabout which columns this particular query happens to select.",
+        "operationId": "list_revisions_api_v1_platform_projects__project_id__documents__document_id__revisions_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "document_id",
+            "required": true,
+            "schema": {
+              "title": "Document Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "maximum": 2147483647,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_RevisionList_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                }
+              }
+            },
+            "description": "Query validation: a bound on `limit`, `offset` or `q` was exceeded."
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List a document's revisions",
+        "tags": [
+          "Delivery"
+        ]
+      },
+      "put": {
+        "description": "`If-Match` **and** `Idempotency-Key` required. The receipt is resolved before the\nversion is checked, because a successful upload bumps `version` and an identical\nretry therefore always holds a stale validator (§5.4).\n\nNo `title` part: renaming a document is not a revision, and a `title` here is an\nunknown field rather than a silently ignored one.",
+        "operationId": "upload_revision_api_v1_platform_projects__project_id__documents__document_id__revisions_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "document_id",
+            "required": true,
+            "schema": {
+              "title": "Document Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "properties": {
+                  "file": {
+                    "description": "The document bytes. The part's own `Content-Type` must be one of ['application/pdf', 'image/jpeg', 'image/png', 'image/webp', 'text/markdown', 'text/plain'] and decides which size cap applies.",
+                    "format": "binary",
+                    "type": "string"
+                  },
+                  "note": {
+                    "description": "At most 2000 bytes of UTF-8.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "file"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "`multipart/form-data` with exactly one `file` part. A second `file` part, a repeated text part or any field outside the ones below is 422 `MULTIPART_INVALID`.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_DocumentWritten_"
+                }
+              }
+            },
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 Upload Revision Api V1 Platform Projects  Project Id  Documents  Document Id  Revisions Put"
+                }
+              }
+            },
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Upload a new revision of a document",
+        "tags": [
+          "Delivery"
+        ]
+      }
+    },
+    "/api/v1/platform/projects/{project_id}/documents/{document_id}/revisions/{revision_id}": {
+      "get": {
+        "description": "`ETag` is the **document's** `version`: a revision row never changes, and the\nvalidator a client echoes back always names the aggregate it is about to write.",
+        "operationId": "read_revision_api_v1_platform_projects__project_id__documents__document_id__revisions__revision_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "document_id",
+            "required": true,
+            "schema": {
+              "title": "Document Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "revision_id",
+            "required": true,
+            "schema": {
+              "title": "Revision Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_RevisionRead_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Read one revision",
+        "tags": [
+          "Delivery"
+        ]
+      }
+    },
+    "/api/v1/platform/projects/{project_id}/documents/{document_id}/revisions/{revision_id}/content": {
+      "get": {
+        "description": "Authorized on every request: no signed URL, no token in a query string, no public\npath — exactly as `GET /{project_id}/icon` already is.\n\n**Text is always served `text/plain` as an attachment**, never `text/markdown` and\nnever inline: an inline render of stored bytes from the app's own origin is a content\nchannel into the session. A PDF adds `Content-Security-Policy: sandbox`, because §4.2\nvalidates PDFs rather than sanitizing them. A missing contents row raises\n`DocumentContentMissing` and becomes a **500** — a 404 there would hide a corrupted\naggregate behind \"not found\".",
+        "operationId": "download_revision_api_v1_platform_projects__project_id__documents__document_id__revisions__revision_id__content_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "document_id",
+            "required": true,
+            "schema": {
+              "title": "Document Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "revision_id",
+            "required": true,
+            "schema": {
+              "title": "Revision Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/pdf": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "image/png": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The stored bytes, always as an attachment. `ETag` is the document's version; a PDF additionally carries `Content-Security-Policy: sandbox`."
+          },
+          "404": {
+            "description": "No access **or** no such object — one indistinguishable response."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "503": {
+            "description": "`WRITE_CONFLICT_RETRY` — the download could not be audited."
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Download one revision's stored bytes",
+        "tags": [
+          "Delivery"
+        ]
+      }
+    },
+    "/api/v1/platform/projects/{project_id}/documents/{document_id}/revisions/{revision_id}/decision": {
+      "post": {
+        "description": "A decision is about a **revision**, never \"the document\", and it is not reversible\n— a reversal is a new revision (§3.5, D2).\n\nRefusals in §5.2 precedence: `DOCUMENT_ARCHIVED` → `REVISION_NOT_LATEST` →\n`REVISION_ALREADY_DECIDED` → `SELF_APPROVAL_FORBIDDEN`, the last of which does not\napply to a Global Admin (D5's `[Proposed]` default).",
+        "operationId": "decide_revision_api_v1_platform_projects__project_id__documents__document_id__revisions__revision_id__decision_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "document_id",
+            "required": true,
+            "schema": {
+              "title": "Document Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "revision_id",
+            "required": true,
+            "schema": {
+              "title": "Revision Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DecisionCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_DecisionWritten_"
+                }
+              }
+            },
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 Decide Revision Api V1 Platform Projects  Project Id  Documents  Document Id  Revisions  Revision Id  Decision Post"
+                }
+              }
+            },
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Approve or reject one revision",
+        "tags": [
+          "Delivery"
+        ]
+      }
+    },
+    "/api/v1/platform/projects/{project_id}/documents/{document_id}/revisions/{revision_id}/restore": {
+      "post": {
+        "description": "A **new** revision whose stored bytes, type, size, digest and filename are copied\nfrom the named one, with `restored_from_revision_id` set.\n\n**No bytes are re-uploaded or re-validated**: they already passed §4.1 and are\nappend-only, so the copy is a single `INSERT … SELECT` into the contents table.\nHistory is untouched — the restored-from revision stays where it was and keeps its\napproval.",
+        "operationId": "restore_revision_api_v1_platform_projects__project_id__documents__document_id__revisions__revision_id__restore_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "document_id",
+            "required": true,
+            "schema": {
+              "title": "Document Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "revision_id",
+            "required": true,
+            "schema": {
+              "title": "Revision Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_DocumentWritten_"
+                }
+              }
+            },
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 Restore Revision Api V1 Platform Projects  Project Id  Documents  Document Id  Revisions  Revision Id  Restore Post"
+                }
+              }
+            },
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Restore a revision as a new revision",
+        "tags": [
+          "Delivery"
+        ]
+      }
+    },
+    "/api/v1/platform/projects/{project_id}/documents/{document_id}/unarchive": {
+      "post": {
+        "description": "`unarchive` on an active document is 409 `DOCUMENT_NOT_ARCHIVED`.",
+        "operationId": "unarchive_document_api_v1_platform_projects__project_id__documents__document_id__unarchive_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "document_id",
+            "required": true,
+            "schema": {
+              "title": "Document Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_DocumentState_"
+                }
+              }
+            },
+            "description": "Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed `If-Match` or `Idempotency-Key`."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Business conflict on a visible object."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ValidationErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 422 Unarchive Document Api V1 Platform Projects  Project Id  Documents  Document Id  Unarchive Post"
+                }
+              }
+            },
+            "description": "Request validation, or a field this actor may not set."
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`If-Match` is required on this write."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "Write-lock contention; retry after `Retry-After`."
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Unarchive a document",
+        "tags": [
+          "Delivery"
+        ]
+      }
+    },
     "/api/v1/platform/projects/{project_id}/icon": {
       "delete": {
         "description": "`If-Match` on the project; `Idempotency-Key` optional.\n\nA keyless retry carrying the original validator is **412** — the first delete bumped\nthe project version, and that guard is what stops the retry removing a *replacement*\nicon. A client that wants its retry to return 200 sends a key and gets the stored\nreceipt replayed under the unchanged W4 rule.",
@@ -10326,6 +12626,26 @@
             },
             "description": "Malformed `If-Match` or `Idempotency-Key`."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time."
+          },
           "409": {
             "content": {
               "application/json": {
@@ -10345,6 +12665,26 @@
               }
             },
             "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`."
           },
           "422": {
             "content": {
@@ -10504,6 +12844,16 @@
             },
             "description": "Malformed `If-Match` or `Idempotency-Key`."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+          },
           "408": {
             "content": {
               "application/json": {
@@ -10543,6 +12893,16 @@
               }
             },
             "description": "`ICON_TOO_LARGE` — the body exceeded the 2 MiB cap."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`."
           },
           "422": {
             "content": {
@@ -10773,6 +13133,26 @@
             },
             "description": "Malformed `If-Match` or `Idempotency-Key`."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time."
+          },
           "409": {
             "content": {
               "application/json": {
@@ -10792,6 +13172,26 @@
               }
             },
             "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`."
           },
           "422": {
             "content": {
@@ -10887,6 +13287,26 @@
             },
             "description": "Malformed `If-Match` or `Idempotency-Key`."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time."
+          },
           "409": {
             "content": {
               "application/json": {
@@ -10906,6 +13326,26 @@
               }
             },
             "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`."
           },
           "422": {
             "content": {
@@ -11009,6 +13449,26 @@
             },
             "description": "Malformed `If-Match` or `Idempotency-Key`."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time."
+          },
           "409": {
             "content": {
               "application/json": {
@@ -11028,6 +13488,26 @@
               }
             },
             "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`."
           },
           "422": {
             "content": {
@@ -11170,6 +13650,26 @@
             },
             "description": "Malformed `If-Match` or `Idempotency-Key`."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time."
+          },
           "409": {
             "content": {
               "application/json": {
@@ -11189,6 +13689,26 @@
               }
             },
             "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`."
           },
           "422": {
             "content": {
@@ -11284,6 +13804,26 @@
             },
             "description": "Malformed `If-Match` or `Idempotency-Key`."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time."
+          },
           "409": {
             "content": {
               "application/json": {
@@ -11303,6 +13843,26 @@
               }
             },
             "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`."
           },
           "422": {
             "content": {
@@ -11406,6 +13966,26 @@
             },
             "description": "Malformed `If-Match` or `Idempotency-Key`."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time."
+          },
           "409": {
             "content": {
               "application/json": {
@@ -11425,6 +14005,26 @@
               }
             },
             "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`."
           },
           "422": {
             "content": {
@@ -11569,6 +14169,26 @@
             },
             "description": "Malformed `If-Match` or `Idempotency-Key`."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time."
+          },
           "409": {
             "content": {
               "application/json": {
@@ -11588,6 +14208,26 @@
               }
             },
             "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`."
           },
           "422": {
             "content": {
@@ -11684,6 +14324,26 @@
             },
             "description": "Malformed `If-Match` or `Idempotency-Key`."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time."
+          },
           "409": {
             "content": {
               "application/json": {
@@ -11703,6 +14363,26 @@
               }
             },
             "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`."
           },
           "422": {
             "content": {
@@ -11800,6 +14480,26 @@
             },
             "description": "Malformed `If-Match` or `Idempotency-Key`."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time."
+          },
           "409": {
             "content": {
               "application/json": {
@@ -11819,6 +14519,26 @@
               }
             },
             "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`."
           },
           "422": {
             "content": {
@@ -12068,6 +14788,26 @@
             },
             "description": "Malformed `If-Match` or `Idempotency-Key`."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time."
+          },
           "409": {
             "content": {
               "application/json": {
@@ -12087,6 +14827,26 @@
               }
             },
             "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`."
           },
           "422": {
             "content": {
@@ -12271,6 +15031,26 @@
             },
             "description": "Malformed `If-Match` or `Idempotency-Key`."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time."
+          },
           "409": {
             "content": {
               "application/json": {
@@ -12290,6 +15070,26 @@
               }
             },
             "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`."
           },
           "422": {
             "content": {
@@ -12396,6 +15196,26 @@
             },
             "description": "Malformed `If-Match` or `Idempotency-Key`."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time."
+          },
           "409": {
             "content": {
               "application/json": {
@@ -12415,6 +15235,26 @@
               }
             },
             "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`."
           },
           "422": {
             "content": {
@@ -12520,6 +15360,26 @@
             },
             "description": "Malformed `If-Match` or `Idempotency-Key`."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time."
+          },
           "409": {
             "content": {
               "application/json": {
@@ -12539,6 +15399,26 @@
               }
             },
             "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`."
           },
           "422": {
             "content": {
@@ -12644,6 +15524,26 @@
             },
             "description": "Malformed `If-Match` or `Idempotency-Key`."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time."
+          },
           "409": {
             "content": {
               "application/json": {
@@ -12663,6 +15563,26 @@
               }
             },
             "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`."
           },
           "422": {
             "content": {
@@ -12769,6 +15689,26 @@
             },
             "description": "Malformed `If-Match` or `Idempotency-Key`."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time."
+          },
           "409": {
             "content": {
               "application/json": {
@@ -12788,6 +15728,26 @@
               }
             },
             "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`."
           },
           "422": {
             "content": {
@@ -12893,6 +15853,26 @@
             },
             "description": "Malformed `If-Match` or `Idempotency-Key`."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time."
+          },
           "409": {
             "content": {
               "application/json": {
@@ -12912,6 +15892,26 @@
               }
             },
             "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`."
           },
           "422": {
             "content": {
@@ -13068,6 +16068,26 @@
             },
             "description": "Malformed `If-Match` or `Idempotency-Key`."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time."
+          },
           "409": {
             "content": {
               "application/json": {
@@ -13087,6 +16107,26 @@
               }
             },
             "description": "`If-Match` is stale; see `details.current_version`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                }
+              }
+            },
+            "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`."
           },
           "422": {
             "content": {

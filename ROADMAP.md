@@ -6,7 +6,7 @@ Each wave below is a contract: goal, deliverables, scope, evidence, risks, and a
 definition of done. This file is the phase plan; [WISHLIST.md](WISHLIST.md) is the append-only
 capture inbox; [docs/adr/](docs/adr/) holds the architecture decisions this plan depends on.
 
-**Status: W1, W2, W3, W4 and W5 Built and merged (W5 = PR #21, squash `a74c770`) · W6 is in progress (plan): `docs/plans/w6-documents.md` is written and proposed, with no code, schema or migration yet; W7 and later remain Spec-only.**
+**Status: W1, W2, W3, W4 and W5 Built and merged (W5 = PR #21, squash `a74c770`) · W6 is in progress (build): the schema, migration and storage module are Built on Donatello's lane and the Documents API is Built on Leonardo's; the Documents tab (Michelangelo) and the QA gate (Raphael) are still Spec-only, and three `[Proposed]` owner decisions (D1, D5, D6) are built against their defaults pending sign-off; W7 and later remain Spec-only.**
 
 ## Product-truth legend
 
@@ -570,8 +570,11 @@ end-to-end proof was never done for the platform UI at all
 
 # W6 — Documents
 
-**Status: In progress (plan) — `docs/plans/w6-documents.md` is written and proposed; no code, no
-schema and no migration exist. Everything below and in that plan is Spec-only.**
+**Status: In progress (build) — steps 1 and 2 of the plan's §13 are Built:
+`backend/app/models.py` + migration `0007` + `backend/app/document_storage.py` (Donatello) and
+`backend/app/platform/documents/` + `contracts/` + `docs/API.md` (Leonardo). Step 2′ (the Documents
+tab, Michelangelo) and step 3 (the QA gate, Raphael) are Spec-only, and the `[Proposed]` owner
+decisions D1, D5, D6, D7 and D11 are built against their defaults pending sign-off.**
 Nov phase mapping: **P3** (immutable document revisions, approval, restore, export).
 
 ### Goal
@@ -581,11 +584,14 @@ export work, and nothing can be silently rewritten.
 
 ### Deliverables
 
-- `backend/app/platform/documents/` — revisions, approvals, restore, export (Leonardo, new,
-  proposed path).
-- Storage layer + upload validation and re-encoding (Donatello, new, proposed path).
-- Documents tab in the project workspace (Michelangelo, new, proposed path).
-- Retention/export format note in `docs/plans/w6-documents.md` (new, proposed path).
+- `backend/app/platform/documents/` — revisions, approvals, restore, download, export and the
+  published `allowed_actions` map (Leonardo, **Built**), plus the `contracts/` regeneration and the
+  Documents section of `docs/API.md` (**Built**).
+- `backend/app/document_storage.py` + models + migration `0007` — upload validation, re-encoding and
+  ZIP serialization (Donatello, **Built**).
+- Documents tab in the project workspace (Michelangelo, **Spec-only**).
+- Retention and export format in `docs/plans/w6-documents.md` §8-§9 (**Built** as implemented;
+  purge stays Spec-only per owner decision D7).
 
 ### Why now
 
@@ -595,8 +601,10 @@ as blocked on P3 plus scoped service clients (`docs/platform/STATUS.md:38`).
 
 ### Scope
 
-1. **Leonardo** — immutable revision model: new revisions append, never mutate; the current revision
-   is a pointer. Approvals are recorded against a specific revision id, never against "the document".
+1. **Leonardo** — immutable revision model: new revisions append, never mutate, and the latest
+   revision is `MAX(revision_no)` rather than a mutable pointer (the plan's §3.1 dropped the
+   pointer, which removes every race on it). Approvals are recorded against a specific revision id,
+   never against "the document".
 2. **Leonardo** — restore creates a new revision that reinstates old content rather than deleting
    history; export produces a verifiable bundle.
 3. **Leonardo** — every approval, restore and export is audited with actor, revision and timestamp,

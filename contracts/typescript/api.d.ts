@@ -839,6 +839,275 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/platform/projects/{project_id}/documents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List project documents
+         * @description Archived documents are hidden by default and never withheld (§9).
+         *
+         *     `meta.limits` travels on this read and on the detail read, and nowhere else: a write
+         *     body *is* its stored idempotency receipt, so threading limits through the runner
+         *     would freeze a replay's limits at write time for no gain.
+         */
+        get: operations["list_documents_api_v1_platform_projects__project_id__documents_get"];
+        put?: never;
+        /**
+         * Create a document from an uploaded file
+         * @description `Idempotency-Key` **required**, no `If-Match`: a create has no prior version to
+         *     compare and the project lock is the whole serialization (§1.4, §10).
+         *
+         *     The document, its first revision, that revision's content, the audit row and the
+         *     receipt all land in one transaction, so the receipt cannot exist without the
+         *     document or the document without the receipt.
+         */
+        post: operations["create_document_api_v1_platform_projects__project_id__documents_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/platform/projects/{project_id}/documents/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Export every document in a project
+         * @description Every document the project carries, **archived ones included** (§9): hiding
+         *     evidence from the people who may see it is the opposite of custody.
+         */
+        get: operations["export_project_documents_api_v1_platform_projects__project_id__documents_export_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/platform/projects/{project_id}/documents/{document_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read one document
+         * @description `ETag` is the document's `version` — the token every write's `If-Match` carries.
+         */
+        get: operations["read_document_api_v1_platform_projects__project_id__documents__document_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/platform/projects/{project_id}/documents/{document_id}/archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Archive a document
+         * @description `If-Match` required (428 without it, 412 when stale); `Idempotency-Key` optional.
+         *
+         *     A **repeat `archive` is 409 `DOCUMENT_ARCHIVED`** — the same code every other write
+         *     on an archived document gets. There is no second "already archived" code.
+         */
+        post: operations["archive_document_api_v1_platform_projects__project_id__documents__document_id__archive_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/platform/projects/{project_id}/documents/{document_id}/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Export one document
+         * @description One document and all of its revisions, in the same bundle format (§8).
+         */
+        get: operations["export_document_api_v1_platform_projects__project_id__documents__document_id__export_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/platform/projects/{project_id}/documents/{document_id}/revisions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List a document's revisions
+         * @description Newest first, paginated — **metadata only**, never content (§5.3).
+         *
+         *     The separate contents table is what makes that structural rather than a promise
+         *     about which columns this particular query happens to select.
+         */
+        get: operations["list_revisions_api_v1_platform_projects__project_id__documents__document_id__revisions_get"];
+        /**
+         * Upload a new revision of a document
+         * @description `If-Match` **and** `Idempotency-Key` required. The receipt is resolved before the
+         *     version is checked, because a successful upload bumps `version` and an identical
+         *     retry therefore always holds a stale validator (§5.4).
+         *
+         *     No `title` part: renaming a document is not a revision, and a `title` here is an
+         *     unknown field rather than a silently ignored one.
+         */
+        put: operations["upload_revision_api_v1_platform_projects__project_id__documents__document_id__revisions_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/platform/projects/{project_id}/documents/{document_id}/revisions/{revision_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read one revision
+         * @description `ETag` is the **document's** `version`: a revision row never changes, and the
+         *     validator a client echoes back always names the aggregate it is about to write.
+         */
+        get: operations["read_revision_api_v1_platform_projects__project_id__documents__document_id__revisions__revision_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/platform/projects/{project_id}/documents/{document_id}/revisions/{revision_id}/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Download one revision's stored bytes
+         * @description Authorized on every request: no signed URL, no token in a query string, no public
+         *     path — exactly as `GET /{project_id}/icon` already is.
+         *
+         *     **Text is always served `text/plain` as an attachment**, never `text/markdown` and
+         *     never inline: an inline render of stored bytes from the app's own origin is a content
+         *     channel into the session. A PDF adds `Content-Security-Policy: sandbox`, because §4.2
+         *     validates PDFs rather than sanitizing them. A missing contents row raises
+         *     `DocumentContentMissing` and becomes a **500** — a 404 there would hide a corrupted
+         *     aggregate behind "not found".
+         */
+        get: operations["download_revision_api_v1_platform_projects__project_id__documents__document_id__revisions__revision_id__content_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/platform/projects/{project_id}/documents/{document_id}/revisions/{revision_id}/decision": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Approve or reject one revision
+         * @description A decision is about a **revision**, never "the document", and it is not reversible
+         *     — a reversal is a new revision (§3.5, D2).
+         *
+         *     Refusals in §5.2 precedence: `DOCUMENT_ARCHIVED` → `REVISION_NOT_LATEST` →
+         *     `REVISION_ALREADY_DECIDED` → `SELF_APPROVAL_FORBIDDEN`, the last of which does not
+         *     apply to a Global Admin (D5's `[Proposed]` default).
+         */
+        post: operations["decide_revision_api_v1_platform_projects__project_id__documents__document_id__revisions__revision_id__decision_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/platform/projects/{project_id}/documents/{document_id}/revisions/{revision_id}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Restore a revision as a new revision
+         * @description A **new** revision whose stored bytes, type, size, digest and filename are copied
+         *     from the named one, with `restored_from_revision_id` set.
+         *
+         *     **No bytes are re-uploaded or re-validated**: they already passed §4.1 and are
+         *     append-only, so the copy is a single `INSERT … SELECT` into the contents table.
+         *     History is untouched — the restored-from revision stays where it was and keeps its
+         *     approval.
+         */
+        post: operations["restore_revision_api_v1_platform_projects__project_id__documents__document_id__revisions__revision_id__restore_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/platform/projects/{project_id}/documents/{document_id}/unarchive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Unarchive a document
+         * @description `unarchive` on an active document is 409 `DOCUMENT_NOT_ARCHIVED`.
+         */
+        post: operations["unarchive_document_api_v1_platform_projects__project_id__documents__document_id__unarchive_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/platform/projects/{project_id}/icon": {
         parameters: {
             query?: never;
@@ -1650,7 +1919,7 @@ export interface components {
             /** Eligible */
             eligible: boolean | null;
             /** Reason */
-            reason: ("IF_MATCH_REQUIRED" | "IF_MATCH_INVALID" | "IDEMPOTENCY_KEY_REQUIRED" | "IDEMPOTENCY_KEY_INVALID" | "IDEMPOTENCY_KEY_REUSED" | "IDEMPOTENCY_IN_PROGRESS" | "VERSION_CONFLICT" | "SLUG_TAKEN" | "INVALID_TRANSITION" | "ALREADY_MEMBER" | "MEMBER_ROLE_NOT_ELIGIBLE" | "LAST_MANAGER" | "MEMBER_HAS_TASKS" | "MILESTONE_TITLE_TAKEN" | "MILESTONE_NOT_EMPTY" | "ASSIGNEE_NOT_MEMBER" | "FIELD_NOT_PERMITTED" | "WEIGHT_INVALID" | "WEIGHT_IMMUTABLE" | "SCOPE_UNCHANGED" | "CANNOT_UNCOMMIT_ACCEPTED" | "BASELINE_UNCHANGED" | "SELF_ACCEPTANCE_FORBIDDEN" | "TASK_NOT_IN_REVIEW" | "PROJECT_ALREADY_LINKED" | "REPO_ALREADY_LINKED" | "ICON_EMPTY" | "ICON_TOO_LARGE" | "ICON_UNSUPPORTED_FORMAT" | "ICON_INVALID_IMAGE" | "ICON_DIMENSIONS_EXCEEDED" | "ICON_ANIMATED" | "ICON_UPLOAD_TIMEOUT" | "USER_HAS_DELIVERY_HISTORY" | "WRITE_CONFLICT_RETRY") | null;
+            reason: ("IF_MATCH_REQUIRED" | "IF_MATCH_INVALID" | "IDEMPOTENCY_KEY_REQUIRED" | "IDEMPOTENCY_KEY_INVALID" | "IDEMPOTENCY_KEY_REUSED" | "IDEMPOTENCY_IN_PROGRESS" | "VERSION_CONFLICT" | "SLUG_TAKEN" | "INVALID_TRANSITION" | "ALREADY_MEMBER" | "MEMBER_ROLE_NOT_ELIGIBLE" | "LAST_MANAGER" | "MEMBER_HAS_TASKS" | "MILESTONE_TITLE_TAKEN" | "MILESTONE_NOT_EMPTY" | "ASSIGNEE_NOT_MEMBER" | "FIELD_NOT_PERMITTED" | "WEIGHT_INVALID" | "WEIGHT_IMMUTABLE" | "SCOPE_UNCHANGED" | "CANNOT_UNCOMMIT_ACCEPTED" | "BASELINE_UNCHANGED" | "SELF_ACCEPTANCE_FORBIDDEN" | "TASK_NOT_IN_REVIEW" | "PROJECT_ALREADY_LINKED" | "REPO_ALREADY_LINKED" | "ICON_EMPTY" | "ICON_TOO_LARGE" | "ICON_UNSUPPORTED_FORMAT" | "ICON_INVALID_IMAGE" | "ICON_DIMENSIONS_EXCEEDED" | "ICON_ANIMATED" | "ICON_UPLOAD_TIMEOUT" | "APPROVAL_REQUIRES_HUMAN_SESSION" | "DOCUMENT_UPLOAD_TIMEOUT" | "DOCUMENT_ARCHIVED" | "DOCUMENT_NOT_ARCHIVED" | "DOCUMENT_REVISION_LIMIT_REACHED" | "REVISION_NOT_LATEST" | "REVISION_ALREADY_DECIDED" | "REVISION_ALREADY_LATEST" | "SELF_APPROVAL_FORBIDDEN" | "REVISION_SEQUENCE_CONFLICT" | "EXPORT_EMPTY" | "DOCUMENT_TOO_LARGE" | "REQUEST_TOO_LARGE" | "DOCUMENT_REENCODE_TOO_LARGE" | "EXPORT_TOO_LARGE" | "DOCUMENT_TYPE_UNSUPPORTED" | "DOCUMENT_REJECTED" | "MULTIPART_INVALID" | "USER_HAS_DELIVERY_HISTORY" | "WRITE_CONFLICT_RETRY") | null;
         };
         /** ActivityList */
         ActivityList: {
@@ -1675,6 +1944,29 @@ export interface components {
             max_seconds: number | null;
             /** Min Seconds */
             min_seconds: number;
+        };
+        /**
+         * ApprovalOut
+         * @description One decision, about one revision. Nothing here is nullable.
+         */
+        ApprovalOut: {
+            actor: components["schemas"]["UserRef"];
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Decision
+             * @enum {string}
+             */
+            decision: "approved" | "rejected";
+            /** Id */
+            id: number;
+            /** Note */
+            note: string;
+            /** Revision Id */
+            revision_id: number;
         };
         /** AttendanceCell */
         AttendanceCell: {
@@ -1805,6 +2097,16 @@ export interface components {
              */
             session: string;
         };
+        /**
+         * CollectionActions
+         * @description The documents collection's own capabilities, in a typed `data` field and never
+         *     in `meta`: `Envelope.meta` is an unrestricted `dict[str, Any]` that generates as
+         *     `[key: string]: unknown`, so anything placed there gets no field-level typing.
+         */
+        CollectionActions: {
+            "document.create": components["schemas"]["ActionState"];
+            "documents.export": components["schemas"]["ActionState"];
+        };
         /** DashboardOverview */
         DashboardOverview: {
             /** At Risk Goals */
@@ -1817,6 +2119,27 @@ export interface components {
             today_attendance: components["schemas"]["AttendanceOut"][];
             /** Weekly Summary */
             weekly_summary: components["schemas"]["WeeklySummaryRow"][];
+        };
+        /** DecisionCreate */
+        DecisionCreate: {
+            /**
+             * Decision
+             * @enum {string}
+             */
+            decision: "approved" | "rejected";
+            /**
+             * Note
+             * @default
+             */
+            note: string;
+        };
+        /**
+         * DecisionWritten
+         * @description `POST …/decision`.
+         */
+        DecisionWritten: {
+            approval: components["schemas"]["ApprovalOut"];
+            document: components["schemas"]["DocumentRead"];
         };
         /** DeletedOut */
         DeletedOut: {
@@ -1834,7 +2157,7 @@ export interface components {
              * Code
              * @enum {string}
              */
-            code: "IF_MATCH_REQUIRED" | "IF_MATCH_INVALID" | "IDEMPOTENCY_KEY_REQUIRED" | "IDEMPOTENCY_KEY_INVALID" | "IDEMPOTENCY_KEY_REUSED" | "IDEMPOTENCY_IN_PROGRESS" | "VERSION_CONFLICT" | "SLUG_TAKEN" | "INVALID_TRANSITION" | "ALREADY_MEMBER" | "MEMBER_ROLE_NOT_ELIGIBLE" | "LAST_MANAGER" | "MEMBER_HAS_TASKS" | "MILESTONE_TITLE_TAKEN" | "MILESTONE_NOT_EMPTY" | "ASSIGNEE_NOT_MEMBER" | "FIELD_NOT_PERMITTED" | "WEIGHT_INVALID" | "WEIGHT_IMMUTABLE" | "SCOPE_UNCHANGED" | "CANNOT_UNCOMMIT_ACCEPTED" | "BASELINE_UNCHANGED" | "SELF_ACCEPTANCE_FORBIDDEN" | "TASK_NOT_IN_REVIEW" | "PROJECT_ALREADY_LINKED" | "REPO_ALREADY_LINKED" | "ICON_EMPTY" | "ICON_TOO_LARGE" | "ICON_UNSUPPORTED_FORMAT" | "ICON_INVALID_IMAGE" | "ICON_DIMENSIONS_EXCEEDED" | "ICON_ANIMATED" | "ICON_UPLOAD_TIMEOUT" | "USER_HAS_DELIVERY_HISTORY" | "WRITE_CONFLICT_RETRY";
+            code: "IF_MATCH_REQUIRED" | "IF_MATCH_INVALID" | "IDEMPOTENCY_KEY_REQUIRED" | "IDEMPOTENCY_KEY_INVALID" | "IDEMPOTENCY_KEY_REUSED" | "IDEMPOTENCY_IN_PROGRESS" | "VERSION_CONFLICT" | "SLUG_TAKEN" | "INVALID_TRANSITION" | "ALREADY_MEMBER" | "MEMBER_ROLE_NOT_ELIGIBLE" | "LAST_MANAGER" | "MEMBER_HAS_TASKS" | "MILESTONE_TITLE_TAKEN" | "MILESTONE_NOT_EMPTY" | "ASSIGNEE_NOT_MEMBER" | "FIELD_NOT_PERMITTED" | "WEIGHT_INVALID" | "WEIGHT_IMMUTABLE" | "SCOPE_UNCHANGED" | "CANNOT_UNCOMMIT_ACCEPTED" | "BASELINE_UNCHANGED" | "SELF_ACCEPTANCE_FORBIDDEN" | "TASK_NOT_IN_REVIEW" | "PROJECT_ALREADY_LINKED" | "REPO_ALREADY_LINKED" | "ICON_EMPTY" | "ICON_TOO_LARGE" | "ICON_UNSUPPORTED_FORMAT" | "ICON_INVALID_IMAGE" | "ICON_DIMENSIONS_EXCEEDED" | "ICON_ANIMATED" | "ICON_UPLOAD_TIMEOUT" | "APPROVAL_REQUIRES_HUMAN_SESSION" | "DOCUMENT_UPLOAD_TIMEOUT" | "DOCUMENT_ARCHIVED" | "DOCUMENT_NOT_ARCHIVED" | "DOCUMENT_REVISION_LIMIT_REACHED" | "REVISION_NOT_LATEST" | "REVISION_ALREADY_DECIDED" | "REVISION_ALREADY_LATEST" | "SELF_APPROVAL_FORBIDDEN" | "REVISION_SEQUENCE_CONFLICT" | "EXPORT_EMPTY" | "DOCUMENT_TOO_LARGE" | "REQUEST_TOO_LARGE" | "DOCUMENT_REENCODE_TOO_LARGE" | "EXPORT_TOO_LARGE" | "DOCUMENT_TYPE_UNSUPPORTED" | "DOCUMENT_REJECTED" | "MULTIPART_INVALID" | "USER_HAS_DELIVERY_HISTORY" | "WRITE_CONFLICT_RETRY";
             /** Details */
             details?: {
                 [key: string]: unknown;
@@ -1857,6 +2180,73 @@ export interface components {
             meta?: {
                 [key: string]: unknown;
             };
+        };
+        /** DocumentActions */
+        DocumentActions: {
+            "document.archive": components["schemas"]["ActionState"];
+            "document.export": components["schemas"]["ActionState"];
+            "document.unarchive": components["schemas"]["ActionState"];
+            "document.upload_revision": components["schemas"]["ActionState"];
+        };
+        /** DocumentList */
+        DocumentList: {
+            allowed_actions: components["schemas"]["CollectionActions"];
+            /** Items */
+            items: components["schemas"]["DocumentRead"][];
+            /** Total */
+            total: number;
+        };
+        /** DocumentRead */
+        DocumentRead: {
+            allowed_actions: components["schemas"]["DocumentActions"];
+            /** Approvals Total */
+            approvals_total: number;
+            /** Archived At */
+            archived_at: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            created_by: components["schemas"]["UserRef"];
+            /** Id */
+            id: number;
+            /**
+             * Latest Decision
+             * @enum {string}
+             */
+            latest_decision: "none" | "approved" | "rejected";
+            latest_revision: components["schemas"]["RevisionRead"];
+            /** Latest Revision No */
+            latest_revision_no: number;
+            /** Project Id */
+            project_id: number;
+            /** Revision Count */
+            revision_count: number;
+            /** Title */
+            title: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /** Version */
+            version: number;
+        };
+        /**
+         * DocumentState
+         * @description `POST …/archive` and `…/unarchive`.
+         */
+        DocumentState: {
+            document: components["schemas"]["DocumentRead"];
+        };
+        /**
+         * DocumentWritten
+         * @description `POST /documents`, `PUT …/revisions` and `POST …/restore`.
+         */
+        DocumentWritten: {
+            document: components["schemas"]["DocumentRead"];
+            revision: components["schemas"]["RevisionRead"];
         };
         /**
          * Envelope
@@ -1911,9 +2301,54 @@ export interface components {
                 [key: string]: unknown;
             };
         };
+        /** Envelope[DecisionWritten] */
+        Envelope_DecisionWritten_: {
+            data?: components["schemas"]["DecisionWritten"] | null;
+            error?: components["schemas"]["ErrorBody"] | null;
+            /** Meta */
+            meta?: {
+                [key: string]: unknown;
+            };
+        };
         /** Envelope[DeletedOut] */
         Envelope_DeletedOut_: {
             data?: components["schemas"]["DeletedOut"] | null;
+            error?: components["schemas"]["ErrorBody"] | null;
+            /** Meta */
+            meta?: {
+                [key: string]: unknown;
+            };
+        };
+        /** Envelope[DocumentList] */
+        Envelope_DocumentList_: {
+            data?: components["schemas"]["DocumentList"] | null;
+            error?: components["schemas"]["ErrorBody"] | null;
+            /** Meta */
+            meta?: {
+                [key: string]: unknown;
+            };
+        };
+        /** Envelope[DocumentRead] */
+        Envelope_DocumentRead_: {
+            data?: components["schemas"]["DocumentRead"] | null;
+            error?: components["schemas"]["ErrorBody"] | null;
+            /** Meta */
+            meta?: {
+                [key: string]: unknown;
+            };
+        };
+        /** Envelope[DocumentState] */
+        Envelope_DocumentState_: {
+            data?: components["schemas"]["DocumentState"] | null;
+            error?: components["schemas"]["ErrorBody"] | null;
+            /** Meta */
+            meta?: {
+                [key: string]: unknown;
+            };
+        };
+        /** Envelope[DocumentWritten] */
+        Envelope_DocumentWritten_: {
+            data?: components["schemas"]["DocumentWritten"] | null;
             error?: components["schemas"]["ErrorBody"] | null;
             /** Meta */
             meta?: {
@@ -2121,6 +2556,24 @@ export interface components {
         /** Envelope[ReviewList] */
         Envelope_ReviewList_: {
             data?: components["schemas"]["ReviewList"] | null;
+            error?: components["schemas"]["ErrorBody"] | null;
+            /** Meta */
+            meta?: {
+                [key: string]: unknown;
+            };
+        };
+        /** Envelope[RevisionList] */
+        Envelope_RevisionList_: {
+            data?: components["schemas"]["RevisionList"] | null;
+            error?: components["schemas"]["ErrorBody"] | null;
+            /** Meta */
+            meta?: {
+                [key: string]: unknown;
+            };
+        };
+        /** Envelope[RevisionRead] */
+        Envelope_RevisionRead_: {
+            data?: components["schemas"]["RevisionRead"] | null;
             error?: components["schemas"]["ErrorBody"] | null;
             /** Meta */
             meta?: {
@@ -3552,6 +4005,14 @@ export interface components {
             /** Temp Password */
             temp_password: string;
         };
+        /** RestoreCreate */
+        RestoreCreate: {
+            /**
+             * Note
+             * @default
+             */
+            note: string;
+        };
         /** ReviewItem */
         ReviewItem: {
             project: components["schemas"]["ProjectRef"];
@@ -3597,6 +4058,54 @@ export interface components {
             self_submitted_count: number;
             /** Total Weight */
             total_weight: number;
+        };
+        /** RevisionActions */
+        RevisionActions: {
+            "revision.approve": components["schemas"]["ActionState"];
+            "revision.download": components["schemas"]["ActionState"];
+            "revision.reject": components["schemas"]["ActionState"];
+            "revision.restore": components["schemas"]["ActionState"];
+        };
+        /** RevisionList */
+        RevisionList: {
+            /** Items */
+            items: components["schemas"]["RevisionRead"][];
+            /** Total */
+            total: number;
+        };
+        /** RevisionRead */
+        RevisionRead: {
+            allowed_actions: components["schemas"]["RevisionActions"];
+            approval: components["schemas"]["ApprovalOut"] | null;
+            /**
+             * Content Type
+             * @enum {string}
+             */
+            content_type: "text/plain" | "text/markdown" | "application/pdf" | "image/png";
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            created_by: components["schemas"]["UserRef"];
+            /** Document Id */
+            document_id: number;
+            /** Id */
+            id: number;
+            /** Is Latest */
+            is_latest: boolean;
+            /** Note */
+            note: string;
+            /** Original Filename */
+            original_filename: string;
+            /** Restored From Revision Id */
+            restored_from_revision_id: number | null;
+            /** Revision No */
+            revision_no: number;
+            /** Sha256 */
+            sha256: string;
+            /** Size Bytes */
+            size_bytes: number;
         };
         /** ScopeChanges */
         ScopeChanges: {
@@ -4367,6 +4876,7 @@ export type SchemaActionRequest = components['schemas']['ActionRequest'];
 export type SchemaActionState = components['schemas']['ActionState'];
 export type SchemaActivityList = components['schemas']['ActivityList'];
 export type SchemaAgeBucket = components['schemas']['AgeBucket'];
+export type SchemaApprovalOut = components['schemas']['ApprovalOut'];
 export type SchemaAttendanceCell = components['schemas']['AttendanceCell'];
 export type SchemaAttendanceHistoryRow = components['schemas']['AttendanceHistoryRow'];
 export type SchemaAttendanceOut = components['schemas']['AttendanceOut'];
@@ -4376,16 +4886,29 @@ export type SchemaBlocker = components['schemas']['Blocker'];
 export type SchemaChangePasswordRequest = components['schemas']['ChangePasswordRequest'];
 export type SchemaChasePatchRequest = components['schemas']['ChasePatchRequest'];
 export type SchemaChatRequest = components['schemas']['ChatRequest'];
+export type SchemaCollectionActions = components['schemas']['CollectionActions'];
 export type SchemaDashboardOverview = components['schemas']['DashboardOverview'];
+export type SchemaDecisionCreate = components['schemas']['DecisionCreate'];
+export type SchemaDecisionWritten = components['schemas']['DecisionWritten'];
 export type SchemaDeletedOut = components['schemas']['DeletedOut'];
 export type SchemaDeliveryErrorBody = components['schemas']['DeliveryErrorBody'];
 export type SchemaDeliveryErrorEnvelope = components['schemas']['DeliveryErrorEnvelope'];
+export type SchemaDocumentActions = components['schemas']['DocumentActions'];
+export type SchemaDocumentList = components['schemas']['DocumentList'];
+export type SchemaDocumentRead = components['schemas']['DocumentRead'];
+export type SchemaDocumentState = components['schemas']['DocumentState'];
+export type SchemaDocumentWritten = components['schemas']['DocumentWritten'];
 export type SchemaEnvelope = components['schemas']['Envelope'];
 export type SchemaEnvelopeActivityList = components['schemas']['Envelope_ActivityList_'];
 export type SchemaEnvelopeAttendanceOut = components['schemas']['Envelope_AttendanceOut_'];
 export type SchemaEnvelopeBaselineCreated = components['schemas']['Envelope_BaselineCreated_'];
 export type SchemaEnvelopeDashboardOverview = components['schemas']['Envelope_DashboardOverview_'];
+export type SchemaEnvelopeDecisionWritten = components['schemas']['Envelope_DecisionWritten_'];
 export type SchemaEnvelopeDeletedOut = components['schemas']['Envelope_DeletedOut_'];
+export type SchemaEnvelopeDocumentList = components['schemas']['Envelope_DocumentList_'];
+export type SchemaEnvelopeDocumentRead = components['schemas']['Envelope_DocumentRead_'];
+export type SchemaEnvelopeDocumentState = components['schemas']['Envelope_DocumentState_'];
+export type SchemaEnvelopeDocumentWritten = components['schemas']['Envelope_DocumentWritten_'];
 export type SchemaEnvelopeEvaluationOut = components['schemas']['Envelope_EvaluationOut_'];
 export type SchemaEnvelopeFeedbackOut = components['schemas']['Envelope_FeedbackOut_'];
 export type SchemaEnvelopeGoalOut = components['schemas']['Envelope_GoalOut_'];
@@ -4409,6 +4932,8 @@ export type SchemaEnvelopeProjectList = components['schemas']['Envelope_ProjectL
 export type SchemaEnvelopeProjectOut = components['schemas']['Envelope_ProjectOut_'];
 export type SchemaEnvelopeRepoLinkOut = components['schemas']['Envelope_RepoLinkOut_'];
 export type SchemaEnvelopeReviewList = components['schemas']['Envelope_ReviewList_'];
+export type SchemaEnvelopeRevisionList = components['schemas']['Envelope_RevisionList_'];
+export type SchemaEnvelopeRevisionRead = components['schemas']['Envelope_RevisionRead_'];
 export type SchemaEnvelopeSheetSyncResult = components['schemas']['Envelope_SheetSyncResult_'];
 export type SchemaEnvelopeTaskDetail = components['schemas']['Envelope_TaskDetail_'];
 export type SchemaEnvelopeTaskList = components['schemas']['Envelope_TaskList_'];
@@ -4502,9 +5027,13 @@ export type SchemaRepoLinkDetail = components['schemas']['RepoLinkDetail'];
 export type SchemaRepoLinkOut = components['schemas']['RepoLinkOut'];
 export type SchemaReportOut = components['schemas']['ReportOut'];
 export type SchemaResetPasswordRequest = components['schemas']['ResetPasswordRequest'];
+export type SchemaRestoreCreate = components['schemas']['RestoreCreate'];
 export type SchemaReviewItem = components['schemas']['ReviewItem'];
 export type SchemaReviewList = components['schemas']['ReviewList'];
 export type SchemaReviewSummary = components['schemas']['ReviewSummary'];
+export type SchemaRevisionActions = components['schemas']['RevisionActions'];
+export type SchemaRevisionList = components['schemas']['RevisionList'];
+export type SchemaRevisionRead = components['schemas']['RevisionRead'];
 export type SchemaScopeChanges = components['schemas']['ScopeChanges'];
 export type SchemaScopeDelta = components['schemas']['ScopeDelta'];
 export type SchemaScopeEventItem = components['schemas']['ScopeEventItem'];
@@ -5934,6 +6463,24 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
+            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
             /** @description Business conflict on a visible object. */
             409: {
                 headers: {
@@ -5945,6 +6492,24 @@ export interface operations {
             };
             /** @description `If-Match` is stale; see `details.current_version`. */
             412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`. */
+            415: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -6045,6 +6610,24 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
+            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
             /** @description Business conflict on a visible object. */
             409: {
                 headers: {
@@ -6056,6 +6639,24 @@ export interface operations {
             };
             /** @description `If-Match` is stale; see `details.current_version`. */
             412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`. */
+            415: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -6123,6 +6724,1024 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_documents_api_v1_platform_projects__project_id__documents_get: {
+        parameters: {
+            query?: {
+                include_archived?: boolean;
+                order?: "-updated_at" | "title" | "created_at";
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Envelope_DocumentList_"];
+                };
+            };
+            /** @description Query validation: a bound on `limit`, `offset` or `q` was exceeded. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"];
+                };
+            };
+        };
+    };
+    create_document_api_v1_platform_projects__project_id__documents_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        /** @description `multipart/form-data` with exactly one `file` part. A second `file` part, a repeated text part or any field outside the ones below is 422 `MULTIPART_INVALID`. */
+        requestBody: {
+            content: {
+                "multipart/form-data": {
+                    /**
+                     * Format: binary
+                     * @description The document bytes. The part's own `Content-Type` must be one of ['application/pdf', 'image/jpeg', 'image/png', 'image/webp', 'text/markdown', 'text/plain'] and decides which size cap applies.
+                     */
+                    file: string;
+                    /** @description At most 2000 bytes of UTF-8. */
+                    note?: string;
+                    title: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Envelope_DocumentWritten_"];
+                };
+            };
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+        };
+    };
+    export_project_documents_api_v1_platform_projects__project_id__documents_export_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The bundle: `manifest.json`, `SHA256SUMS` and one member per revision. `X-Sigma-Manifest-SHA256` carries the manifest's own digest, because verifying it against a line inside the file it would have to trust proves nothing on its own. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/zip": string;
+                };
+            };
+            /** @description No access **or** no such object — one indistinguishable response. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `EXPORT_EMPTY` — nothing was selected to export. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `EXPORT_TOO_LARGE` — the snapshot preflight or the assembled spool exceeded the ceiling. Nothing is sent. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description `WRITE_CONFLICT_RETRY` — the export could not be audited. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    read_document_api_v1_platform_projects__project_id__documents__document_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+                document_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Envelope_DocumentRead_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    archive_document_api_v1_platform_projects__project_id__documents__document_id__archive_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+                document_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Envelope_DocumentState_"];
+                };
+            };
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+        };
+    };
+    export_document_api_v1_platform_projects__project_id__documents__document_id__export_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+                document_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The bundle: `manifest.json`, `SHA256SUMS` and one member per revision. `X-Sigma-Manifest-SHA256` carries the manifest's own digest, because verifying it against a line inside the file it would have to trust proves nothing on its own. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/zip": string;
+                };
+            };
+            /** @description No access **or** no such object — one indistinguishable response. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `EXPORT_EMPTY` — nothing was selected to export. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `EXPORT_TOO_LARGE` — the snapshot preflight or the assembled spool exceeded the ceiling. Nothing is sent. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description `WRITE_CONFLICT_RETRY` — the export could not be audited. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    list_revisions_api_v1_platform_projects__project_id__documents__document_id__revisions_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                project_id: number;
+                document_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Envelope_RevisionList_"];
+                };
+            };
+            /** @description Query validation: a bound on `limit`, `offset` or `q` was exceeded. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"];
+                };
+            };
+        };
+    };
+    upload_revision_api_v1_platform_projects__project_id__documents__document_id__revisions_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+                document_id: number;
+            };
+            cookie?: never;
+        };
+        /** @description `multipart/form-data` with exactly one `file` part. A second `file` part, a repeated text part or any field outside the ones below is 422 `MULTIPART_INVALID`. */
+        requestBody: {
+            content: {
+                "multipart/form-data": {
+                    /**
+                     * Format: binary
+                     * @description The document bytes. The part's own `Content-Type` must be one of ['application/pdf', 'image/jpeg', 'image/png', 'image/webp', 'text/markdown', 'text/plain'] and decides which size cap applies.
+                     */
+                    file: string;
+                    /** @description At most 2000 bytes of UTF-8. */
+                    note?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Envelope_DocumentWritten_"];
+                };
+            };
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+        };
+    };
+    read_revision_api_v1_platform_projects__project_id__documents__document_id__revisions__revision_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+                document_id: number;
+                revision_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Envelope_RevisionRead_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    download_revision_api_v1_platform_projects__project_id__documents__document_id__revisions__revision_id__content_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+                document_id: number;
+                revision_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The stored bytes, always as an attachment. `ETag` is the document's version; a PDF additionally carries `Content-Security-Policy: sandbox`. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/pdf": string;
+                    "image/png": string;
+                    "text/plain": string;
+                };
+            };
+            /** @description No access **or** no such object — one indistinguishable response. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description `WRITE_CONFLICT_RETRY` — the download could not be audited. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    decide_revision_api_v1_platform_projects__project_id__documents__document_id__revisions__revision_id__decision_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+                document_id: number;
+                revision_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DecisionCreate"];
+            };
+        };
+        responses: {
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Envelope_DecisionWritten_"];
+                };
+            };
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+        };
+    };
+    restore_revision_api_v1_platform_projects__project_id__documents__document_id__revisions__revision_id__restore_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+                document_id: number;
+                revision_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RestoreCreate"];
+            };
+        };
+        responses: {
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Envelope_DocumentWritten_"];
+                };
+            };
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+        };
+    };
+    unarchive_document_api_v1_platform_projects__project_id__documents__document_id__unarchive_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+                document_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success. Carries `ETag`; a replay also carries `Idempotency-Replayed`. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Envelope_DocumentState_"];
+                };
+            };
+            /** @description Malformed `If-Match` or `Idempotency-Key`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Business conflict on a visible object. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is stale; see `details.current_version`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Request validation, or a field this actor may not set. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `If-Match` is required on this write. */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description Write-lock contention; retry after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
         };
@@ -6201,6 +7820,15 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
+            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
             /** @description `ICON_UPLOAD_TIMEOUT` — the body did not finish arriving within the read deadline. */
             408: {
                 headers: {
@@ -6230,6 +7858,15 @@ export interface operations {
             };
             /** @description `ICON_TOO_LARGE` — the body exceeded the 2 MiB cap. */
             413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`. */
+            415: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -6295,6 +7932,24 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
+            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
             /** @description Business conflict on a visible object. */
             409: {
                 headers: {
@@ -6306,6 +7961,24 @@ export interface operations {
             };
             /** @description `If-Match` is stale; see `details.current_version`. */
             412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`. */
+            415: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -6441,6 +8114,24 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
+            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
             /** @description Business conflict on a visible object. */
             409: {
                 headers: {
@@ -6452,6 +8143,24 @@ export interface operations {
             };
             /** @description `If-Match` is stale; see `details.current_version`. */
             412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`. */
+            415: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -6518,6 +8227,24 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
+            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
             /** @description Business conflict on a visible object. */
             409: {
                 headers: {
@@ -6529,6 +8256,24 @@ export interface operations {
             };
             /** @description `If-Match` is stale; see `details.current_version`. */
             412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`. */
+            415: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -6599,6 +8344,24 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
+            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
             /** @description Business conflict on a visible object. */
             409: {
                 headers: {
@@ -6610,6 +8373,24 @@ export interface operations {
             };
             /** @description `If-Match` is stale; see `details.current_version`. */
             412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`. */
+            415: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -6710,6 +8491,24 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
+            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
             /** @description Business conflict on a visible object. */
             409: {
                 headers: {
@@ -6721,6 +8520,24 @@ export interface operations {
             };
             /** @description `If-Match` is stale; see `details.current_version`. */
             412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`. */
+            415: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -6787,6 +8604,24 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
+            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
             /** @description Business conflict on a visible object. */
             409: {
                 headers: {
@@ -6798,6 +8633,24 @@ export interface operations {
             };
             /** @description `If-Match` is stale; see `details.current_version`. */
             412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`. */
+            415: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -6868,6 +8721,24 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
+            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
             /** @description Business conflict on a visible object. */
             409: {
                 headers: {
@@ -6879,6 +8750,24 @@ export interface operations {
             };
             /** @description `If-Match` is stale; see `details.current_version`. */
             412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`. */
+            415: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -6979,6 +8868,24 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
+            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
             /** @description Business conflict on a visible object. */
             409: {
                 headers: {
@@ -6990,6 +8897,24 @@ export interface operations {
             };
             /** @description `If-Match` is stale; see `details.current_version`. */
             412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`. */
+            415: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -7056,6 +8981,24 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
+            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
             /** @description Business conflict on a visible object. */
             409: {
                 headers: {
@@ -7067,6 +9010,24 @@ export interface operations {
             };
             /** @description `If-Match` is stale; see `details.current_version`. */
             412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`. */
+            415: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -7136,6 +9097,24 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
+            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
             /** @description Business conflict on a visible object. */
             409: {
                 headers: {
@@ -7147,6 +9126,24 @@ export interface operations {
             };
             /** @description `If-Match` is stale; see `details.current_version`. */
             412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`. */
+            415: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -7255,6 +9252,24 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
+            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
             /** @description Business conflict on a visible object. */
             409: {
                 headers: {
@@ -7266,6 +9281,24 @@ export interface operations {
             };
             /** @description `If-Match` is stale; see `details.current_version`. */
             412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`. */
+            415: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -7371,6 +9404,24 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
+            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
             /** @description Business conflict on a visible object. */
             409: {
                 headers: {
@@ -7382,6 +9433,24 @@ export interface operations {
             };
             /** @description `If-Match` is stale; see `details.current_version`. */
             412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`. */
+            415: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -7452,6 +9521,24 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
+            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
             /** @description Business conflict on a visible object. */
             409: {
                 headers: {
@@ -7463,6 +9550,24 @@ export interface operations {
             };
             /** @description `If-Match` is stale; see `details.current_version`. */
             412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`. */
+            415: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -7533,6 +9638,24 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
+            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
             /** @description Business conflict on a visible object. */
             409: {
                 headers: {
@@ -7544,6 +9667,24 @@ export interface operations {
             };
             /** @description `If-Match` is stale; see `details.current_version`. */
             412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`. */
+            415: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -7614,6 +9755,24 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
+            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
             /** @description Business conflict on a visible object. */
             409: {
                 headers: {
@@ -7625,6 +9784,24 @@ export interface operations {
             };
             /** @description `If-Match` is stale; see `details.current_version`. */
             412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`. */
+            415: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -7695,6 +9872,24 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
+            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
             /** @description Business conflict on a visible object. */
             409: {
                 headers: {
@@ -7706,6 +9901,24 @@ export interface operations {
             };
             /** @description `If-Match` is stale; see `details.current_version`. */
             412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`. */
+            415: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -7776,6 +9989,24 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
+            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
             /** @description Business conflict on a visible object. */
             409: {
                 headers: {
@@ -7787,6 +10018,24 @@ export interface operations {
             };
             /** @description `If-Match` is stale; see `details.current_version`. */
             412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`. */
+            415: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -7856,6 +10105,24 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
+            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
             /** @description Business conflict on a visible object. */
             409: {
                 headers: {
@@ -7867,6 +10134,24 @@ export interface operations {
             };
             /** @description `If-Match` is stale; see `details.current_version`. */
             412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                };
+            };
+            /** @description `DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`. */
+            415: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -434,6 +434,141 @@ fitted inside 256 × 256 with all metadata stripped, so `sha256` and `byte_size`
   `Cache-Control: no-store` and `ETag`. **No access and no icon are the identical generic 404**, so
   the response discloses neither.
 
+#### Documents (W6) — `/{project_id}/documents`
+
+Immutable revisions, one decision per revision, restore, authorized download and a verifiable
+export bundle. Bytes live **in the database**, exactly as project icons do: there is no filesystem
+path, no blob store, no `storage_key` and no static mount anywhere in this surface, and no remote
+resource is ever fetched on a user's behalf.
+
+| Method + path | Headers | Body / returns |
+|---|---|---|
+| `GET /{project_id}/documents` | — | `limit`, `offset`, `include_archived` (default false), `order` (`-updated_at` default, `title`, `created_at`) → `{items, total, allowed_actions}` |
+| `POST /{project_id}/documents` | `Idempotency-Key` **required**, no `If-Match` | `multipart/form-data` → **201** `{document, revision}`, `ETag: "1"` |
+| `GET …/documents/{document_id}` | — | one document, `ETag` = `version` |
+| `PUT …/documents/{document_id}/revisions` | `If-Match` + `Idempotency-Key` **required** | multipart minus `title` → **200** `{document, revision}` |
+| `GET …/documents/{document_id}/revisions` | — | newest first, paginated; **metadata only**, never content |
+| `GET …/revisions/{revision_id}` | — | one revision, `ETag` = the **document's** `version` |
+| `GET …/revisions/{revision_id}/content` | — | the stored bytes, always as an attachment |
+| `POST …/revisions/{revision_id}/decision` | `If-Match` + `Idempotency-Key` **required**, **cookie session only** | `{"decision": "approved"\|"rejected", "note": "…"}` → **200** `{document, approval}` |
+| `POST …/revisions/{revision_id}/restore` | `If-Match` + `Idempotency-Key` **required** | `{"note": "…"}` → **201** `{document, revision}` |
+| `POST …/documents/{document_id}/archive` · `/unarchive` | `If-Match` **required**, `Idempotency-Key` optional | → **200** `{document}` |
+| `GET …/documents/{document_id}/export` · `GET /{project_id}/documents/export` | — | the ZIP bundle |
+
+- **Authorization.** Listing, reading, downloading and exporting need **any project authority**
+  (members and admin); creating, uploading a revision, restoring, archiving, unarchiving, approving
+  and rejecting need `can_manage` (`kind='manager'` **and** a live `users.role` of
+  `admin`/`manager`) or a Global Admin. A `viewer` holding a stale `kind='manager'` row therefore
+  reads and downloads but cannot write, because the live role is re-read every request. Everything
+  else is the generic **404** — denied area, authority `none`, a missing row, and a cross-project or
+  cross-document id are one indistinguishable response. The full table is in
+  [`docs/authz-matrix.md`](authz-matrix.md).
+- **Approving and rejecting require a cookie session.** `X-Viper-Token` does not authenticate a
+  platform route at all, but a *user bearer JWT* does — so "no Viper token" is not "human session".
+  A bearer-authenticated decision is **403 `APPROVAL_REQUIRES_HUMAN_SESSION`**, raised *before any
+  object is looked up* and *before the area gate*, so every bearer holder gets the identical
+  refusal whatever their role and membership is never disclosed. A replay re-checks it too: a
+  cookie-session receipt cannot be replayed by a bearer token.
+- **A decision is about a *revision*, never "the document", and is not reversible** — a reversal is
+  a new revision. It must target the latest revision (409 `REVISION_NOT_LATEST`), a revision may
+  carry only one (409 `REVISION_ALREADY_DECIDED`), and **the uploader may not decide their own
+  revision** unless they are a Global Admin (409 `SELF_APPROVAL_FORBIDDEN`). `rejected` requires a
+  non-empty `note`. Supersession is derived from `MAX(revision_no)` and never stored, which is what
+  keeps revisions, their contents and approvals append-only.
+- **Upload shape.** `multipart/form-data` with **exactly one** `file` part (carrying its own
+  `Content-Type`), plus `title` (create only, 1–200 characters) and an optional `note` (≤ 2000
+  **bytes** of UTF-8). A second `file` part, a repeated text part, an unknown field, a missing
+  `file` or a malformed envelope is **422 `MULTIPART_INVALID`** with one `{loc, msg, type}` per
+  offending field under `error.details.errors`.
+- **Six declared types, four stored ones.** `text/plain` and `text/markdown` are stored **byte for
+  byte** as uploaded — no CRLF→LF, no BOM strip, no trailing-newline fix anywhere in the lane, so a
+  client that hashes what it sent gets the `sha256` the API publishes. `image/png`, `image/jpeg` and
+  `image/webp` are re-encoded through the icon pipeline and all three read back as **`image/png`**
+  with metadata gone by construction. `application/pdf` is **validated, not sanitized**: a bounded
+  scan refuses active content and refuses anything it cannot see into (422 `DOCUMENT_REJECTED` with
+  `details.reason`), and rewrites not one byte — which is why every PDF download also carries
+  `Content-Security-Policy: sandbox`.
+- **Limits travel with the data.** `meta.limits` on the list and the detail read publishes the
+  per-declared-type caps, `request_max_bytes`, `max_revisions_per_document`, `max_title_length` and
+  `max_note_bytes`, so a client validates what it is about to send without holding a copy of the
+  rules. Writes carry `meta: {}`, because a write body *is* its stored idempotency receipt and
+  threading limits through it would freeze a replay's limits at write time.
+- **Request order on an upload, and what to rely on.** Authenticate → CSRF → **object authority,
+  before a single byte is read** → declared-length gate → streamed parse → fingerprint →
+  `Idempotency-Key` receipt → validation **only on a receipt miss** → `If-Match` → store. Three
+  consequences: an unauthorized caller's body is never read (an oversized upload from one is
+  401/403/404, **never** 413); a retry with **the same key and the original, now-stale `If-Match`
+  replays its stored response**, because a successful upload bumps `version` and a version-first
+  order would refuse a request that already succeeded; and a replay costs **no second PDF scan and
+  no second decode**. A *fresh* key with a stale validator is **412**, as everywhere else. Same key
+  with a different `title`, `note`, filename, declared type or bytes is **409
+  `IDEMPOTENCY_KEY_REUSED`**.
+- **Size refusals: one declared-length gate, then first-observed-wins.** A declared `Content-Length`
+  over `21037056` (20 MiB + 64 KiB of multipart framing slack) is **413 `REQUEST_TOO_LARGE`**
+  refused *before one body byte is read* — the only check that refuses on a size the server has not
+  seen. Once the body is streaming, the first limit the parser actually observes wins, in arrival
+  order and not in any fixed code order: the running envelope total, a framing error, the `file`
+  part's declared type being outside the six (**415 `DOCUMENT_TYPE_UNSUPPORTED`**, decided at its
+  part headers before one byte of its body), the per-type cap at **cap + 1** (**413
+  `DOCUMENT_TOO_LARGE`** with `details.max_bytes`), and finally content validation, which cannot
+  run until the part is complete. So one chunked body can answer three different codes depending on
+  what it declares. **On any refusal the read stops** — there is no drain — and the response carries
+  `Connection: close`, so the unread remainder can never be read as the next request on that
+  connection. The whole body read has **30 seconds** in total, not per chunk → **408
+  `DOCUMENT_UPLOAD_TIMEOUT`** with `details.max_seconds`, and nothing is stored.
+- **Download.** Authorized on every request: no signed URL, no token in a query string, no public
+  path. `Content-Disposition: attachment` with both halves specified (RFC 6266 plus the RFC 5987
+  `filename*`), `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `ETag` = the
+  document's `version`, and `Content-Security-Policy: sandbox` for `application/pdf` only. **Text is
+  always served `text/plain`**, never `text/markdown` and never inline — an inline render of stored
+  bytes from the app's own origin would be a content channel into the session. The stored filename
+  is sanitized at upload (path segment only, controls and Windows-reserved characters removed, NFC,
+  ≤ 255 **bytes**, extension set from the **stored** type), so a `.md` upload downloads as
+  `text/plain` while keeping its `.md` name.
+- **Restore** creates a **new** revision whose type, size, digest, filename and content row are
+  copied from the named one, with `restored_from_revision_id` set. No bytes are re-uploaded or
+  re-validated, history is untouched, and the restored-from revision keeps its own approval.
+  Restoring the latest revision is **409 `REVISION_ALREADY_LATEST`**.
+- **Archive is a soft flag.** It hides a document from the default list and refuses every write
+  with **409 `DOCUMENT_ARCHIVED`** — *including a repeat `archive`*, so there is exactly one
+  archived-document refusal code — **except `unarchive`**, which is explicitly exempt or archiving
+  would be irreversible. Reads, downloads and exports still succeed for everyone authorized:
+  hiding evidence from the people who may see it is the opposite of custody. `unarchive` on an
+  active document is **409 `DOCUMENT_NOT_ARCHIVED`**. **Nothing in W6 deletes** a revision, its
+  content or an approval; all three tables are append-only at the database level.
+- **Export** answers `application/zip` with `manifest.json`, `SHA256SUMS` and one member per
+  revision under `revisions/<document_id>/<revision_no>-<name>`. `SHA256SUMS` lists every member
+  **including `manifest.json`**; the manifest's own digest additionally travels in
+  **`X-Sigma-Manifest-SHA256`**, because verifying `manifest.json` against a line inside the file it
+  would have to trust proves nothing on its own. The manifest carries **user ids only** — no
+  usernames, display names or emails. The archive's own filename is assembled from constants and
+  ids (`sigma-<project-slug>-documents-<YYYYMMDDTHHMMSSZ>.zip`), never from a title or a stored
+  filename. Nothing selected is **409 `EXPORT_EMPTY`**; over 500 documents, 500 revisions or 500 MiB
+  is **413 `EXPORT_TOO_LARGE`**, checked by a snapshot preflight **and** again on the assembled
+  bundle before any header is sent.
+- **Downloads and exports are audited, and the audit row describes a response that was really
+  prepared.** The read opens a snapshot transaction, re-resolves authorization from fresh rows,
+  assembles the whole body, writes one audit row in its own short transaction, and only then
+  streams. If that audit write fails the request answers **503 `WRITE_CONFLICT_RETRY`** with
+  `Retry-After: 1` and **sends nothing**. A refused or failed read writes no row at all, so the
+  audit table cannot be grown by somebody who cannot read anything.
+- **`allowed_actions` is published on the collection, the document and every revision**, with every
+  key always present whatever the caller's authority. `authorized` is role/area/project authority
+  and never status; `eligible` is the object's current state, `null` when the outcome depends on a
+  body a read does not have (`document.create`, `document.upload_revision` — the bytes *are* the
+  body); `reason` is the exact code the write would answer with, and an `authorized: false` **always**
+  carries `reason: null`. One honest limit: `documents.export`/`document.export` publish eligibility
+  against the **count and stored-byte** halves of the export ceiling, because a read cannot measure
+  a manifest it has not assembled — a bundle within a few hundred kilobytes of 500 MiB can still be
+  refused by the write after `eligible: true`.
+- **Replayed write bodies carry capabilities as of the original write**, because the body *is* the
+  stored receipt, built before the commit. `Idempotency-Replayed: true` is the signal to refetch
+  when that matters. The replayed body is **semantically identical JSON, never byte-identical** (the
+  receipt is serialized with sorted keys), so compare parsed objects.
+- **`DELETE /api/v1/users/{user_id}` refuses** an account named by a document, a revision or an
+  approval, with the same **409 `USER_HAS_DELIVERY_HISTORY`** every other delivery history column
+  already produces.
+
 #### Task lifecycle
 
 `todo → in_progress → in_review → accepted`, plus `in_review → in_progress` and
@@ -481,13 +616,18 @@ Every code below is a frozen `Literal` union exported through OpenAPI, so a clie
 | Status | Codes |
 |---|---|
 | `400` | `IF_MATCH_INVALID`, `IDEMPOTENCY_KEY_REQUIRED`, `IDEMPOTENCY_KEY_INVALID` |
-| `409` | `SLUG_TAKEN`, `ALREADY_MEMBER`, `LAST_MANAGER`, `MEMBER_HAS_TASKS`, `MILESTONE_TITLE_TAKEN`, `MILESTONE_NOT_EMPTY`, `ASSIGNEE_NOT_MEMBER`, `INVALID_TRANSITION`, `WEIGHT_IMMUTABLE`, `SCOPE_UNCHANGED`, `CANNOT_UNCOMMIT_ACCEPTED`, `BASELINE_UNCHANGED`, `SELF_ACCEPTANCE_FORBIDDEN`, `TASK_NOT_IN_REVIEW`, `PROJECT_ALREADY_LINKED`, `REPO_ALREADY_LINKED`, `IDEMPOTENCY_KEY_REUSED`, `IDEMPOTENCY_IN_PROGRESS`, `USER_HAS_DELIVERY_HISTORY` |
+| `409` | `SLUG_TAKEN`, `ALREADY_MEMBER`, `LAST_MANAGER`, `MEMBER_HAS_TASKS`, `MILESTONE_TITLE_TAKEN`, `MILESTONE_NOT_EMPTY`, `ASSIGNEE_NOT_MEMBER`, `INVALID_TRANSITION`, `WEIGHT_IMMUTABLE`, `SCOPE_UNCHANGED`, `CANNOT_UNCOMMIT_ACCEPTED`, `BASELINE_UNCHANGED`, `SELF_ACCEPTANCE_FORBIDDEN`, `TASK_NOT_IN_REVIEW`, `PROJECT_ALREADY_LINKED`, `REPO_ALREADY_LINKED`, `IDEMPOTENCY_KEY_REUSED`, `IDEMPOTENCY_IN_PROGRESS`, `USER_HAS_DELIVERY_HISTORY`, `DOCUMENT_ARCHIVED`, `DOCUMENT_NOT_ARCHIVED`, `DOCUMENT_REVISION_LIMIT_REACHED`, `REVISION_NOT_LATEST`, `REVISION_ALREADY_DECIDED`, `REVISION_ALREADY_LATEST`, `SELF_APPROVAL_FORBIDDEN`, `REVISION_SEQUENCE_CONFLICT`, `EXPORT_EMPTY` |
 | `412` | `VERSION_CONFLICT` (with `details.current_version`) |
-| `422` | `FIELD_NOT_PERMITTED`, `MEMBER_ROLE_NOT_ELIGIBLE`, `WEIGHT_INVALID`, plus the usual `VALIDATION_ERROR` |
+| `403` | `APPROVAL_REQUIRES_HUMAN_SESSION` — the **only** coded 403; the generic ones keep `HTTP_ERROR` |
+| `408` | `ICON_UPLOAD_TIMEOUT`, `DOCUMENT_UPLOAD_TIMEOUT` (with `details.max_seconds`) |
+| `413` | `ICON_TOO_LARGE`, `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `DOCUMENT_REENCODE_TOO_LARGE`, `EXPORT_TOO_LARGE` — `details` names the limit that was breached |
+| `415` | `DOCUMENT_TYPE_UNSUPPORTED` (with `details.allowed_media_types`) |
+| `422` | `FIELD_NOT_PERMITTED`, `MEMBER_ROLE_NOT_ELIGIBLE`, `WEIGHT_INVALID`, `DOCUMENT_REJECTED` (with `details.reason`), `MULTIPART_INVALID` (with `details.errors`), the icon codes, plus the usual `VALIDATION_ERROR` |
 | `503` | `WRITE_CONFLICT_RETRY` (with `Retry-After: 1`) |
 
-**401, 403 and 404 keep the generic `HTTP_ERROR`**, deliberately: an unauthorized response must
-not reveal anything through its code either. Only refusals about an object the actor can already
+**401, the generic 403s and 404 keep the generic `HTTP_ERROR`**, deliberately: an unauthorized
+response must not reveal anything through its code either; an unhandled failure on a platform
+route is **500 `INTERNAL_ERROR`** with one fixed message. Only refusals about an object the actor can already
 read carry a specific code — which is why `SELF_ACCEPTANCE_FORBIDDEN` and `FIELD_NOT_PERMITTED`
 are the only two that diverge from the generic 404.
 

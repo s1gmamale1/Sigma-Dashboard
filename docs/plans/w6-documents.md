@@ -937,7 +937,7 @@ refused 412 for the stale validator it necessarily carries, nor a replayed resto
 | Limit | Exact value | Enforced by |
 |---|---|---|
 | Upload cap, per **declared** type | text `1048576` (1 MiB) / image `10485760` (10 MiB) / PDF `20971520` (20 MiB) | streamed bytes: route cap + `document_storage.MAX_INPUT_BYTES` backstop. This one value is `details.max_bytes` |
-| Max request body (the **envelope**, enforced first) | `21037056` (20 MiB + 64 KiB multipart slack) | the route; `details.request_max_bytes` on 413 `REQUEST_TOO_LARGE` |
+| Max request body (the **envelope**) | `21037056` (20 MiB + 64 KiB multipart slack) | the route; `details.request_max_bytes` on 413 `REQUEST_TOO_LARGE`. **"Enforced first" applies only to the declared-`Content-Length` gate of §5.4(a)** — the one check that refuses on a size the server has not seen. Once the body is streaming, this total is **first-observed-wins** like every other limit (§5.4b): it is observable only as the bytes arrive, so a 415 at a part header or a per-type cap crossed earlier in the byte stream wins over it |
 | PDF inflate bounds | `52428800` (50 MiB) total inflated per file · `100`:1 per stream | §4.2 step 3; breach → 422 `PDF_UNINSPECTABLE` |
 | Max stored bytes after re-encode | `20971520` (20 MiB) | `max_output_bytes` (§4.3) |
 | Image source side / pixels / frames | `4096` / `16000000` / `1` | `icons.py:47,48`, `_check_single_frame` |
