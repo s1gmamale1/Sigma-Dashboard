@@ -33,6 +33,7 @@ from starlette.routing import Match
 from backend.app.models import Person, User
 from backend.app.platform.delivery import routes as delivery_routes
 from backend.app.platform.delivery import tasks as delivery_tasks
+from backend.app.platform.documents import routes as delivery_documents
 from backend.app.schemas import ensure_utc, utc_aware
 from backend.tests.conftest import cookie_login, user_headers
 from backend.tests.test_w5_icon_routes import ICON_PNG, icon_path
@@ -129,10 +130,55 @@ def populated(env):
         ),
         200,
     )
-    return client, db, settings, pid, milestone, task
+    document = data_of(
+        client.post(
+            f"{PREFIX}/{pid}/documents",
+            content=_document_body(),
+            headers={
+                **headers(settings, "admin", key="ts-doc"),
+                "Content-Type": f"multipart/form-data; boundary={_DOC_BOUNDARY}",
+            },
+        ),
+        201,
+    )
+    return client, db, settings, pid, milestone, task, document["document"], document["revision"]
 
 
-def platform_get_paths(project_id: int, milestone_id: int, task_id: int) -> list[str]:
+#: One synthetic text document, assembled inline: `python-multipart` is not installed, so
+#: there is nothing in the dependency set that could build this body.
+_DOC_BOUNDARY = "ts-doc-boundary"
+
+
+def _document_body() -> bytes:
+    return (
+        f"--{_DOC_BOUNDARY}\r\n"
+        'Content-Disposition: form-data; name="title"\r\n\r\n'
+        "Timestamps\r\n"
+        f"--{_DOC_BOUNDARY}\r\n"
+        'Content-Disposition: form-data; name="file"; filename="stamps.txt"\r\n'
+        "Content-Type: text/plain\r\n\r\n"
+        "synthetic\r\n"
+        f"--{_DOC_BOUNDARY}--\r\n"
+    ).encode()
+
+
+def document_binary_paths(project_id: int, document: dict, revision: dict) -> list[str]:
+    """The document GETs that serve bytes rather than an envelope (W6 §5.7, §8)."""
+    base = f"{PREFIX}/{project_id}/documents"
+    return [
+        f"{base}/export",
+        f"{base}/{document['id']}/export",
+        f"{base}/{document['id']}/revisions/{revision['id']}/content",
+    ]
+
+
+def platform_get_paths(
+    project_id: int,
+    milestone_id: int,
+    task_id: int,
+    document: dict | None = None,
+    revision: dict | None = None,
+) -> list[str]:
     person_free = [
         f"{PLATFORM}/home",
         f"{PLATFORM}/performance",
@@ -151,6 +197,14 @@ def platform_get_paths(project_id: int, milestone_id: int, task_id: int) -> list
         f"{PREFIX}/{project_id}/progress",
         f"{PREFIX}/{project_id}/activity",
     ]
+    if document is not None and revision is not None:
+        base = f"{PREFIX}/{project_id}/documents"
+        person_free += [
+            base,
+            f"{base}/{document['id']}",
+            f"{base}/{document['id']}/revisions",
+            f"{base}/{document['id']}/revisions/{revision['id']}",
+        ]
     return person_free
 
 
@@ -180,10 +234,10 @@ def _matched_template(routes, path: str) -> str | None:
 def test_every_platform_read_carries_utc_offsets(populated):
     """The gate. On SQLite this fails on the pre-fix code for `created_at`/`updated_at`
     on every one of these routes."""
-    client, db, settings, pid, milestone, task = populated
+    client, db, settings, pid, milestone, task, document, revision = populated
     person = db.scalar(select(Person.id).where(Person.slug == "ts-person"))
     admin = user_id(db, "admin")
-    paths = platform_get_paths(pid, milestone["id"], task["id"]) + [
+    paths = platform_get_paths(pid, milestone["id"], task["id"], document, revision) + [
         f"{PLATFORM}/performance?person_id={person}",
         f"{PLATFORM}/people/{person}",
         f"{PLATFORM}/administration/users/{admin}",
@@ -313,9 +367,9 @@ def test_every_platform_write_response_carries_utc_offsets(env):
 
 def test_a_cookie_session_sees_the_same_offsets(populated):
     """The transport the SPA actually uses, in case a payload is ever built per path."""
-    client, db, settings, pid, milestone, task = populated
+    client, db, settings, pid, milestone, task, document, revision = populated
     csrf = cookie_login(client, "admin")
-    for path in platform_get_paths(pid, milestone["id"], task["id"]):
+    for path in platform_get_paths(pid, milestone["id"], task["id"], document, revision):
         assert_offsets(client.get(path), f"cookie {path}")
     assert csrf
 
@@ -345,10 +399,15 @@ def test_a_replayed_write_receipt_carries_the_offsets_too(env):
 def test_every_delivery_get_route_is_walked(populated):
     """A new read route with a timestamp would otherwise pass this file by never being
     visited. Compares the walked paths against the routers' declared `GET` templates."""
-    client, db, settings, pid, milestone, task = populated
+    client, db, settings, pid, milestone, task, document, revision = populated
     declared = {
         route.path
-        for module in (delivery_routes, delivery_tasks)
+        # W6 §2.1 item 6: this tuple is enumerated explicitly, so a new router is
+        # silently skipped unless it is named here — which is why the documents router
+        # had to be added in the same commit as its routes. `test_w6_authz.py` proves
+        # the extension is not vacuous by removing one documents GET and watching the
+        # comparison below fail.
+        for module in (delivery_routes, delivery_tasks, delivery_documents)
         for route in module.router.routes
         if "GET" in getattr(route, "methods", set())
     }
@@ -358,13 +417,16 @@ def test_every_delivery_get_route_is_walked(populated):
     # `/projects/1/tasks/1`'s task segment and silently mislabels one of them.
     routes = [
         route
-        for module in (delivery_routes, delivery_tasks)
+        for module in (delivery_routes, delivery_tasks, delivery_documents)
         for route in module.router.routes
         if "GET" in getattr(route, "methods", set())
     ]
     walked = {
         _matched_template(routes, path)
-        for path in platform_get_paths(pid, milestone["id"], task["id"])
+        for path in platform_get_paths(pid, milestone["id"], task["id"], document, revision)
+        # The two document binaries are walked for completeness only: a ZIP and an
+        # attachment carry no JSON, so they are deliberately outside the offset walk.
+        + document_binary_paths(pid, document, revision)
     }
     missing = declared - walked
     assert not missing, f"delivery GET routes never walked by this file: {sorted(missing)}"
@@ -378,7 +440,7 @@ def test_every_delivery_get_route_is_walked(populated):
 def test_plain_dates_are_left_alone(populated):
     """A `due_date` is a date, not an instant: no offset, and `ensure_utc` must not
     invent one. `datetime` subclasses `date`, so this is a real trap."""
-    client, db, settings, pid, milestone, task = populated
+    client, db, settings, pid, milestone, task, document, revision = populated
     items = data_of(
         client.get(f"{PREFIX}/{pid}/milestones", headers=headers(settings, "admin")), 200
     )["items"]

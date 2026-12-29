@@ -109,8 +109,32 @@ def write_envelope(model: type, status_code: int = 200) -> dict:
 #: runtime bodies and headers are unchanged, and the legacy `ErrorBody` is untouched.
 DELIVERY_ERROR_RESPONSES: dict[int | str, dict] = {
     400: {"model": DeliveryErrorEnvelope, "description": "Malformed `If-Match` or `Idempotency-Key`."},
+    # W6 §2.1 item 3. The **only** coded 403 on this surface is
+    # `APPROVAL_REQUIRES_HUMAN_SESSION`: the generic 403s ("Account is disabled",
+    # "CSRF token missing or invalid", the password-change gate) carry `HTTP_ERROR`,
+    # which is not a member of `DeliveryErrorCode`, so declaring a coded envelope for
+    # them would publish a schema the real response fails. They stay undeclared.
+    403: {
+        "model": DeliveryErrorEnvelope,
+        "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session.",
+    },
+    408: {
+        "model": DeliveryErrorEnvelope,
+        "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time.",
+    },
     409: {"model": DeliveryErrorEnvelope, "description": "Business conflict on a visible object."},
     412: {"model": DeliveryErrorEnvelope, "description": "`If-Match` is stale; see `details.current_version`."},
+    413: {
+        "model": DeliveryErrorEnvelope,
+        "description": (
+            "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, "
+            "`DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+        ),
+    },
+    415: {
+        "model": DeliveryErrorEnvelope,
+        "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`.",
+    },
     # Two different shapes really do arrive here: pydantic's `VALIDATION_ERROR`
     # (unknown field, explicit null on a NOT NULL column, bad enum) and the coded
     # delivery refusals (`FIELD_NOT_PERMITTED`, `WEIGHT_INVALID`,

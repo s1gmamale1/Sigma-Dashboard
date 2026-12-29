@@ -493,6 +493,23 @@ MATRIX_ROUTE_COVERAGE = {
     ("GET", PREFIX + "/{project_id}/icon"),
     ("GET", PREFIX + "/{project_id}/progress"),
     ("GET", PREFIX + "/{project_id}/activity"),
+    # W6 documents. Their cells live in a *separate* matrix
+    # (`backend/tests/test_w6_authz.py`) with its own mirror test, because the table
+    # above is rendered from `MATRIX` and pinned verbatim in `docs/authz-matrix.md`;
+    # they are listed here because this gate walks `app.routes` and fails closed.
+    ("GET", PREFIX + "/{project_id}/documents"),
+    ("POST", PREFIX + "/{project_id}/documents"),
+    ("GET", PREFIX + "/{project_id}/documents/export"),
+    ("GET", PREFIX + "/{project_id}/documents/{document_id}"),
+    ("GET", PREFIX + "/{project_id}/documents/{document_id}/export"),
+    ("PUT", PREFIX + "/{project_id}/documents/{document_id}/revisions"),
+    ("GET", PREFIX + "/{project_id}/documents/{document_id}/revisions"),
+    ("GET", PREFIX + "/{project_id}/documents/{document_id}/revisions/{revision_id}"),
+    ("GET", PREFIX + "/{project_id}/documents/{document_id}/revisions/{revision_id}/content"),
+    ("POST", PREFIX + "/{project_id}/documents/{document_id}/revisions/{revision_id}/decision"),
+    ("POST", PREFIX + "/{project_id}/documents/{document_id}/revisions/{revision_id}/restore"),
+    ("POST", PREFIX + "/{project_id}/documents/{document_id}/archive"),
+    ("POST", PREFIX + "/{project_id}/documents/{document_id}/unarchive"),
 }
 
 
