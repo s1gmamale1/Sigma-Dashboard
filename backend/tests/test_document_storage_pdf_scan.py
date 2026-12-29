@@ -15,7 +15,6 @@ so the assertions can depend on its exact bytes.
 
 from __future__ import annotations
 
-
 import zlib
 
 import pytest
@@ -56,39 +55,125 @@ def _flate(payload: bytes) -> bytes:
 _UNCLASSIFIABLE: tuple[tuple[str, bytes], ...] = (
     (
         "nested /Type read as the dictionary's own",
-        b"1 0 obj\n<</DecodeParms<</Type/Page>>/Type/ObjStm/Filter/LZWDecode/N 1>>\n"
-        b"stream\nsynthetic-opaque\nendstream\nendobj",
+        (
+            b"1 0 obj\n<</DecodeParms<</Type/Page>>/Type/ObjStm/Filter/LZWDecode/N 1>>\n"
+            b"stream\nsynthetic-opaque\nendstream\nendobj"
+        ),
     ),
     (
         "duplicate /Type, the first one benign",
-        b"1 0 obj\n<</Type/Page/Type/ObjStm/Filter/LZWDecode/N 1>>\n"
-        b"stream\nsynthetic-opaque\nendstream\nendobj",
+        (
+            b"1 0 obj\n<</Type/Page/Type/ObjStm/Filter/LZWDecode/N 1>>\n"
+            b"stream\nsynthetic-opaque\nendstream\nendobj"
+        ),
     ),
     (
         "nested /Filter read as the dictionary's own",
-        b"1 0 obj\n<</DecodeParms<</Filter/FlateDecode>>/Type/ObjStm/Filter/LZWDecode>>\n"
-        b"stream\nsynthetic-opaque\nendstream\nendobj",
+        (
+            b"1 0 obj\n<</DecodeParms<</Filter/FlateDecode>>/Type/ObjStm/Filter/LZWDecode>>\n"
+            b"stream\nsynthetic-opaque\nendstream\nendobj"
+        ),
     ),
     (
         "a row of >> hidden inside a literal string",
-        b"1 0 obj\n<</T(>> stream)/Type/ObjStm/Filter/LZWDecode>>\n"
-        b"stream\nsynthetic-opaque\nendstream\nendobj",
+        (
+            b"1 0 obj\n<</T(>> stream)/Type/ObjStm/Filter/LZWDecode>>\n"
+            b"stream\nsynthetic-opaque\nendstream\nendobj"
+        ),
     ),
     (
         "a row of << >> hidden inside a comment",
-        b"1 0 obj\n<</Type/ObjStm/Filter/LZWDecode% << >> >>\n>>\n"
-        b"stream\nsynthetic-opaque\nendstream\nendobj",
+        (
+            b"1 0 obj\n<</Type/ObjStm/Filter/LZWDecode% << >> >>\n>>\n"
+            b"stream\nsynthetic-opaque\nendstream\nendobj"
+        ),
     ),
     (
         "a hex string carrying the delimiters",
-        b"1 0 obj\n<</T<3e3e>/Type/ObjStm/Filter/LZWDecode>>\n"
-        b"stream\nsynthetic-opaque\nendstream\nendobj",
+        (
+            b"1 0 obj\n<</T<3e3e>/Type/ObjStm/Filter/LZWDecode>>\n"
+            b"stream\nsynthetic-opaque\nendstream\nendobj"
+        ),
     ),
     (
         "no dictionary opens at all",
         b"1 0 obj\n/Type/ObjStm>>\nstream\nsynthetic-opaque\nendstream\nendobj",
     ),
 )
+
+#: Dictionaries this gate *can* read and still will not vouch for: a filter it
+#: would have to chain, an element it would have to resolve, a predictor it
+#: would have to undo, a body that is not in the file. Each one used to be
+#: counted as inspected — no inflate ran, and the name sat inside an accounted
+#: range — which is the same fail-open from the other direction.
+_UNSUPPORTED: tuple[tuple[str, bytes], ...] = (
+    (
+        "a filter chain beginning with Flate",
+        b"1 0 obj\n<</Filter[/FlateDecode/DCTDecode]>>\nstream\n"
+        + _flate(b"synthetic")
+        + b"\nendstream\nendobj",
+    ),
+    (
+        "a filter array holding Flate beside an indirect element",
+        b"1 0 obj\n<</Filter[/FlateDecode 2 0 R]>>\nstream\n"
+        + _flate(b"synthetic")
+        + b"\nendstream\nendobj",
+    ),
+    (
+        "a filter array nested one deeper",
+        b"1 0 obj\n<</Filter[[/FlateDecode]]>>\nstream\n"
+        + _flate(b"synthetic")
+        + b"\nendstream\nendobj",
+    ),
+    (
+        "an indirect /Filter",
+        b"1 0 obj\n<</Filter 2 0 R>>\nstream\n" + _flate(b"synthetic") + b"\nendstream\nendobj",
+    ),
+    (
+        "a predictor on an ordinary stream",
+        b"1 0 obj\n<</Filter/FlateDecode/DecodeParms<</Predictor 12/Columns 5>>>>\nstream\n"
+        + _flate(b"\x02\x00\x00\x00\x00" * 4)
+        + b"\nendstream\nendobj",
+    ),
+    (
+        "a predictor on an object stream",
+        b"1 0 obj\n<</Type/ObjStm/N 1/First 6/Filter/FlateDecode"
+        b"/DecodeParms<</Predictor 12/Columns 5>>>>\nstream\n"
+        + _flate(b"2 0 <</T/P>>")
+        + b"\nendstream\nendobj",
+    ),
+    (
+        "an unknown predictor value on an xref stream",
+        b"1 0 obj\n<</Type/XRef/W[1 2 1]/Filter/FlateDecode"
+        b"/DecodeParms<</Predictor 3/Columns 5>>>>\nstream\n"
+        + _flate(b"\x02\x00\x00\x00\x00" * 4)
+        + b"\nendstream\nendobj",
+    ),
+    (
+        "an unreadable predictor parameter on an xref stream",
+        b"1 0 obj\n<</Type/XRef/W[1 2 1]/Filter/FlateDecode"
+        b"/DecodeParms<</Predictor 12/Columns 2 0 R>>>>\nstream\n"
+        + _flate(b"\x02\x00\x00\x00\x00" * 4)
+        + b"\nendstream\nendobj",
+    ),
+    (
+        "an indirect /DecodeParms on an xref stream",
+        b"1 0 obj\n<</Type/XRef/W[1 2 1]/Filter/FlateDecode/DecodeParms 2 0 R>>\nstream\n"
+        + _flate(b"\x02\x00\x00\x00\x00" * 4)
+        + b"\nendstream\nendobj",
+    ),
+    (
+        "a Flate stream whose body is an external file",
+        b"1 0 obj\n<</Filter/FlateDecode/F(synthetic.bin)>>\nstream\n"
+        + _flate(b"synthetic")
+        + b"\nendstream\nendobj",
+    ),
+)
+
+
+@pytest.mark.parametrize(("label", "body"), _UNSUPPORTED, ids=[c[0] for c in _UNSUPPORTED])
+def test_a_stream_this_gate_cannot_fully_decode_is_refused(label: str, body: bytes) -> None:
+    assert _rejects(fixtures.pdf_document(body), label).code == "PDF_UNINSPECTABLE", label
 
 
 @pytest.mark.parametrize(("label", "body"), _UNCLASSIFIABLE, ids=[c[0] for c in _UNCLASSIFIABLE])
@@ -191,9 +276,23 @@ _BENIGN: tuple[tuple[str, bytes], ...] = (
         + b"\nendstream\nendobj",
     ),
     (
-        "a filter array beside a parameter array",
-        b"1 0 obj\n<</Filter[/FlateDecode]/DecodeParms[<</Predictor 12/Columns 5>>]>>\nstream\n"
+        "an image stream with a filter array beside a parameter array",
+        b"1 0 obj\n<</Type/XObject/Subtype/Image/Width 2/Height 2"
+        b"/Filter[/FlateDecode]/DecodeParms[<</Predictor 12/Columns 5>>]>>\nstream\n"
         + _flate(b"\x02\x00\x00\x00\x00" * 4)
+        + b"\nendstream\nendobj",
+    ),
+    (
+        "a null /DecodeParms",
+        b"1 0 obj\n<</Filter/FlateDecode/DecodeParms null>>\nstream\n"
+        + _flate(b"synthetic page content")
+        + b"\nendstream\nendobj",
+    ),
+    (
+        "an object stream whose parameters carry no predictor",
+        b"1 0 obj\n<</Type/ObjStm/N 1/First 6/Filter/FlateDecode"
+        b"/DecodeParms<</Predictor 1>>>>\nstream\n"
+        + _flate(b"2 0 <</T/P>>")
         + b"\nendstream\nendobj",
     ),
     (
@@ -202,8 +301,10 @@ _BENIGN: tuple[tuple[str, bytes], ...] = (
     ),
     (
         "a stream whose dictionary carries a literal string",
-        b"1 0 obj\n<</Author(A. Synthetic \\(ed\\))/Length 22>>\n"
-        b"stream\nsynthetic page content\nendstream\nendobj",
+        (
+            b"1 0 obj\n<</Author(A. Synthetic \\(ed\\))/Length 22>>\n"
+            b"stream\nsynthetic page content\nendstream\nendobj"
+        ),
     ),
 )
 
@@ -281,6 +382,33 @@ def test_padding_after_the_deflate_data_cannot_lift_the_ratio_cap() -> None:
     assert _rejects(raw).code == "PDF_UNINSPECTABLE"
 
 
+def test_a_bomb_stops_at_its_allowance_instead_of_inflating_in_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The bound binds *during* the inflate: a 1000:1 stream must be refused
+    having produced about its 100:1 allowance, not its whole 8 MiB.
+
+    Measured at the only place the output really exists — the chunks handed to
+    the name scanner — so the assertion cannot pass on a bound that is merely
+    checked afterwards.
+    """
+    body = _flate(b"\x00" * (8 << 20))
+    fed: list[int] = []
+    original = storage._ChunkNameScanner
+
+    class Counting(original):  # type: ignore[valid-type,misc]
+        def feed(self, chunk: bytes) -> None:
+            fed.append(len(chunk))
+            super().feed(chunk)
+
+    monkeypatch.setattr(storage, "_ChunkNameScanner", Counting)
+    raw = fixtures.pdf_document(fixtures.pdf_stream_object(1, b"/Filter/FlateDecode", body))
+    assert _rejects(raw).code == "PDF_UNINSPECTABLE"
+    allowance = storage.PDF_MAX_INFLATE_RATIO * len(body)
+    assert sum(fed) <= allowance + storage._PDF_INFLATE_CHUNK, "the loop ran past its allowance"
+    assert sum(fed) < (8 << 20), "the whole bomb was inflated before the refusal"
+
+
 def test_exactly_one_hundred_to_one_is_inside_the_bound() -> None:
     """Strictly greater is over: the boundary itself is accepted, and the first
     ratio past it is not. Both bodies are pure deflate data — no padding — so
@@ -354,7 +482,7 @@ _SCAN_SAMPLES: tuple[bytes, ...] = (
 def _contiguous(data: bytes) -> tuple[bool, bool, bytes | None]:
     found = storage._NameFindings()
     storage._scan_names(data, found)
-    return found.encrypted, found.malformed, found.active
+    return found.encrypted, found.malformed, found.active_name
 
 
 def _chunked(data: bytes, size: int) -> tuple[bool, bool, bytes | None]:
@@ -363,7 +491,7 @@ def _chunked(data: bytes, size: int) -> tuple[bool, bool, bytes | None]:
     for start in range(0, len(data), size):
         scanner.feed(data[start : start + size])
     scanner.finish()
-    return found.encrypted, found.malformed, found.active
+    return found.encrypted, found.malformed, found.active_name
 
 
 @pytest.mark.parametrize("sample", _SCAN_SAMPLES, ids=range(len(_SCAN_SAMPLES)))

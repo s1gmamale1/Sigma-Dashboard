@@ -3,12 +3,11 @@
 Split out of `test_document_storage.py` because it is the only part of the
 Donatello storage lane that needs a database: §4.4's other functions are pure.
 
-**These tests skip until the W6 schema lands.** `models.py` is being built in
-parallel (plan §13 step 1) and `document_storage` imports the ORM classes
-lazily *inside* `read_revision_content` precisely so the module is usable and
-testable before the tables exist. The skip is keyed on the class names the plan
-freezes, so the file starts running the moment the migration is merged, with no
-edit here.
+`document_storage` imports the ORM classes lazily *inside*
+`read_revision_content`, which is what made the module usable before the tables
+existed. They exist now, so this file no longer skips itself when they are
+missing: a renamed or deleted class fails here instead of quietly taking the
+whole file out of the run.
 
 SQLite by default, PostgreSQL with `SIGMA_TEST_PG_URL` set — the `db_engine`
 fixture in conftest decides, and `test_the_engine_under_test_is_the_configured_one`
@@ -33,7 +32,9 @@ from backend.app.document_storage import DocumentContentMissing, read_revision_c
 from backend.tests import _w6_document_fixtures as fixtures
 from backend.tests._pg_helper import PG_URL_ENV
 
-#: The four ORM class names plan §3 freezes. Missing until the schema lands.
+#: The four ORM class names plan §3 freezes. Asserted rather than skipped on:
+#: the schema has landed, so a renamed class is a contract break this file has
+#: to fail on, not a reason to stop running.
 W6_MODELS = (
     "DeliveryDocument",
     "DeliveryDocumentRevision",
@@ -41,10 +42,10 @@ W6_MODELS = (
     "DeliveryDocumentApproval",
 )
 
-pytestmark = pytest.mark.skipif(
-    not all(hasattr(models, name) for name in W6_MODELS),
-    reason="the W6 document tables are not in models.py yet (plan §13 step 1)",
-)
+
+def test_the_orm_classes_plan_3_freezes_are_all_present() -> None:
+    missing = [name for name in W6_MODELS if not hasattr(models, name)]
+    assert not missing, f"plan §3 names these classes: {missing} are gone or renamed"
 
 SYNTHETIC_HASH = "$2b$12$syntheticsyntheticsyntheticsyntheticsyntheticsyntheticsynt"
 

@@ -510,6 +510,11 @@ _PDF_NAME_CARRY = 64
 #: scan is the input plus this, not the 50 MiB budget.
 _PDF_INFLATE_CHUNK = 65_536
 
+#: Compressed input handed to zlib at a time. Small on purpose: the per-stream
+#: ratio allowance counts the input zlib is holding, so a slice is the most that
+#: padding after the deflate data can ever add to it.
+_PDF_INPUT_SLICE = 65_536
+
 #: How far back from a `stream` keyword the matching dictionary is looked for,
 #: and how much of it is tokenized. A dictionary larger than this is not one
 #: this heuristic will reason about — and, since it cannot reason about it, one
@@ -539,13 +544,23 @@ _PDF_WHITESPACE_SET = frozenset(_PDF_WHITESPACE)
 _PDF_INTEGER = re.compile(rb"[0-9]+")
 
 #: Stand-ins for dictionary items whose *content* this gate never needs, only
-#: their presence as one item: a string of either kind, a nested dictionary and
-#: an indirect reference (`5 0 R`, three tokens that are one object). A NUL can
-#: never appear in a real token — it is PDF whitespace — so none of these can
-#: collide with one.
+#: their presence as one item: a string of either kind and an indirect reference
+#: (`5 0 R`, three tokens that are one object). A NUL can never appear in a real
+#: token — it is PDF whitespace — so neither can collide with one.
 _PDF_STRING_ITEM = b"\x00string"
-_PDF_DICT_ITEM = b"\x00dict"
 _PDF_INDIRECT_ITEM = b"\x00indirect"
+
+
+class _PdfDict(tuple):  # type: ignore[type-arg]
+    """One nested dictionary's items, in order.
+
+    A `tuple` rather than a `list` so :func:`_dict_entries` cannot mistake it
+    for an array. Its content is kept — rather than reduced to a stand-in, as it
+    once was — because `/DecodeParms` is a nested dictionary this gate has to
+    read before it will inflate the stream in front of it.
+    """
+
+    __slots__ = ()
 
 
 def _pdf_uninspectable() -> DocumentRejected:
@@ -600,7 +615,10 @@ class _NameFindings:
 
     encrypted: bool = False
     malformed: bool = False
-    active: bytes | None = None
+    # `active_name`, not `active`: `test_w5_last_admin` collects every write to
+    # an attribute called `active` under `backend/app` as a possible account
+    # demotion, and this one has nothing to do with accounts.
+    active_name: bytes | None = None
     watched: list[int] | None = None
 
 
@@ -621,8 +639,8 @@ def _record_name(token: bytes, found: _NameFindings, offset: int = -1) -> None:
         return
     if decoded == _PDF_ENCRYPT_NAME:
         found.encrypted = True
-    elif decoded in _PDF_ACTIVE_NAMES and found.active is None:
-        found.active = decoded
+    elif decoded in _PDF_ACTIVE_NAMES and found.active_name is None:
+        found.active_name = decoded
 
 
 def _scan_names(data: bytes, found: _NameFindings) -> None:
@@ -856,7 +874,7 @@ def _lex_stream_dict(data: bytes, floor: int, stop: int) -> tuple[int, list[Any]
             if not stack:
                 closed, used = (start, items, index), 0
                 continue
-            stack[-1][1].append(_PDF_DICT_ITEM)
+            stack[-1][1].append(_PdfDict(items))
         elif byte == 0x5D:  # ']'
             if not stack or stack[-1][0]:
                 return None
@@ -994,34 +1012,118 @@ def _dict_close_before(data: bytes, keyword_start: int, floor: int) -> int | Non
     return close
 
 
+def _direct_name(value: Any) -> bytes | None:
+    """The decoded name `value` is, or None when it is anything else.
+
+    An indirect reference, a number, a string, a dictionary and an array all
+    answer None: this gate reads a name only where the name is written down.
+    """
+    if isinstance(value, bytes) and value.startswith(b"/"):
+        return _decode_pdf_name(value[1:])
+    return None
+
+
 def _claims_flate(entries: dict[bytes, Any]) -> bool:
     """True only when `/Filter` is Flate, bare or as a one-element array.
 
     A filter chain, an unknown filter, an indirect reference (`5 0 R`) and an
-    absent `/Filter` all answer False: this gate inflates what it is certain
-    about, refuses the `/ObjStm`s it is not, and leaves the accounting of
-    :func:`_scan_pdf` to catch a Flate name no dictionary here claimed.
+    absent `/Filter` all answer False. Answering False is not the same as
+    accepting the stream: the caller counts the watched names the dictionary
+    really holds, so a chain — or a Flate name anywhere else in it — is refused
+    rather than passed over as "no filter this gate knows".
     """
     value = entries.get(b"Filter")
-    if isinstance(value, bytes) and value.startswith(b"/"):
-        return _decode_pdf_name(value[1:]) in _PDF_FLATE_NAMES
     if isinstance(value, list):
-        return (
-            len(value) == 1
-            and isinstance(value[0], bytes)
-            and value[0].startswith(b"/")
-            and _decode_pdf_name(value[0][1:]) in _PDF_FLATE_NAMES
-        )
-    return False
+        value = value[0] if len(value) == 1 else None
+    return _direct_name(value) in _PDF_FLATE_NAMES
 
 
 def _is_object_stream(entries: dict[bytes, Any]) -> bool:
     """True when the dictionary declares `/Type /ObjStm` as its own top-level entry."""
-    value = entries.get(b"Type")
+    return _direct_name(entries.get(b"Type")) == b"ObjStm"
+
+
+def _watched_names_in(items: list[Any]) -> int:
+    """How many :data:`_PDF_WATCHED_NAMES` tokens this dictionary tree holds.
+
+    Keys, values, arrays and nested dictionaries alike, counted iteratively so a
+    200-deep dictionary costs no stack. The caller compares the count against
+    the one or two places it actually read a watched name from, which is what
+    turns "I did not recognise that filter" into a refusal.
+    """
+    count = 0
+    stack: list[Any] = [items]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, (list, tuple)):
+            stack.extend(item)
+        elif _direct_name(item) in _PDF_WATCHED_NAMES:
+            count += 1
+    return count
+
+
+#: `/Predictor` values this gate recognises: 2 is the TIFF predictor, 10-15 the
+#: PNG ones. Any other value is a parameter set it will not vouch for.
+_PDF_PREDICTORS: frozenset[int] = frozenset({2, 10, 11, 12, 13, 14, 15})
+
+#: Every entry a predictor's `/DecodeParms` may carry, with the range a real
+#: producer stays inside. An unknown key, a non-integer, an indirect value or a
+#: value outside its range all mean the same thing here: not a parameter set
+#: this gate can read, so not a stream it can claim to have inspected.
+_PDF_PREDICTOR_PARAMS: dict[bytes, tuple[int, int]] = {
+    b"Predictor": (1, 15),
+    b"Colors": (1, 32),
+    b"BitsPerComponent": (1, 16),
+    b"Columns": (1, 1 << 16),
+    b"EarlyChange": (0, 1),
+}
+
+
+def _predictor_params_sane(nested: dict[bytes, Any]) -> bool:
+    """True when every `/DecodeParms` entry is a known direct integer in range."""
+    for key, value in nested.items():
+        bounds = _PDF_PREDICTOR_PARAMS.get(key)
+        if bounds is None or not isinstance(value, bytes) or not _PDF_INTEGER.fullmatch(value):
+            return False
+        if not bounds[0] <= int(value) <= bounds[1]:
+            return False
+    return True
+
+
+def _flate_stream_is_inspectable(entries: dict[bytes, Any]) -> bool:
+    """True when inflating this Flate stream really does yield its bytes.
+
+    §4.2 is a heuristic over object streams, not a filter implementation: this
+    gate inflates, it does not undo a predictor, and an inflated predictor
+    stream is not the producer's bytes. A predictor is therefore tolerated only
+    where every modern producer writes one — a cross-reference stream or an
+    image XObject, both of which say so in their own dictionary and whose
+    inflated bytes are still scanned — and refused everywhere else, `/ObjStm`
+    first among them. `/F` is refused outright: an external body is not in this
+    file, so there is nothing here to inflate.
+    """
+    if b"F" in entries:
+        return False
+    parms = entries.get(b"DecodeParms")
+    if isinstance(parms, list):  # a one-element parameter array beside the filter
+        parms = parms[0] if len(parms) == 1 else b""
+    if parms is None or parms == b"null":
+        return True
+    if not isinstance(parms, _PdfDict):
+        return False
+    nested = _dict_entries(list(parms))
+    if nested is None:
+        return False
+    predictor = nested.get(b"Predictor")
+    if predictor is None or predictor == b"1":
+        return True
+    if not isinstance(predictor, bytes) or not _PDF_INTEGER.fullmatch(predictor):
+        return False
+    if int(predictor) not in _PDF_PREDICTORS or not _predictor_params_sane(nested):
+        return False
     return (
-        isinstance(value, bytes)
-        and value.startswith(b"/")
-        and _decode_pdf_name(value[1:]) == b"ObjStm"
+        _direct_name(entries.get(b"Type")) == b"XRef"
+        or _direct_name(entries.get(b"Subtype")) == b"Image"
     )
 
 
@@ -1044,19 +1146,42 @@ def _inflate_and_scan(body: bytes, found: _NameFindings, total: int) -> int:
       `unused_data` — never `len(body)`. Bytes after the end of the deflate data
       are not compression, and counting them would let any bomb buy its way under
       the cap by padding its own body.
+    * **Both bounds bind during the loop, not after it.** Each call asks for no
+      more than the room left under the smaller of the two, so a bomb stops at
+      its allowance instead of inflating in full and being refused afterwards.
+      The allowance is 100:1 on what zlib has consumed *plus* the input it is
+      holding, since that input may legitimately be consumed in this very call —
+      and the input is handed over one slice at a time, so trailing padding can
+      only ever buy one slice's worth of allowance rather than the whole body's.
+      Over all of them sits ``100 x len(body)``, which no amount of padding moves.
     """
     scanner = _ChunkNameScanner(found)
     decompressor = zlib.decompressobj()
-    pending = body
+    remaining = body  # not yet handed to zlib
+    pending = b""  # handed over, not yet consumed
+    ceiling = PDF_MAX_INFLATE_RATIO * len(body)
+    consumed = 0
     produced = 0
     try:
-        while pending and not decompressor.eof:
-            room = PDF_MAX_INFLATED_BYTES - total
+        while not decompressor.eof and (pending or remaining):
+            if not pending:
+                pending, remaining = remaining[:_PDF_INPUT_SLICE], remaining[_PDF_INPUT_SLICE:]
+            # One byte past the room left, so an overage is visible here rather
+            # than silently clamped into a short read.
+            room = min(
+                PDF_MAX_INFLATED_BYTES - total,
+                PDF_MAX_INFLATE_RATIO * (consumed + len(pending)) - produced,
+                ceiling - produced,
+            )
+            if room < 0:
+                raise _pdf_uninspectable()
+            handed = len(pending)
             chunk = decompressor.decompress(pending, min(_PDF_INFLATE_CHUNK, room + 1))
             pending = decompressor.unconsumed_tail
+            consumed += handed - len(pending)
             produced += len(chunk)
             total += len(chunk)
-            if total > PDF_MAX_INFLATED_BYTES:
+            if total > PDF_MAX_INFLATED_BYTES or produced > ceiling:
                 raise _pdf_uninspectable()
             scanner.feed(chunk)
     except zlib.error:
@@ -1064,7 +1189,7 @@ def _inflate_and_scan(body: bytes, found: _NameFindings, total: int) -> int:
         raise _pdf_uninspectable() from None
     if not decompressor.eof:
         raise _pdf_uninspectable()
-    consumed = len(body) - len(decompressor.unused_data) - len(pending)
+    consumed -= len(decompressor.unused_data)
     # Strictly greater: exactly 100:1 is inside the bound.
     if consumed <= 0 or produced > PDF_MAX_INFLATE_RATIO * consumed:
         raise _pdf_uninspectable()
@@ -1074,8 +1199,8 @@ def _inflate_and_scan(body: bytes, found: _NameFindings, total: int) -> int:
 
 def _classify_stream_dict(
     data: bytes, floor: int, close: int
-) -> tuple[int, dict[bytes, Any]] | None:
-    """``(dict_start, entries)`` for the dictionary closing at `close`, or None."""
+) -> tuple[int, list[Any], dict[bytes, Any]] | None:
+    """``(dict_start, items, entries)`` for the dictionary closing at `close`."""
     lexed = _lex_stream_dict(data, floor, close + 2)
     if lexed is None:
         return None
@@ -1083,7 +1208,7 @@ def _classify_stream_dict(
     entries = _dict_entries(items)
     if entries is None:
         return None
-    return start, entries
+    return start, items, entries
 
 
 def _scan_pdf_streams(data: bytes, found: _NameFindings) -> list[tuple[int, int]]:
@@ -1104,7 +1229,12 @@ def _scan_pdf_streams(data: bytes, found: _NameFindings) -> list[tuple[int, int]
       made "I could not see into it" indistinguishable from "there was nothing
       to see";
     * an `/ObjStm` it cannot inflate — no filter, another filter, a chain, an
-      indirect reference — is `PDF_UNINSPECTABLE` as before.
+      indirect reference — is `PDF_UNINSPECTABLE` as before;
+    * and so is **any** stream whose decoding this gate cannot carry out in
+      full: a filter it would have to chain or resolve, a predictor it would
+      have to undo, a body that is not in this file. Inflating part of a
+      transformation is "parsed as much as we could" by another name, so such a
+      stream is refused rather than counted as inspected.
 
     A keyword no reader would honour is skipped as **one word**, never as a body:
     jumping to the `endstream` of a stream that was never there would carry the
@@ -1130,14 +1260,24 @@ def _scan_pdf_streams(data: bytes, found: _NameFindings) -> list[tuple[int, int]
         classified = _classify_stream_dict(data, window, close)
         if classified is None:
             raise _pdf_uninspectable()
-        start, entries = classified
+        start, items, entries = classified
         body, position = _locate_stream_body(data, keyword_end)
         if body is None:
             raise _pdf_uninspectable()
         flate = _claims_flate(entries)
-        if _is_object_stream(entries) and not flate:
+        objstm = _is_object_stream(entries)
+        # A watched name anywhere but the one or two entries just read — a filter
+        # chain, a nested or indirect element, a second `/ObjStm` further in — is
+        # a stream this gate cannot be sure it inflated, so step 5 refuses it.
+        if _watched_names_in(items) != int(flate) + int(objstm):
+            raise _pdf_uninspectable()
+        if entries.get(b"Filter") == _PDF_INDIRECT_ITEM:
+            raise _pdf_uninspectable()
+        if objstm and not flate:
             raise _pdf_uninspectable()
         if flate:
+            if not _flate_stream_is_inspectable(entries):
+                raise _pdf_uninspectable()
             total = _inflate_and_scan(body, found, total)
         accounted.append((start, position))
         floor = position
@@ -1198,7 +1338,7 @@ def _scan_pdf(raw: bytes) -> None:
     if decoded.malformed:
         raise DocumentRejected("PDF_MALFORMED")
 
-    active = found.active or decoded.active
+    active = found.active_name or decoded.active_name
     if active is not None:
         # The key class only — never the object, the offset or the surrounding
         # bytes. Every member of `_PDF_ACTIVE_NAMES` is ASCII by construction.

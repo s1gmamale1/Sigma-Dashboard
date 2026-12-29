@@ -267,7 +267,7 @@ def name_clean(data: bytes) -> bool:
     """
     found = storage._NameFindings()
     storage._scan_names(data, found)
-    return not (found.malformed or found.active or found.encrypted)
+    return not (found.malformed or found.active_name or found.encrypted)
 
 
 #: How many seeds :func:`pdf_ratio_safe_stream` may try. Roughly one in five
