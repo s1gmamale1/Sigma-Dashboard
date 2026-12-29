@@ -174,6 +174,14 @@ identically on both engines (`models.py:348-351`): every revision is loaded by `
 export and every approval reference**, and a miss is the generic 404 ([test row
 4](w6-documents-tests.md)).
 
+**Containment is resolved before the precondition and before the body** on every route that names a
+document. A missing or cross-project document id answers the generic 404 **before** `If-Match` is
+parsed (so it is never a 428 or a 412 confirming the row exists and carrying
+`details.current_version`) and, on `PUT …/revisions`, before one byte of the upload is read (so it is
+never the 413 or 422 the body would have earned). The pre-body lookup is advisory like every pre-lock
+read: `perform` reloads the document under the locks, and that reload is the containment check that
+counts.
+
 `_HISTORY_REFERENCES` (`cleanup.py:38-56`) gains exactly three entries —
 `delivery_document.created_by_user_id`, `delivery_document_revision.created_by_user_id`,
 `delivery_document_approval.actor_user_id` — which is what makes `delete_user` answer 409
@@ -210,20 +218,29 @@ the outer request-envelope ceiling and the refusal precedence.
 active content, refuses anything it cannot see into, and rewrites not one byte. Donatello's agreed
 05:09 scan, exactly:
 
-1. **Structure** — `%PDF-1.x` header; `%%EOF` within the last 1024 bytes. A damaged or missing
-   trailer is `PDF_MALFORMED`.
+1. **Structure** — the header is `%PDF-1.0` through `%PDF-2.0`
+   (`document_storage.py:452`, `%PDF-(?:1\.[0-9]|2\.0)`): **2.0 is accepted**, and `%PDF-0.9`,
+   `%PDF-2.1` and `%PDF-3.0` are not. `%%EOF` within the last 1024 bytes. A damaged or missing
+   trailer, or a version outside that set, is `PDF_MALFORMED`.
 2. **Name-escape normalization before matching** — a PDF name may hex-escape any character, so
-   `/J#61vaScript` *is* `/JavaScript`. Every `#xx` escape inside a name token is decoded **before**
-   the token is compared, on raw and decoded bytes alike; a malformed escape is `PDF_MALFORMED`.
+   `/J#61vaScript` *is* `/JavaScript`. Every **well-formed** `#xx` escape inside a name token is
+   decoded **before** the token is compared, on raw and decoded bytes alike. A `#` that is **not**
+   followed by two hex digits is not an escape: it **stays the literal bytes it is** and is *not*
+   `PDF_MALFORMED` (`document_storage.py:583`). Refusing it would reject every producer that writes
+   an XMP namespace URI ending in `#`, and keeping it literal is safe because decoding can only make
+   a token *shorter* — a `#` left alone can fail to be a watched name, never hide one.
 3. **Bounded inflate** — every `FlateDecode` stream is inflated with stdlib **`zlib`** (no new
    dependency) under two hard bounds per file: **`52428800` (50 MiB) inflated in total** and a
    **100:1** inflated-to-compressed ratio on any single stream. Inflation stops at either bound.
 4. **Scan the decoded bytes, including `/ObjStm` contents** — the same normalized scan runs over the
    raw file bytes **and** over every inflated stream, so active content hidden inside a compressed
    object stream is found rather than missed.
-5. **Uninspectable ⇒ refuse** — an `/ObjStm` whose filter is not `FlateDecode`, an inflate that
-   fails, or a stream truncated by either bound in 3 → **422 `PDF_UNINSPECTABLE`**. Never "parsed as
-   much as we could"; fail closed is the whole point.
+5. **Uninspectable ⇒ refuse** — an `/ObjStm` whose filter is not `FlateDecode`, **a filter *chain*
+   (`/Filter [/ASCII85Decode /FlateDecode]`), an unknown filter or an indirect `/Filter` reference**
+   (`document_storage.py:1000`: only a bare `/FlateDecode`, or a one-element array holding it,
+   counts as Flate — a chain answers False and the stream is refused rather than passed over), an
+   inflate that fails, or a stream truncated by either bound in 3 → **422 `PDF_UNINSPECTABLE`**.
+   Never "parsed as much as we could"; fail closed is the whole point.
 6. **Forbidden token classes** — `/JavaScript`, `/JS`, `/Launch`, `/EmbeddedFile`, `/OpenAction`,
    `/AA`, `/RichMedia`, `/XFA`, `/SubmitForm`, `/ImportData` → **422 `PDF_ACTIVE_CONTENT`** with
    `details.found` naming the **key class only**. `/Encrypt` → **422 `PDF_ENCRYPTED`**, refused
@@ -455,6 +472,22 @@ the only one of the three that depends on how much history exists. At 500 revisi
 `REVISION_ALREADY_LATEST`. [Test row 10](w6-documents-tests.md) drives a state where two codes are
 live at once — for both actions — and asserts the published `reason` equals the write's code.
 
+**Two things `authorized` depends on beyond project authority, because the write does.**
+
+1. **`revision.approve` / `revision.reject` require a cookie session** (§5.5). Credential kind is
+   authentication, not authority, and the decision route checks it *first and uniformly*, before any
+   object is looked up — so a bearer caller who is otherwise a project manager gets
+   `{authorized: false, eligible: null, reason: null}` on both keys, whatever the revision's state.
+   `reason: null` is required rather than incidental: publishing *why* would tell a bearer-holding
+   manager and a bearer-holding stranger apart, which is the one thing §5.5's ordering prevents.
+2. **`documents.export` / `document.export` are judged by the endpoint's own byte calculation.**
+   Both the capability and the §8 preflight call one function over document count, revision count
+   and stored bytes, charging the manifest, `SHA256SUMS` and per-member ZIP overhead at their
+   per-row ceilings. There is **no band** in which a read publishes `eligible: true` and the next
+   request answers 413 `EXPORT_TOO_LARGE` on an unchanged bundle: an earlier draft of this section
+   allowed exactly that as a documented exception, and it was wrong — a published capability that
+   contradicts its own write is not a capability.
+
 **`ETag` on a `{document, …}` body — the `version_key` hook.** `_data_version`
 (`concurrency.py:648-664`) reads only a top-level `version` or a nested `project.version`, so
 `{"document": {"version": 4}}` resolves to `None` and a documents write would silently answer with no
@@ -513,7 +546,15 @@ step 2 forbids. Every blocking step goes through `run_in_threadpool`. [Test row
    feed a boundary scanner that yields *part headers first*: `Content-Disposition` (part name, raw
    `filename`) and, for the `file` part, its own declared `Content-Type`. A framing error, a second
    `file` part, a repeated text part or an unknown field → 422 `MULTIPART_INVALID`; `title` and
-   `note` are capped at their §11 limits as they stream.
+   `note` are capped at their §11 limits as they stream — **at those limits and not at slack above
+   them**: a `note` past `2000` bytes or a `title` past `800` (200 characters × the longest UTF-8
+   encoding of one codepoint) cannot satisfy the model, so it is refused on the byte that crosses
+   its bound, with the **same** 422 `VALIDATION_ERROR` and the same `details.errors` entry the model
+   would have produced. The refusal must not change code with how much of the body had arrived.
+   The raw `filename` is decoded as **UTF-8** (RFC 7578 §5.1), falling back to latin-1 for bytes
+   that are not valid UTF-8, and a `filename*=UTF-8''…` extension parameter wins over the plain
+   `filename` when it decodes (RFC 8187) — decoding a part header as latin-1 turns a benign `名.txt`
+   into mojibake *before* §4.4 runs, and a sanitizer cannot undo a decode.
 5. **Per-type cap on streamed bytes.** The moment the `file` part's headers are read — and **before
    one byte of its body is consumed** — `normalize_media_type(declared)` decides the type: outside
    the six of §4.1 → **415 `DOCUMENT_TYPE_UNSUPPORTED`** with `details.allowed_media_types`, at once,
@@ -549,7 +590,11 @@ part header is ever parsed. This is the only check that refuses on a size the se
 `Content-Length` at all (`Transfer-Encoding: chunked`). The parse refuses on whichever of these it
 reaches first, in **arrival order**, not in any fixed code order:
 
-1. the running envelope total reaching `21037057` → 413 `REQUEST_TOO_LARGE`;
+1. the running envelope total reaching `21037057` → 413 `REQUEST_TOO_LARGE`. **"First observed" is a
+   byte position, not a per-chunk verdict**: only the bytes at or below `21037056` are handed to the
+   parser at all, so a part-level refusal carried by a later byte of the same chunk cannot overtake
+   an envelope overflow the client had already committed. The observable property is that the answer
+   is identical whether the body arrives one byte at a time, in odd chunks or in one piece;
 2. a malformed part header, a second `file` part, a repeated or unknown field → 422
    `MULTIPART_INVALID`;
 3. the `file` part's declared type outside the six of §4.1 → 415 `DOCUMENT_TYPE_UNSUPPORTED`, decided
@@ -654,6 +699,14 @@ or re-validated**: they already passed §4.1 and are append-only, so the copy is
 where it was and keeps its approval. Refusals: 409 `DOCUMENT_ARCHIVED`, 409
 `REVISION_ALREADY_LATEST`, 409 `DOCUMENT_REVISION_LIMIT_REACHED`.
 
+**That `INSERT … SELECT` must be asserted to have copied exactly one row.** It copies however many
+rows its `SELECT` found, including **none** — so a source revision whose contents row is missing
+(§3.3: an aggregate this API cannot produce) would otherwise commit a revision whose `sha256` names
+bytes that do not exist, answer 201, and surface the gap only on the next download. Anything but one
+row is **500 `INTERNAL_ERROR`** and the whole attempt rolls back: no revision row, no contents row,
+no audit row and no idempotency receipt. A 404 would be wrong here — the revision row exists and was
+contained — for the same reason `DocumentContentMissing` is a 500 on download.
+
 ### 5.7 Download
 
 ```
@@ -753,12 +806,20 @@ authorized attempt, in exactly this order:
    on the account, the membership and the document. `SessionLocal` uses `expire_on_commit=False`
    (`db.py:32`), so a cached ORM object would satisfy the recheck with pre-revocation state; **no
    cached object may be used**;
-3. assemble the whole response — the ZIP spool (§8) or the content bytes — **before any header is sent**;
+3. assemble the whole response — the ZIP spool (§8) or the content bytes — **before any header is
+   sent, and that includes building the headers themselves**. `Content-Disposition` is not a
+   formatting detail: it re-asserts §4.4 on a stored name and is a **500** when that assertion fails
+   (§5.7), so it is a step that can fail, and a response object that does not exist yet is not a
+   "successfully prepared response". Preparing it after the audit committed left a committed
+   `delivery.document.downloaded` row describing bytes nobody ever received;
 4. write the audit row **in its own short write transaction**, on SQLite taking the write lock as that
    transaction's *first* statement (`BEGIN IMMEDIATE`, the `jobs/queue.py:_lock_job_row` pattern) and
    never as an upgrade from the read, with up to **3** attempts on `SQLITE_BUSY`;
 5. if the audit write still fails, answer **503 `WRITE_CONFLICT_RETRY`** with `Retry-After: 1` and
-   **send nothing**. Only then stream the assembled response.
+   **send nothing**. Only then stream the assembled response — **streamed, in bounded chunks, never
+   read into one `bytes`**: an export spools precisely so that a bundle up to the 500 MiB ceiling is
+   never resident, and a single `spool.read()` before the response is built would give all of that
+   memory back.
 
 `bytes` is the **response body byte count** — the spool length for an export, `size_bytes` for a
 download. **Failures are not audited as events**: a refused or failed read is logged only, so the
@@ -822,10 +883,24 @@ character count: a benign 2000-byte Unicode note can expand to ~6 bytes of JSON 
 is why the earlier "≈ 2 MiB of metadata" estimate was wrong) **plus the encoded `SHA256SUMS` content
 summed over the actual paths**, `Σ (64 + 2 + len(path_utf8) + 1)` across the content members **plus 80
 for the `manifest.json` line** — not one path length times the member count, since encoded path
-lengths vary by member — plus per-member ZIP local-header and central-directory overhead.
+lengths vary by member — plus per-member ZIP local-header and central-directory overhead. That
+overhead is **`160 + 2 × len(path_utf8)`** per member, not a flat constant: a ZIP writes the path
+into the local file header *and* again into the central directory, so a permitted 255-byte name under
+its `revisions/<id>/` prefix needs at least **610** bytes of framing, which the flat `256` an earlier
+draft charged understated by more than 350 bytes per member. The 160 covers the two fixed headers
+(30 + 46), a data descriptor and a Zip64 extra field in each.
+
+**The preflight's first check is the one `allowed_actions` publishes** (§5.2): a count-based upper
+bound over document count, revision count and stored bytes, with every per-row text field charged at
+its §11 ceiling and every member path at its longest. The measured-manifest check above runs second
+and, because the bound dominates it by construction, can only fire if the bound has stopped being a
+bound — it is the measurement that keeps the bound honest, not a second and looser rule.
+
 Over the ceiling → **413 `EXPORT_TOO_LARGE`** before anything is assembled. Then assemble into a
 `SpooledTemporaryFile(max_size=…)` and, **before sending any header**, check the spool length: over
-**500 MiB** → 413 `EXPORT_TOO_LARGE` and nothing is sent. Note caps are **2000 bytes UTF-8**, not
+**500 MiB** → 413 `EXPORT_TOO_LARGE` and nothing is sent. The spool is then **streamed in bounded
+chunks**, never `read()` into one `bytes`: spooling a bundle to disk and then materializing all of it
+one line before the response would give the whole point of the spool back. Note caps are **2000 bytes UTF-8**, not
 characters. A project with no documents, or a filter selecting none, is 409 `EXPORT_EMPTY` rather than
 an empty archive.
 

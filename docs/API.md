@@ -557,10 +557,13 @@ resource is ever fetched on a user's behalf.
   and never status; `eligible` is the object's current state, `null` when the outcome depends on a
   body a read does not have (`document.create`, `document.upload_revision` — the bytes *are* the
   body); `reason` is the exact code the write would answer with, and an `authorized: false` **always**
-  carries `reason: null`. One honest limit: `documents.export`/`document.export` publish eligibility
-  against the **count and stored-byte** halves of the export ceiling, because a read cannot measure
-  a manifest it has not assembled — a bundle within a few hundred kilobytes of 500 MiB can still be
-  refused by the write after `eligible: true`.
+  carries `reason: null`. `documents.export`/`document.export` are judged by the **same size
+  calculation the endpoint's preflight uses** — document count, revision count and stored bytes, with
+  the manifest, `SHA256SUMS` and per-member ZIP overhead charged at their per-row ceilings — so an
+  `eligible: true` is never followed by a 413 `EXPORT_TOO_LARGE` on an unchanged bundle.
+  `revision.approve`/`revision.reject` additionally require a **cookie session**: a bearer caller is
+  refused 403 `APPROVAL_REQUIRES_HUMAN_SESSION` before any lookup, so both keys answer
+  `authorized: false` for one rather than advertising a write that cannot succeed.
 - **Replayed write bodies carry capabilities as of the original write**, because the body *is* the
   stored receipt, built before the commit. `Idempotency-Replayed: true` is the signal to refetch
   when that matters. The replayed body is **semantically identical JSON, never byte-identical** (the

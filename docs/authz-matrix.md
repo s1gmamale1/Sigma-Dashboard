@@ -254,7 +254,11 @@ custody — create, new revision, restore, archive, approve, reject — needs `c
 
 `revision.approve` and `revision.reject` carry one further restriction the seven columns
 cannot express: they accept a **cookie session only**, so a caller who is `allow` above
-but authenticated with a bearer JWT is refused 403 before any row is read (rule 1).
+but authenticated with a bearer JWT is refused 403 before any row is read (rule 1). The
+published `allowed_actions` map says the same thing: both keys answer
+`{authorized: false, eligible: null, reason: null}` to a bearer caller whatever the
+document's state, because advertising a write that necessarily answers 403 would be a
+capability the write cannot honour.
 
 The table is device-independent. Mobile read-only (≤ 860 px) is a `web/` scope
 restriction, not an API rule: the delivery API does not distinguish viewports, and
