@@ -391,12 +391,14 @@ def _many_tiny_objects() -> bytes:
 def _deeply_nested_streams() -> bytes:
     """~19 MiB of FlateDecode streams, each behind a 200-deep dictionary.
 
-    The nesting is what the backward `<<`/`>>` match has to survive iteratively;
-    the bodies inflate to 38 MiB in total, inside the 50 MiB budget, and each at
-    2:1, far inside the 100:1 ratio.
+    The nesting is what the dictionary tokenizer has to survive iteratively; the
+    bodies are stored blocks, so the file is ~19 MiB on disk *and* inflates to
+    ~19 MiB, each stream at about 1:1 and far inside the 100:1 ratio. Stored
+    rather than compressed because a stream body this large made of compressed
+    noise trips §4.2 step 2 on its own bytes (`fixtures.name_clean`).
     """
     nested = b"/DecodeParms" + b"<</N" * 200 + b" 1" + b">>" * 200
-    body = fixtures.pdf_ratio_safe_stream(1 << 20, 2)
+    body = fixtures.flate_stored_stream(1 << 19)
     return fixtures.pdf_document(
         b"\n".join(
             fixtures.pdf_stream_object(number, b"/Filter/FlateDecode" + nested, body)
@@ -460,32 +462,10 @@ def test_the_ratio_bound_trips_per_stream_independently_of_the_total() -> None:
     assert _rejects(raw, "application/pdf").code == "PDF_UNINSPECTABLE"
 
 
-def test_exactly_one_hundred_to_one_is_inside_the_bound() -> None:
-    """An oversized ratio is strictly greater than 100:1, so a stream body one
-    byte above the exact boundary is accepted and the boundary itself is not."""
-    inflated = 1 << 20
-    ratio = storage.PDF_MAX_INFLATE_RATIO
-    compressed = zlib.compress(b"A" * inflated, 9)
-
-    def body_of_length(length: int) -> bytes:
-        # Padding after the zlib stream: bytes a decompressor ignores, which the
-        # ratio's denominator nonetheless counts.
-        assert length >= len(compressed)
-        return compressed + b"A" * (length - len(compressed))
-
-    at_bound = body_of_length(-(-inflated // ratio))  # 10486: ratio * len >= inflated
-    assert inflated <= ratio * len(at_bound)
-    accepted = fixtures.pdf_document(
-        fixtures.pdf_stream_object(1, b"/Filter/FlateDecode", at_bound)
-    )
-    assert validate_upload(accepted, "application/pdf", "a.pdf").content_type == "application/pdf"
-
-    over_bound = at_bound[:-1]
-    assert inflated > ratio * len(over_bound)
-    refused = fixtures.pdf_document(
-        fixtures.pdf_stream_object(1, b"/Filter/FlateDecode", over_bound)
-    )
-    assert _rejects(refused, "application/pdf").code == "PDF_UNINSPECTABLE"
+# The exact 100:1 boundary, the 50 MiB boundary and the rule that padding after
+# the deflate data is not compression live in `test_document_storage_pdf_scan.py`
+# with the rest of the fail-closed cases: all three are properties of the
+# denominator, and one address for them beats two.
 
 
 @pytest.mark.parametrize(
@@ -747,6 +727,13 @@ HOSTILE_NAMES: tuple[tuple[str, str], ...] = (
     ("../../etc/passwd", "passwd.txt"),
     ("CON.pdf", "_CON.txt"),
     ("com1", "_com1.txt"),
+    # Windows resolves a device name from the part before the *first* dot and
+    # ignores trailing spaces, so both of these still name `CON` — and the
+    # second only becomes `CON.txt` after the stem has been trimmed, which is
+    # why the check has to run again on the final name.
+    ("CON .txt", "_CON.txt"),
+    ("CON.notes.txt", "_CON.notes.txt"),
+    ("nul.", "_nul.txt"),
     ("....", "document.txt"),
     ("", "document.txt"),
 )
@@ -823,6 +810,12 @@ def test_archive_member_name_prefixes_the_revision_and_keeps_the_extension() -> 
     assert archive_member_name("notes.md", 1, taken=set()) == "1-notes.md"
     assert archive_member_name("../../etc/passwd", 2, taken=set()) == "2-passwd"
     assert archive_member_name("CON.pdf", 4, taken=set()) == "4-_CON.pdf"
+    # The same device-name semantics as the stored name: the part before the
+    # first dot, trailing spaces ignored. The `<revision_no>-` prefix means a
+    # member name can never resolve to a device anyway, which is exactly why
+    # the `_` has to come from step 4 rather than from the prefix.
+    assert archive_member_name("CON .pdf", 5, taken=set()) == "5-_CON.pdf"
+    assert archive_member_name("CON.notes.pdf", 6, taken=set()) == "6-_CON.notes.pdf"
 
 
 def test_archive_member_name_resolves_collisions_before_the_extension() -> None:

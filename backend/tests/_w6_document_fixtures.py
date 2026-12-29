@@ -228,18 +228,118 @@ def pdf_inflate_bomb() -> bytes:
     )
 
 
-def pdf_ratio_safe_stream(inflated_bytes: int, ratio: int) -> bytes:
-    """One FlateDecode stream body inflating to `inflated_bytes` at about `ratio`:1.
+#: `/` and `#` are the two bytes that make random ballast mean something to the
+#: name scan: `/` starts a name token and `#` inside one is an escape, so a few
+#: kilobytes of pure noise reliably contains a malformed one and the file is
+#: refused as `PDF_MALFORMED` before the bound under test is ever reached.
+#: Mapping both to `_` costs the ballast nothing — it is still 7.9 bits a byte
+#: and still incompressible, which is the only property it is there for.
+_BALLAST_SAFE = bytes.maketrans(b"/#", b"__")
 
-    Used by the row 5c "60 x 1 MiB streams, each under 100:1" case. A low-entropy
-    payload compresses far past 100:1 on its own, so the body is padded *after*
-    the zlib stream — trailing bytes a decompressor ignores but the ratio's
-    denominator counts — which is how the fixture hits a chosen ratio exactly
-    without needing data of a chosen entropy.
+
+def flate_ballast(length: int, *, seed: int = NOISE_SEED) -> bytes:
+    """`length` bytes deflate cannot shrink and the PDF name scan cannot read."""
+    return random.Random(seed).randbytes(length).translate(_BALLAST_SAFE)
+
+
+def flate_stored_stream(length: int) -> bytes:
+    """A zlib stream of `length` bytes of ``A`` written as **stored** blocks.
+
+    Level 0 never compresses, so the body is the payload verbatim behind a
+    5-byte block header every 64 KiB: a stream whose every raw byte is known and
+    name-free, inflating about 1:1. The way to build a *large* stream body that
+    is large in the raw file as well, without a kilobyte of high-entropy
+    compressed output in it (see :func:`name_clean`).
     """
-    compressed = _flate(b"A" * inflated_bytes)
-    padding = max(0, inflated_bytes // ratio - len(compressed))
-    return compressed + b"A" * padding
+    return zlib.compress(b"A" * length, 0)
+
+
+def name_clean(data: bytes) -> bool:
+    """True when `data` holds no name token the §4.2 scan has anything to say about.
+
+    §4.2 step 2 reads the **raw file**, stream bodies included, and compressed
+    bytes are high-entropy: a kilobyte of deflate output quite reliably contains
+    some ``/x#y`` that is a malformed name escape, and the file is then refused
+    as `PDF_MALFORMED` before the bound under test is ever reached. Any fixture
+    that needs a *large* compressed body therefore has to pick bytes that keep
+    clear of that, which is what the seed search below does; this is the check it
+    searches against.
+    """
+    found = storage._NameFindings()
+    storage._scan_names(data, found)
+    return not (found.malformed or found.active or found.encrypted)
+
+
+#: How many seeds :func:`pdf_ratio_safe_stream` may try. Roughly one in five
+#: lands a body with no accidental name in it, so this is a wide margin; the
+#: bound is here so a change in zlib's output fails loudly rather than silently
+#: searching forever.
+_BALLAST_SEEDS = 40
+
+
+def pdf_ratio_safe_stream(inflated_bytes: int, ratio: int) -> bytes:
+    """One FlateDecode stream body inflating to `inflated_bytes` inside `ratio`:1.
+
+    Used by the row 5c "60 x 1 MiB streams, each under 100:1" case. The ratio's
+    denominator is **the bytes zlib actually consumes**, so the ballast that
+    holds the ratio down has to sit *inside* the deflate stream rather than
+    after it: incompressible noise cannot be compressed below its own length, so
+    a payload of ``inflated_bytes // ratio`` noise bytes plus a run of ``A``
+    inflates to exactly `inflated_bytes` and can never consume fewer than
+    ``inflated_bytes / ratio`` bytes. Padding after the stream would not work —
+    :func:`flate_stream_at_exact_ratio` exists for the boundary itself.
+
+    The seed is searched rather than fixed, for the reason :func:`name_clean`
+    gives: a body of this size is a kilobyte or more of compressed noise, and a
+    fixture that trips `PDF_MALFORMED` on its own bytes measures nothing. The
+    search is deterministic — the lowest seed that works, every run.
+    """
+    ballast = -(-inflated_bytes // ratio)  # ceil: the denominator's floor
+    run = max(0, inflated_bytes - ballast)
+    for attempt in range(_BALLAST_SEEDS):
+        payload = b"A" * run + flate_ballast(inflated_bytes - run, seed=NOISE_SEED + attempt)
+        assert len(payload) == inflated_bytes
+        body = _flate(payload)
+        if name_clean(body) and name_clean(payload):
+            return body
+    raise AssertionError(f"no clean {ratio}:1 ballast for {inflated_bytes} bytes")
+
+
+#: How far :func:`flate_stream_at_exact_ratio` may step before it gives up. The
+#: search moves one inflated byte at a time once it is near the crossing, and
+#: the compressed length only ever jumps by one byte at a time against it, so a
+#: few hundred steps is already generous; the bound exists so a pathological
+#: encoder change fails loudly instead of spinning.
+_RATIO_SEARCH_STEPS = 5000
+
+
+def flate_stream_at_exact_ratio(ratio: int, *, seed: int = NOISE_SEED) -> tuple[bytes, int]:
+    """``(body, inflated)`` where ``inflated == ratio * len(body)`` exactly.
+
+    The exact boundary of the per-stream ratio, built against the denominator
+    the scan actually uses: the bytes zlib consumes. Incompressible noise fixes
+    the compressed length and a run of ``A`` tunes the inflated length one byte
+    at a time, so the crossing can be hit on the nose rather than approached.
+    """
+    noise = flate_ballast(1024, seed=seed)
+
+    def difference(run: int) -> tuple[int, bytes, int]:
+        payload = b"A" * run + noise
+        body = _flate(payload)
+        return len(payload) - ratio * len(body), body, len(payload)
+
+    low, high = 0, 1 << 21
+    while high - low > 4:  # bisect to the neighbourhood of the crossing
+        middle = (low + high) // 2
+        if difference(middle)[0] < 0:
+            low = middle
+        else:
+            high = middle
+    for step in range(_RATIO_SEARCH_STEPS):
+        gap, body, inflated = difference(low + step)
+        if gap == 0 and name_clean(body):
+            return body, inflated
+    raise AssertionError(f"no exact {ratio}:1 stream found")
 
 
 def invalid_utf8_text() -> bytes:

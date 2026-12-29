@@ -1,0 +1,420 @@
+"""The PDF gate's fail-closed rule, driven on the evasions of §4.2.
+
+`test_document_storage.py` holds row 5 and the shape of the module; this file
+holds one property only, the one §4.2 step 5 exists for: **a stream this gate
+cannot see into is refused, never skipped**. Every case here is a way a
+dictionary can be made to read as something other than what it is — a nested or
+duplicate key, a `>>` inside a string or a comment, a dictionary further away
+than the window, a token budget — plus the three arithmetic boundaries the rule
+rests on (the inflate ratio's denominator, the 50 MiB total, and the chunk
+boundary the name scan carries across).
+
+Nothing here reads a file: every PDF is assembled from `_w6_document_fixtures`
+so the assertions can depend on its exact bytes.
+"""
+
+from __future__ import annotations
+
+
+import zlib
+
+import pytest
+
+from backend.app import document_storage as storage
+from backend.app.document_storage import DocumentRejected, validate_upload
+from backend.tests import _w6_document_fixtures as fixtures
+
+PDF_CAP = storage.MAX_INPUT_BYTES["application/pdf"]
+
+
+def _rejects(raw: bytes, label: str = "") -> DocumentRejected:
+    with pytest.raises(DocumentRejected) as caught:
+        validate_upload(raw, "application/pdf", "synthetic.pdf")
+    return caught.value
+
+
+def _accepts(raw: bytes, label: str = "") -> None:
+    stored = validate_upload(raw, "application/pdf", "synthetic.pdf")
+    assert stored.content_type == "application/pdf", label
+    assert stored.size_bytes == len(raw), label
+
+
+def _flate(payload: bytes) -> bytes:
+    return zlib.compress(payload, 9)
+
+
+# --------------------------------------------------------------------------- #
+# A genuine stream whose dictionary cannot be classified is refused (§4.2.5).
+# --------------------------------------------------------------------------- #
+
+#: Each case is a *whole* indirect object: a dictionary written so that a reader
+#: which does not tokenize properly sees a different `/Type` or `/Filter` than
+#: the one that is really there. Every one of them really is an `/ObjStm` this
+#: gate cannot inflate, so the only correct answer is `PDF_UNINSPECTABLE` —
+#: under a naive scan each is instead skipped without inspection, which is the
+#: fail-open this file exists to close.
+_UNCLASSIFIABLE: tuple[tuple[str, bytes], ...] = (
+    (
+        "nested /Type read as the dictionary's own",
+        b"1 0 obj\n<</DecodeParms<</Type/Page>>/Type/ObjStm/Filter/LZWDecode/N 1>>\n"
+        b"stream\nsynthetic-opaque\nendstream\nendobj",
+    ),
+    (
+        "duplicate /Type, the first one benign",
+        b"1 0 obj\n<</Type/Page/Type/ObjStm/Filter/LZWDecode/N 1>>\n"
+        b"stream\nsynthetic-opaque\nendstream\nendobj",
+    ),
+    (
+        "nested /Filter read as the dictionary's own",
+        b"1 0 obj\n<</DecodeParms<</Filter/FlateDecode>>/Type/ObjStm/Filter/LZWDecode>>\n"
+        b"stream\nsynthetic-opaque\nendstream\nendobj",
+    ),
+    (
+        "a row of >> hidden inside a literal string",
+        b"1 0 obj\n<</T(>> stream)/Type/ObjStm/Filter/LZWDecode>>\n"
+        b"stream\nsynthetic-opaque\nendstream\nendobj",
+    ),
+    (
+        "a row of << >> hidden inside a comment",
+        b"1 0 obj\n<</Type/ObjStm/Filter/LZWDecode% << >> >>\n>>\n"
+        b"stream\nsynthetic-opaque\nendstream\nendobj",
+    ),
+    (
+        "a hex string carrying the delimiters",
+        b"1 0 obj\n<</T<3e3e>/Type/ObjStm/Filter/LZWDecode>>\n"
+        b"stream\nsynthetic-opaque\nendstream\nendobj",
+    ),
+    (
+        "no dictionary opens at all",
+        b"1 0 obj\n/Type/ObjStm>>\nstream\nsynthetic-opaque\nendstream\nendobj",
+    ),
+)
+
+
+@pytest.mark.parametrize(("label", "body"), _UNCLASSIFIABLE, ids=[c[0] for c in _UNCLASSIFIABLE])
+def test_a_genuine_stream_whose_dictionary_cannot_be_read_is_refused(
+    label: str, body: bytes
+) -> None:
+    assert _rejects(fixtures.pdf_document(body), label).code == "PDF_UNINSPECTABLE", label
+
+
+def test_a_dictionary_further_away_than_the_window_is_refused() -> None:
+    """The window is a cost bound, not a licence to guess: a `stream` whose
+    dictionary runs past it is uninspectable, not unfiltered."""
+    padding = b"(" + b"p" * (storage._PDF_MAX_DICT_BYTES + 2048) + b")"
+    body = (
+        b"1 0 obj\n<</Pad" + padding + b"/Type/ObjStm/Filter/LZWDecode>>\n"
+        b"stream\nsynthetic-opaque\nendstream\nendobj"
+    )
+    assert _rejects(fixtures.pdf_document(body)).code == "PDF_UNINSPECTABLE"
+
+
+def test_a_dictionary_over_the_token_budget_is_refused() -> None:
+    """The per-object token budget is the other cost bound, and it fails the
+    same way: a dictionary this gate stopped reading is one it cannot classify."""
+    filler = b"/K 1 " * (storage._PDF_MAX_DICT_ITEMS + 16)
+    body = (
+        b"1 0 obj\n<<" + filler + b"/Type/ObjStm/Filter/LZWDecode>>\n"
+        b"stream\nsynthetic-opaque\nendstream\nendobj"
+    )
+    assert len(body) < storage._PDF_MAX_DICT_BYTES, "the budget trips before the window"
+    assert _rejects(fixtures.pdf_document(body)).code == "PDF_UNINSPECTABLE"
+
+
+def test_a_fake_keyword_cannot_make_a_later_genuine_stream_go_uninspected() -> None:
+    """The word `stream` inside a literal string is not a stream start — nothing
+    closes a dictionary in front of it — so it is skipped. It must be skipped as
+    *one word*: skipping a body instead would jump the scan over the real
+    `/ObjStm` that follows and leave it uninspected."""
+    raw = fixtures.pdf_document(
+        b"1 0 obj\n<</Note(a stream of consciousness)>>\nendobj\n"
+        + fixtures.pdf_stream_object(2, b"/Type/ObjStm/N 1/Filter/LZWDecode", b"opaque")
+    )
+    assert _rejects(raw).code == "PDF_UNINSPECTABLE"
+
+
+def test_an_objstm_named_through_an_indirect_type_is_refused() -> None:
+    """`/Type 2 0 R` resolves to `/ObjStm` only by following the object graph
+    §4.2 refuses to build. The name is in the file and no inspected dictionary
+    accounts for it, which is cheap to see and enough to be conservative about."""
+    raw = fixtures.pdf_document(
+        fixtures.pdf_stream_object(1, b"/Type 2 0 R/N 1/Filter/LZWDecode", b"opaque")
+        + b"\n2 0 obj\n/ObjStm\nendobj"
+    )
+    assert _rejects(raw).code == "PDF_UNINSPECTABLE"
+
+
+def test_a_filter_named_through_an_indirect_reference_is_refused() -> None:
+    """The same accounting, from the other side: `/Filter 2 0 R` with
+    `/FlateDecode` sitting in object 2 is a Flate stream this gate did not
+    inflate, and nothing it did inspect accounts for that name."""
+    raw = fixtures.pdf_document(
+        fixtures.pdf_stream_object(1, b"/Type/XObject/Length 6/Filter 2 0 R", b"opaque")
+        + b"\n2 0 obj\n/FlateDecode\nendobj"
+    )
+    assert _rejects(raw).code == "PDF_UNINSPECTABLE"
+
+
+def test_a_stream_with_no_endstream_is_refused() -> None:
+    """A body that cannot be located is a body that cannot be inspected."""
+    raw = fixtures.pdf_document(b"1 0 obj\n<</Length 4>>\nstream\nopaque\nendobj")
+    assert _rejects(raw).code == "PDF_UNINSPECTABLE"
+
+
+# --------------------------------------------------------------------------- #
+# Benign PDFs the stricter rule must still accept.
+# --------------------------------------------------------------------------- #
+
+_BENIGN: tuple[tuple[str, bytes], ...] = (
+    (
+        "indirect /Length",
+        b"1 0 obj\n<</Filter/FlateDecode/Length 2 0 R>>\nstream\n"
+        + _flate(b"synthetic page content")
+        + b"\nendstream\nendobj\n2 0 obj\n31\nendobj",
+    ),
+    (
+        "a comment between >> and stream",
+        b"1 0 obj\n<</Filter/FlateDecode/Length 31>>% the dictionary ends above\n"
+        b"stream\n" + _flate(b"synthetic page content") + b"\nendstream\nendobj",
+    ),
+    (
+        "whitespace after the keyword before the EOL",
+        b"1 0 obj\n<</Filter/FlateDecode/Length 31>>\nstream  \n"
+        + _flate(b"synthetic page content")
+        + b"\nendstream\nendobj",
+    ),
+    (
+        "an xref stream with /DecodeParms",
+        b"1 0 obj\n<</Type/XRef/W[1 2 1]/Size 4/Filter/FlateDecode"
+        b"/DecodeParms<</Predictor 12/Columns 5>>>>\nstream\n"
+        + _flate(b"\x02\x00\x00\x00\x00" * 4)
+        + b"\nendstream\nendobj",
+    ),
+    (
+        "a filter array beside a parameter array",
+        b"1 0 obj\n<</Filter[/FlateDecode]/DecodeParms[<</Predictor 12/Columns 5>>]>>\nstream\n"
+        + _flate(b"\x02\x00\x00\x00\x00" * 4)
+        + b"\nendstream\nendobj",
+    ),
+    (
+        "an uncompressed stream",
+        b"1 0 obj\n<</Length 22>>\nstream\nsynthetic page content\nendstream\nendobj",
+    ),
+    (
+        "a stream whose dictionary carries a literal string",
+        b"1 0 obj\n<</Author(A. Synthetic \\(ed\\))/Length 22>>\n"
+        b"stream\nsynthetic page content\nendstream\nendobj",
+    ),
+)
+
+
+@pytest.mark.parametrize(("label", "body"), _BENIGN, ids=[c[0] for c in _BENIGN])
+def test_benign_streams_are_still_accepted(label: str, body: bytes) -> None:
+    _accepts(fixtures.pdf_document(body), label)
+
+
+def test_a_dctdecode_image_stream_is_accepted() -> None:
+    """An image stream is not inflatable and does not have to be: only an
+    `/ObjStm` must be, and a `/DCTDecode` dictionary says plainly what it is."""
+    body = (
+        b"1 0 obj\n<</Type/XObject/Subtype/Image/Width 120/Height 80"
+        b"/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/DCTDecode>>\nstream\n"
+        + fixtures.jpeg()
+        + b"\nendstream\nendobj"
+    )
+    _accepts(fixtures.pdf_document(body))
+
+
+def test_several_streams_in_one_file_are_each_classified() -> None:
+    """The scan resumes after each body, so a skipped stream does not shadow the
+    next dictionary and an inflated one does not shadow the next body."""
+    raw = fixtures.pdf_document(
+        b"\n".join(
+            (
+                b"1 0 obj\n<</Length 22>>\nstream\nsynthetic page content\nendstream\nendobj",
+                fixtures.pdf_stream_object(
+                    2, b"/Type/ObjStm/N 1/First 6/Filter/FlateDecode", _flate(b"2 0 <</T/P>>")
+                ),
+                b"3 0 obj\n<</Filter/FlateDecode>>\nstream\n"
+                + _flate(b"synthetic")
+                + b"\nendstream\nendobj",
+            )
+        )
+    )
+    _accepts(raw)
+
+
+def test_active_content_in_the_last_of_several_streams_is_still_found() -> None:
+    """The same file, with `/Launch` compressed into the third stream."""
+    raw = fixtures.pdf_document(
+        b"\n".join(
+            (
+                b"1 0 obj\n<</Length 22>>\nstream\nsynthetic page content\nendstream\nendobj",
+                fixtures.pdf_stream_object(
+                    2, b"/Type/ObjStm/N 1/First 6/Filter/FlateDecode", _flate(b"2 0 <</T/P>>")
+                ),
+                fixtures.pdf_stream_object(
+                    3, b"/Filter/FlateDecode", _flate(b"4 0 <</S/Launch>>")
+                ),
+            )
+        )
+    )
+    rejection = _rejects(raw)
+    assert (rejection.code, rejection.details) == ("PDF_ACTIVE_CONTENT", {"found": "Launch"})
+
+
+# --------------------------------------------------------------------------- #
+# The ratio's denominator is what zlib consumed (§4.2.3).
+# --------------------------------------------------------------------------- #
+
+
+def test_padding_after_the_deflate_data_cannot_lift_the_ratio_cap() -> None:
+    """Trailing bytes a decompressor never reads are not compression. Counting
+    them would let any bomb buy its way under the cap by growing its own body."""
+    ratio = storage.PDF_MAX_INFLATE_RATIO
+    body, inflated = fixtures.flate_stream_at_exact_ratio(ratio + 1)
+    padded = body + b"A" * len(body)
+    assert inflated <= ratio * len(padded), "padding makes the naive ratio look safe"
+    raw = fixtures.pdf_document(
+        fixtures.pdf_stream_object(1, b"/Filter/FlateDecode", padded)
+    )
+    assert _rejects(raw).code == "PDF_UNINSPECTABLE"
+
+
+def test_exactly_one_hundred_to_one_is_inside_the_bound() -> None:
+    """Strictly greater is over: the boundary itself is accepted, and the first
+    ratio past it is not. Both bodies are pure deflate data — no padding — so
+    the denominator is unambiguous."""
+    ratio = storage.PDF_MAX_INFLATE_RATIO
+    body, inflated = fixtures.flate_stream_at_exact_ratio(ratio)
+    assert inflated == ratio * len(body)
+    _accepts(fixtures.pdf_document(fixtures.pdf_stream_object(1, b"/Filter/FlateDecode", body)))
+
+    over, inflated_over = fixtures.flate_stream_at_exact_ratio(ratio + 1)
+    assert inflated_over == (ratio + 1) * len(over)
+    raw = fixtures.pdf_document(fixtures.pdf_stream_object(1, b"/Filter/FlateDecode", over))
+    assert _rejects(raw).code == "PDF_UNINSPECTABLE"
+
+
+# --------------------------------------------------------------------------- #
+# The 50 MiB total is a ceiling, not a fence one byte short of it (§4.2.3).
+# --------------------------------------------------------------------------- #
+
+
+def test_a_total_landing_exactly_on_the_budget_is_not_refused() -> None:
+    """Driven straight at the inflater with the real 52 428 800, which is the
+    only way to put a file exactly on the boundary without building one: the
+    budget is inclusive, so a stream whose last byte is the 52 428 800th is
+    inspected rather than refused for having left no room."""
+    inflated = 4096
+    body = fixtures.pdf_ratio_safe_stream(inflated, storage.PDF_MAX_INFLATE_RATIO)
+    found = storage._NameFindings()
+    exact = storage.PDF_MAX_INFLATED_BYTES - inflated
+    assert storage._inflate_and_scan(body, found, exact) == storage.PDF_MAX_INFLATED_BYTES
+    with pytest.raises(DocumentRejected) as caught:
+        storage._inflate_and_scan(body, found, exact + 1)
+    assert caught.value.code == "PDF_UNINSPECTABLE"
+
+
+def test_the_total_budget_is_inclusive_end_to_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The same boundary through `validate_upload`, with the budget scaled down
+    so the file stays small: two streams summing to exactly the budget are
+    accepted, a third byte over it is not."""
+    monkeypatch.setattr(storage, "PDF_MAX_INFLATED_BYTES", 1 << 20)
+    half = fixtures.pdf_ratio_safe_stream(1 << 19, storage.PDF_MAX_INFLATE_RATIO)
+    objects = [fixtures.pdf_stream_object(n, b"/Filter/FlateDecode", half) for n in (1, 2)]
+    _accepts(fixtures.pdf_document(b"\n".join(objects)))
+
+    objects.append(fixtures.pdf_stream_object(3, b"/Filter/FlateDecode", _flate(b"A")))
+    assert _rejects(fixtures.pdf_document(b"\n".join(objects))).code == "PDF_UNINSPECTABLE"
+
+
+# --------------------------------------------------------------------------- #
+# The chunked name scan sees exactly what a contiguous one sees (§4.2.2).
+# --------------------------------------------------------------------------- #
+
+#: Samples chosen around :data:`storage._PDF_NAME_CARRY`: a name longer than the
+#: carry cannot decode to any forbidden class, but its escapes still have to be
+#: validated and the bytes after it must not be read as a fresh token. `/Encrypt`
+#: is last in its sample because the contiguous scan stops at it.
+_SCAN_SAMPLES: tuple[bytes, ...] = (
+    b"/Type/Page/Launch 2 0 R",
+    b"/J#61vaScript",
+    b"/" + b"A" * 70 + b"#4A /Launch",
+    b"/" + b"A" * 70 + b"#4",
+    b"/" + b"A" * 70 + b"#zz /Launch",
+    b"/" + b"B" * 200 + b"/AA",
+    b"/" + b"C" * 64 + b"#41#42#43 /EmbeddedFile",
+    b"/Type/Catalog/Encrypt",
+    b"/AAPL/JSON/Launcher",
+    b"2 0 obj<</S/SubmitForm>>endobj",
+)
+
+
+def _contiguous(data: bytes) -> tuple[bool, bool, bytes | None]:
+    found = storage._NameFindings()
+    storage._scan_names(data, found)
+    return found.encrypted, found.malformed, found.active
+
+
+def _chunked(data: bytes, size: int) -> tuple[bool, bool, bytes | None]:
+    found = storage._NameFindings()
+    scanner = storage._ChunkNameScanner(found)
+    for start in range(0, len(data), size):
+        scanner.feed(data[start : start + size])
+    scanner.finish()
+    return found.encrypted, found.malformed, found.active
+
+
+@pytest.mark.parametrize("sample", _SCAN_SAMPLES, ids=range(len(_SCAN_SAMPLES)))
+@pytest.mark.parametrize("size", [1, 2, 3, 5, 7, 16, 63, 64, 65, 71, 128])
+def test_the_chunked_name_scan_matches_the_contiguous_one(sample: bytes, size: int) -> None:
+    assert _chunked(sample, size) == _contiguous(sample), (sample, size)
+
+
+def test_an_escape_split_across_a_chunk_boundary_is_still_validated() -> None:
+    """The case the carry exists for, and the case it used to lose: a name too
+    long to be interesting still has to have its escapes checked, because the
+    bytes after the boundary are the same name and not a new token."""
+    long_name = b"/" + b"A" * 70
+    assert len(long_name) > storage._PDF_NAME_CARRY
+    for size in (1, 8, 64, 70, 71, 72):
+        assert _chunked(long_name + b"#4A/Launch", size)[2] == b"Launch", size
+        assert _chunked(long_name + b"#zz", size)[1] is True, size
+        assert _chunked(long_name + b"#4", size)[1] is True, size
+
+
+def test_active_content_after_a_very_long_name_inside_an_objstm_is_found() -> None:
+    """The same property end to end, across a real inflate chunk boundary: a
+    name longer than the chunk is followed by `/Launch` in the *next* chunk.
+
+    The noise tail is what keeps the stream inside the 100:1 ratio — 70 KiB of
+    one repeated byte compresses far past it on its own — so what the test
+    measures is the scan and not the bound.
+    """
+    payload = b"2 0 <</" + b"A" * 70_000 + b" /Launch>>" + fixtures.flate_ballast(2048)
+    assert len(payload) > storage._PDF_INFLATE_CHUNK, "the name has to straddle a chunk"
+    body = _flate(payload)
+    assert len(payload) <= storage.PDF_MAX_INFLATE_RATIO * len(body), "inside the ratio"
+    raw = fixtures.pdf_document(
+        fixtures.pdf_stream_object(1, b"/Type/ObjStm/N 1/First 6/Filter/FlateDecode", body)
+    )
+    rejection = _rejects(raw)
+    assert (rejection.code, rejection.details) == ("PDF_ACTIVE_CONTENT", {"found": "Launch"})
+
+
+# --------------------------------------------------------------------------- #
+# Cost is still bounded by construction.
+# --------------------------------------------------------------------------- #
+
+
+def test_the_scan_stays_linear_on_a_file_of_many_tiny_streams() -> None:
+    """100 000 stream objects in one file: every dictionary is classified from
+    the end of the previous body, so the regions this scan tokenizes are
+    disjoint and the whole file is still one pass. A per-stream window that
+    re-read its 64 KiB would be quadratic here and would not finish."""
+    one = b"%d 0 obj\n<</Length 4>>\nstream\nabcd\nendstream\nendobj\n"
+    objects = b"".join(one % number for number in range(1, 100_001))
+    raw = fixtures.pdf_document(objects)
+    assert len(raw) <= PDF_CAP and raw.count(b"endstream") == 100_000
+    _accepts(raw)

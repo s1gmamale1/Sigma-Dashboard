@@ -272,7 +272,9 @@ def normalize_filename(raw: str) -> str:
 _WINDOWS_RESERVED_CHARS = '<>:"|?*'
 
 #: Device names Windows resolves before it looks at the filesystem, so
-#: `CON.pdf` is a device, not a file. Prefixed rather than rejected.
+#: `CON.pdf` is a device, not a file — and so are `CON.notes.txt` and `CON .txt`,
+#: because the name it resolves is the part before the **first** dot with
+#: trailing spaces ignored. Prefixed rather than rejected.
 _WINDOWS_DEVICE_STEMS: frozenset[str] = frozenset(
     {"CON", "PRN", "AUX", "NUL"}
     | {f"COM{digit}" for digit in range(1, 10)}
@@ -307,6 +309,33 @@ def _split_extension(name: str) -> tuple[str, str]:
     if index <= 0:
         return name, ""
     return name[:index], name[index:]
+
+
+def _names_a_device(name: str) -> bool:
+    """True when Windows would resolve `name` to a character device.
+
+    The device is the part before the **first** dot — `CON.notes.txt` is `CON`,
+    not `CON.notes` — and trailing spaces are ignored, so `CON .txt` is one too.
+    Neither is what :func:`_split_extension` answers, which is why this is its
+    own rule: that function finds the *extension*, and these two questions have
+    different answers on the same name.
+    """
+    return name.split(".", 1)[0].rstrip(" ").upper() in _WINDOWS_DEVICE_STEMS
+
+
+def _deviced_stem(stem: str, extension: str, limit_bytes: int) -> str:
+    """`stem` with a `_` in front when `stem + extension` still names a device.
+
+    Run on the **final** stem, after truncation and after the trailing space and
+    dot strip, because both of those can turn an innocent name back into a
+    device (`CON .txt` loses its space and becomes `CON.txt`). The byte cap is
+    preserved by re-truncating against the room the `_` leaves, and `_` cannot
+    begin a device name, so one pass is enough.
+    """
+    if not _names_a_device(stem + extension):
+        return stem
+    room = limit_bytes - len(extension.encode("utf-8")) - 1
+    return "_" + _truncate_text(stem, max(room, 0)).rstrip(" .")
 
 
 def _truncate_text(text: str, limit_bytes: int) -> str:
@@ -345,8 +374,7 @@ def _sanitize_name(raw: str) -> str:
     #     a plain space after the collapse, hence the two-character strip set.
     name = _WHITESPACE_RUN.sub(" ", unicodedata.normalize("NFC", name)).strip(" .")
     # (4) A reserved device stem is prefixed, not rejected: `CON.pdf` → `_CON.pdf`.
-    stem, _extension = _split_extension(name)
-    if stem.upper() in _WINDOWS_DEVICE_STEMS:
+    if _names_a_device(name):
         name = "_" + name
     return name
 
@@ -372,7 +400,9 @@ def _stored_filename(raw: str, stored_type: str) -> str:
     # (7) Nothing survived: a name is still required by three contracts.
     if not stem:
         stem = _FALLBACK_STEM
-    return stem + extension
+    # (4, again) Step 4 ran on the name as uploaded; this is the name as stored,
+    # and the two can differ by exactly the bytes that make a device name.
+    return _deviced_stem(stem, extension, MAX_FILENAME_BYTES) + extension
 
 
 # --------------------------------------------------------------------------- #
@@ -454,9 +484,20 @@ _PDF_ACTIVE_NAMES: frozenset[bytes] = frozenset(
 
 _PDF_ENCRYPT_NAME = b"Encrypt"
 
+#: The two filter names this gate will inflate. `/Fl` is the inline-image
+#: abbreviation rather than a legal stream filter, but accepting it only ever
+#: means inspecting *more*, which is the safe direction to be wrong in.
+_PDF_FLATE_NAMES: frozenset[bytes] = frozenset({b"FlateDecode", b"Fl"})
+
+#: Names whose every appearance in the raw file has to be accounted for by a
+#: dictionary this scan actually classified (§4.2 step 5, the accounting below).
+_PDF_WATCHED_NAMES: frozenset[bytes] = _PDF_FLATE_NAMES | {b"ObjStm"}
+
 #: Names worth decoding at all. Every other token is settled by one set lookup,
 #: which is what keeps the scan cheap on a file of a million names.
-_PDF_INTERESTING: frozenset[bytes] = _PDF_ACTIVE_NAMES | {_PDF_ENCRYPT_NAME}
+_PDF_INTERESTING: frozenset[bytes] = (
+    _PDF_ACTIVE_NAMES | {_PDF_ENCRYPT_NAME} | _PDF_WATCHED_NAMES
+)
 
 _HEX_DIGITS = frozenset(b"0123456789abcdefABCDEF")
 
@@ -471,17 +512,40 @@ _PDF_INFLATE_CHUNK = 65_536
 
 #: How far back from a `stream` keyword the matching dictionary is looked for,
 #: and how much of it is tokenized. A dictionary larger than this is not one
-#: this heuristic will reason about.
+#: this heuristic will reason about — and, since it cannot reason about it, one
+#: it refuses rather than skips.
 _PDF_MAX_DICT_BYTES = 65_536
 
-#: One token of a stream dictionary. Literal and hex strings are matched so
-#: their contents cannot be mistaken for structure; a literal string with an
-#: escaped `)` is tokenized imperfectly, which is tolerable because every way
-#: this can misread a `/Filter` lands on a refusal (see `_scan_pdf_streams`).
-_PDF_DICT_TOKEN = re.compile(
-    rb"<<|>>|\[|\]|/[^\x00\t\n\x0c\r ()<>\[\]{}/%]*|\([^)]*\)|<[^<>]*>"
-    rb"|%[^\r\n]*|[^\x00\t\n\x0c\r ()<>\[\]{}/%]+"
-)
+#: How many tokens one indirect object's dictionary tree may hold before this
+#: gate stops reading it. Reset per top-level object, so a file of thousands of
+#: tiny objects never exhausts it; a single dictionary that does is refused.
+_PDF_MAX_DICT_ITEMS = 4096
+
+#: One run of PDF "regular characters" — a number, a keyword such as `R` or
+#: `obj`, anything that is not a delimiter.
+_PDF_REGULAR_RUN = re.compile(rb"[^\x00\t\n\x0c\r ()<>\[\]{}/%]+")
+
+#: Where a literal string can end or nest, and where a comment can end. Both are
+#: searched with `re` rather than walked byte by byte so that a megabyte-long
+#: string costs one scan in C instead of a million Python iterations.
+_PDF_STRING_EVENT = re.compile(rb"[\\()]")
+_PDF_EOL = re.compile(rb"[\r\n]")
+
+#: The first byte that ends a name or keyword token, used to walk off the end of
+#: a name that straddled an inflate chunk boundary.
+_PDF_DELIMITER = re.compile(rb"[\x00\t\n\x0c\r ()<>\[\]{}/%]")
+
+_PDF_WHITESPACE_SET = frozenset(_PDF_WHITESPACE)
+_PDF_INTEGER = re.compile(rb"[0-9]+")
+
+#: Stand-ins for dictionary items whose *content* this gate never needs, only
+#: their presence as one item: a string of either kind, a nested dictionary and
+#: an indirect reference (`5 0 R`, three tokens that are one object). A NUL can
+#: never appear in a real token — it is PDF whitespace — so none of these can
+#: collide with one.
+_PDF_STRING_ITEM = b"\x00string"
+_PDF_DICT_ITEM = b"\x00dict"
+_PDF_INDIRECT_ITEM = b"\x00indirect"
 
 
 def _pdf_uninspectable() -> DocumentRejected:
@@ -527,14 +591,20 @@ def _decode_pdf_name(token: bytes) -> bytes | None:
 
 @dataclass
 class _NameFindings:
-    """What a name scan saw. Verdicts are ordered by the caller, not by arrival."""
+    """What a name scan saw. Verdicts are ordered by the caller, not by arrival.
+
+    `watched` is the offset of every :data:`_PDF_WATCHED_NAMES` token, collected
+    only for the scan over the **raw** file — offsets into an inflated stream
+    would mean nothing — and used by the accounting of :func:`_scan_pdf`.
+    """
 
     encrypted: bool = False
     malformed: bool = False
     active: bytes | None = None
+    watched: list[int] | None = None
 
 
-def _record_name(token: bytes, found: _NameFindings) -> None:
+def _record_name(token: bytes, found: _NameFindings, offset: int = -1) -> None:
     """Decode one name token and fold it into `found`."""
     if token in _PDF_INTERESTING:
         decoded: bytes | None = token
@@ -544,6 +614,10 @@ def _record_name(token: bytes, found: _NameFindings) -> None:
             found.malformed = True
             return
     else:
+        return
+    if decoded in _PDF_WATCHED_NAMES:
+        if found.watched is not None:
+            found.watched.append(offset)
         return
     if decoded == _PDF_ENCRYPT_NAME:
         found.encrypted = True
@@ -558,7 +632,7 @@ def _scan_names(data: bytes, found: _NameFindings) -> None:
     found after it can change the answer.
     """
     for match in _PDF_NAME.finditer(data):
-        _record_name(match.group(1), found)
+        _record_name(match.group(1), found, match.start())
         if found.encrypted:
             return
 
@@ -568,28 +642,90 @@ class _ChunkNameScanner:
 
     A name straddling a chunk boundary is carried forward rather than split in
     two, which is what makes the inflate incremental without weakening the
-    match. A name longer than :data:`_PDF_NAME_CARRY` is not one of the classes
-    this gate looks for, so it is scanned as-is rather than buffered.
+    match. Two states, because a boundary can fall anywhere:
+
+    * **carrying** — the chunk ended inside a name short enough to still be one
+      of the classes this gate looks for, so the whole partial token waits for
+      the next chunk. :data:`_PDF_NAME_CARRY` is 64 and the longest forbidden
+      class is `EmbeddedFile`, 37 bytes once every character is `#xx`-escaped,
+      so nothing interesting can outgrow the carry.
+    * **inside an over-long name** — the partial token is already longer than
+      any class could decode from, so its *content* no longer matters. Its
+      escapes still do, and so does its end: the bytes after the boundary belong
+      to that same name and must not be read as a fresh token, which is how an
+      earlier version let a split name hand `#` and its hex digits to two
+      different passes and validate neither.
     """
 
     def __init__(self, found: _NameFindings) -> None:
         self._found = found
         self._carry = b""
+        self._long = False
+        self._tail = b""
 
     def feed(self, chunk: bytes) -> None:
+        if self._long:
+            remainder = self._continue_long_name(chunk)
+            if remainder is None:
+                return
+            chunk = remainder
         data = self._carry + chunk
         self._carry = b""
         end = len(data)
         for match in _PDF_NAME.finditer(data):
-            if match.end() == end and end - match.start() <= _PDF_NAME_CARRY:
-                self._carry = data[match.start() :]
+            if match.end() == end:
+                if end - match.start() <= _PDF_NAME_CARRY:
+                    self._carry = data[match.start() :]
+                else:
+                    self._begin_long_name(match.group(1))
                 return
             _record_name(match.group(1), self._found)
 
     def finish(self) -> None:
+        if self._long:
+            self._end_long_name()
         carry, self._carry = self._carry, b""
         for match in _PDF_NAME.finditer(carry):
             _record_name(match.group(1), self._found)
+
+    def _begin_long_name(self, content: bytes) -> None:
+        """Stop buffering a name that can no longer decode to anything watched."""
+        self._long = True
+        self._tail = self._validate_escapes(content)
+
+    def _continue_long_name(self, chunk: bytes) -> bytes | None:
+        """Consume the rest of an over-long name; return what follows it, if any."""
+        delimiter = _PDF_DELIMITER.search(chunk)
+        fragment = chunk if delimiter is None else chunk[: delimiter.start()]
+        self._tail = self._validate_escapes(self._tail + fragment)
+        if delimiter is None:
+            return None
+        self._end_long_name()
+        return chunk[delimiter.start() :]
+
+    def _end_long_name(self) -> None:
+        """A name ending on an unfinished `#xx` is a malformed escape (§4.2.2)."""
+        if self._tail:
+            self._found.malformed = True
+        self._long = False
+        self._tail = b""
+
+    def _validate_escapes(self, content: bytes) -> bytes:
+        """Check every complete `#xx` in `content`; return the unfinished tail.
+
+        The tail is at most ``#`` plus one hex digit, so the state this carries
+        across a boundary stays a constant two bytes however long the name is.
+        """
+        index = content.find(b"#")
+        while index >= 0:
+            pair = content[index + 1 : index + 3]
+            if len(pair) < 2:
+                return content[index:]
+            if pair[0] not in _HEX_DIGITS or pair[1] not in _HEX_DIGITS:
+                self._found.malformed = True
+                return b""
+            index = content.find(b"#", index + 3)
+        return b""
 
 
 def _is_pdf_token(data: bytes, start: int, length: int) -> bool:
@@ -609,18 +745,25 @@ def _locate_stream_body(data: bytes, keyword_end: int) -> tuple[bytes | None, in
 
     The body runs from after the keyword's end-of-line to the next `endstream`
     keyword, less the one end-of-line the spec puts in front of `endstream` and
-    does not count as stream data — which matters only because the body's length
-    is the denominator of the 100:1 ratio. `/Length` is deliberately not
-    consulted: it is routinely an indirect reference, and resolving one is the
-    object graph §4.2 refuses to build. ``None`` means the body could not be
-    located at all, which the caller turns into a refusal for any stream that
-    claims to be Flate.
+    does not count as stream data. `/Length` is deliberately not consulted: it
+    is routinely an indirect reference, and resolving one is the object graph
+    §4.2 refuses to build. ``None`` means the body could not be located at all,
+    which the caller turns into a refusal.
+
+    Spaces and tabs between the keyword and its end-of-line are skipped, because
+    common readers accept them: treating them as the first bytes of the body
+    would answer `PDF_UNINSPECTABLE` for a file every other reader opens. They
+    are skipped **only** when an end-of-line really does follow, so a stream
+    whose body begins immediately after the keyword still starts where it starts.
     """
     start = keyword_end
-    if data[start : start + 2] == b"\r\n":
-        start += 2
-    elif data[start : start + 1] in (b"\n", b"\r"):
-        start += 1
+    probe = start
+    while data[probe : probe + 1] in (b" ", b"\t"):
+        probe += 1
+    if data[probe : probe + 2] == b"\r\n":
+        start = probe + 2
+    elif data[probe : probe + 1] in (b"\n", b"\r"):
+        start = probe + 1
     end = data.find(b"endstream", start)
     if end < 0:
         return None, len(data)
@@ -632,92 +775,254 @@ def _locate_stream_body(data: bytes, keyword_end: int) -> tuple[bytes | None, in
     return data[start : max(body_end, start)], end + len(b"endstream")
 
 
-def _match_dict_start(data: bytes, close: int, floor: int) -> int | None:
-    """The offset of the `<<` that matches the `>>` at `close`, or None.
+def _skip_literal_string(data: bytes, index: int, stop: int) -> int | None:
+    """The offset just past the literal string whose `(` precedes `index`.
 
-    Walks backwards counting nesting, so a stream dictionary carrying a nested
-    `/DecodeParms << … >>` resolves to its own opening rather than the inner
-    one. Bounded by `floor`.
+    PDF literal strings nest their parentheses and escape with `\\`, so neither
+    `bytes.find` nor a non-greedy regex can find the end of one. ``None`` means
+    the string does not end before `stop`, which is how a region whose floor
+    landed *inside* a string announces itself instead of being misread.
     """
-    depth = 0
-    index = close
-    while index >= floor:
-        pair = data[index : index + 2]
-        if pair == b">>":
+    depth = 1
+    position = index
+    while position < stop:
+        match = _PDF_STRING_EVENT.search(data, position, stop)
+        if match is None:
+            return None
+        position = match.end()
+        byte = match.group()
+        if byte == b"\\":
+            position += 1
+        elif byte == b"(":
             depth += 1
-            index -= 2
-        elif pair == b"<<":
+        else:
             depth -= 1
             if depth == 0:
-                return index
-            index -= 2
-        else:
-            index -= 1
+                return position
     return None
 
 
-def _stream_dict_tokens(data: bytes, keyword_start: int) -> list[bytes]:
-    """The tokens of the dictionary belonging to the `stream` at `keyword_start`.
+def _skip_comment(data: bytes, index: int, stop: int) -> int:
+    """The offset just past the comment starting at `index` (`%` to end of line)."""
+    match = _PDF_EOL.search(data, index, stop)
+    return stop if match is None else match.end()
 
-    Empty when there is none to be found: a dictionary further away than
-    :data:`_PDF_MAX_DICT_BYTES`, one whose `>>` cannot be matched, or anything
-    other than whitespace sitting between `>>` and the keyword. A stream whose
-    dictionary is unknown is not known to claim Flate and is not known to be an
-    `/ObjStm`, so its body is skipped rather than inflated.
+
+def _lex_stream_dict(data: bytes, floor: int, stop: int) -> tuple[int, list[Any]] | None:
+    """``(start, items)`` for the dictionary that closes exactly at ``stop - 2``.
+
+    A forward, non-recursive tokenizer over ``data[floor:stop]`` that knows the
+    four things a backwards `<<`/`>>` walk cannot: literal strings (nested and
+    escaped), hex strings, comments, and the difference between a dictionary and
+    an array. `items` is the **top level** of that dictionary in order, with
+    every nested dictionary, array, string and comment reduced to one item, so
+    the alternation of :func:`_dict_entries` reads real keys and real values.
+
+    ``None`` is "this gate does not know what it is looking at" and is always a
+    refusal, never a skip: an unbalanced `>>`, a string or comment that does not
+    end, a stray delimiter, a token budget reached, or a dictionary that does
+    not end exactly where the `stream` keyword says it does. The floor can land
+    mid-token — it is the end of the previous body or a fixed window back — and
+    every way that goes wrong lands here.
     """
-    floor = max(0, keyword_start - _PDF_MAX_DICT_BYTES)
+    stack: list[tuple[bool, list[Any]]] = []
+    closed: tuple[int, list[Any], int] | None = None
+    start = -1
+    used = 0
+    index = floor
+    while index < stop:
+        byte = data[index]
+        if byte in _PDF_WHITESPACE_SET:
+            index += 1
+            continue
+        if byte == 0x25:  # '%' — a comment runs to the end of its line
+            index = _skip_comment(data, index, stop)
+            continue
+        if byte == 0x3C and data[index + 1 : index + 2] == b"<":  # '<<'
+            if not stack:
+                start, used = index, 0
+            stack.append((True, []))
+            index += 2
+        elif byte == 0x5B:  # '['
+            if not stack:
+                used = 0
+            stack.append((False, []))
+            index += 1
+        elif byte == 0x3E:  # '>'
+            if data[index + 1 : index + 2] != b">" or not stack or not stack[-1][0]:
+                return None
+            _, items = stack.pop()
+            index += 2
+            if not stack:
+                closed, used = (start, items, index), 0
+                continue
+            stack[-1][1].append(_PDF_DICT_ITEM)
+        elif byte == 0x5D:  # ']'
+            if not stack or stack[-1][0]:
+                return None
+            _, items = stack.pop()
+            index += 1
+            if not stack:
+                used = 0
+                continue
+            stack[-1][1].append(items)
+        elif byte == 0x28:  # '(' — a literal string
+            end = _skip_literal_string(data, index + 1, stop)
+            if end is None:
+                return None
+            index = end
+            if stack:
+                stack[-1][1].append(_PDF_STRING_ITEM)
+        elif byte == 0x3C:  # '<' — a hex string
+            end = data.find(b">", index + 1, stop)
+            if end < 0:
+                return None
+            index = end + 1
+            if stack:
+                stack[-1][1].append(_PDF_STRING_ITEM)
+        elif byte == 0x2F:  # '/' — a name
+            name = _PDF_NAME.match(data, index, stop)
+            if name is None:  # unreachable: the regex accepts an empty name
+                return None
+            index = name.end()
+            if stack:
+                stack[-1][1].append(name.group())
+        else:
+            run = _PDF_REGULAR_RUN.match(data, index, stop)
+            if run is None:  # ')', '{' or '}': the region is not what it seems
+                return None
+            index = run.end()
+            if stack:
+                stack[-1][1].append(run.group())
+        used += 1
+        if used > _PDF_MAX_DICT_ITEMS:
+            return None
+    if stack or closed is None:
+        return None
+    start, items, end = closed
+    if end != stop:
+        return None
+    return start, items
+
+
+def _dict_entries(items: list[Any]) -> dict[bytes, Any] | None:
+    """One dictionary's `{decoded key: value}`, or None when it is ambiguous.
+
+    PDF dictionaries alternate key and value, so this counts rather than
+    searches: a `/Filter` sitting in *value* position belongs to the key before
+    it and is not this dictionary's filter. An indirect reference is three
+    tokens that are one value, which is the one place the alternation needs to
+    know about the object grammar.
+
+    ``None`` — an odd number of items, a non-name in key position, a malformed
+    escape or a **duplicate key** — is a refusal. A duplicate key has no defined
+    value, and "the first one wins" is exactly the reading a hidden second
+    `/Type` relies on.
+    """
+    entries: dict[bytes, Any] = {}
+    index = 0
+    count = len(items)
+    while index < count:
+        key = items[index]
+        if not isinstance(key, bytes) or not key.startswith(b"/"):
+            return None
+        name = _decode_pdf_name(key[1:])
+        if name is None:
+            return None
+        index += 1
+        if index >= count:
+            return None
+        value = items[index]
+        if (
+            isinstance(value, bytes)
+            and _PDF_INTEGER.fullmatch(value)
+            and index + 2 < count
+            and isinstance(items[index + 1], bytes)
+            and _PDF_INTEGER.fullmatch(items[index + 1])
+            and items[index + 2] == b"R"
+        ):
+            value, index = _PDF_INDIRECT_ITEM, index + 3
+        else:
+            index += 1
+        if name in entries:
+            return None
+        entries[name] = value
+    return entries
+
+
+def _only_whitespace_and_comments(gap: bytes) -> bool:
+    """True when `gap` holds nothing but whitespace and whole comments.
+
+    What may legally sit between a dictionary's `>>` and its `stream` keyword. A
+    comment there is ordinary PDF syntax, so it is accepted rather than treated
+    as "something else is in the way".
+    """
+    index = 0
+    length = len(gap)
+    while index < length:
+        byte = gap[index]
+        if byte in _PDF_WHITESPACE_SET:
+            index += 1
+        elif byte == 0x25:  # '%'
+            end = _PDF_EOL.search(gap, index)
+            if end is None:  # the comment would swallow the keyword itself
+                return False
+            index = end.end()
+        else:
+            return False
+    return True
+
+
+def _dict_close_before(data: bytes, keyword_start: int, floor: int) -> int | None:
+    """The `>>` this `stream` keyword follows, or None if it follows none.
+
+    This is the whole genuineness rule, and it is deliberately the simplest one
+    that cannot mistake a real stream for a fake: **a stream keyword is genuine
+    when a `>>` sits in front of it with nothing but whitespace and comments
+    between.** A stream's dictionary always closes immediately before its
+    keyword, and `rfind` returns the *last* `>>` before it, so a well-formed
+    stream can never be judged fake — only the other way round, which fails
+    closed. The word `stream` in a literal string or a page's text has no `>>`
+    in front of it and is skipped as one word (never as a body), so a genuine
+    stream after it is still inspected.
+    """
     close = data.rfind(b">>", floor, keyword_start)
     if close < 0:
-        return []
-    if data[close + 2 : keyword_start].strip(_PDF_WHITESPACE):
-        return []
-    start = _match_dict_start(data, close, floor)
-    if start is None:
-        return []
-    return _PDF_DICT_TOKEN.findall(data[start : close + 2])
+        return None
+    if not _only_whitespace_and_comments(data[close + 2 : keyword_start]):
+        return None
+    return close
 
 
-def _dict_value_tokens(tokens: list[bytes], key: bytes) -> list[bytes]:
-    """The few tokens following the first `/key` in `tokens`.
-
-    Names are compared decoded, so `/F#69lter` is `/Filter`. The search is not
-    depth-aware: a `/Filter` inside a nested dictionary would be read as the
-    stream's own. That is deliberate and safe in one direction only — every way
-    this can misread a filter ends in a refusal, never in an uninspected stream
-    (see :func:`_scan_pdf_streams`).
-    """
-    for index, token in enumerate(tokens):
-        if token.startswith(b"/") and _decode_pdf_name(token[1:]) == key:
-            return tokens[index + 1 : index + 5]
-    return []
-
-
-def _claims_flate(tokens: list[bytes]) -> bool:
-    """True only when `/Filter` is exactly FlateDecode, bare or as `[/FlateDecode]`.
+def _claims_flate(entries: dict[bytes, Any]) -> bool:
+    """True only when `/Filter` is Flate, bare or as a one-element array.
 
     A filter chain, an unknown filter, an indirect reference (`5 0 R`) and an
     absent `/Filter` all answer False: this gate inflates what it is certain
-    about and refuses the `/ObjStm`s it is not.
+    about, refuses the `/ObjStm`s it is not, and leaves the accounting of
+    :func:`_scan_pdf` to catch a Flate name no dictionary here claimed.
     """
-    value = _dict_value_tokens(tokens, b"Filter")
-    if not value:
-        return False
-    if value[0].startswith(b"/"):
-        return _decode_pdf_name(value[0][1:]) == b"FlateDecode"
-    if value[0] == b"[":
+    value = entries.get(b"Filter")
+    if isinstance(value, bytes) and value.startswith(b"/"):
+        return _decode_pdf_name(value[1:]) in _PDF_FLATE_NAMES
+    if isinstance(value, list):
         return (
-            len(value) >= 3
-            and value[1].startswith(b"/")
-            and _decode_pdf_name(value[1][1:]) == b"FlateDecode"
-            and value[2] == b"]"
+            len(value) == 1
+            and isinstance(value[0], bytes)
+            and value[0].startswith(b"/")
+            and _decode_pdf_name(value[0][1:]) in _PDF_FLATE_NAMES
         )
     return False
 
 
-def _is_object_stream(tokens: list[bytes]) -> bool:
-    """True when the dictionary declares `/Type /ObjStm`."""
-    value = _dict_value_tokens(tokens, b"Type")
-    return bool(value) and value[0].startswith(b"/") and _decode_pdf_name(value[0][1:]) == b"ObjStm"
+def _is_object_stream(entries: dict[bytes, Any]) -> bool:
+    """True when the dictionary declares `/Type /ObjStm` as its own top-level entry."""
+    value = entries.get(b"Type")
+    return (
+        isinstance(value, bytes)
+        and value.startswith(b"/")
+        and _decode_pdf_name(value[1:]) == b"ObjStm"
+    )
 
 
 def _inflate_and_scan(body: bytes, found: _NameFindings, total: int) -> int:
@@ -727,23 +1032,31 @@ def _inflate_and_scan(body: bytes, found: _NameFindings, total: int) -> int:
     fail — a zlib error, a truncated stream, the per-file 50 MiB budget, a ratio
     strictly over 100:1 — is `PDF_UNINSPECTABLE`, because "parsed as much as we
     could" is exactly what §4.2 refuses to do.
+
+    Two details the bounds live or die by.
+
+    * **The budget is inclusive.** `max_length` is one byte *past* the room left,
+      so a stream whose last byte is the 52 428 800th produces it, reaches `eof`
+      and is accepted, while the next byte takes the total over the bound and is
+      refused. Clamping to the room instead refuses a file that is exactly at the
+      budget, because zlib may need one more call to see its own end-of-stream.
+    * **The ratio's denominator is what zlib consumed**, which is the body less
+      `unused_data` — never `len(body)`. Bytes after the end of the deflate data
+      are not compression, and counting them would let any bomb buy its way under
+      the cap by padding its own body.
     """
     scanner = _ChunkNameScanner(found)
     decompressor = zlib.decompressobj()
     pending = body
     produced = 0
-    ratio_cap = PDF_MAX_INFLATE_RATIO * len(body)
     try:
         while pending and not decompressor.eof:
             room = PDF_MAX_INFLATED_BYTES - total
-            if room <= 0:
-                raise _pdf_uninspectable()
-            chunk = decompressor.decompress(pending, min(_PDF_INFLATE_CHUNK, room))
+            chunk = decompressor.decompress(pending, min(_PDF_INFLATE_CHUNK, room + 1))
             pending = decompressor.unconsumed_tail
             produced += len(chunk)
             total += len(chunk)
-            # Strictly greater: exactly 100:1 is inside the bound.
-            if produced > ratio_cap:
+            if total > PDF_MAX_INFLATED_BYTES:
                 raise _pdf_uninspectable()
             scanner.feed(chunk)
     except zlib.error:
@@ -751,36 +1064,98 @@ def _inflate_and_scan(body: bytes, found: _NameFindings, total: int) -> int:
         raise _pdf_uninspectable() from None
     if not decompressor.eof:
         raise _pdf_uninspectable()
+    consumed = len(body) - len(decompressor.unused_data) - len(pending)
+    # Strictly greater: exactly 100:1 is inside the bound.
+    if consumed <= 0 or produced > PDF_MAX_INFLATE_RATIO * consumed:
+        raise _pdf_uninspectable()
     scanner.finish()
     return total
 
 
-def _scan_pdf_streams(data: bytes, found: _NameFindings) -> None:
-    """§4.2 steps 3-5: inflate every FlateDecode stream and scan the output.
+def _classify_stream_dict(
+    data: bytes, floor: int, close: int
+) -> tuple[int, dict[bytes, Any]] | None:
+    """``(dict_start, entries)`` for the dictionary closing at `close`, or None."""
+    lexed = _lex_stream_dict(data, floor, close + 2)
+    if lexed is None:
+        return None
+    start, items = lexed
+    entries = _dict_entries(items)
+    if entries is None:
+        return None
+    return start, entries
 
-    Linear and iterative: each `stream` keyword is found with `bytes.find`, its
-    body is skipped in one jump, and nothing is recursed into or held. A
-    `/ObjStm` this gate cannot inflate — no filter, another filter, a chain, an
-    indirect reference — is refused outright, which is the whole of step 5.
+
+def _scan_pdf_streams(data: bytes, found: _NameFindings) -> list[tuple[int, int]]:
+    """§4.2 steps 3-5: classify every stream, inflate every Flate one, scan it.
+
+    Returns the ``[start, end)`` byte ranges this scan accounted for — each one
+    a classified dictionary and the body behind it — which :func:`_scan_pdf`
+    checks the file's Flate and `/ObjStm` names against.
+
+    Linear and iterative: each `stream` keyword is found with `bytes.find`, the
+    region tokenized for its dictionary begins where the previous body ended, so
+    those regions are disjoint, each body is skipped in one jump, and nothing is
+    recursed into or held. Two refusals, both step 5:
+
+    * a **genuine** stream (one a `>>` closes a dictionary in front of) whose
+      dictionary this gate cannot read — too far away, unbalanced, over the token
+      budget, ambiguous — is `PDF_UNINSPECTABLE`. It used to be skipped, which
+      made "I could not see into it" indistinguishable from "there was nothing
+      to see";
+    * an `/ObjStm` it cannot inflate — no filter, another filter, a chain, an
+      indirect reference — is `PDF_UNINSPECTABLE` as before.
+
+    A keyword no reader would honour is skipped as **one word**, never as a body:
+    jumping to the `endstream` of a stream that was never there would carry the
+    scan over a genuine stream and leave it uninspected.
     """
     total = 0
     position = 0
+    floor = 0
+    accounted: list[tuple[int, int]] = []
     while True:
         keyword = data.find(b"stream", position)
         if keyword < 0:
-            return
+            return accounted
+        keyword_end = keyword + len(b"stream")
         if not _is_pdf_token(data, keyword, len(b"stream")):
-            position = keyword + len(b"stream")
+            position = keyword_end
             continue
-        body, position = _locate_stream_body(data, keyword + len(b"stream"))
-        tokens = _stream_dict_tokens(data, keyword)
-        flate = _claims_flate(tokens)
-        if _is_object_stream(tokens) and not flate:
+        window = max(floor, keyword - _PDF_MAX_DICT_BYTES)
+        close = _dict_close_before(data, keyword, window)
+        if close is None:
+            position = keyword_end
+            continue
+        classified = _classify_stream_dict(data, window, close)
+        if classified is None:
+            raise _pdf_uninspectable()
+        start, entries = classified
+        body, position = _locate_stream_body(data, keyword_end)
+        if body is None:
+            raise _pdf_uninspectable()
+        flate = _claims_flate(entries)
+        if _is_object_stream(entries) and not flate:
             raise _pdf_uninspectable()
         if flate:
-            if body is None:
-                raise _pdf_uninspectable()
             total = _inflate_and_scan(body, found, total)
+        accounted.append((start, position))
+        floor = position
+
+
+def _unaccounted(offsets: list[int], accounted: list[tuple[int, int]]) -> bool:
+    """True when any watched name lies outside every range the scan inspected.
+
+    Both sequences are ascending and the ranges are disjoint, so this is one
+    merge rather than a search per offset.
+    """
+    index = 0
+    for offset in offsets:
+        while index < len(accounted) and accounted[index][1] <= offset:
+            index += 1
+        if index >= len(accounted) or offset < accounted[index][0]:
+            return True
+    return False
 
 
 def _scan_pdf(raw: bytes) -> None:
@@ -791,13 +1166,23 @@ def _scan_pdf(raw: bytes) -> None:
     all, so nothing found afterwards is trustworthy: structure (step 1), then
     `/Encrypt`, then a malformed name escape (step 2), then the bounded inflate
     and everything it cannot see into (steps 3-5), then active content (step 6).
+
+    **The accounting is the backstop on step 5.** Every `/ObjStm`, `/FlateDecode`
+    and `/Fl` in the raw file has to fall inside a dictionary this scan actually
+    classified, or the body behind it. One that does not means a Flate stream or
+    an object stream the gate never inspected — an `/ObjStm` named through
+    `/Type 5 0 R`, a `/Filter` named through an indirect reference, a dictionary
+    whose keyword this scan judged fake — and the answer to "there is something
+    here I did not inspect" is the same refusal as everywhere else in §4.2. The
+    price is a false positive on a benign file that writes one of those names
+    outside a stream dictionary, which is the trade §4.2 already makes.
     """
     if not _PDF_HEADER.match(raw):
         raise DocumentRejected("PDF_MALFORMED")
     if b"%%EOF" not in raw[-_PDF_EOF_WINDOW:]:
         raise DocumentRejected("PDF_MALFORMED")
 
-    found = _NameFindings()
+    found = _NameFindings(watched=[])
     _scan_names(raw, found)
     if found.encrypted:
         raise DocumentRejected("PDF_ENCRYPTED")
@@ -805,7 +1190,9 @@ def _scan_pdf(raw: bytes) -> None:
         raise DocumentRejected("PDF_MALFORMED")
 
     decoded = _NameFindings()
-    _scan_pdf_streams(raw, decoded)
+    accounted = _scan_pdf_streams(raw, decoded)
+    if found.watched and _unaccounted(found.watched, accounted):
+        raise _pdf_uninspectable()
     if decoded.encrypted:
         raise DocumentRejected("PDF_ENCRYPTED")
     if decoded.malformed:
@@ -1156,4 +1543,9 @@ def _compose_member(prefix: str, stem: str, suffix: str, extension: str) -> str:
         extension = ""
         fixed = len((prefix + suffix).encode("utf-8"))
     trimmed = _truncate_text(stem, MAX_MEMBER_NAME_BYTES - fixed).rstrip(" .")
+    # The same final device check the stored name gets. `<revision_no>-` leads
+    # every member name, so no member can resolve to a device whatever the stem
+    # trims to — which is why the `_` has to come from the sanitizer rather than
+    # being left to the prefix, and why this check can only ever confirm it.
+    trimmed = _deviced_stem(trimmed, extension, MAX_MEMBER_NAME_BYTES - fixed + len(extension))
     return _truncate_text(prefix + trimmed + suffix + extension, MAX_MEMBER_NAME_BYTES)
