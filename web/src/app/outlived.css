@@ -1,0 +1,37 @@
+/* The notice a write that outlived its screen leaves behind (OutlivedWrites.tsx).
+
+   Opaque surface with a marker down the inline start, never a tinted
+   background: a translucent error wash is composited *under* the text, and that
+   arithmetic is what took a status chip from 4.65:1 to 3.54:1 on a tinted row.
+   Nothing composites under this text. */
+.outlived { display: grid; gap: var(--sp-2); min-inline-size: 0; }
+/* Clipped rather than `display: none`, which would take the live region out of
+   the accessibility tree and announce nothing. */
+.outlived[data-empty="true"] {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.outlived__item {
+  display: grid;
+  gap: var(--sp-1);
+  justify-items: start;
+  min-inline-size: 0;
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--divider);
+  border-inline-start: 3px solid var(--error);
+  border-radius: var(--r-record);
+  background: var(--surface);
+  font-size: var(--fs-support);
+}
+
+.outlived__message { display: grid; gap: 2px; min-inline-size: 0; color: var(--ink); }
+/* A record title is whatever the person typed, so it wraps anywhere rather than
+   widening the content column: one unbreakable string in a `1fr` track keeps a
+   min-content floor, and that floor is the overflow. */
+.outlived__record { font-weight: 600; overflow-wrap: anywhere; }
+.outlived__hint { color: var(--secondary); }

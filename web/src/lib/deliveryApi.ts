@@ -1078,6 +1078,11 @@ function floorKey(scope: readonly unknown[], object: readonly unknown[]): string
   return JSON.stringify([...scope, ...object]);
 }
 
+/** The visitor scope as one comparable value. */
+function scopeKey(scope: readonly unknown[]): string {
+  return JSON.stringify(scope);
+}
+
 /**
  * Raise the floor to the version a write answered with — the **max** of what is
  * already known and what came back, never a step down. An `ETag`-stripping
@@ -1133,6 +1138,118 @@ export function useVersionFloor(object: readonly unknown[] | null): number | nul
 }
 
 /* -------------------------------------------------------------------------- */
+/* Writes that outlived the screen they were pressed on                        */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * A refusal that arrived for a record the screen has already left.
+ *
+ * Nothing aborts a write, and a retry the person started survives the
+ * navigation that follows it — deliberately, because the request it re-sends is
+ * about the object it was minted for and that object is still there (see
+ * `w5ui-floor-navigation.test.tsx`). What must *not* survive is the report: a
+ * sentence about document 41, or a "Try again" that would re-send 41's request,
+ * has no business on document 42's screen.
+ *
+ * Dropping it silently is the other half of the wrong answer, though — the
+ * person pressed something, it failed, and nobody was told. So the write hook
+ * publishes it here instead: one non-blocking notice on whatever screen the
+ * person is on now, naming the record it was for, with nothing to press.
+ *
+ * Per `QueryClient`, like the version floors, and carrying the read scope it was
+ * published under so a session change cannot show one visitor's failure to the
+ * next.
+ */
+export interface OutlivedWrite {
+  /** Identifies this notice for as long as it is on screen. */
+  id: number;
+  /** The record the request was for, as its own screen named it. */
+  label: string;
+  error: ApiError;
+  /**
+   * The area's own words for this refusal — `deliveryMessage` by default (the
+   * notice applies it), `documentMessage` where the surface passes one.
+   *
+   * Held as the function rather than the finished sentence so the copy tables
+   * stay in the component layer: `errors.ts` imports *this* module, so this
+   * module may not import it back.
+   */
+  describe?: (error: unknown) => { message: string } | null;
+  /** The visitor scope this failure was published under, as a key. */
+  scope: string;
+}
+
+interface OutlivedWrites {
+  held: readonly OutlivedWrite[];
+  listeners: Set<() => void>;
+  next: number;
+}
+
+const OUTLIVED = new WeakMap<QueryClient, OutlivedWrites>();
+
+function outlivedOf(client: QueryClient): OutlivedWrites {
+  let found = OUTLIVED.get(client);
+  if (found === undefined) {
+    found = { held: [], listeners: new Set<() => void>(), next: 1 };
+    OUTLIVED.set(client, found);
+  }
+  return found;
+}
+
+function announceOutlived(store: OutlivedWrites) {
+  for (const listener of Array.from(store.listeners)) listener();
+}
+
+function publishOutlived(store: OutlivedWrites, entry: Omit<OutlivedWrite, "id">) {
+  store.held = [...store.held, { ...entry, id: store.next }];
+  store.next += 1;
+  announceOutlived(store);
+}
+
+/**
+ * The failures waiting to be read, for this visitor, newest last.
+ *
+ * The shell renders them; every delivery screen is inside it, which is what
+ * makes "the current screen" true whichever screen that now is.
+ */
+export function useOutlivedWrites(): readonly OutlivedWrite[] {
+  const client = useQueryClient();
+  const { user, isMocked } = useAuth();
+  const preview = isMocked || user?.isMocked === true;
+  const scope = scopeKey(readScope(DELIVERY_NAMESPACE, user, preview, "projects"));
+  const store = outlivedOf(client);
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      store.listeners.add(listener);
+      return () => {
+        store.listeners.delete(listener);
+      };
+    },
+    [store],
+  );
+  const snapshot = useCallback(() => store.held, [store]);
+  const held = useSyncExternalStore(subscribe, snapshot, snapshot);
+  // Filtered outside the snapshot: `useSyncExternalStore` compares by identity,
+  // and a fresh array per read would never settle.
+  return useMemo(() => held.filter((entry) => entry.scope === scope), [held, scope]);
+}
+
+/** Take one off the screen. The only control the notice carries. */
+export function useDismissOutlivedWrite(): (id: number) => void {
+  const client = useQueryClient();
+  const store = outlivedOf(client);
+  return useCallback(
+    (id: number) => {
+      const next = store.held.filter((entry) => entry.id !== id);
+      if (next.length === store.held.length) return;
+      store.held = next;
+      announceOutlived(store);
+    },
+    [store],
+  );
+}
+
+/* -------------------------------------------------------------------------- */
 /* The write hook                                                              */
 /* -------------------------------------------------------------------------- */
 
@@ -1165,12 +1282,56 @@ interface WriteIntent<V, T> {
   vars: V;
   key: string;
   run: UseDeliveryWriteOptions<V, T>["run"];
+  /**
+   * Which generation of this hook's life the request belongs to, and how its
+   * screen named the record at that moment.
+   *
+   * The generation is what decides whether the answer may be published here at
+   * all; the name is what the notice says when it may not. Both are read as the
+   * request goes out, for the same reason the objects below are: by the time it
+   * answers, this hook may be serving another record entirely.
+   */
+  generation: number;
+  label: string;
   /** The object whose `If-Match` this write names, and whose floor it raises. */
   guarded: readonly unknown[] | null;
   /** The project a refusal of this write is scoped to; `null` for the area. */
   project: number | null;
   /** The reads this write affects, called with the answer once there is one. */
   invalidate: UseDeliveryWriteOptions<V, T>["invalidate"];
+}
+
+/**
+ * The target as the hook holds it, with "nothing is selected" read as *unchanged*.
+ *
+ * A surface that serves a selection names it in the key — the revision a
+ * decision dialog is open on, the task a board is accepting — and between two
+ * selections that member is `null`. That is not a different record: closing a
+ * dialog is not navigating to another one, and the panel notice a refusal left
+ * behind is still about the row it was for. Worse, a refusal can *withdraw the
+ * very action it refused*, which closes the dialog carrying the sentence (§11,
+ * `w6-docs` review2) — if `null` opened a new generation, that refusal would
+ * erase its own explanation.
+ *
+ * So an absent selection keeps the previous one, and only a *different* record
+ * closes the generation. A member is absent when it is `null` or `undefined`;
+ * every other value, `0` included, is a record.
+ */
+function resolveTarget(previous: readonly unknown[], next: readonly unknown[]): readonly unknown[] {
+  if (previous.length !== next.length) return next;
+  return next.map((member, index) => (member === null || member === undefined ? previous[index] : member));
+}
+
+/**
+ * Is this the same record as before?
+ *
+ * Compared by **value**, exactly as a query key is — `deliveryKeys.projects()`
+ * ends in a fresh `{}` of list parameters on every call, and an identity
+ * compared by reference would therefore read as a new record on every render,
+ * open a generation on every render, and loop.
+ */
+function sameTarget(a: readonly unknown[], b: readonly unknown[]): boolean {
+  return a.length === b.length && JSON.stringify(a) === JSON.stringify(b);
 }
 
 /** `projectId` as the options allow it — a value, a function of the variables, or unset. */
@@ -1200,9 +1361,68 @@ export interface WriteFailure {
 }
 export type WriteResult<T> = WriteSuccess<T> | WriteFailure;
 
+/**
+ * The record a write surface is writing to **right now**.
+ *
+ * Required, and the third option required for the same reason `authority` and
+ * `guards` are. These screens are one mounted component per route pattern, so
+ * moving from project 41 to project 42 — or from one selected row to the next —
+ * is a prop change, not a remount: the hook keeps its `status`, its `error` and
+ * its retained intent, and every one of those is a statement about the record
+ * that has just left. Each screen used to answer that for itself by calling
+ * `reset()` at the right moment, and the screens that forgot were found one at a
+ * time. Answering it here is what makes the reset structural: the hook opens a
+ * new generation the moment the identity changes, so no caller can forget.
+ */
+export interface WriteTarget {
+  /**
+   * The record, as key members — `["project", 42]`, `guardKeys.task(…)`, the
+   * selected row's id. Compared member by member; a change is a new generation.
+   *
+   * It must be the **whole** write target, not just the project: where the
+   * surface serves a selection, the selected row belongs in here too. One
+   * mounted screen owns these hooks above its rows, so a decision refused for
+   * task 41, cancelled, and then opened on task 42 put 41's sentence and 41's
+   * "Try again" in 42's dialog — the project never changed.
+   *
+   * A *create* has no row yet, so it names the collection it creates into (the
+   * project), which is the thing navigation changes.
+   *
+   * A member that is `null` or `undefined` means **nothing is selected**, which
+   * is read as *unchanged* rather than as another record: see `resolveTarget`.
+   * Closing a dialog is not navigating, and a refusal that withdraws the action
+   * it refused closes that dialog itself.
+   */
+  key: readonly unknown[];
+  /**
+   * How a notice names that record once the screen has moved on — a title, not
+   * an id, because an id is not a label. Changing it alone is not a new
+   * identity: a refetch that renames a project must not drop a pending write.
+   */
+  label: string;
+}
+
 export interface UseDeliveryWriteOptions<V, T> {
   /** Perform the call. The hook supplies the key; the caller supplies `If-Match`. */
   run: (vars: V, ctx: WriteContext) => Promise<DeliveryResponse<T>>;
+  /**
+   * The record this surface is writing to — see `WriteTarget`.
+   *
+   * Required. A change opens a new generation: the status, the error and the
+   * retained intent's right to publish here all belong to the record that has
+   * gone, and a "Try again" drawn from them would re-send its request under its
+   * `Idempotency-Key` and its `If-Match`, which is not a press the new record's
+   * reader may be invited to make.
+   */
+  identity: WriteTarget;
+  /**
+   * The area's own words for a refusal, for the one notice this hook raises
+   * itself: the one on the screen a failed write outlived (`OutlivedWrite`).
+   *
+   * Unset means `deliveryMessage`, the W5 vocabulary. The documents surfaces
+   * pass `documentMessage`, exactly as they pass it to their `WriteNotice`.
+   */
+  describe?: (error: unknown) => { message: string } | null;
   /**
    * The reads this write affects, relative to the visitor scope. Every write
    * response lacks `allowed_actions`, so a screen may never patch its cache from
@@ -1372,7 +1592,7 @@ export interface DeliveryWrite<V, T> {
  *   with `aria-disabled` cannot double-submit.
  */
 export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): DeliveryWrite<V, T> {
-  const { run, invalidate, onSuccess, projectId, authority, guards, blocked = false, staleAfter, conceals } = options;
+  const { run, invalidate, onSuccess, projectId, authority, guards, blocked = false, staleAfter, conceals, identity, describe } = options;
   const client = useQueryClient();
   const { user, isMocked } = useAuth();
   const preview = isMocked || user?.isMocked === true;
@@ -1403,8 +1623,12 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
    * record's refusal — and, with it, a "Try again" for an intent minted against
    * document 41's version under 41's `Idempotency-Key` — on top of document 42.
    *
-   * `reset()` opens a new generation; a request carries the one it started in
-   * and may only publish into that one. Deliberately the *display* alone: the
+   * `reset()` opens a new generation, and so does a change of `identity` — the
+   * screen no longer has to remember to call it. A request carries the
+   * generation it was minted in and may only publish into that one; a failure
+   * that may not publish here is published as an `OutlivedWrite` instead, so it
+   * is still reported, on the screen that now exists, naming the record it was
+   * for. Deliberately the *display* alone: the
    * refusal handling, the version floor and the invalidation all describe the
    * object the request named, which is still a fact however far the screen has
    * since navigated — the same rule the documents binary read's generation
@@ -1448,9 +1672,55 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
   staleAfterRef.current = staleAfter;
   const concealsRef = useRef(conceals);
   concealsRef.current = conceals;
+  // The name travels with the intent, so the notice a failure raises on another
+  // screen says what this screen called the record while it was here.
+  const labelRef = useRef(identity.label);
+  labelRef.current = identity.label;
+  const describeRef = useRef(describe);
+  describeRef.current = describe;
+
+  /**
+   * The identity change, handled where no caller can forget it.
+   *
+   * During the render that first sees the new record — React's documented
+   * "adjust state while rendering", never an effect, so nothing is ever
+   * committed showing the old record's sentence against the new one. It is the
+   * display alone that goes, exactly as `reset()` drops it: a new generation,
+   * `idle`, no error, no data.
+   *
+   * The retained intent deliberately stays. A retry is the request it always
+   * was — the same target, the same body, the same `If-Match`, the same
+   * `Idempotency-Key` — and `w5ui-floor-navigation.test.tsx` pins that a retry
+   * the person started still completes against the object it named, raising
+   * *that* object's floor. What the new screen may not do is offer that press:
+   * `canRetry` below is false from here on, because the intent belongs to a
+   * generation that has closed.
+   *
+   * The record it compares against is held in **state**, not in a ref, which is
+   * the half of that pattern that is easy to get wrong. React may start a render
+   * and throw it away, and a ref written during one it threw away keeps the
+   * write: the hook would hold the new record while the committed `status` and
+   * `error` still described the old one — stale words on screen that nothing
+   * would clear, because the comparison now says there is nothing to clear.
+   * Through state, the new record and the dropped display commit together or not
+   * at all. `DocumentRecord` pins its open dialog the same way.
+   */
+  const [target, setTarget] = useState(identity.key);
+  const resolvedTarget = resolveTarget(target, identity.key);
+  if (!sameTarget(target, resolvedTarget)) {
+    setTarget(resolvedTarget);
+    /* Re-bumped if this render is discarded and replayed, which is harmless:
+       what a generation has to be is *different*, not consecutive. */
+    generationRef.current += 1;
+    setStatus("idle");
+    setError(null);
+    setData(null);
+  }
 
   const scope = readScope(DELIVERY_NAMESPACE, user, preview, "projects");
   const floors = floorsOf(client);
+  const outlived = outlivedOf(client);
+  const scopeOfWrites = scopeKey(scope);
 
   const refetch = useCallback(
     (keys: readonly (readonly unknown[])[]) => {
@@ -1466,7 +1736,7 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
 
   const perform = useCallback(
     async (intent: WriteIntent<V, T>): Promise<WriteResult<T>> => {
-      const { vars, key, run: send, guarded, project, invalidate: affected } = intent;
+      const { vars, key, run: send, guarded, project, invalidate: affected, generation, label } = intent;
       // A control that keeps focus while pending stays clickable on purpose
       // (aria-disabled, not disabled), so the refusal lives here.
       if (pendingRef.current) return { ok: false, error: inFlight(), unknown: false };
@@ -1491,10 +1761,10 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
       }
       pendingRef.current = true;
       intentRef.current = intent;
-      // Captured as the request goes out, not read back at the end: that is the
-      // whole point — by the time it settles, `generationRef` may belong to the
-      // record that replaced this one.
-      const generation = generationRef.current;
+      // The generation the *intent* was minted in, not the one this attempt
+      // starts in: that is the whole point — by the time it settles,
+      // `generationRef` may belong to the record that replaced this one, and a
+      // retry of a request minted before the move is still about the old one.
       const superseded = () => generation !== generationRef.current;
       setStatus("pending");
       setError(null);
@@ -1542,7 +1812,8 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
         // from it offers 42's reader a re-send of 41's request — 41's version,
         // under 41's key — which is not a press 42's screen may invite.
         // Everything below still runs: see `generationRef`.
-        if (!superseded()) {
+        const outlivedScreen = superseded();
+        if (!outlivedScreen) {
           setError(apiError);
           setStatus("error");
         }
@@ -1562,7 +1833,29 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
         // looks the object up is not about the object, and burying the records
         // takes the sentence explaining it off the screen with them.
         if (concealsRef.current?.(apiError) !== false && refusalRef.current(apiError, project, { aggregates: true })) {
+          // Nothing is published for a refusal that was *handled*: a 401 ends
+          // the session and a 403/404 replaces the refused records with their
+          // own state, so the person is already being told — on this screen, by
+          // the screen. A second notice naming a record they may not see would
+          // be the one claim this module has no standing to make.
           return { ok: false, error: apiError, unknown: false };
+        }
+        /**
+         * The screen this failure belongs to is gone, so nobody has been told.
+         *
+         * `setError` above was refused for the right reason and the retry gate
+         * with it; dropping the fact as well would be a write that failed in
+         * silence. One non-blocking notice on whatever screen the person is on
+         * now, naming the record it was for, with nothing to press — the press
+         * it could offer re-sends another record's request.
+         */
+        if (outlivedScreen) {
+          publishOutlived(outlived, {
+            label,
+            error: apiError,
+            describe: describeRef.current,
+            scope: scopeOfWrites,
+          });
         }
         // 412/428 mean the record moved on: refetch so the screen stops showing
         // the version the write was refused for. A refusal the server answered
@@ -1586,7 +1879,7 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
     // are the visitor identity, and a session change has to rewrite the key a
     // floor is published under.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [refetch, floors, ...scope],
+    [refetch, floors, outlived, ...scope],
   );
 
   /**
@@ -1601,6 +1894,8 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
         vars,
         key: newIdempotencyKey(),
         run: runRef.current,
+        generation: generationRef.current,
+        label: labelRef.current,
         guarded: guardsRef.current(vars),
         project: projectOfWrite(projectIdRef.current, vars),
         invalidate: invalidateRef.current,
@@ -1636,7 +1931,15 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
    * same tick as the `status`/`error` change that caused this render, so there
    * is no state this could be a frame behind.
    */
-  const canRetry = !blocked && intentRef.current !== null && isActionLive(authority(intentRef.current.vars));
+  const canRetry =
+    !blocked &&
+    intentRef.current !== null &&
+    // The intent outlives an identity change on purpose — the request it holds
+    // is still about the record it named — but the *offer* does not travel with
+    // it. A Try again on project 42 that re-sends project 41's `PATCH` under
+    // 41's key is not a press 42's reader may be invited to make.
+    intentRef.current.generation === generationRef.current &&
+    isActionLive(authority(intentRef.current.vars));
 
   return {
     status,

@@ -21,6 +21,7 @@ import { useTheme } from "./theme";
 import { crumbTitle, useCrumbTitlesRevision } from "./crumbTitles";
 import { BubbleField } from "./BubbleField";
 import { MobileMenu } from "./MobileMenu";
+import { OutlivedWriteNotices } from "./OutlivedWrites";
 import { canReadArea } from "../lib/areas";
 import type { AreaKey } from "../lib/types";
 import { useAuth } from "../lib/auth";
@@ -376,6 +377,14 @@ export function AppShell({ mobileMenuTrigger }: AppShellProps) {
               ))}
             </nav>
           ) : null}
+
+          {/* A write whose screen the person has already left. Nothing aborts a
+              write, so its refusal can land after the record it was for is
+              gone: the write hook may not publish that onto the record which
+              replaced it, and dropping it would be a failure in silence. It is
+              reported here instead — once, above whichever screen is current,
+              naming the record, with no retry to press. */}
+          <OutlivedWriteNotices />
 
           {/* Auth feedback is not rendered here: a failed sign-out drops to
               the loading gate while GET /session reconciles, which unmounts
