@@ -58,6 +58,7 @@ import type {
   SchemaTaskRefs,
 } from "@contracts/api";
 import { AUTH_STATE_HEADER_NAME, ApiError, apiFetch, parseETagVersion } from "./api";
+import type { ApiMeta } from "./types";
 import type { ReadNamespace } from "./readNamespaces";
 import { readScope, useRefusalHandler, useScopedQuery } from "./w3Api";
 import { useAuth } from "./auth";
@@ -122,8 +123,26 @@ export const TASK_STATUSES = ["todo", "in_progress", "in_review", "accepted"] as
  * the authority rule. `resolveAction` in the shared UI builds its three-way
  * visibility on top of this, so the button and the handler cannot disagree.
  */
-export function isActionLive(state: ActionState | undefined | null): boolean {
+export function isActionLive(state: ActionLike | undefined | null): boolean {
   return !!state && state.authorized && state.eligible !== false;
+}
+
+/**
+ * An `ActionState` by shape rather than by generated name.
+ *
+ * The contract's `ActionState` types `reason` as a `DeliveryErrorCode`, which is
+ * the enum the backend has *already* published — and W6's documents refusals
+ * (`SELF_APPROVAL_FORBIDDEN`, `REVISION_NOT_LATEST`, the rest of plan §5.2) are
+ * not in it yet, so a documents `allowed_actions` is the same three fields with
+ * a wider `reason`. Everything that renders authority reads exactly those three
+ * fields and treats the reason as an opaque code, so the predicate, the
+ * resolver and `ActionButton` take the shape; `ActionState` and the documents
+ * module's own are both assignable to it, and neither has to be converted.
+ */
+export interface ActionLike {
+  authorized: boolean;
+  eligible: boolean | null;
+  reason: string | null;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -169,6 +188,18 @@ function timedOut(path: string): ApiError {
 
 export interface DeliveryResponse<T> {
   data: T;
+  /**
+   * The envelope's own `meta`.
+   *
+   * Every delivery read answers `{data, meta, error}` and most routes put
+   * nothing in `meta`, so this was dropped on the floor until W6: the documents
+   * list and detail carry `meta.limits` (plan §5.0), which is where a client
+   * reads the upload caps it pre-checks against. Typed `ApiMeta` rather than a
+   * shape, because `Envelope.meta` is `dict[str, Any]` in the contract and
+   * generates as an index signature — the documents module validates what it
+   * reads out of it at runtime.
+   */
+  meta: ApiMeta;
   /** The object's `version`, read off `ETag`, or null when the route sends none. */
   version: number | null;
   /** The server replayed a stored idempotency receipt rather than writing again. */
@@ -181,6 +212,15 @@ interface CallOptions {
   json?: unknown;
   /** Raw bytes with their own media type — the icon PUT, which is not JSON. */
   binary?: { body: BodyInit; contentType: string };
+  /**
+   * A `multipart/form-data` body — the documents upload routes (plan §5.4).
+   *
+   * Deliberately *not* given a `Content-Type`: the boundary is the browser's to
+   * choose, and naming the media type here would send a header whose boundary
+   * does not match the body. `apiFetch` only defaults `Content-Type` for a
+   * string body, so a `FormData` passes through untouched.
+   */
+  form?: FormData;
   /** The guarded object's version. Sent as a quoted `If-Match`. */
   ifMatch?: number | null;
   idempotencyKey?: string | null;
@@ -194,8 +234,8 @@ interface CallOptions {
  * React Query's unmount/cancel aborts keep their own reason: an unmount abort
  * is not a timeout, and only our deadline is re-raised as one.
  */
-async function call<T>(path: string, options: CallOptions = {}): Promise<DeliveryResponse<T>> {
-  const { method = "GET", json, binary, ifMatch, idempotencyKey, signal, shape } = options;
+export async function call<T>(path: string, options: CallOptions = {}): Promise<DeliveryResponse<T>> {
+  const { method = "GET", json, binary, form, ifMatch, idempotencyKey, signal, shape } = options;
   const controller = new AbortController();
   const forwardAbort = () => controller.abort(signal?.reason);
   signal?.throwIfAborted();
@@ -218,13 +258,14 @@ async function call<T>(path: string, options: CallOptions = {}): Promise<Deliver
     const response = await apiFetch<T>(`${BASE}${path}`, {
       method,
       headers,
-      body: binary ? binary.body : json === undefined ? undefined : JSON.stringify(json),
+      body: form ?? (binary ? binary.body : json === undefined ? undefined : JSON.stringify(json)),
       signal: controller.signal,
       eagerErrorStatuses: method === "GET" ? EAGER_REFUSAL_STATUSES : undefined,
     });
     shape?.(response.data);
     return {
       data: response.data,
+      meta: response.meta,
       version: parseETagVersion(response.headers),
       replayed: response.headers.get("idempotency-replayed") !== null,
     };
@@ -672,6 +713,14 @@ export const deliveryKeys = {
   task: (projectId: number, taskId: number) => ["task", projectId, taskId] as const,
   reviews: (params: Record<string, unknown> = {}) => ["reviews", params] as const,
   icon: (projectId: number) => ["icon", projectId] as const,
+  /* W6 documents. Keyed `[family, projectId, …]` like every other
+     project-scoped read, so `projectOfKey` narrows a refusal to this project
+     without a second mechanism. */
+  documents: (projectId: number, params: Record<string, unknown> = {}) =>
+    ["documents", projectId, params] as const,
+  document: (projectId: number, documentId: number) => ["document", projectId, documentId] as const,
+  revisions: (projectId: number, documentId: number, params: Record<string, unknown> = {}) =>
+    ["revisions", projectId, documentId, params] as const,
 };
 
 /** Everything under one project — what a project-scoped write invalidates. */
@@ -690,6 +739,13 @@ export function projectReadKeys(projectId: number): readonly (readonly unknown[]
     ["tasks", projectId],
     ["task", projectId],
     deliveryKeys.icon(projectId),
+    // W6: a documents write bumps the document's own `version` and the project
+    // activity, and a project write can change who may read documents at all —
+    // so the families travel together, by prefix (the filter, the page and the
+    // document id are part of the key and all of them are now unverified).
+    ["documents", projectId],
+    ["document", projectId],
+    ["revisions", projectId],
     ["projects"],
     ["reviews"],
   ];
@@ -709,6 +765,9 @@ export const DELIVERY_NAMESPACE: ReadNamespace = "w5";
  */
 const PROJECT_SCOPED_READS = new Set([
   "project", "progress", "milestones", "members", "member-candidates", "activity", "tasks", "task", "icon",
+  // W6 documents: every documents read is one project's, and a 404 on one of
+  // them is the generic "no access or no such project" for *that* project.
+  "documents", "document", "revisions",
 ]);
 
 /** The project a cache key is about, or null when the key spans projects. */
@@ -769,8 +828,17 @@ export function useDeliveryRefusal() {
     handle(error, typeof projectId === "number" ? withinProject(projectId, scope.aggregates) : undefined);
 }
 
-/** One delivery read. `enabled=false` asks nothing at all. */
-function useDeliveryQuery<T>(
+/**
+ * One delivery read. `enabled=false` asks nothing at all.
+ *
+ * Exported so the W6 documents module keys its reads through the *same*
+ * concealment, project-scoping and burial machinery rather than opening a
+ * second read family beside it: a 401 buries the `"w5"` namespace, a 403/404
+ * buries only the refused project, and the tab-return revalidation already
+ * knows that namespace. A documents read registered any other way would be the
+ * one nobody re-asks.
+ */
+export function useDeliveryQuery<T>(
   key: readonly unknown[],
   fetcher: (signal: AbortSignal) => Promise<DeliveryResponse<T>>,
   enabled = true,
@@ -789,6 +857,8 @@ function useDeliveryQuery<T>(
     data: query.data?.data,
     /** The `ETag` version of the object this read returned, for the next write. */
     version: query.data?.version ?? null,
+    /** The envelope's `meta` — where `meta.limits` travels (plan §5.0). */
+    meta: query.data?.meta,
   };
 }
 
@@ -960,6 +1030,15 @@ export const guardKeys = {
   task: (projectId: number, taskId: number) => ["task", projectId, taskId] as const,
   milestone: (projectId: number, milestoneId: number) => ["milestone", projectId, milestoneId] as const,
   member: (projectId: number, memberId: number) => ["member", projectId, memberId] as const,
+  /**
+   * The document row. Every W6 *update* — a new revision, a decision, a restore,
+   * archive and unarchive — is guarded on `delivery_documents.version` and bumps
+   * it by the CAS of plan §10, including the writes whose response describes a
+   * revision or an approval rather than the document. One guarded object, so one
+   * floor: a decision landing is exactly what a restore pressed a moment later
+   * must not pin the version of.
+   */
+  document: (projectId: number, documentId: number) => ["document", projectId, documentId] as const,
 };
 
 /**
@@ -1169,7 +1248,7 @@ export interface UseDeliveryWriteOptions<V, T> {
    * `ActionState` the button is rendered from. Then the button and the handler
    * can only ever agree.
    */
-  authority: (vars: V) => ActionState | undefined | null;
+  authority: (vars: V) => ActionLike | undefined | null;
   /**
    * The object this write's `If-Match` guards — `guardKeys.task(…)` and
    * friends — or `null` for a write that guards nothing (a create).

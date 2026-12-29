@@ -132,11 +132,12 @@ describe("routes", () => {
     renderRoute("/projects/12");
     await screen.findByRole("heading", { level: 1 });
     const tabs = screen.getByRole("navigation", { name: "Project sections" });
-    for (const label of ["Overview", "Work", "Milestones", "Activity"]) {
+    // Documents joined the rail in W6 (plan §5.3); this list used to stop at
+    // "Activity" and assert the tab's absence, true only while the documents
+    // API was Spec-only.
+    for (const label of ["Overview", "Work", "Milestones", "Documents", "Activity"]) {
       expect(within(tabs).getByRole("link", { name: label })).toBeInTheDocument();
     }
-    // No Documents tab: the documents API does not exist in this build.
-    expect(within(tabs).queryByRole("link", { name: "Documents" })).toBeNull();
   });
 
   it("answers an unusable project id with the generic not-found, asking nothing", async () => {

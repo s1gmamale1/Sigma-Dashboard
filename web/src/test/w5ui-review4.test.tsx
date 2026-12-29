@@ -235,7 +235,7 @@ describe("useDeliveryWrite refuses a write the server no longer offers", () => {
     );
   }
 
-  const ok = <T,>(data: T): DeliveryResponse<T> => ({ data, version: 7, replayed: false });
+  const ok = <T,>(data: T): DeliveryResponse<T> => ({ data, meta: {}, version: 7, replayed: false });
   const unavailable = () => new ApiError("Service unavailable", { status: 503, code: "api_error" });
 
   /** The hook under one mutable `ActionState`, which is what a refetch changes. */

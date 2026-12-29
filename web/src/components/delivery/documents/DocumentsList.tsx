@@ -1,0 +1,417 @@
+/**
+ * The Documents tab — `GET /projects/{id}/documents` (plan §5.3).
+ *
+ * One dense table of the project's documents, each row a title that opens the
+ * record, the stored file, where its history stands and what the latest
+ * revision's decision is. Every control on it is rendered from the server's own
+ * `allowed_actions` — `document.create` and `documents.export` off the
+ * collection, `document.archive`/`unarchive`/`export` off the row, and
+ * `revision.download` off the row's `latest_revision` — and never from a role
+ * (§5.2, §6).
+ *
+ * Writes carry the headers §5.3 fixes and nothing else: a create takes
+ * `Idempotency-Key` and **no** `If-Match` (§1.4), archive and unarchive take
+ * `If-Match` on the document's own `version` with the key optional. Every write
+ * refetches the project's reads afterwards, because a write body carries no
+ * `allowed_actions` (§5.0).
+ *
+ * At ≤ 860 px this screen is read-only (§5.8, D10): the list, the approval state
+ * and a single-revision download, with upload, archive, unarchive and both
+ * exports rendering no control at all — not hidden with CSS, which would leave
+ * them in the tab order.
+ */
+import { useMemo, useState } from "react";
+import { Link } from "react-router-dom";
+
+import {
+  guardKeys,
+  projectReadKeys,
+  useDeliveryWrite,
+  useVersionFloor,
+} from "../../../lib/deliveryApi";
+import { documentsApi, readLimits, useProjectDocuments } from "../../../lib/documentsApi";
+import type {
+  DocumentList,
+  DocumentOrder,
+  DocumentRead,
+  DocumentWithRevision,
+  DocumentOnly,
+} from "../../../lib/documentTypes";
+import { formatTimestamp } from "../../w3/primitives";
+import {
+  ActionButton,
+  DraftWaiting,
+  Pagination,
+  countLabel,
+  draftRefresh,
+  useCloseWhenReadOnly,
+  useLastValidPage,
+  useMobileReadOnly,
+  useSupersededWait,
+} from "../shared";
+import { Panel, ScreenState, WriteNotice } from "../project/parts";
+import { UploadDialog } from "./dialogs";
+import { documentMessage } from "./errors";
+import { ArchivedChip, DecisionChip, StoredFile, historyText, latestRevisionText } from "./parts";
+import { useAttachment } from "./useAttachment";
+import "./documents.css";
+
+/** `limit` 1–100, default 50 (§5.0). 25 is this screen's page. */
+const PAGE = 25;
+
+const ORDERS: { value: DocumentOrder; label: string }[] = [
+  { value: "-updated_at", label: "Recently updated" },
+  { value: "title", label: "Title" },
+  { value: "created_at", label: "Oldest first" },
+];
+
+export interface ProjectDocumentsProps {
+  projectId: number;
+}
+
+export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
+  const [offset, setOffset] = useState(0);
+  const [order, setOrder] = useState<DocumentOrder>("-updated_at");
+  const [includeArchived, setIncludeArchived] = useState(false);
+  const params = useMemo(
+    () => ({ limit: PAGE, offset, order, include_archived: includeArchived }),
+    [offset, order, includeArchived],
+  );
+  const documents = useProjectDocuments(projectId, params);
+  /* `meta.limits` (§5.0) travels on this read and the detail read only. A
+     `meta` that is absent or malformed reads as `null`, which switches the
+     client pre-checks off rather than inventing a limit. */
+  const limits = readLimits(documents.meta);
+  const readOnly = useMobileReadOnly();
+  const [creating, setCreating] = useState(false);
+  useCloseWhenReadOnly(readOnly, () => setCreating(false));
+  useLastValidPage({ offset, limit: PAGE, total: documents.data?.total, onOffsetChange: setOffset });
+
+  const rows = documents.data?.items;
+  const liveRow = (documentId: number) => rows?.find((item) => item.id === documentId);
+
+  /**
+   * The row this screen last wrote to, and whether the list has caught up.
+   *
+   * A landed archive bumps `version` and is *invalidated*, not patched, so for
+   * the length of the refetch this row reads one version behind the server — and
+   * a second press in that window would send the validator its own write
+   * replaced and collect a 412 nobody else caused. One id at a time, because one
+   * press at a time is what a person makes, and `useVersionFloor` is a hook that
+   * cannot be called per row.
+   */
+  const [acting, setActing] = useState<number | null>(null);
+  const actingRow = acting === null ? null : liveRow(acting) ?? null;
+  const wait = useSupersededWait({
+    record: actingRow,
+    floor: useVersionFloor(acting === null ? null : guardKeys.document(projectId, acting)),
+    versionOf: (row: DocumentRead) => row.version,
+    refresh: draftRefresh(documents),
+  });
+  /** Is this row's own state still the one the server answered with? */
+  const settled = (documentId: number) => !(wait.waiting && acting === documentId);
+
+  const create = useDeliveryWrite<{ file: File; title?: string; note: string }, DocumentWithRevision>({
+    // A create takes the key and **no** `If-Match`: there is no row yet for a
+    // validator to name (§1.4, §10).
+    run: (body, ctx) => documentsApi.createDocument(projectId, body, { idempotencyKey: ctx.idempotencyKey }),
+    invalidate: () => projectReadKeys(projectId),
+    projectId,
+    authority: () => documents.data?.allowed_actions?.["document.create"],
+    guards: () => null,
+    blocked: readOnly,
+    onSuccess: () => setCreating(false),
+  });
+
+  const archive = useDeliveryWrite<{ document: DocumentRead; archived: boolean }, DocumentOnly>({
+    run: ({ document, archived }, ctx) =>
+      (archived ? documentsApi.unarchive : documentsApi.archive)(projectId, document.id, {
+        // The press acts on the version this row is showing (§10's CAS).
+        ifMatch: document.version,
+        idempotencyKey: ctx.idempotencyKey,
+      }),
+    invalidate: () => projectReadKeys(projectId),
+    projectId,
+    authority: ({ document, archived }) =>
+      liveRow(document.id)?.allowed_actions?.[archived ? "document.unarchive" : "document.archive"],
+    guards: ({ document }) => guardKeys.document(projectId, document.id),
+    blocked: readOnly,
+  });
+
+  const attachment = useAttachment();
+
+  return (
+    <section className="delivery-screen docs" aria-label="Documents">
+      <Panel
+        title="Documents"
+        actions={
+          readOnly ? null : (
+            <>
+              <ActionButton
+                action={documents.data?.allowed_actions?.["document.create"]}
+                pending={create.pending}
+                onClick={() => setCreating(true)}
+              >
+                New document
+              </ActionButton>
+              <ActionButton
+                action={documents.data?.allowed_actions?.["documents.export"]}
+                className="action action--quiet"
+                pending={attachment.pendingSubject === "export:project"}
+                onClick={() =>
+                  void attachment.start({
+                    subject: "export:project",
+                    fetch: () => documentsApi.exportProject(projectId),
+                    authority: () => documents.data?.allowed_actions?.["documents.export"],
+                    blocked: readOnly,
+                  })
+                }
+              >
+                Export all (ZIP)
+              </ActionButton>
+            </>
+          )
+        }
+      >
+        <div className="delivery-filters docs__filters">
+          <label className="field-label" htmlFor="documents-order">
+            Order
+          </label>
+          <select
+            id="documents-order"
+            className="field"
+            value={order}
+            onChange={(event) => {
+              setOrder(event.target.value as DocumentOrder);
+              setOffset(0);
+            }}
+          >
+            {ORDERS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+          <label className="docs__toggle" htmlFor="documents-archived">
+            <input
+              id="documents-archived"
+              type="checkbox"
+              checked={includeArchived}
+              onChange={(event) => {
+                setIncludeArchived(event.target.checked);
+                setOffset(0);
+              }}
+            />
+            Include archived
+          </label>
+          {typeof documents.data?.total === "number" ? (
+            <p className="support">{countLabel(documents.data.total, "document")}</p>
+          ) : null}
+        </div>
+
+        <ScreenState
+          state={documents}
+          empty="No documents on this project."
+          describe={documentMessage}
+          ready={(list: DocumentList) =>
+            list.items.length === 0 ? (
+              <p className="support">No documents on this project.</p>
+            ) : (
+              <div className="table-wrap">
+                <table className="docs__table">
+                  <caption className="sr-only">Documents on this project, with their latest revision</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Document</th>
+                      <th scope="col">Latest</th>
+                      <th scope="col">History</th>
+                      <th scope="col">Decision</th>
+                      <th scope="col" className="docs__wide">Updated</th>
+                      <th scope="col" className="docs__wide">Added by</th>
+                      <th scope="col">
+                        <span className="sr-only">Actions</span>
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {list.items.map((document) => (
+                      <DocumentRow
+                        key={document.id}
+                        document={document}
+                        readOnly={readOnly}
+                        settled={settled(document.id)}
+                        archivePending={archive.pending}
+                        downloadingSubject={attachment.pendingSubject}
+                        onDownloadLatest={() =>
+                          void attachment.start({
+                            subject: `revision:${document.latest_revision.id}`,
+                            fetch: () =>
+                              documentsApi.revisionContent(projectId, document.id, document.latest_revision),
+                            authority: () =>
+                              liveRow(document.id)?.latest_revision.allowed_actions?.["revision.download"],
+                          })
+                        }
+                        onExport={() =>
+                          void attachment.start({
+                            subject: `export:document:${document.id}`,
+                            fetch: () => documentsApi.exportDocument(projectId, document.id),
+                            authority: () => liveRow(document.id)?.allowed_actions?.["document.export"],
+                            blocked: readOnly,
+                          })
+                        }
+                        onArchive={(archived) => {
+                          setActing(document.id);
+                          void archive.submit({ document, archived });
+                        }}
+                      />
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )
+          }
+        />
+
+        {/* The list has moved under this screen because of a write of its own.
+            Same wait, same three exits, as an edit draft's — see
+            `useSupersededWait`. */}
+        <DraftWaiting waiting={wait.waiting} stalled={wait.stalled} onRetry={() => documents.refetch()} />
+
+        <Pagination
+          label="Documents"
+          offset={offset}
+          limit={PAGE}
+          total={documents.data?.total}
+          onOffsetChange={setOffset}
+          busy={documents.isLoading}
+        />
+
+        {/* One notice per write path, each with its own held retry: a retry is
+            the same request once more, so the callback cannot be the other
+            write's. The documents vocabulary is §11's, not W5's. */}
+        <WriteNotice
+          error={archive.error}
+          onRetry={archive.canRetry ? archive.retry : undefined}
+          pending={archive.pending}
+          readOnly={readOnly}
+          describe={documentMessage}
+        />
+        <WriteNotice
+          error={attachment.error}
+          onRetry={attachment.canRetry ? attachment.retry : undefined}
+          pending={attachment.pending}
+          /* A single-revision download is the one action the compact shell
+             keeps, so its notice keeps its retry there too; an export's
+             `blocked` request refuses itself before this is reached. */
+          readOnly={false}
+          describe={documentMessage}
+        />
+
+        {readOnly ? (
+          <p className="support docs__readonly">
+            Upload, approve, reject, restore, archive and export are not available on a small screen. Open the
+            project on a wider screen to make changes.
+          </p>
+        ) : null}
+      </Panel>
+
+      <UploadDialog
+        open={creating && !readOnly}
+        mode="create"
+        limits={limits}
+        pending={create.pending}
+        error={create.error}
+        onRetry={create.canRetry ? create.retry : undefined}
+        readOnly={readOnly}
+        onClose={() => {
+          create.reset();
+          setCreating(false);
+        }}
+        onSubmit={(body) => void create.submit(body)}
+      />
+    </section>
+  );
+}
+
+/**
+ * One row. Split out so the table body stays readable, and because every control
+ * on it answers a different `ActionState`.
+ */
+function DocumentRow({
+  document,
+  readOnly,
+  settled,
+  archivePending,
+  downloadingSubject,
+  onDownloadLatest,
+  onExport,
+  onArchive,
+}: {
+  document: DocumentRead;
+  readOnly: boolean;
+  /** This row's own last write has landed and the list has caught up with it. */
+  settled: boolean;
+  archivePending: boolean;
+  downloadingSubject: string | null;
+  onDownloadLatest: () => void;
+  onExport: () => void;
+  onArchive: (archived: boolean) => void;
+}) {
+  const archived = document.archived_at !== null;
+  const latest = document.latest_revision;
+  return (
+    <tr className={archived ? "docs__row docs__row--archived" : "docs__row"}>
+      <td>
+        <span className="docs__title">
+          <Link to={String(document.id)}>{document.title}</Link>
+          <StoredFile revision={latest} compact />
+        </span>
+      </td>
+      <td className="num">{latestRevisionText(document)}</td>
+      <td className="num">{historyText(document)}</td>
+      <td>
+        <span className="d-chips">
+          <DecisionChip decision={document.latest_decision} revisionNo={document.latest_revision_no} />
+          <ArchivedChip archivedAt={document.archived_at} />
+        </span>
+      </td>
+      <td className="num docs__wide">{formatTimestamp(document.updated_at)}</td>
+      <td className="docs__wide">{document.created_by.display_name}</td>
+      <td>
+        <div className="d-actions docs__rowactions">
+          <ActionButton
+            action={latest.allowed_actions?.["revision.download"]}
+            className="action action--quiet"
+            pending={downloadingSubject === `revision:${latest.id}`}
+            onClick={onDownloadLatest}
+          >
+            Download r{latest.revision_no}
+          </ActionButton>
+          {readOnly ? null : (
+            <>
+              <ActionButton
+                action={document.allowed_actions?.["document.export"]}
+                className="action action--quiet"
+                pending={downloadingSubject === `export:document:${document.id}`}
+                onClick={onExport}
+              >
+                Export
+              </ActionButton>
+              {settled ? (
+                <ActionButton
+                  action={document.allowed_actions?.[archived ? "document.unarchive" : "document.archive"]}
+                  className="action action--quiet"
+                  pending={archivePending}
+                  onClick={() => onArchive(archived)}
+                >
+                  {archived ? "Unarchive" : "Archive"}
+                </ActionButton>
+              ) : null}
+            </>
+          )}
+        </div>
+      </td>
+    </tr>
+  );
+}
+

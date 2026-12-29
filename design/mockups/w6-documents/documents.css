@@ -1,0 +1,524 @@
+/* ============================================================================
+   W6 Documents tab — mockup stylesheet.  Label: MOCKED.
+
+   Standalone on purpose: this folder opens over file:// with no build step, so
+   the token block below is a *copy* of the subset this page uses from the
+   production sheet (web/src/design/tokens.css, Tuff Designs Glass Console).
+   Values are copied, not re-picked — including the documented WCAG AA
+   substitutions for the secondary label, the action blue and the status trio.
+   The production sheet stays the source of truth; if the two ever disagree,
+   this file is the stale one.
+
+   Glass Console core rule, applied here: glass is chrome only — the floating
+   topbar pill and the segmented tab rail. Every piece of data sits on an opaque
+   18px card. Numbers carry their context ("4 of 7 revisions", "r3 of 3"), never
+   a bare percentage.
+   ========================================================================== */
+
+:root {
+  color-scheme: light;
+
+  --canvas: #f2f2f7;
+  --surface: #ffffff;
+  --surface-2: #f2f2f7;
+  --surface-wash: rgba(120, 120, 128, 0.12);
+  --fill: rgba(120, 120, 128, 0.2);
+
+  --ink: #000000;
+  --secondary: #5c5c66;
+
+  --accent: #007aff;
+  --action: #0062cc;
+  --on-action: #ffffff;
+  --divider: rgba(60, 60, 67, 0.29);
+  --field-edge: rgba(60, 60, 67, 0.34);
+  --focus: #0062cc;
+  --track: #e5e5ea;
+
+  --success: #176e2d;   --success-bg: rgba(23, 110, 45, 0.08);
+  --attention: #964400; --attention-bg: rgba(150, 68, 0, 0.08);
+  --error: #c1000f;     --error-bg: rgba(193, 0, 15, 0.08);
+  --neutral: #5c5c66;   --neutral-bg: rgba(120, 120, 128, 0.12);
+
+  --sigma-amber: #ff9a0f;
+  --sigma-coral: #ff646a;
+  --sigma-violet: #bc82f3;
+  --sigma-azure: #67a7ff;
+
+  --glass-fill: rgba(255, 255, 255, 0.92);
+  --glass-highlight: rgba(255, 255, 255, 0.6);
+  --card-border: rgba(0, 0, 0, 0.06);
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.04), 0 4px 16px rgba(0, 0, 0, 0.06);
+  --shadow-float: 0 12px 32px rgba(0, 0, 0, 0.12);
+
+  --font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --fs-page-title: 34px;  --lh-page-title: 40px;
+  --fs-section: 22px;     --lh-section: 28px;
+  --fs-body: 17px;        --lh-body: 24px;
+  --fs-support: 15px;     --lh-support: 20px;
+  --fs-micro: 13px;       --lh-micro: 18px;
+  --fs-caption: 12px;     --lh-caption: 16px;
+  --fs-figure: 28px;      --lh-figure: 34px;
+
+  --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px;
+  --sp-5: 24px; --sp-6: 32px; --sp-7: 48px;
+
+  --r-record: 18px;
+  --r-field: 12px;
+  --r-action: 12px;
+  --r-chip: 999px;
+
+  --workarea-max: 1320px;
+  --topbar-h: 56px;
+
+  --dur-base: 280ms;
+  --ease: cubic-bezier(0.2, 0.6, 0.2, 1);
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --canvas: #08070d;
+  --surface: #1a1820;
+  --surface-2: #262430;
+  --surface-wash: rgba(118, 118, 128, 0.24);
+  --fill: rgba(120, 120, 128, 0.36);
+
+  --ink: #ffffff;
+  --secondary: rgba(235, 235, 245, 0.68);
+
+  --accent: #0a84ff;
+  --divider: rgba(84, 84, 88, 0.6);
+  --field-edge: rgba(235, 235, 245, 0.34);
+  --focus: #ffffff;
+  --track: #2e2c3a;
+
+  --success: #30d158;   --success-bg: rgba(48, 209, 88, 0.10);
+  --attention: #ff9f0a; --attention-bg: rgba(255, 159, 10, 0.10);
+  --error: #ff453a;     --error-bg: rgba(255, 69, 58, 0.10);
+  --neutral: rgba(235, 235, 245, 0.68); --neutral-bg: rgba(118, 118, 128, 0.24);
+
+  --glass-fill: rgba(28, 28, 30, 0.92);
+  --glass-highlight: rgba(255, 255, 255, 0.1);
+  --card-border: rgba(255, 255, 255, 0.08);
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.5), 0 4px 16px rgba(0, 0, 0, 0.4);
+  --shadow-float: 0 12px 32px rgba(0, 0, 0, 0.55);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root { --dur-base: 0.01ms; }
+  * { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+}
+
+/* ---- page scaffold ------------------------------------------------------ */
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  padding: 0 0 var(--sp-7);
+  font-family: var(--font);
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+  color: var(--ink);
+  background: var(--canvas);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* The slow blurred aurora wallpaper, as decoration behind everything. It
+   carries no text and never sits over a card: the cards are opaque. */
+body::before {
+  content: "";
+  position: fixed;
+  inset: -20vmax;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(38vmax 30vmax at 12% 8%, color-mix(in srgb, var(--sigma-azure) 42%, transparent), transparent 70%),
+    radial-gradient(34vmax 28vmax at 88% 18%, color-mix(in srgb, var(--sigma-violet) 38%, transparent), transparent 70%),
+    radial-gradient(40vmax 30vmax at 70% 92%, color-mix(in srgb, var(--sigma-amber) 30%, transparent), transparent 72%);
+  filter: blur(40px) saturate(120%);
+  opacity: 0.5;
+}
+
+[data-theme="dark"] body::before { opacity: 0.4; }
+
+.page {
+  max-width: var(--workarea-max);
+  margin: 0 auto;
+  padding: var(--sp-5);
+}
+
+.mock-note {
+  margin: 0 0 var(--sp-5);
+  padding: var(--sp-3) var(--sp-4);
+  border-radius: var(--r-field);
+  background: var(--attention-bg);
+  color: var(--attention);
+  font-size: var(--fs-support);
+  line-height: var(--lh-support);
+}
+
+.mock-frame {
+  margin: 0 0 var(--sp-7);
+}
+
+.mock-frame__label {
+  margin: 0 0 var(--sp-3);
+  font-size: var(--fs-caption);
+  line-height: var(--lh-caption);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--secondary);
+}
+
+/* A narrow frame renders the 390px shell inside the wide page. */
+.mock-frame--narrow .shell { max-width: 390px; }
+
+/* ---- chrome: the only glass on the page --------------------------------- */
+
+.shell { display: grid; gap: var(--sp-4); }
+
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  min-height: var(--topbar-h);
+  padding: 0 var(--sp-4);
+  border-radius: var(--r-chip);
+  background: var(--glass-fill);
+  border: 1px solid var(--glass-highlight);
+  box-shadow: var(--shadow-float);
+  backdrop-filter: blur(24px) saturate(160%);
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-weight: 600;
+}
+
+.brand__orb {
+  inline-size: 28px;
+  block-size: 28px;
+  border-radius: 999px;
+  background:
+    radial-gradient(circle at 34% 30%, rgba(255, 255, 255, 0.9), transparent 42%),
+    conic-gradient(from 210deg, var(--sigma-amber), var(--sigma-coral) 30%, var(--sigma-violet) 62%, var(--sigma-azure));
+  box-shadow: 0 0 12px color-mix(in srgb, var(--sigma-violet) 40%, transparent);
+}
+
+.crumbs {
+  margin: 0;
+  font-size: var(--fs-support);
+  line-height: var(--lh-support);
+  color: var(--secondary);
+}
+
+.tabs {
+  display: flex;
+  gap: var(--sp-1);
+  padding: var(--sp-1);
+  border-radius: var(--r-chip);
+  background: var(--glass-fill);
+  border: 1px solid var(--glass-highlight);
+  box-shadow: var(--shadow-1);
+  backdrop-filter: blur(20px) saturate(160%);
+  overflow-x: auto;
+}
+
+.tabs a {
+  padding: var(--sp-2) var(--sp-4);
+  border-radius: var(--r-chip);
+  font-size: var(--fs-support);
+  line-height: var(--lh-support);
+  color: var(--secondary);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.tabs a[aria-current="page"] {
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: var(--shadow-1);
+}
+
+/* ---- the workspace identity header -------------------------------------- */
+
+.identity { display: grid; gap: var(--sp-1); }
+
+.identity h1 {
+  margin: 0;
+  font-size: var(--fs-page-title);
+  line-height: var(--lh-page-title);
+  letter-spacing: -0.016em;
+}
+
+.identity p {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-3);
+  font-size: var(--fs-support);
+  line-height: var(--lh-support);
+  color: var(--secondary);
+}
+
+/* ---- data: opaque cards, never glass ------------------------------------ */
+
+.card {
+  padding: var(--sp-4) var(--sp-5) var(--sp-5);
+  border-radius: var(--r-record);
+  background: var(--surface);
+  border: 1px solid var(--card-border);
+  box-shadow: var(--shadow-1);
+}
+
+.card__head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--sp-3);
+  margin-block-end: var(--sp-4);
+}
+
+.card__title {
+  margin: 0;
+  margin-inline-end: auto;
+  font-size: var(--fs-section);
+  line-height: var(--lh-section);
+  letter-spacing: -0.01em;
+}
+
+.card__actions { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+
+/* ---- controls ------------------------------------------------------------ */
+
+.action {
+  min-height: 36px;
+  padding: var(--sp-2) var(--sp-4);
+  border: 1px solid transparent;
+  border-radius: var(--r-action);
+  background: var(--action);
+  color: var(--on-action);
+  font: inherit;
+  font-size: var(--fs-support);
+  line-height: var(--lh-support);
+  cursor: pointer;
+  transition: background var(--dur-base) var(--ease);
+}
+
+.action--quiet {
+  background: var(--surface-wash);
+  color: var(--action);
+  border-color: var(--field-edge);
+}
+
+.action[aria-disabled="true"] { opacity: 0.5; cursor: default; }
+
+.action:focus-visible,
+.tabs a:focus-visible,
+.field:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+.field {
+  min-height: 36px;
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--field-edge);
+  border-radius: var(--r-field);
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--fs-support);
+}
+
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-3);
+  margin-block-end: var(--sp-4);
+  font-size: var(--fs-support);
+  color: var(--secondary);
+}
+
+/* ---- status capsules ----------------------------------------------------- */
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: 2px var(--sp-2);
+  border-radius: var(--r-chip);
+  background: var(--neutral-bg);
+  color: var(--neutral);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.chip--ok { background: var(--success-bg); color: var(--success); }
+.chip--open { background: var(--attention-bg); color: var(--attention); }
+.chip--bad { background: var(--error-bg); color: var(--error); }
+
+/* ---- the dense document table -------------------------------------------- */
+
+.table-scroll { overflow-x: auto; }
+
+table.docs {
+  inline-size: 100%;
+  min-inline-size: 760px;
+  border-collapse: collapse;
+  font-size: var(--fs-support);
+  line-height: var(--lh-support);
+}
+
+table.docs th,
+table.docs td {
+  padding: var(--sp-3) var(--sp-3);
+  text-align: start;
+  border-block-end: 1px solid var(--divider);
+  vertical-align: top;
+}
+
+table.docs th {
+  font-size: var(--fs-caption);
+  line-height: var(--lh-caption);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--secondary);
+  font-weight: 600;
+}
+
+table.docs td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+table.docs .title-cell { display: grid; gap: 2px; }
+table.docs .title-cell a { color: var(--action); font-weight: 600; text-decoration: none; }
+table.docs .filename {
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--secondary);
+  /* D8: the stored name is text, never a link target. */
+  overflow-wrap: anywhere;
+}
+
+.row-actions { display: flex; flex-wrap: wrap; gap: var(--sp-1); }
+
+/* ---- the revision history ------------------------------------------------ */
+
+.history { display: grid; gap: var(--sp-3); margin: 0; padding: 0; list-style: none; }
+
+.revision {
+  display: grid;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-4);
+  border-radius: var(--r-field);
+  background: var(--surface-2);
+  border: 1px solid var(--card-border);
+}
+
+.revision__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--sp-2);
+}
+
+.revision__no {
+  font-size: var(--fs-figure);
+  line-height: var(--lh-figure);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  margin-inline-end: var(--sp-2);
+}
+
+.revision__meta {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-3);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--secondary);
+}
+
+.revision__note {
+  margin: 0;
+  font-size: var(--fs-support);
+  line-height: var(--lh-support);
+}
+
+.revision__sha {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: var(--fs-caption);
+  overflow-wrap: anywhere;
+  color: var(--secondary);
+}
+
+.revision__actions { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+
+.revision--restored { border-inline-start: 3px solid var(--accent); }
+
+/* ---- facts --------------------------------------------------------------- */
+
+.facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: var(--sp-3) var(--sp-5);
+  margin: 0 0 var(--sp-4);
+}
+
+.facts div { min-inline-size: 0; }
+.facts dt {
+  font-size: var(--fs-caption);
+  line-height: var(--lh-caption);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--secondary);
+}
+.facts dd {
+  margin: 0;
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+/* ---- notices ------------------------------------------------------------- */
+
+.notice {
+  display: grid;
+  gap: var(--sp-1);
+  padding: var(--sp-3) var(--sp-4);
+  border-radius: var(--r-field);
+  background: var(--error-bg);
+  border: 1px solid color-mix(in srgb, var(--error) 30%, transparent);
+}
+
+.notice p { margin: 0; }
+.notice__message { font-weight: 600; color: var(--error); }
+.notice .support { color: var(--secondary); }
+
+.support {
+  font-size: var(--fs-support);
+  line-height: var(--lh-support);
+  color: var(--secondary);
+}
+
+/* ---- the mobile read-only shell ------------------------------------------ */
+
+@media (max-width: 860px) {
+  .page { padding: var(--sp-4) var(--sp-3); }
+  .action { min-height: 44px; }
+  .field { min-height: 44px; }
+  .tabs a { min-height: 44px; display: inline-flex; align-items: center; }
+}
+
+/* In a narrow *frame* the same rules are applied by class, because the frame is
+   narrow while the viewport is not. */
+.mock-frame--narrow .action,
+.mock-frame--narrow .field { min-height: 44px; }
+.mock-frame--narrow table.docs { min-inline-size: 0; }
+.mock-frame--narrow table.docs .hide-narrow { display: none; }

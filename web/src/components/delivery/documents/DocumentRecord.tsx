@@ -1,0 +1,544 @@
+/**
+ * One document and its revision history — `GET …/documents/{id}` and
+ * `GET …/documents/{id}/revisions` (plan §5.3).
+ *
+ * The history is the point of this screen, and it is the server's order:
+ * **newest first** (`revision_no DESC, id DESC`), paginated, metadata only —
+ * content never travels on a list read. Each entry shows what was stored, who
+ * put it there, its note, its digest, where it was restored from, and its
+ * decision with that decision's own note. Nothing is rolled up into a single
+ * "status": a decision is about one revision (§3.5), and supersession is
+ * derived from `is_latest`, never stored.
+ *
+ * The four writes this screen owns — a new revision, a decision, a restore, and
+ * archive/unarchive — all take `If-Match` on the **document's** `version` and
+ * `Idempotency-Key`, exactly as §5.3 lists them; the decision and restore
+ * dialogs read that version live on every render rather than pinning it, because
+ * they hold no copy of a server field and a second press after a 412 has to be
+ * able to get through.
+ *
+ * At ≤ 860 px: list, history, approval state and a single-revision download
+ * only (§5.8, D10). No inline preview anywhere (§15, Spec-only).
+ */
+import { useMemo, useState } from "react";
+import { Link } from "react-router-dom";
+
+import NotFoundPage from "../../../routes/NotFoundPage";
+import { useCrumbTitle } from "../../../app/crumbTitles";
+import {
+  guardKeys,
+  projectReadKeys,
+  useDeliveryWrite,
+  useVersionFloor,
+} from "../../../lib/deliveryApi";
+import {
+  documentsApi,
+  readLimits,
+  useDocumentRevisions,
+  useProjectDocument,
+} from "../../../lib/documentsApi";
+import type {
+  DocumentOnly,
+  DocumentRead,
+  DocumentWithApproval,
+  DocumentWithRevision,
+  RevisionList,
+  RevisionRead,
+} from "../../../lib/documentTypes";
+import { formatTimestamp } from "../../w3/primitives";
+import {
+  ActionButton,
+  DraftWaiting,
+  Pagination,
+  countLabel,
+  draftRefresh,
+  useCloseWhenReadOnly,
+  useLastValidPage,
+  useMobileReadOnly,
+  useSupersededWait,
+} from "../shared";
+import { Panel, ScreenState, WriteNotice } from "../project/parts";
+import { DecisionDialog, RestoreDialog, UploadDialog } from "./dialogs";
+import { documentMessage, documentReasonText, isExplainedReason } from "./errors";
+import { ApprovalLine, ArchivedChip, DecisionChip, Fact, Sha256, StoredFile } from "./parts";
+import { useAttachment } from "./useAttachment";
+import "./documents.css";
+
+/** One page of history. `limit` is 1–100 with 50 the default (§5.0). */
+const HISTORY_PAGE = 20;
+
+export interface DocumentRecordProps {
+  projectId: number;
+  documentId: number;
+}
+
+type DialogTarget =
+  | { kind: "revision" }
+  | { kind: "decision"; revision: RevisionRead; decision: "approved" | "rejected" }
+  | { kind: "restore"; revision: RevisionRead }
+  | null;
+
+export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
+  const [historyOffset, setHistoryOffset] = useState(0);
+  const historyParams = useMemo(
+    () => ({ limit: HISTORY_PAGE, offset: historyOffset }),
+    [historyOffset],
+  );
+  const document = useProjectDocument(projectId, documentId);
+  const revisions = useDocumentRevisions(projectId, documentId, historyParams);
+  const limits = readLimits(document.meta);
+  const readOnly = useMobileReadOnly();
+  const [dialog, setDialog] = useState<DialogTarget>(null);
+  useCloseWhenReadOnly(readOnly, () => setDialog(null));
+  useLastValidPage({
+    offset: historyOffset,
+    limit: HISTORY_PAGE,
+    total: revisions.data?.total,
+    onOffsetChange: setHistoryOffset,
+  });
+  // The trail names the document, not its id, while this record is open.
+  useCrumbTitle(`/projects/${projectId}/documents/${documentId}`, document.data?.title);
+
+  const record = document.data;
+  /**
+   * The version every write on this screen guards (§10's CAS).
+   *
+   * The `ETag` is the authority and the body's `version` is the fallback for a
+   * proxy that strips it — the same rule the workspace shell uses for the
+   * project row.
+   */
+  const version = document.version ?? record?.version ?? null;
+
+  /**
+   * The record this app holds is behind a write it landed itself.
+   *
+   * No draft is involved — this screen has no edit form, because §5.3 has no
+   * route that replaces a field — but every write here names `If-Match` off the
+   * live record, so the window between a landed write and its refetch is exactly
+   * where a press would send the validator that write replaced. While it is
+   * open the write controls are withheld and the wait is stated; it ends the
+   * three ways `useSupersededWait` documents.
+   */
+  const wait = useSupersededWait({
+    record: record ?? null,
+    floor: useVersionFloor(guardKeys.document(projectId, documentId)),
+    versionOf: (row: DocumentRead) => row.version,
+    refresh: draftRefresh(document),
+  });
+  /** Nothing is sent, and no write control is drawn, while that wait is on. */
+  const held = readOnly || wait.waiting;
+
+  /** The revision as the latest history read holds it, by id. */
+  const liveRevision = (revisionId: number) =>
+    revisions.data?.items.find((item) => item.id === revisionId);
+
+  const upload = useDeliveryWrite<{ file: File; note: string }, DocumentWithRevision>({
+    run: (body, ctx) =>
+      documentsApi.uploadRevision(projectId, documentId, body, {
+        ifMatch: version,
+        idempotencyKey: ctx.idempotencyKey,
+      }),
+    invalidate: () => projectReadKeys(projectId),
+    projectId,
+    authority: () => record?.allowed_actions?.["document.upload_revision"],
+    guards: () => guardKeys.document(projectId, documentId),
+    blocked: held,
+    onSuccess: () => setDialog(null),
+  });
+
+  const decide = useDeliveryWrite<
+    { revision: RevisionRead; decision: "approved" | "rejected"; note: string },
+    DocumentWithApproval
+  >({
+    run: ({ revision, decision, note }, ctx) =>
+      documentsApi.decide(
+        projectId,
+        documentId,
+        revision.id,
+        { decision, note },
+        { ifMatch: version, idempotencyKey: ctx.idempotencyKey },
+      ),
+    invalidate: () => projectReadKeys(projectId),
+    projectId,
+    authority: ({ revision, decision }) =>
+      liveRevision(revision.id)?.allowed_actions?.[decision === "approved" ? "revision.approve" : "revision.reject"],
+    guards: () => guardKeys.document(projectId, documentId),
+    blocked: held,
+    onSuccess: () => setDialog(null),
+  });
+
+  const restore = useDeliveryWrite<{ revision: RevisionRead; note: string }, DocumentWithRevision>({
+    run: ({ revision, note }, ctx) =>
+      documentsApi.restore(
+        projectId,
+        documentId,
+        revision.id,
+        { note },
+        { ifMatch: version, idempotencyKey: ctx.idempotencyKey },
+      ),
+    invalidate: () => projectReadKeys(projectId),
+    projectId,
+    authority: ({ revision }) => liveRevision(revision.id)?.allowed_actions?.["revision.restore"],
+    guards: () => guardKeys.document(projectId, documentId),
+    blocked: held,
+    onSuccess: () => setDialog(null),
+  });
+
+  const archive = useDeliveryWrite<{ archived: boolean }, DocumentOnly>({
+    run: ({ archived }, ctx) =>
+      (archived ? documentsApi.unarchive : documentsApi.archive)(projectId, documentId, {
+        ifMatch: version,
+        idempotencyKey: ctx.idempotencyKey,
+      }),
+    invalidate: () => projectReadKeys(projectId),
+    projectId,
+    authority: ({ archived }) =>
+      record?.allowed_actions?.[archived ? "document.unarchive" : "document.archive"],
+    guards: () => guardKeys.document(projectId, documentId),
+    blocked: held,
+  });
+
+  const attachment = useAttachment();
+
+  // A refused document is indistinguishable from a missing one by contract
+  // (§1.2), so the page is the generic not-found, decided before anything else.
+  if (document.denied) return <NotFoundPage />;
+
+  const archived = record?.archived_at !== null && record?.archived_at !== undefined;
+
+  return (
+    <section className="delivery-screen docs-record" aria-label="Document record">
+      <p className="support docs-record__back">
+        <Link to={`/projects/${projectId}/documents`}>← All documents</Link>
+      </p>
+      <Panel
+        title={record?.title ?? "Document"}
+        actions={
+          readOnly || !record ? null : (
+            <>
+              <ActionButton
+                action={record.allowed_actions?.["document.upload_revision"]}
+                pending={upload.pending}
+                onClick={() => setDialog({ kind: "revision" })}
+              >
+                Upload new revision
+              </ActionButton>
+              <ActionButton
+                action={record.allowed_actions?.["document.export"]}
+                className="action action--quiet"
+                pending={attachment.pendingSubject === "export:document"}
+                onClick={() =>
+                  void attachment.start({
+                    subject: "export:document",
+                    fetch: () => documentsApi.exportDocument(projectId, documentId),
+                    authority: () => document.data?.allowed_actions?.["document.export"],
+                    blocked: readOnly,
+                  })
+                }
+              >
+                Export document (ZIP)
+              </ActionButton>
+              {wait.waiting ? null : (
+                <ActionButton
+                  action={record.allowed_actions?.[archived ? "document.unarchive" : "document.archive"]}
+                  className="action action--quiet"
+                  pending={archive.pending}
+                  onClick={() => void archive.submit({ archived })}
+                >
+                  {archived ? "Unarchive" : "Archive"}
+                </ActionButton>
+              )}
+            </>
+          )
+        }
+      >
+        <ScreenState
+          state={document}
+          empty="That document is not available."
+          describe={documentMessage}
+          ready={(data: DocumentRead) => (
+            <>
+              <div className="d-chips docs-record__chips">
+                <DecisionChip decision={data.latest_decision} revisionNo={data.latest_revision_no} />
+                <ArchivedChip archivedAt={data.archived_at} />
+              </div>
+              <dl className="delivery-facts docs-record__facts">
+                <Fact label="Latest revision">
+                  r{data.latest_revision_no} of {data.revision_count}
+                </Fact>
+                <Fact label="History">
+                  {countLabel(data.revision_count, "revision")} · {data.approvals_total} decided
+                </Fact>
+                <Fact label="Latest file">
+                  <StoredFile revision={data.latest_revision} />
+                </Fact>
+                <Fact label="Added by">
+                  {data.created_by.display_name} · {formatTimestamp(data.created_at)}
+                </Fact>
+                <Fact label="Updated">{formatTimestamp(data.updated_at)}</Fact>
+                <Fact label="Record version">{data.version}</Fact>
+              </dl>
+            </>
+          )}
+        />
+
+        <DraftWaiting waiting={wait.waiting} stalled={wait.stalled} onRetry={() => document.refetch()} />
+
+        <WriteNotice
+          error={archive.error}
+          onRetry={archive.canRetry ? archive.retry : undefined}
+          pending={archive.pending}
+          readOnly={readOnly}
+          describe={documentMessage}
+        />
+        <WriteNotice
+          error={attachment.error}
+          onRetry={attachment.canRetry ? attachment.retry : undefined}
+          pending={attachment.pending}
+          readOnly={false}
+          describe={documentMessage}
+        />
+      </Panel>
+
+      <Panel title="Revision history">
+        <p className="support">Newest first. A revision is never replaced or deleted — a change is a new revision.</p>
+        <ScreenState
+          state={revisions}
+          empty="No revisions to show."
+          describe={documentMessage}
+          ready={(list: RevisionList) => (
+            <ul className="docs-history">
+              {list.items.map((revision) => (
+                <RevisionEntry
+                  key={revision.id}
+                  revision={revision}
+                  /* The revision a restore names, resolved to its number where
+                     this page holds it — `restored_from_revision_id` is an id,
+                     and printing an id as if it were a revision number would be
+                     a different claim. */
+                  restoredFromNo={
+                    revision.restored_from_revision_id === null
+                      ? null
+                      : list.items.find((item) => item.id === revision.restored_from_revision_id)?.revision_no ?? null
+                  }
+                  readOnly={readOnly}
+                  held={held}
+                  downloadingSubject={attachment.pendingSubject}
+                  pending={decide.pending || restore.pending}
+                  onDownload={() =>
+                    void attachment.start({
+                      subject: `revision:${revision.id}`,
+                      fetch: () => documentsApi.revisionContent(projectId, documentId, revision),
+                      authority: () => liveRevision(revision.id)?.allowed_actions?.["revision.download"],
+                    })
+                  }
+                  onDecide={(decision) => setDialog({ kind: "decision", revision, decision })}
+                  onRestore={() => setDialog({ kind: "restore", revision })}
+                />
+              ))}
+            </ul>
+          )}
+        />
+        <Pagination
+          label="Revision history"
+          offset={historyOffset}
+          limit={HISTORY_PAGE}
+          total={revisions.data?.total}
+          onOffsetChange={setHistoryOffset}
+          busy={revisions.isLoading}
+        />
+      </Panel>
+
+      <UploadDialog
+        open={dialog?.kind === "revision" && !held}
+        mode="revision"
+        documentTitle={record?.title}
+        limits={limits}
+        pending={upload.pending}
+        error={upload.error}
+        onRetry={upload.canRetry ? upload.retry : undefined}
+        readOnly={readOnly}
+        waiting={wait.waiting}
+        onClose={() => {
+          upload.reset();
+          setDialog(null);
+        }}
+        onSubmit={({ file, note }) => void upload.submit({ file, note })}
+      />
+
+      <DecisionDialog
+        open={dialog?.kind === "decision" && !held}
+        decision={dialog?.kind === "decision" ? dialog.decision : "approved"}
+        revisionNo={dialog?.kind === "decision" ? dialog.revision.revision_no : 0}
+        maxNoteBytes={limits?.max_note_bytes ?? null}
+        pending={decide.pending}
+        error={decide.error}
+        onRetry={decide.canRetry ? decide.retry : undefined}
+        readOnly={readOnly}
+        waiting={wait.waiting}
+        onClose={() => {
+          decide.reset();
+          setDialog(null);
+        }}
+        onSubmit={(note) => {
+          if (dialog?.kind !== "decision") return;
+          void decide.submit({ revision: dialog.revision, decision: dialog.decision, note });
+        }}
+      />
+
+      <RestoreDialog
+        open={dialog?.kind === "restore" && !held}
+        revisionNo={dialog?.kind === "restore" ? dialog.revision.revision_no : 0}
+        nextRevisionNo={(record?.latest_revision_no ?? 0) + 1}
+        maxNoteBytes={limits?.max_note_bytes ?? null}
+        pending={restore.pending}
+        error={restore.error}
+        onRetry={restore.canRetry ? restore.retry : undefined}
+        readOnly={readOnly}
+        waiting={wait.waiting}
+        onClose={() => {
+          restore.reset();
+          setDialog(null);
+        }}
+        onSubmit={(note) => {
+          if (dialog?.kind !== "restore") return;
+          void restore.submit({ revision: dialog.revision, note });
+        }}
+      />
+    </section>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* One revision                                                                */
+/* -------------------------------------------------------------------------- */
+
+function RevisionEntry({
+  revision,
+  restoredFromNo,
+  readOnly,
+  held,
+  downloadingSubject,
+  pending,
+  onDownload,
+  onDecide,
+  onRestore,
+}: {
+  revision: RevisionRead;
+  restoredFromNo: number | null;
+  readOnly: boolean;
+  /** No write control is drawn while the record is behind this app's own write. */
+  held: boolean;
+  downloadingSubject: string | null;
+  pending: boolean;
+  onDownload: () => void;
+  onDecide: (decision: "approved" | "rejected") => void;
+  onRestore: () => void;
+}) {
+  const restoreAction = revision.allowed_actions?.["revision.restore"];
+  /**
+   * The refusals worth saying out loud, as one line each.
+   *
+   * `resolveAction` hides an `eligible: false` control whose reason is not in
+   * its own explained set, and that set is W5's — none of plan §5.2's documents
+   * reasons is in it. For most of them hiding is right, because the screen says
+   * the same thing beside the control (a superseded revision is visibly not the
+   * latest, a decided one shows its decision). The three in `EXPLAINED_REASONS`
+   * are the ones that name something the person can *do*, and
+   * `SELF_APPROVAL_FORBIDDEN` is the clearest case: with it unexplained, a
+   * manager looking at their own upload simply finds no Approve button and no
+   * reason anywhere on the screen.
+   */
+  const explained = (
+    [
+      ["revision.approve", "Approve"],
+      ["revision.reject", "Reject"],
+      ["revision.restore", "Restore"],
+    ] as const
+  ).flatMap(([key, label]) => {
+    const state = revision.allowed_actions?.[key];
+    if (!state || state.authorized !== true || state.eligible !== false) return [];
+    if (!isExplainedReason(state.reason)) return [];
+    return [{ key, label, text: documentReasonText(state.reason) }];
+  });
+  return (
+    <li className={revision.restored_from_revision_id === null ? "docs-revision" : "docs-revision docs-revision--restored"}>
+      <div className="docs-revision__head">
+        <span className="docs-revision__no">r{revision.revision_no}</span>
+        <span className="d-chips">
+          {revision.is_latest ? <span className="chip chip--ok">Latest</span> : null}
+          {revision.approval === null ? (
+            <span className="chip">Awaiting decision</span>
+          ) : (
+            <span className={`chip ${revision.approval.decision === "approved" ? "chip--ok" : "chip--err"}`}>
+              {revision.approval.decision === "approved" ? "Approved" : "Rejected"}
+            </span>
+          )}
+          {revision.restored_from_revision_id === null ? null : (
+            <span className="chip">
+              {restoredFromNo === null
+                ? `Restored from revision #${revision.restored_from_revision_id}`
+                : `Restored from r${restoredFromNo}`}
+            </span>
+          )}
+        </span>
+      </div>
+      <p className="docs-revision__meta support">
+        <StoredFile revision={revision} />
+        <span>
+          {revision.created_by.display_name} · {formatTimestamp(revision.created_at)}
+        </span>
+      </p>
+      {revision.note === "" ? null : <p className="docs-revision__note">{revision.note}</p>}
+      {revision.approval === null ? null : <ApprovalLine approval={revision.approval} />}
+      <Sha256 value={revision.sha256} />
+      <div className="d-actions docs-revision__actions">
+        <ActionButton
+          action={revision.allowed_actions?.["revision.download"]}
+          className="action action--quiet"
+          pending={downloadingSubject === `revision:${revision.id}`}
+          onClick={onDownload}
+        >
+          Download
+        </ActionButton>
+        {readOnly || held ? null : (
+          <>
+            <ActionButton
+              action={revision.allowed_actions?.["revision.approve"]}
+              pending={pending}
+              onClick={() => onDecide("approved")}
+            >
+              Approve
+            </ActionButton>
+            <ActionButton
+              action={revision.allowed_actions?.["revision.reject"]}
+              className="action action--quiet"
+              pending={pending}
+              onClick={() => onDecide("rejected")}
+            >
+              Reject
+            </ActionButton>
+            <ActionButton
+              action={restoreAction}
+              className="action action--quiet"
+              pending={pending}
+              onClick={onRestore}
+            >
+              Restore this revision
+            </ActionButton>
+            {/* `allowed_actions.reason` is worth showing only where the person
+                can act on it: a capacity refusal and a self-approval refusal
+                each name something to do about it, while "this revision is
+                already the latest" is restating the Latest chip two lines up
+                (§5.2 precedence). */}
+            {explained.map((entry) => (
+              <span key={entry.key} className="support docs-revision__reason">
+                {entry.label}: {entry.text}
+              </span>
+            ))}
+          </>
+        )}
+      </div>
+    </li>
+  );
+}

@@ -62,7 +62,28 @@ export interface ReadState<T> {
  * Empty, it leaves the layout (`project.css`) so no gapped grid pays a track
  * for a box with nothing in it.
  */
-export function ScreenState<T>({ state, empty, ready }: { state: ReadState<T>; empty: string; ready: (data: T) => ReactNode }) {
+export function ScreenState<T>({
+  state,
+  empty,
+  ready,
+  describe,
+}: {
+  state: ReadState<T>;
+  empty: string;
+  ready: (data: T) => ReactNode;
+  /**
+   * How to turn a failed read into copy, where the area has a vocabulary for it.
+   *
+   * The W5 screens have none — every delivery read fails the same handful of
+   * ways and "these records are unavailable" is the honest summary — but the
+   * documents tab does: plan §12.3 holds it to a forceable, *named* state for
+   * every row of §11, reads included, and "an unexplained blank panel is the
+   * failure these prevent". So it passes `documentMessage`, and a read that
+   * answered 500 or 413 says which of the two it was. Unset keeps the sentence
+   * every other screen shows.
+   */
+  describe?: (error: unknown) => DeliveryMessage | null;
+}) {
   /* The press-holding and the focus park are `useRetryControl`'s, shared with
      the Reviews queue, which renders its own read states beside this one. */
   const { host, control: retryControl, retrying, retry } = useRetryControl(state.refetch);
@@ -74,7 +95,18 @@ export function ScreenState<T>({ state, empty, ready }: { state: ReadState<T>; e
        that state is what takes the control away from under their keyboard. */
   retrying || failed ? (
     <>
-      <p className="support">{retrying ? "Asking again…" : "These records are unavailable right now."}</p>
+      {/* The area's own words for this refusal where it has them, and the
+          general sentence where it does not. A retry in flight outranks both:
+          what is happening now is the ask, not the answer it replaced. */}
+      <p className="support">
+        {retrying
+          ? "Asking again…"
+          : describe?.(state.error)?.message ?? "These records are unavailable right now."}
+      </p>
+      {retrying ? null : (() => {
+        const hint = describe?.(state.error)?.hint ?? null;
+        return hint ? <p className="support">{hint}</p> : null;
+      })()}
       {canRetry ? (
         <button
           type="button"
@@ -140,6 +172,18 @@ export interface WriteNoticeProps {
    * surface marked `data-read-only="true"`, and pressing it issued the write.
    */
   readOnly?: boolean;
+  /**
+   * How to turn this error into copy. Defaults to `deliveryMessage`, the W5
+   * vocabulary every screen in this folder shares.
+   *
+   * The documents tab passes `documentMessage` instead: its refusals are the 33
+   * rows of plan §11, eleven of which hide behind one code in `details.reason`,
+   * and none of them is in `deliveryMessage`'s table. Everything else about this
+   * component — the held message-and-callback pair, the retry gate, the focus
+   * park — is identical, which is why this is a parameter rather than a second
+   * notice component.
+   */
+  describe?: (error: unknown) => DeliveryMessage | null;
 }
 
 /**
@@ -151,8 +195,8 @@ export interface WriteNoticeProps {
  * is absolutely positioned when it has nothing to say) so a gapped grid parent
  * keeps no track for it.
  */
-export function WriteNotice({ error, onRetry, pending = false, readOnly = false }: WriteNoticeProps) {
-  const detail = deliveryMessage(error);
+export function WriteNotice({ error, onRetry, pending = false, readOnly = false, describe = deliveryMessage }: WriteNoticeProps) {
+  const detail = describe(error);
   /**
    * The retry this notice itself started.
    *

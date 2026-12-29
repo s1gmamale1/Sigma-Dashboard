@@ -10,8 +10,16 @@ export { deliveryMessage, reasonText } from "./errors";
 export type { DeliveryErrorKind, DeliveryMessage } from "./errors";
 export { Dialog } from "./Dialog";
 export type { DialogProps } from "./Dialog";
-export { DRAFT_WAIT_LIMIT_MS, DraftConflict, DraftWaiting, draftRefresh, usePinnedDraft } from "./draft";
-export type { DraftConflictProps, DraftRefresh, DraftWaitingProps, PinnedDraft, PinnedDraftOptions } from "./draft";
+export { DRAFT_WAIT_LIMIT_MS, DraftConflict, DraftWaiting, draftRefresh, usePinnedDraft, useSupersededWait } from "./draft";
+export type {
+  DraftConflictProps,
+  DraftRefresh,
+  DraftWaitingProps,
+  PinnedDraft,
+  PinnedDraftOptions,
+  SupersededWaitOptions,
+  WaitState,
+} from "./draft";
 export { MOBILE_QUERY, useCloseWhenReadOnly, useCompactShell, useMobileReadOnly } from "./useMobileReadOnly";
 export { useRetryControl } from "./useRetryControl";
 export type { RetryControl } from "./useRetryControl";

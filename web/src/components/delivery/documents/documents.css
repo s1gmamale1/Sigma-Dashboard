@@ -1,0 +1,304 @@
+/**
+ * The Documents tab — Glass Console, dense.
+ *
+ * Nothing here reaches for glass: the topbar pill and the dialog are the chrome,
+ * and every row, fact and revision on this tab sits on the opaque `--surface`
+ * card `Panel` already draws. The rules below are spacing, alignment and the two
+ * things this tab has that no other screen does — a 64-character digest that
+ * must not push the table sideways, and a stored filename that is read as text.
+ *
+ * Tokens only (`src/design/tokens.css`): no literal colour is written here, so
+ * both themes and the forced-colors pass come from one place.
+ */
+
+/* ---- The list ----------------------------------------------------------- */
+
+.docs__filters {
+  align-items: end;
+}
+
+/* A select is sized to its longest option exactly, so the track has to be able
+   to shrink: `minmax(0, …)` on the item and `min-inline-size: 0` on the field
+   are both needed, since each keeps a min-content floor of its own. */
+.docs__filters .field {
+  min-inline-size: 0;
+  max-inline-size: 20ch;
+}
+
+.docs__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: var(--fs-support);
+  line-height: var(--lh-support);
+  color: var(--ink);
+  /* 44px of touch target on the compact shell, from the label rather than from
+     a padded checkbox — the hit area is the label's by default. */
+  min-block-size: 2.75rem;
+}
+
+.docs__table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.docs__table th,
+.docs__table td {
+  padding: var(--sp-2) var(--sp-3);
+  text-align: left;
+  vertical-align: top;
+  border-block-end: 1px solid var(--divider);
+}
+
+.docs__table th {
+  font-size: var(--fs-support);
+  line-height: var(--lh-support);
+  font-weight: 600;
+  color: var(--secondary);
+  white-space: nowrap;
+}
+
+.docs__row--archived td {
+  /* Archived is a state, not a disabled control: the row stays fully readable
+     and its contrast stays AA. The cue is the chip; this is only a tint. */
+  background: var(--surface-wash);
+}
+
+.docs__title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-inline-size: 0;
+}
+
+.docs__title a {
+  font-weight: 600;
+}
+
+.docs__rowactions {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+
+.docs__readonly {
+  margin-block-start: var(--sp-3);
+}
+
+/* ---- The stored file ---------------------------------------------------- */
+
+.docs-file {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-inline-size: 0;
+}
+
+/* The name is text (decision D8). It may be long, non-Latin or full of spaces,
+   so it wraps anywhere rather than widening the row. */
+.docs-file__name {
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.docs-file__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+
+.docs-file-input {
+  /* A file input's own button is the browser's; the field box around it keeps
+     the same height as every other control on the form. */
+  padding-block: var(--sp-2);
+}
+
+/* ---- The digest --------------------------------------------------------- */
+
+.docs-sha {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  margin: 0;
+}
+
+.docs-sha__label {
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--secondary);
+}
+
+.docs-sha__value {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  /* 64 hex characters in a 320px column: it breaks rather than scrolls. */
+  overflow-wrap: anywhere;
+}
+
+/* ---- The record --------------------------------------------------------- */
+
+.docs-record__back {
+  margin: 0 0 var(--sp-2);
+}
+
+/* A standalone navigation link, not a link inside a sentence, so the inline
+   exception in WCAG 2.2 SC 2.5.8 does not cover it and the 24px floor applies.
+   The box is on the anchor rather than the paragraph: the paragraph is not the
+   target, and a taller `<p>` would only pad the gap above the panel. */
+.docs-record__back a {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: 1.5rem;
+}
+
+.docs-record__chips {
+  margin-block-end: var(--sp-3);
+}
+
+.docs-record__facts {
+  margin: 0;
+}
+
+/* ---- Revision history --------------------------------------------------- */
+
+.docs-history {
+  list-style: none;
+  margin: var(--sp-3) 0 0;
+  padding: 0;
+  display: grid;
+  gap: var(--sp-3);
+}
+
+.docs-revision {
+  display: grid;
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+  border: 1px solid var(--divider);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+/* A restored revision carries a marker on its leading edge as well as its chip:
+   the chip says what happened, this says where to look for it in a long list. */
+.docs-revision--restored {
+  border-inline-start: 3px solid var(--accent);
+}
+
+.docs-revision__head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+
+.docs-revision__no {
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.docs-revision__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2) var(--sp-4);
+  margin: 0;
+}
+
+.docs-revision__note {
+  margin: 0;
+  /* A note is somebody's sentence: it wraps and keeps its line breaks. */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.docs-revision__actions {
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+
+.docs-revision__reason {
+  align-self: center;
+}
+
+.docs-approval {
+  margin: 0;
+}
+
+.docs-approval__note {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ---- The compact shell (≤ 860px) ---------------------------------------- */
+
+/* Read-only is enforced in the component — a control hidden with CSS is still
+   in the tab order, which is not read-only — so these rules are layout only:
+   the two columns that carry no state collapse, and each row becomes one
+   stacked cell rather than a table that scrolls sideways. */
+@media (max-width: 860px) {
+  .docs__wide {
+    display: none;
+  }
+
+  /* Touch, not a pointer: the back link goes to the full 44px here, the same
+     target `.docs__toggle` already carries. */
+  .docs-record__back a {
+    min-block-size: 2.75rem;
+  }
+
+  .docs__table,
+  .docs__table tbody,
+  .docs__table tr,
+  .docs__table td {
+    display: block;
+    width: 100%;
+  }
+
+  .docs__table thead {
+    display: none;
+  }
+
+  .docs__table tr {
+    padding-block: var(--sp-2);
+    border-block-end: 1px solid var(--divider);
+  }
+
+  .docs__table td {
+    border-block-end: 0;
+    padding-inline: 0;
+  }
+
+  .docs__rowactions {
+    justify-content: flex-start;
+  }
+
+  /* 44px touch targets on the compact shell, for the one control that stays. */
+  .docs__rowactions .action,
+  .docs-revision__actions .action {
+    min-block-size: 2.75rem;
+  }
+
+  /* The row title is the way into the record, so it is a touch target too, not
+     a line of prose: a 24px text link is the one short target measurement found
+     on this tab. `flex` (not `inline-flex`) because it is already a flex item in
+     `.docs__title`'s column, and an inline-level box there would still size to
+     its text. `align-items` centres the label in the taller box; the cell keeps
+     its own `StoredFile` line below, which is not a target. */
+  .docs__title a {
+    display: flex;
+    align-items: center;
+    min-block-size: 2.75rem;
+  }
+}
+
+/* ---- Motion ------------------------------------------------------------- */
+
+/* There is no motion on this tab to substitute: nothing animates, nothing
+   transitions, nothing moves on hover beyond what `app.css` already does for a
+   control — which has its own reduced-motion rule. The block is kept so the
+   next person adding a transition here finds the rule rather than the gap. */
+@media (prefers-reduced-motion: reduce) {
+  .docs-revision,
+  .docs__row {
+    transition: none;
+    animation: none;
+  }
+}

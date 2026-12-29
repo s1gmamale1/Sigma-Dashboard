@@ -18,7 +18,7 @@
 import type { ReactNode } from "react";
 
 import { isActionLive } from "../../../lib/deliveryApi";
-import type { ActionState } from "../../../lib/deliveryApi";
+import type { ActionLike } from "../../../lib/deliveryApi";
 import { reasonText } from "./errors";
 
 /**
@@ -38,7 +38,7 @@ export interface ResolvedAction {
   /** The server's reason, as readable copy, when there is one worth showing. */
   reason: string | null;
   /** The stable code behind `reason`, for tests and for `data-` attributes. */
-  code: ActionState["reason"];
+  code: string | null;
 }
 
 /**
@@ -60,7 +60,7 @@ const EXPLAINED_REASONS = new Set<string>([
   "USER_HAS_DELIVERY_HISTORY",
 ]);
 
-export function resolveAction(state: ActionState | undefined | null): ResolvedAction {
+export function resolveAction(state: ActionLike | undefined | null): ResolvedAction {
   // The one predicate the write hook also refuses on, so "enabled" here and
   // "the request will be sent" there cannot come apart.
   if (isActionLive(state)) return { visibility: "enabled", reason: null, code: state?.reason ?? null };
@@ -75,7 +75,7 @@ export function resolveAction(state: ActionState | undefined | null): ResolvedAc
 }
 
 export interface ActionButtonProps {
-  action: ActionState | undefined | null;
+  action: ActionLike | undefined | null;
   children: ReactNode;
   onClick: () => void;
   /** Pending keeps the control focusable: `aria-disabled`, never `disabled`. */

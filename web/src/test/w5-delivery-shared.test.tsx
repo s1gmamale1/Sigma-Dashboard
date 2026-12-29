@@ -179,7 +179,7 @@ const LIVE = () => ({ authorized: true, eligible: null, reason: null }) as const
 const NO_GUARD = () => null;
 
 function ok<T>(data: T): DeliveryResponse<T> {
-  return { data, version: 7, replayed: false };
+  return { data, meta: {}, version: 7, replayed: false };
 }
 
 describe("useDeliveryWrite", () => {
@@ -258,7 +258,7 @@ describe("useDeliveryWrite", () => {
   });
 
   it("reports a replayed receipt and the new version", async () => {
-    const run = vi.fn(async () => ({ data: { id: 301 }, version: 8, replayed: true }));
+    const run = vi.fn(async () => ({ data: { id: 301 }, meta: {}, version: 8, replayed: true }));
     const { result } = renderHook(() => useDeliveryWrite({ run, authority: LIVE, guards: NO_GUARD }), { wrapper });
     let outcome: unknown;
     await act(async () => { outcome = await result.current.submit(null); });

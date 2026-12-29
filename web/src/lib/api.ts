@@ -173,8 +173,15 @@ function malformedResponse(status: number, detail: string, requestId?: string): 
  * Accepts every error shape the platform can emit without crashing:
  * `{ error: { code, message, details } }`, `{ error: "text" }`, FastAPI's
  * `{ detail: "text" }` or `{ detail: [...] }`, or no body at all.
+ *
+ * Exported for the one caller outside this module that reads a response body
+ * itself: a documents download or export answers **bytes** on success, so it
+ * cannot go through `apiFetch` — but a refused one answers the ordinary
+ * `{data, meta, error}` envelope, and `error.code` is the whole message there
+ * (`EXPORT_EMPTY` and `EXPORT_TOO_LARGE` are published nowhere else). A second
+ * copy of this parsing beside that fetch is a copy that drifts.
  */
-function parseError(
+export function parseError(
   status: number,
   payload: unknown,
   requestId?: string,

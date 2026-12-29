@@ -333,7 +333,7 @@ describe("a write that lands after the screen has navigated", () => {
           run: async (version) => {
             attempts += 1;
             if (attempts === 1) throw new ApiError("Gateway", { status: 503, code: "HTTP_ERROR" });
-            return { data: { id }, version, replayed: false };
+            return { data: { id }, meta: {}, version, replayed: false };
           },
           authority: () => ({ authorized: true, eligible: null, reason: null }),
           guards: () => guardKeys.project(id),
@@ -389,7 +389,7 @@ describe("a write that lands after the screen has navigated", () => {
         write: useDeliveryWrite<number, { id: number }>({
           run: async (version) => {
             await gate.promise;
-            return { data: { id }, version, replayed: false };
+            return { data: { id }, meta: {}, version, replayed: false };
           },
           authority: () => ({ authorized: true, eligible: null, reason: null }),
           guards: () => guardKeys.project(id),

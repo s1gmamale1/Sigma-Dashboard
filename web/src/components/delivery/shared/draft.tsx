@@ -186,7 +186,7 @@ export function draftRefresh(query: {
 }
 
 /** Is there a record here for a draft to be read from, and if not, why not? */
-type WaitState = "ready" | "waiting" | "stalled";
+export type WaitState = "ready" | "waiting" | "stalled";
 
 /**
  * `record` is behind a write this app has landed, or it is not.
@@ -219,6 +219,56 @@ function waitStateOf<R>(
   return "ready";
 }
 
+export interface SupersededWaitOptions<R> {
+  /** The record as the live read holds it right now, or `null`. */
+  record: R | null;
+  /** `useVersionFloor(guardKeys.…)` — the newest version this app has written. */
+  floor: number | null;
+  /** The version the route these controls write to guards. */
+  versionOf: (record: R) => number | null;
+  /** `draftRefresh(query)` on the read `record` comes out of. */
+  refresh: DraftRefresh;
+}
+
+/**
+ * "The record on screen is one this app's own write has already moved past."
+ *
+ * The question `usePinnedDraft` asks about a *draft*, asked on its own — because
+ * a surface can be in that window without holding any draft at all. The W6
+ * documents record is exactly that surface: it has no edit form (there is no
+ * route in plan §5.3 that replaces a field, so nothing seeds from the server),
+ * yet every one of its writes names `If-Match` off the live record — so a
+ * decision landing at version 4 while the cached document still reads 3 would
+ * make the very next press send a validator its own write replaced, and collect
+ * a 412 nobody else caused.
+ *
+ * Same three exits as the draft's, for the same reasons: the read failed, it
+ * never came back inside `DRAFT_WAIT_LIMIT_MS`, or it answered and the record is
+ * *still* behind — which is the newest record there is, so the controls come
+ * back and the server's own 412 is the authority if it really has moved on.
+ */
+export function useSupersededWait<R>({
+  record,
+  floor,
+  versionOf,
+  refresh,
+}: SupersededWaitOptions<R>): { wait: WaitState; waiting: boolean; stalled: boolean; expired: boolean } {
+  const [expired, setExpired] = useState(false);
+  const behindFloor = record !== null && floor !== null && (versionOf(record) ?? 0) < floor;
+  const armed = behindFloor && refresh.pending;
+  useEffect(() => {
+    if (!armed) {
+      setExpired(false);
+      return;
+    }
+    setExpired(false);
+    const timer = setTimeout(() => setExpired(true), DRAFT_WAIT_LIMIT_MS);
+    return () => clearTimeout(timer);
+  }, [armed]);
+  const wait = waitStateOf(record, floor, versionOf, refresh, expired);
+  return { wait, waiting: wait !== "ready", stalled: wait === "stalled", expired };
+}
+
 interface Pin<S> {
   key: string | number | null;
   /** Was there a record to seed from? A draft opened over a read that had not
@@ -238,35 +288,17 @@ export function usePinnedDraft<S, R>({
   refresh,
 }: PinnedDraftOptions<S, R>): PinnedDraft<S> {
   /**
-   * The wait has been running long enough that something has gone wrong.
-   *
-   * Armed only while there is a wait to bound — the record is behind a write of
-   * ours *and* a read is out — and reset whenever that stops being true, so the
-   * next wait starts from zero. A read that fails and is then asked again
-   * re-arms it, which is what makes Try again mean something.
-   */
-  const [expired, setExpired] = useState(false);
-  const behindFloor = record !== null && floor !== null && (versionOf(record) ?? 0) < floor;
-  const armed = behindFloor && refresh.pending;
-  useEffect(() => {
-    if (!armed) {
-      setExpired(false);
-      return;
-    }
-    setExpired(false);
-    const timer = setTimeout(() => setExpired(true), DRAFT_WAIT_LIMIT_MS);
-    return () => clearTimeout(timer);
-  }, [armed]);
-
-  /**
    * The record this app holds is older than a write this app has landed: its
    * fields are the ones that save replaced and its version is the one the
    * server moved past, so there is no moment here for a draft to be read from.
    * Treated exactly like a record that has not arrived yet, because that is
    * what it is — the refetch is out, and this copy is already history. See
-   * `waitStateOf` for the three ways that wait ends.
+   * `waitStateOf` for the three ways that wait ends, and `useSupersededWait`,
+   * which is this same question asked by a surface that holds no draft. The
+   * timer it owns (`expired`) is read back below because `reload()` asks the
+   * question again, off a ref, and the two answers have to be one answer.
    */
-  const wait = waitStateOf(record, floor, versionOf, refresh, expired);
+  const { wait, expired } = useSupersededWait({ record, floor, versionOf, refresh });
   const superseded = wait !== "ready";
   const usable = record !== null && !superseded;
   const open = (): Pin<S> => ({

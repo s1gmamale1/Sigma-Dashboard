@@ -7,8 +7,10 @@
  * not-found *without asking the server*, and passes the number down through the
  * outlet. A screen that takes the number cannot send `/projects/NaN`.
  *
- * There is no Documents tab: the documents API does not exist in this build, and
- * a dimmed tab that cannot be opened is a promise this build cannot keep.
+ * The Documents tab is here but lives behind `React.lazy` (`router.tsx`), so its
+ * screens, dialogs and §11 copy table are not in the chunk the app boots from.
+ * Its route element is the only tab element the shell does not import directly,
+ * which is the whole point of the split.
  */
 import { useState } from "react";
 import { NavLink, Outlet, useOutletContext, useParams } from "react-router-dom";
@@ -56,11 +58,12 @@ const WORKSPACE_TABS = [
   { to: ".", end: true, label: "Overview" },
   { to: "work", end: false, label: "Work" },
   { to: "milestones", end: false, label: "Milestones" },
+  { to: "documents", end: false, label: "Documents" },
   { to: "activity", end: false, label: "Activity" },
 ] as const;
 
 /**
- * The shell every project tab renders inside — identity header, the four-tab
+ * The shell every project tab renders inside — identity header, the five-tab
  * sub-nav, and the outlet.
  */
 export function ProjectWorkspace() {
