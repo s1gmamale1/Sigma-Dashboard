@@ -2,6 +2,7 @@ from datetime import date, datetime
 
 from sqlalchemy import BigInteger, Boolean, CheckConstraint, Date, DateTime, ForeignKey, ForeignKeyConstraint, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy import LargeBinary  # W5 project icons; its own line to keep the append isolated
+from sqlalchemy import DDL, event  # W6 document triggers; same reason, see SQLITE_DOCUMENT_TRIGGERS
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base, TimestampMixin, utc_now
@@ -796,3 +797,279 @@ class DeliveryProjectIcon(TimestampMixin, Base):
     uploaded_by_user_id: Mapped[int] = mapped_column(
         ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
     )
+
+
+# --------------------------------------------------------------------------- #
+# W6 documents (plan §3): one mutable table and three append-only ones. Kept as
+# one append at the end of the file, like W5's icons above.
+#
+# No current-revision pointer and no `kind` column: the latest revision is the
+# highest `revision_no`, which removes a mutable pointer and every race on it.
+# --------------------------------------------------------------------------- #
+
+#: The four *stored* types (plan §4.1). Six types are *declared* on upload; every
+#: image family re-encodes to PNG and JPEG/WebP are never stored, so the database
+#: vocabulary is narrower than the API's on purpose.
+DELIVERY_DOCUMENT_CONTENT_TYPES = ("text/plain", "text/markdown", "application/pdf", "image/png")
+
+#: Stored *and* published as these words, so no mapping layer exists (plan §3).
+DELIVERY_DOCUMENT_DECISIONS = ("approved", "rejected")
+
+
+class DeliveryDocument(TimestampMixin, Base):
+    """W6: the only mutable document table — and only in four columns.
+
+    `version` is the client-visible `ETag`/`If-Match` token, bumped by every
+    write to the aggregate, exactly as `delivery_projects.version` is. The
+    trigger below is what makes "only four columns change" a database property
+    rather than a convention: `id`, `project_id`, `created_by_user_id` and
+    `created_at` are refused, and a DELETE is refused outright.
+    """
+
+    __tablename__ = "delivery_documents"
+    __table_args__ = (
+        CheckConstraint("version >= 1", name="ck_delivery_document_version"),
+        # The default list filters archived out and orders on a total order
+        # ending in `id`. Leading `project_id` indexes that FK as well.
+        Index("ix_delivery_documents_project_archived_id", "project_id", "archived_at", "id"),
+        SQLITE_AUTOINCREMENT,
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    #: RESTRICT, not CASCADE: a cascade *is* a DELETE, which the append-only
+    #: triggers abort, so a cascade would only turn a clean refusal into one.
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("delivery_projects.id", ondelete="RESTRICT"), nullable=False
+    )
+    #: Free text, deliberately **not** unique.
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    #: Users are hard-deleted, so history references must not be erasable.
+    created_by_user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    #: The soft archive flag; null = active.
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+
+
+class DeliveryDocumentRevision(Base):
+    """W6: append-only. One row per uploaded or restored revision of a document.
+
+    `revision_no` is monotonic per document from 1; the latest revision is
+    `MAX(revision_no)`, so there is nothing to update when a new one lands.
+    Precedent for the shape: `DeliveryScopeBaseline` above.
+    """
+
+    __tablename__ = "delivery_document_revisions"
+    __table_args__ = (
+        # Also the concurrency backstop: two writers that read the same
+        # MAX(revision_no) collide here rather than forking the sequence.
+        UniqueConstraint(
+            "document_id", "revision_no", name="uq_delivery_document_revision_number"
+        ),
+        CheckConstraint("revision_no >= 1", name="ck_delivery_document_revision_no"),
+        CheckConstraint(
+            sql_in("content_type", DELIVERY_DOCUMENT_CONTENT_TYPES),
+            name="ck_delivery_document_revision_content_type",
+        ),
+        CheckConstraint("size_bytes > 0", name="ck_delivery_document_revision_size_bytes"),
+        Index("ix_delivery_document_revisions_document", "document_id", "revision_no"),
+        SQLITE_AUTOINCREMENT,
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    document_id: Mapped[int] = mapped_column(
+        ForeignKey("delivery_documents.id", ondelete="RESTRICT"), nullable=False
+    )
+    revision_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    #: One of the four *stored* types; an uploaded JPEG reads back `image/png`.
+    content_type: Mapped[str] = mapped_column(String(80), nullable=False)
+    #: Of the stored bytes, after any re-encode.
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    #: Hex SHA-256 of the stored bytes, likewise.
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    #: The final *stored* name from `validate_upload`, never a caller's raw one.
+    original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    note: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    #: Set only by a restore; null on an uploaded revision.
+    restored_from_revision_id: Mapped[int | None] = mapped_column(
+        ForeignKey("delivery_document_revisions.id", ondelete="RESTRICT"), nullable=True
+    )
+    created_by_user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    # No `updated_at` and no `version`: rows never change.
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+
+
+class DeliveryDocumentRevisionContent(Base):
+    """W6: append-only. The stored bytes, in the database, as icons already are.
+
+    `revision_id` is the primary key rather than a `UniqueConstraint`, so the
+    one-to-one adds no new UNIQUE (plan §10) and the PK index covers the FK.
+    Split out of the revision row so list and history reads never pull content.
+    """
+
+    __tablename__ = "delivery_document_revision_contents"
+
+    #: The PK itself — no surrogate id, hence no AUTOINCREMENT: there is no
+    #: sequence to reuse a value from.
+    revision_id: Mapped[int] = mapped_column(
+        ForeignKey("delivery_document_revisions.id", ondelete="RESTRICT"),
+        primary_key=True,
+        autoincrement=False,
+        nullable=False,
+    )
+    #: BYTEA on PostgreSQL, BLOB on SQLite.
+    data: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+
+
+class DeliveryDocumentApproval(Base):
+    """W6: append-only. One decision, about one *revision*, never "the document".
+
+    Supersession is derived, never stored: a decision is current while its
+    revision is the highest `revision_no`, so nothing is rewritten when a new
+    revision lands — which is what keeps all three tables append-only. A
+    decision is not reversible; a reversal is a new revision.
+    """
+
+    __tablename__ = "delivery_document_approvals"
+    __table_args__ = (
+        # One decision per revision; a second is 409 REVISION_ALREADY_DECIDED.
+        UniqueConstraint("revision_id", name="uq_delivery_document_approval_revision"),
+        CheckConstraint(
+            sql_in("decision", DELIVERY_DOCUMENT_DECISIONS),
+            name="ck_delivery_document_approval_decision",
+        ),
+        # "Every decision on this document" joins through the revisions index;
+        # leading `revision_id` indexes that FK too.
+        Index(
+            "ix_delivery_document_approvals_revision_created",
+            "revision_id", "created_at", "id",
+        ),
+        SQLITE_AUTOINCREMENT,
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    revision_id: Mapped[int] = mapped_column(
+        ForeignKey("delivery_document_revisions.id", ondelete="RESTRICT"), nullable=False
+    )
+    decision: Mapped[str] = mapped_column(String(16), nullable=False)
+    actor_user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    #: Required non-empty for `rejected` — at the API, which is the only layer
+    #: that knows the decision and the note arrived in the same request.
+    note: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+
+
+# --------------------------------------------------------------------------- #
+# W6 §3.4: append-only enforced by the database, on both engines.
+#
+# SQLite gets its schema from `Base.metadata.create_all` and never from Alembic
+# (`migrations/env.py` refuses any non-PostgreSQL URL), so the SQLite half of the
+# triggers rides `create_all` through an `after_create` listener below and the
+# PostgreSQL half lives in `0007_delivery_documents`. The *messages* are the
+# contract both halves meet, so a test can assert one wording per statement
+# rather than "something raised"; `0007` repeats them with the same note.
+# --------------------------------------------------------------------------- #
+
+#: What the three append-only tables say. PostgreSQL builds the same sentence
+#: from `TG_TABLE_NAME` and `TG_OP`; SQLite has no such variables, so each of its
+#: six triggers spells its own.
+APPEND_ONLY_MESSAGE = "{table} is append-only: {operation} is refused"
+
+#: What `delivery_documents` says. The allowed list is the plan's, in its order.
+DOCUMENT_UPDATE_MESSAGE = (
+    "delivery_documents allows changes to version, title, archived_at and updated_at only"
+)
+DOCUMENT_DELETE_MESSAGE = "delivery_documents rows are never deleted"
+
+#: The append-only tables, in dependency order.
+APPEND_ONLY_TABLES = (
+    "delivery_document_revisions",
+    "delivery_document_revision_contents",
+    "delivery_document_approvals",
+)
+
+#: The columns a `delivery_documents` UPDATE may not touch. Everything else —
+#: `version`, `title`, `archived_at`, `updated_at` — is allowed.
+DOCUMENT_IMMUTABLE_COLUMNS = ("id", "project_id", "created_by_user_id", "created_at")
+
+
+def _sqlite_append_only_triggers(table: str) -> tuple[str, ...]:
+    """SQLite refuses UPDATE and DELETE on `table` with two `RAISE(ABORT)` triggers.
+
+    Two, not one: a SQLite trigger fires on exactly one event, so the
+    ``BEFORE UPDATE OR DELETE`` the PostgreSQL side writes as a single trigger is
+    two here. The names carry the event for the same reason.
+    """
+    return tuple(
+        f"CREATE TRIGGER trg_{table}_no_{operation.lower()}"
+        f" BEFORE {operation} ON {table}"
+        " FOR EACH ROW BEGIN"
+        f" SELECT RAISE(ABORT, '{APPEND_ONLY_MESSAGE.format(table=table, operation=operation)}');"
+        " END"
+        for operation in ("UPDATE", "DELETE")
+    )
+
+
+def _sqlite_document_triggers() -> tuple[str, ...]:
+    """SQLite's restricted-update and no-delete triggers for `delivery_documents`.
+
+    ``IS NOT`` rather than ``<>``: the comparison has to be NULL-safe, because
+    ``NULL <> NULL`` is NULL and a trigger whose ``WHEN`` evaluates to NULL does
+    not fire. None of the four columns is nullable today, so this is about the
+    comparison being right rather than about a value that exists — but a column
+    that becomes nullable later must not quietly open a hole.
+    """
+    changed = " OR ".join(
+        f"NEW.{column} IS NOT OLD.{column}" for column in DOCUMENT_IMMUTABLE_COLUMNS
+    )
+    update_guard = (
+        "CREATE TRIGGER trg_delivery_documents_update_guard"
+        " BEFORE UPDATE ON delivery_documents"
+        f" FOR EACH ROW WHEN {changed} BEGIN"
+        f" SELECT RAISE(ABORT, '{DOCUMENT_UPDATE_MESSAGE}');"
+        " END"
+    )
+    delete_guard = (
+        "CREATE TRIGGER trg_delivery_documents_delete_guard"
+        " BEFORE DELETE ON delivery_documents"
+        " FOR EACH ROW BEGIN"
+        f" SELECT RAISE(ABORT, '{DOCUMENT_DELETE_MESSAGE}');"
+        " END"
+    )
+    return (update_guard, delete_guard)
+
+
+#: table name -> the SQLite trigger DDL created right after that table is.
+SQLITE_DOCUMENT_TRIGGERS: dict[str, tuple[str, ...]] = {
+    "delivery_documents": _sqlite_document_triggers(),
+    **{table: _sqlite_append_only_triggers(table) for table in APPEND_ONLY_TABLES},
+}
+
+
+@event.listens_for(DeliveryDocument.__table__, "after_create")
+@event.listens_for(DeliveryDocumentRevision.__table__, "after_create")
+@event.listens_for(DeliveryDocumentRevisionContent.__table__, "after_create")
+@event.listens_for(DeliveryDocumentApproval.__table__, "after_create")
+def _create_sqlite_document_triggers(target, connection, **kw) -> None:
+    """Install one table's §3.4 triggers, on SQLite only, as it is created.
+
+    ``after_create`` and not ``after_create`` on the metadata as a whole: a
+    trigger can only follow the table it guards, and `create_all` is
+    ``CREATE TABLE IF NOT EXISTS`` per table, so an existing table fires no event
+    and a second `create_all` therefore re-creates no trigger.
+
+    `execute_if(dialect="sqlite")` is what keeps this off PostgreSQL, where the
+    same guarantees come from `0007_delivery_documents` instead. The DDL is
+    built from module constants above and never from input.
+    """
+    for statement in SQLITE_DOCUMENT_TRIGGERS[target.name]:
+        DDL(statement).execute_if(dialect="sqlite")(target, connection, **kw)
