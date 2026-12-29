@@ -19,12 +19,22 @@
  * `contracts/typecheck.sh` proves each of those still fails to compile and then *runs*
  * `client.runtime.ts` against a fake `fetch` to prove what goes on the wire.
  *
- * Two routes are not JSON: the project icon upload and download move raw image bytes.
- * They have their own methods (`putBinary`, `getBinary`), typed from the binary media
- * types the snapshot declares for them, because the envelope wrappers would otherwise
- * have to stringify or re-decode the image. Their *errors* are still the JSON envelope.
+ * Some routes are not JSON, and they split in two:
  *
- * No runtime dependency beyond `fetch`.
+ *  * **raw bytes** — the project icon upload and download, a revision download and an
+ *    export bundle. `putBinary` / `getBinary` move the caller's buffer untouched, typed
+ *    from the binary media types the snapshot declares for the route.
+ *  * **`multipart/form-data`** — the two document uploads. A multipart body is *parts*,
+ *    not a buffer, and its `Content-Type` has to carry the boundary `fetch` generates,
+ *    so these have their own helpers (`postMultipart`, `putMultipart`) which build a
+ *    `FormData` and deliberately set **no** `Content-Type` header at all.
+ *
+ * Their *errors* are still the JSON envelope. The two families are kept apart in the
+ * types as well: `putBinary` accepts only the raw-byte uploads, because sending a
+ * multipart route a bare buffer under a hand-written `multipart/form-data` header
+ * produces a body with no boundary that every server rejects.
+ *
+ * No runtime dependency beyond `fetch`, `FormData` and `Blob`.
  */
 
 import type { components, paths } from "./api";
@@ -140,12 +150,49 @@ export type BinaryMediaType =
   | "application/zip"
   | "multipart/form-data";
 
-/** The binary media types the operation accepts as a request body (`never` if none). */
+/** The one media type whose body is *parts*, not a run of bytes. */
+export type MultipartMediaType = "multipart/form-data";
+
+/** The media types that really are an opaque buffer the client forwards untouched.
+ *
+ *  The distinction is the whole of finding I4: `multipart/form-data` belongs in
+ *  `BinaryMediaType` (the JSON client must refuse it — `ApiRequestBody` only ever reads
+ *  `application/json` and would send no body at all), but it must **not** reach
+ *  `putBinary`, whose contract is "these bytes, under this `Content-Type`, verbatim". A
+ *  multipart body sent that way carries a hand-written `multipart/form-data` header with
+ *  no `boundary` parameter and a payload with no part framing: two independently fatal
+ *  mistakes, neither of which any type caught while the two sets were one. */
+export type RawBinaryMediaType = Exclude<BinaryMediaType, MultipartMediaType>;
+
+/** The binary media types the operation accepts as a request body (`never` if none).
+ *  Includes `multipart/form-data`: this feeds `OpIsBinary`, i.e. the JSON client's
+ *  exclusion, which has to cover both families. */
 type OpBinaryRequestBody<Op> = Op extends { requestBody?: infer RB }
   ? RB extends { content: infer C }
     ? ([Extract<keyof C, BinaryMediaType>] extends [never]
         ? never
         : Extract<keyof C, BinaryMediaType>)
+    : never
+  : never;
+
+/** The *raw-byte* media types the operation accepts as a request body (`never` if none).
+ *  This is what types `putBinary`, so a multipart route is not assignable to it. */
+type OpRawBinaryRequestBody<Op> = Op extends { requestBody?: infer RB }
+  ? RB extends { content: infer C }
+    ? ([Extract<keyof C, RawBinaryMediaType>] extends [never]
+        ? never
+        : Extract<keyof C, RawBinaryMediaType>)
+    : never
+  : never;
+
+/** The operation's `multipart/form-data` body schema (`never` if it declares none).
+ *
+ *  `openapi-typescript` renders the `file` part as `string` (it is `format: binary`), so
+ *  only the *text* parts are read off this type — the file is described by
+ *  `MultipartFile` instead, because a caller holds bytes, not a string. */
+type OpMultipartBody<Op> = Op extends { requestBody?: infer RB }
+  ? RB extends { content: { "multipart/form-data": infer B } }
+    ? B
     : never
   : never;
 
@@ -171,9 +218,12 @@ export type ApiRoutesWith<M extends HttpMethod> = {
 
 /** The routes whose `PUT` takes raw image bytes, and whose `GET` serves them. Derived
  *  from the snapshot, so `putBinary`/`getBinary` cannot be aimed at a JSON route and a
- *  second binary route would be accepted without touching this file. */
+ *  second binary route would be accepted without touching this file.
+ *
+ *  Read off `OpRawBinaryRequestBody`, **not** `OpBinaryRequestBody`: a route whose only
+ *  declared request body is `multipart/form-data` is not a `putBinary` route (I4). */
 export type ApiBinaryUploadRoute = {
-  [P in ApiRoutesWith<"put">]: [OpBinaryRequestBody<OperationFor<P, "put">>] extends [never]
+  [P in ApiRoutesWith<"put">]: [OpRawBinaryRequestBody<OperationFor<P, "put">>] extends [never]
     ? never
     : P;
 }[ApiRoutesWith<"put">];
@@ -193,6 +243,26 @@ export type ApiBinaryBodyRoute = {
     ? never
     : P;
 }[ApiRoutesWith<"post">];
+
+/** The routes whose `M` takes a `multipart/form-data` body — the two document uploads.
+ *
+ *  Derived from the snapshot exactly as every other route union here, so a third upload
+ *  route joins the multipart helpers without an edit, and an upload that stopped being
+ *  multipart leaves them. */
+export type ApiMultipartRoutesWith<M extends HttpMethod> = {
+  [P in ApiRoutesWith<M>]: [OpMultipartBody<OperationFor<P, M>>] extends [never] ? never : P;
+}[ApiRoutesWith<M>];
+
+export type ApiMultipartPostRoute = ApiMultipartRoutesWith<"post">;
+export type ApiMultipartPutRoute = ApiMultipartRoutesWith<"put">;
+/** Every route with at least one multipart operation. */
+export type ApiMultipartRoute = ApiMultipartPostRoute | ApiMultipartPutRoute;
+
+/** The methods of this route that take a multipart body, i.e. the ones the multipart
+ *  helpers serve. Keyed on the fixed `HttpMethod` set, so it is a subtype of it. */
+export type ApiMultipartMethod<P extends ApiRoute> = {
+  [M in HttpMethod]-?: [OpMultipartBody<OperationFor<P, M>>] extends [never] ? never : M;
+}[HttpMethod];
 
 /** True when *either* half of this operation moves raw bytes. Both halves matter and for
  *  different reasons: a binary **response** handed to the JSON client parses a PNG as
@@ -226,11 +296,15 @@ export type ApiJsonRoutesWith<M extends HttpMethod> = {
   [P in ApiRoute]: M extends ApiJsonMethod<P> ? P : never;
 }[ApiRoute];
 
-/** Every route with at least one binary operation. */
+/** Every route with at least one non-JSON operation, raw-byte or multipart.
+ *
+ *  `ApiMultipartRoute` is part of it on purpose: `ApiBinaryUploadRoute` no longer covers
+ *  the revision upload, and that route still has to be refused by the JSON client. */
 export type ApiBinaryRoute =
   | ApiBinaryUploadRoute
   | ApiBinaryDownloadRoute
-  | ApiBinaryBodyRoute;
+  | ApiBinaryBodyRoute
+  | ApiMultipartRoute;
 
 type OpSuccessEnvelope<Op> = Op extends { responses: infer R }
   ? R extends { 200: { content: { "application/json": infer E } } }
@@ -438,10 +512,65 @@ export type BinaryUploadOptions<P extends ApiBinaryUploadRoute> = CommonOptions 
   QueryOptionOf<OperationFor<P, "put">> & {
     /** Sent verbatim: no JSON, no `multipart/form-data`, no copy. */
     body: BinaryBody;
-    /** One of the media types the snapshot declares for this route. Defaults to
-     *  `image/png`; the server re-encodes whatever it accepts to PNG anyway. */
-    contentType?: OpBinaryRequestBody<OperationFor<P, "put">>;
+    /** One of the **raw-byte** media types the snapshot declares for this route. Defaults
+     *  to `image/png`; the server re-encodes whatever it accepts to PNG anyway. A
+     *  multipart route cannot reach here at all — see `putMultipart`. */
+    contentType?: OpRawBinaryRequestBody<OperationFor<P, "put">>;
   };
+
+/** One file part. The bytes are handed to `Blob` as they are: never decoded, never
+ *  re-encoded, never stringified. */
+export interface MultipartFile {
+  data: BinaryBody;
+  /** The `filename` the part carries. The server stores it verbatim as UTF-8 and serves
+   *  it back on download, so it is content, not a path. */
+  filename: string;
+  /** The part's own `Content-Type`, which is what decides the server's size cap and
+   *  whether the upload is accepted at all.
+   *
+   *  Deliberately a plain `string` rather than a union: OpenAPI declares a part's
+   *  permitted media types in `encoding`, which the generator does not type, so a union
+   *  here could only be a hand-maintained second copy of the server's list — exactly the
+   *  drift every other type in this file exists to prevent. The authoritative set is the
+   *  `file` part's description in the snapshot. */
+  contentType: string;
+}
+
+/** The *text* parts of this operation's multipart body, straight from the snapshot. */
+type MultipartFieldsOf<Op> = Omit<OpMultipartBody<Op>, "file">;
+
+/** `fields` is required exactly when at least one text part is, which is the same
+ *  question `QueryOptionOf` asks of `query`: an empty object satisfies a body whose text
+ *  parts are all optional, and does not satisfy one with a required `title`. */
+type FieldsOptionOf<Op> = Record<never, never> extends MultipartFieldsOf<Op>
+  ? { fields?: MultipartFieldsOf<Op> }
+  : { fields: MultipartFieldsOf<Op> };
+
+type MultipartOptionsOf<Op> = CommonOptions &
+  ParamsOptionOf<Op> &
+  QueryOptionOf<Op> &
+  FieldsOptionOf<Op> & {
+    /** The one `file` part. There is no `contentType` option for the *request*: the
+     *  helper sends no `Content-Type` header at all, so `fetch` writes the one with the
+     *  boundary it generated. */
+    file: MultipartFile;
+  };
+
+export type MultipartPostOptions<P extends ApiMultipartPostRoute> = MultipartOptionsOf<
+  OperationFor<P, "post">
+>;
+export type MultipartPutOptions<P extends ApiMultipartPutRoute> = MultipartOptionsOf<
+  OperationFor<P, "put">
+>;
+
+/** What `sendMultipart` works with once the per-route types have done their job. The two
+ *  public helpers are the typed surface; this is the single implementation they share. */
+type LooseMultipartOptions = CommonOptions & {
+  params?: Record<string, string | number>;
+  query?: Record<string, unknown>;
+  fields?: Record<string, unknown>;
+  file: MultipartFile;
+};
 
 /** `getBinary`'s options. There is no body and no `Idempotency-Key` on a read. */
 export type BinaryDownloadOptions<P extends ApiBinaryDownloadRoute> = Pick<
@@ -486,13 +615,45 @@ const BINARY_OPERATIONS: {
     { get: true },
 };
 
+/**
+ * The multipart operations, as runtime data, typed from the snapshot exactly as
+ * `BINARY_OPERATIONS` is — so an upload route that appears, disappears or stops being
+ * multipart is a compile error here.
+ *
+ * It exists for two refusals that cannot be spelled in types alone: the JSON client has
+ * to name the *multipart* helpers rather than `putBinary` for these routes, and
+ * `putBinary` itself has to refuse them for a caller that arrived through a cast.
+ */
+const MULTIPART_OPERATIONS: {
+  readonly [P in ApiMultipartRoute]: { readonly [M in ApiMultipartMethod<P>]: true };
+} = {
+  "/api/v1/platform/projects/{project_id}/documents": { post: true },
+  "/api/v1/platform/projects/{project_id}/documents/{document_id}/revisions": { put: true },
+};
+
+function isMultipartOperation(method: string, path: string): boolean {
+  const multipart = (MULTIPART_OPERATIONS as Record<string, Record<string, true> | undefined>)[
+    path
+  ];
+  return multipart?.[method.toLowerCase()] === true;
+}
+
 /** The JSON client's runtime refusal, thrown **before** anything is sent.
  *
  *  The compile-time exclusion above is the real guard; this is for a caller that reached
- *  the method through `any`, a cast, or plain JavaScript. Without it the two failures are
+ *  the method through `any`, a cast, or plain JavaScript. Without it the failures are
  *  silent and confusing: a successful PNG arrives at `response.json()` as a `SyntaxError`
- *  with no mention of the route, and an upload is sent with no body at all. */
+ *  with no mention of the route, and an upload is sent with no body at all.
+ *
+ *  The two families get different advice, because `putBinary` is the wrong answer for a
+ *  multipart route — it would send the buffer under a boundary-less header. */
 function refuseBinaryOperation(method: string, path: string): void {
+  if (isMultipartOperation(method, path)) {
+    throw new Error(
+      `${method.toUpperCase()} ${path} takes a multipart/form-data body, not JSON: ` +
+        "use postMultipart()/putMultipart() instead of the JSON client",
+    );
+  }
   const binary = (BINARY_OPERATIONS as Record<string, Record<string, true> | undefined>)[path];
   if (binary?.[method.toLowerCase()]) {
     throw new Error(
@@ -609,6 +770,15 @@ export class PlatformClient {
     path: P,
     options: BinaryUploadOptions<P>,
   ): Promise<Result<OpData<OperationFor<P, "put">>>> {
+    // The type exclusion is the real guard (a multipart route is not an
+    // `ApiBinaryUploadRoute`); this catches the caller that arrived through a cast,
+    // whose request would otherwise go out with a `multipart/form-data` header carrying
+    // no `boundary` and a body with no part framing.
+    if (isMultipartOperation("put", path)) {
+      throw new Error(
+        `PUT ${path} takes a multipart/form-data body, not raw bytes: use putMultipart()`,
+      );
+    }
     const url =
       buildPath(path, options.params as Record<string, string | number> | undefined) +
       buildQuery(options.query as Record<string, unknown> | undefined);
@@ -637,6 +807,94 @@ export class PlatformClient {
       etag: response.headers.get("ETag") ?? undefined,
       replayed: response.headers.get("Idempotency-Replayed") === "true",
     };
+  }
+
+  /**
+   * Upload a `multipart/form-data` body: the one `file` part plus this operation's
+   * declared text parts.
+   *
+   * **No `Content-Type` header is set.** That is the point of the helper rather than an
+   * omission: a multipart request is only parseable if its header carries the
+   * `boundary=` parameter that delimits the parts, and only the runtime that serialized
+   * the body knows it — so `fetch` must be left to write the header from the `FormData`
+   * it was handed. Setting it by hand (which is what routing these routes through
+   * `putBinary` did) produces a request no server can read.
+   *
+   * The file's bytes go into a `Blob` carrying the caller's declared part
+   * `Content-Type`, which is what the server reads to pick the size cap *before* it
+   * consumes the part's body, and the `filename` is carried on the part rather than in
+   * any field.
+   *
+   * Both upload routes declare `idempotency="required"`, so a key is always sent.
+   */
+  private async sendMultipart<T>(
+    verb: "POST" | "PUT",
+    path: string,
+    options: LooseMultipartOptions,
+  ): Promise<Result<T>> {
+    const url = buildPath(path, options.params) + buildQuery(options.query);
+    const form = new FormData();
+    // Text parts first, then the file: the server accepts any order, and this is the
+    // order its own declaration lists them in.
+    for (const [name, value] of Object.entries(options.fields ?? {})) {
+      if (value === undefined || value === null) continue;
+      form.append(name, String(value));
+    }
+    form.append(
+      "file",
+      new Blob([options.file.data as BlobPart], { type: options.file.contentType }),
+      options.file.filename,
+    );
+    const headers = this.commonHeaders(
+      verb,
+      options,
+      // `undefined`, never `"multipart/form-data"`: see above.
+      undefined,
+      "application/json",
+      true,
+    );
+
+    const response = await this.fetchImpl(`${this.baseUrl}${url}`, {
+      method: verb,
+      headers,
+      credentials: "include",
+      signal: options.signal,
+      body: form,
+    });
+
+    const envelope = (await response.json()) as Envelope<T>;
+    if (!response.ok || envelope.error) throw apiErrorFrom(response, envelope);
+    return {
+      data: envelope.data as T,
+      etag: response.headers.get("ETag") ?? undefined,
+      replayed: response.headers.get("Idempotency-Replayed") === "true",
+    };
+  }
+
+  /** Create through a multipart `POST` — `POST /documents`, which carries the first
+   *  revision's bytes alongside the document's `title`. */
+  postMultipart<P extends ApiMultipartPostRoute>(
+    path: P,
+    options: MultipartPostOptions<P>,
+  ): Promise<Result<OpData<OperationFor<P, "post">>>> {
+    return this.sendMultipart<OpData<OperationFor<P, "post">>>(
+      "POST",
+      path,
+      options as unknown as LooseMultipartOptions,
+    );
+  }
+
+  /** Update through a multipart `PUT` — `PUT /documents/{document_id}/revisions`, the
+   *  route finding I4 was about: it used to be reachable only through `putBinary`. */
+  putMultipart<P extends ApiMultipartPutRoute>(
+    path: P,
+    options: MultipartPutOptions<P>,
+  ): Promise<Result<OpData<OperationFor<P, "put">>>> {
+    return this.sendMultipart<OpData<OperationFor<P, "put">>>(
+      "PUT",
+      path,
+      options as unknown as LooseMultipartOptions,
+    );
   }
 
   /** Fetch a route whose `GET` serves raw image bytes.

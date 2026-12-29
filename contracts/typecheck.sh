@@ -5,7 +5,8 @@
 # asserts that the line below it does *not* compile, so a client that drifted back to
 # `path: string` fails here instead of passing. `typescript/client.runtime.ts` is the
 # runtime half: it drives the client against a fake `fetch` and checks the query string,
-# the binary upload and the binary download — behaviour no type can prove.
+# the binary upload and download and the multipart document uploads — behaviour no type
+# can prove.
 #
 # Run standalone, or as the third artifact check inside `check_drift.sh`.
 #

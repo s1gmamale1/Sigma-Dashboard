@@ -3,9 +3,10 @@
  *
  * `typecheck.ts` is the compile-time half: it proves the *types* still line up with
  * `api.d.ts`. It cannot prove that a typed `query` is actually serialized, that an image
- * is uploaded as bytes rather than JSON, or that a fetched image comes back as bytes —
- * those are runtime behaviour, and a client that type-checked perfectly while sending
- * `[object Object]` would have passed every earlier gate.
+ * is uploaded as bytes rather than JSON, that a document upload goes out as real
+ * multipart parts under a boundary the client did not invent, or that a fetched image
+ * comes back as bytes — those are runtime behaviour, and a client that type-checked
+ * perfectly while sending `[object Object]` would have passed every earlier gate.
  *
  * So this file *runs*, against a fake `fetch` that records the URL, method, headers and
  * body it was handed and answers with a `Response` the client has to interpret. No
@@ -311,7 +312,171 @@ async function theJsonClientStillServesTheIconDelete() {
   equal("and it is sent", fake.calls[0]?.method, "DELETE");
 }
 
-// --- 5. A generic PUT gets no automatic Idempotency-Key. ---------------------------
+// --- 5. The document uploads send a real multipart body. ---------------------------
+
+const DOCUMENTS_ROUTE = "/api/v1/platform/projects/{project_id}/documents";
+const REVISIONS_ROUTE = "/api/v1/platform/projects/{project_id}/documents/{document_id}/revisions";
+const PDF_MAGIC = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37]);
+
+/** One part of a recorded `FormData`, read back without depending on `File`. */
+interface RecordedPart {
+  name?: string;
+  type?: string;
+  size?: number;
+  arrayBuffer?: () => Promise<ArrayBuffer>;
+}
+
+function formPart(body: unknown, field: string): RecordedPart | string | null {
+  if (!(body instanceof FormData)) return null;
+  return body.get(field) as unknown as RecordedPart | string | null;
+}
+
+async function theRevisionUploadSendsAMultipartBody() {
+  const fake = recorder(() =>
+    jsonEnvelope({ document: { id: 3, version: 5, latest_revision_no: 2 } }, 200, { ETag: '"5"' }),
+  );
+  const client = new PlatformClient("http://api.test", fake.impl, "csrf-token-2");
+  const result = await client.putMultipart(REVISIONS_ROUTE, {
+    params: { project_id: 7, document_id: 3 },
+    fields: { note: "second draft" },
+    file: { data: PDF_MAGIC, filename: "sow.pdf", contentType: "application/pdf" },
+    ifMatch: 4,
+    idempotencyKey: "key-rev-1",
+  });
+
+  const call = fake.calls[0];
+  equal("the revision upload is a PUT", call?.method, "PUT");
+  equal(
+    "both path parameters are substituted",
+    call?.url,
+    "http://api.test/api/v1/platform/projects/7/documents/3/revisions",
+  );
+  // The finding, as an assertion: a `multipart/form-data` header written by the client
+  // carries no `boundary`, so the only correct value is none at all — `fetch` writes it
+  // from the `FormData` it was handed.
+  check(
+    "no Content-Type header is set, so fetch supplies the boundary",
+    call?.headers["Content-Type"] === undefined,
+    String(call?.headers["Content-Type"]),
+  );
+  check("the body is a FormData, not a buffer or a string", call?.body instanceof FormData, typeof call?.body);
+  equal("the text part is sent as a part", formPart(call?.body, "note"), "second draft");
+  const file = formPart(call?.body, "file");
+  check("the file is a part, not a field", typeof file === "object" && file !== null, String(file));
+  if (typeof file === "object" && file !== null) {
+    equal("the part carries the filename", file.name, "sow.pdf");
+    // The server reads this to pick the size cap *before* it consumes the part's body.
+    equal("the part carries its own declared media type", file.type, "application/pdf");
+    equal("every byte is in the part", file.size, PDF_MAGIC.length);
+    const bytes = new Uint8Array((await file.arrayBuffer?.()) ?? new ArrayBuffer(0));
+    check(
+      "the bytes are the ones handed in",
+      PDF_MAGIC.every((byte, index) => bytes[index] === byte),
+      Array.from(bytes).join(","),
+    );
+  }
+  equal("If-Match is a quoted integer", call?.headers["If-Match"], '"4"');
+  equal("the caller's idempotency key is used", call?.headers["Idempotency-Key"], "key-rev-1");
+  equal("CSRF is echoed", call?.headers["X-CSRF-Token"], "csrf-token-2");
+  equal("the JSON envelope is still unwrapped", result.etag, '"5"');
+}
+
+async function theDocumentCreateSendsItsTitleAsAPart() {
+  const fake = recorder(() => jsonEnvelope({ document: { id: 3, version: 1, latest_revision_no: 1 } }, 201));
+  const client = new PlatformClient("", fake.impl, "csrf");
+  // No explicit key: both upload routes declare `idempotency="required"`, so the helper
+  // generates one rather than letting the caller send a request the server refuses.
+  await client.postMultipart(DOCUMENTS_ROUTE, {
+    params: { project_id: 7 },
+    fields: { title: "Statement of work", note: "first draft" },
+    file: { data: PDF_MAGIC, filename: "sow.pdf", contentType: "application/pdf" },
+  });
+
+  const call = fake.calls[0];
+  equal("the create is a POST", call?.method, "POST");
+  equal("to the collection route", call?.url, "/api/v1/platform/projects/7/documents");
+  equal("the required text part is sent", formPart(call?.body, "title"), "Statement of work");
+  equal("...alongside the optional one", formPart(call?.body, "note"), "first draft");
+  check(
+    "no Content-Type header is set here either",
+    call?.headers["Content-Type"] === undefined,
+    String(call?.headers["Content-Type"]),
+  );
+  const key = call?.headers["Idempotency-Key"];
+  check("an Idempotency-Key is generated", typeof key === "string" && key.length > 0, String(key));
+}
+
+async function anOmittedFieldsObjectSendsOnlyTheFile() {
+  const fake = recorder(() => jsonEnvelope({ document: { id: 3, version: 2 } }));
+  const client = new PlatformClient("", fake.impl, "csrf");
+  // Every text part of a revision upload is optional, so `fields` may be left out whole.
+  await client.putMultipart(REVISIONS_ROUTE, {
+    params: { project_id: 7, document_id: 3 },
+    file: { data: PDF_MAGIC, filename: "sow.pdf", contentType: "application/pdf" },
+    ifMatch: 4,
+  });
+  equal("an omitted note sends no note part", formPart(fake.calls[0]?.body, "note"), null);
+  check("the file part is still there", typeof formPart(fake.calls[0]?.body, "file") === "object");
+}
+
+async function putBinaryRefusesAMultipartRoute() {
+  const fake = recorder(() => jsonEnvelope(null));
+  const client = new PlatformClient("", fake.impl, "csrf");
+  // The type exclusion is the real guard (`typecheck.ts` asserts this call does not
+  // compile); this is the same refusal for a caller that arrived through a cast. Before
+  // the fix the request went out with a hand-written `multipart/form-data` header, no
+  // boundary and an unframed body.
+  const escaped = client as unknown as {
+    putBinary(path: string, options: unknown): Promise<unknown>;
+  };
+  let caught: unknown;
+  try {
+    await escaped.putBinary(REVISIONS_ROUTE, {
+      params: { project_id: 7, document_id: 3 },
+      body: PDF_MAGIC,
+      contentType: "multipart/form-data",
+    });
+  } catch (error) {
+    caught = error;
+  }
+  check("putBinary refuses a multipart route", caught instanceof Error, String(caught));
+  check(
+    "the refusal names putMultipart",
+    caught instanceof Error && caught.message.includes("putMultipart()"),
+    caught instanceof Error ? caught.message : String(caught),
+  );
+  equal("nothing was sent", fake.calls.length, 0);
+}
+
+async function theJsonClientNamesTheMultipartHelper() {
+  const fake = recorder(() => jsonEnvelope(null));
+  const client = new PlatformClient("", fake.impl, "csrf");
+  const escaped = client as unknown as {
+    request(method: string, path: string, options: unknown): Promise<unknown>;
+    create(path: string, options: unknown): Promise<unknown>;
+  };
+  for (const [what, call] of [
+    ["put revisions", () => escaped.request("put", REVISIONS_ROUTE, { params: { project_id: 7, document_id: 3 } })],
+    ["post documents", () => escaped.create(DOCUMENTS_ROUTE, { params: { project_id: 7 } })],
+  ] as const) {
+    let caught: unknown;
+    try {
+      await call();
+    } catch (error) {
+      caught = error;
+    }
+    check(`the JSON client refuses ${what}`, caught instanceof Error, String(caught));
+    // Not "use putBinary()": for a multipart route that advice is the bug.
+    check(
+      `the refusal of ${what} names the multipart helpers`,
+      caught instanceof Error && caught.message.includes("postMultipart()/putMultipart()"),
+      caught instanceof Error ? caught.message : String(caught),
+    );
+  }
+  equal("nothing was sent", fake.calls.length, 0);
+}
+
+// --- 6. A generic PUT gets no automatic Idempotency-Key. ---------------------------
 
 /** A JSON route that does not exist in the snapshot.
  *
@@ -389,6 +554,11 @@ const CASES = [
   aNonEnvelopeRefusalStillSurfaces,
   theJsonClientRefusesABinaryOperation,
   theJsonClientStillServesTheIconDelete,
+  theRevisionUploadSendsAMultipartBody,
+  theDocumentCreateSendsItsTitleAsAPart,
+  anOmittedFieldsObjectSendsOnlyTheFile,
+  putBinaryRefusesAMultipartRoute,
+  theJsonClientNamesTheMultipartHelper,
   aGenericPutDoesNotGenerateAnIdempotencyKey,
 ];
 
@@ -401,7 +571,7 @@ async function main(): Promise<void> {
     }
   }
   // A traversal that silently stopped running cases would otherwise "pass".
-  if (checks < 35) failures.push(`only ${checks} assertions ran — the harness did not execute`);
+  if (checks < 70) failures.push(`only ${checks} assertions ran — the harness did not execute`);
   if (failures.length > 0) {
     for (const failure of failures) console.error(`FAIL ${failure}`);
     console.error(`${failures.length} of ${checks} client runtime assertions failed`);

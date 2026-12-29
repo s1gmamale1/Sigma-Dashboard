@@ -168,6 +168,81 @@ def test_row12_the_two_upload_routes_declare_a_multipart_body_and_no_body_parame
         assert "file" in schema["required"]
 
 
+def _multipart_operations_from_the_snapshot(snapshot: dict) -> set[tuple[str, str]]:
+    """Every `(method, path)` the snapshot declares with a `multipart/form-data` body."""
+    found = set()
+    for path, operations in snapshot["paths"].items():
+        for method, operation in operations.items():
+            content = (operation.get("requestBody") or {}).get("content") or {}
+            if "multipart/form-data" in content:
+                found.add((method, path))
+    return found
+
+
+def _client_multipart_operations() -> set[tuple[str, str]]:
+    """The same set as `contracts/typescript/client.ts` carries at runtime.
+
+    Parsed out of the source rather than imported: the client is TypeScript, and the one
+    thing this test is about is that the two lists agree. The *type* of that map is
+    computed from the snapshot inside the client (so a route that gains or loses a
+    multipart operation is a compile error there), but nothing in Python sees that — and
+    the runtime map is what the JSON client's refusal and `putBinary`'s refusal read.
+    """
+    import re
+
+    source = (CONTRACTS / "typescript" / "client.ts").read_text(encoding="utf-8")
+    # The declaration's own *type* contains `};` (a mapped type), so the initializer
+    # starts at the `= {` that follows it and ends at the first `};` in column 1.
+    body = source.split("const MULTIPART_OPERATIONS:", 1)[1].split("= {", 1)[1].split("\n};", 1)[0]
+    assert "/api/" in body, body  # the shape changed; this parse is no longer meaningful
+    found = set()
+    for path, methods in re.findall(r'"(/api/[^"]+)":\s*\{([^}]*)\}', body):
+        for method in re.findall(r"(\w+):\s*true", methods):
+            found.add((method, path))
+    return found
+
+
+def test_row12_the_typed_client_routes_every_multipart_upload_to_its_own_helper(snapshot):
+    """Finding I4: a `multipart/form-data` route is not a `putBinary` route.
+
+    `putBinary` sends the caller's buffer under a `Content-Type` it writes itself, which
+    for multipart means a header with no `boundary=` parameter and a body with no part
+    framing — two independently fatal mistakes. The client therefore has dedicated
+    `postMultipart`/`putMultipart` helpers, and this is the gate that stops a *new*
+    multipart route from quietly inheriting the old treatment: the client's runtime map
+    must name exactly the operations the snapshot declares as multipart.
+    """
+    declared = _multipart_operations_from_the_snapshot(snapshot)
+    # Non-vacuity: W6 added exactly two, and they are the two document uploads.
+    assert declared == {
+        ("post", "/api/v1/platform/projects/{project_id}/documents"),
+        ("put", "/api/v1/platform/projects/{project_id}/documents/{document_id}/revisions"),
+    }, sorted(declared)
+    assert _client_multipart_operations() == declared, sorted(
+        _client_multipart_operations() ^ declared
+    )
+
+
+def test_row12_the_typed_client_keeps_multipart_out_of_the_raw_byte_upload_helper():
+    """The type-level half of the same finding, asserted on the source.
+
+    `contracts/typecheck.sh` proves the exclusion by compiling `typecheck.ts` (whose
+    `@ts-expect-error` lines assert `putBinary(REVISIONS_ROUTE, …)` does **not**
+    compile), but that gate needs `npx` and is skipped on a machine without it. This
+    keeps the structural claim inside the Python suite: `ApiBinaryUploadRoute` is derived
+    from the raw-byte media types, which are the binary ones *minus* multipart.
+    """
+    source = (CONTRACTS / "typescript" / "client.ts").read_text(encoding="utf-8")
+    assert 'export type RawBinaryMediaType = Exclude<BinaryMediaType, MultipartMediaType>' in source
+    upload_union = source.split("export type ApiBinaryUploadRoute = {", 1)[1].split("}[", 1)[0]
+    assert "OpRawBinaryRequestBody" in upload_union
+    assert "OpBinaryRequestBody<" not in upload_union
+    # And the multipart helpers exist and send no Content-Type of their own.
+    assert "async postMultipart" in source or "postMultipart<" in source
+    assert "putMultipart<" in source
+    assert "new FormData()" in source
+
+
 def test_row12_the_download_declares_only_the_media_types_it_serves(snapshot):
     """`text/markdown` is a *stored* type and never a served one (§5.7), so publishing
     it would be a response media type the route cannot emit."""
