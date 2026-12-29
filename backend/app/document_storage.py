@@ -1,0 +1,1159 @@
+"""W6 delivery documents: validation, storage and export serialization.
+
+The seam Leonardo's router calls (plan §4.4). Like :mod:`backend.app.icons`,
+this module touches no network, raises no HTTP, reads no socket and never
+commits: the route owns authorization, the streamed byte cap, ``If-Match``, the
+project write lock, idempotency and the audit row.
+
+Four rules shape everything below.
+
+1. **Order is the security property.** An unsupported declared type is settled
+   before the cap, the cap before any content is looked at, and content before
+   anything is re-encoded (§5.4 steps 5, 8). Nothing expensive runs on bytes a
+   cheap check already refuses.
+2. **No payload text ever reaches the caller.** :class:`DocumentRejected`
+   carries a contract code, a fixed message and an **allowlisted** detail dict
+   that names *the limit that was breached* — never a decoder message, never a
+   filename, never a measurement of the payload (§11). Every raise that wraps
+   another exception uses ``from None``, so no chained traceback smuggles
+   decoder text out.
+3. **Uninspectable means refused.** The PDF gate (§4.2) is a bounded heuristic,
+   not a parser: it refuses obvious active content, refuses anything it cannot
+   see into, and rewrites not one byte. Cost is bounded by construction —
+   20 MiB in, 50 MiB inflated, no object graph, no recursion.
+4. **Text is byte-exact.** No CRLF→LF, no BOM strip, no trailing-newline fix,
+   anywhere (§4.1). ``sha256`` and ``size_bytes`` are over the bytes as
+   uploaded, so a client that hashes what it sent gets the digest the API
+   publishes.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import re
+import unicodedata
+import zipfile
+import zlib
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import IO, Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from . import icons
+
+# --------------------------------------------------------------------------- #
+# Families, limits and stored types (§4.1, §11).
+# --------------------------------------------------------------------------- #
+
+#: The six types a client may declare on the `file` part. The route answers 415
+#: `DOCUMENT_TYPE_UNSUPPORTED` for anything outside this set; this module
+#: re-checks it as the backstop for every other caller.
+DECLARED_MEDIA_TYPES: frozenset[str] = frozenset(
+    {
+        "text/plain",
+        "text/markdown",
+        "application/pdf",
+        "image/png",
+        "image/jpeg",
+        "image/webp",
+    }
+)
+
+#: Upload cap per **declared** type. The route enforces the same number on the
+#: streamed bytes before the part is complete; this is the one value that
+#: becomes `details.max_bytes` (§11).
+MAX_INPUT_BYTES: dict[str, int] = {
+    "text/plain": 1_048_576,
+    "text/markdown": 1_048_576,
+    "application/pdf": 20_971_520,
+    "image/png": 10_485_760,
+    "image/jpeg": 10_485_760,
+    "image/webp": 10_485_760,
+}
+
+#: Cap on the bytes actually stored, after any re-encode. A 10 MiB photographic
+#: JPEG can grow as a PNG, which is the case this bound exists for.
+MAX_STORED_BYTES = 20_971_520
+
+#: Six declared types, four stored ones: every image family stores as PNG,
+#: because `icons.normalize_icon` re-encodes from raw pixel data unconditionally.
+STORED_MEDIA_TYPES: frozenset[str] = frozenset(
+    {"text/plain", "text/markdown", "application/pdf", "image/png"}
+)
+
+#: The frozen extension mapping of §4.4 step 5 — one rule, no family
+#: exceptions. The stored name never contradicts the **stored** type.
+EXTENSIONS: dict[str, str] = {
+    "image/png": ".png",
+    "application/pdf": ".pdf",
+    "text/plain": ".txt",
+    "text/markdown": ".md",
+}
+
+#: An upload of zero bytes is refused; this is the `min_bytes` detail.
+MIN_INPUT_BYTES = 1
+
+#: `original_filename` and each ZIP member's final path component, in **bytes**
+#: of UTF-8, not characters (§11).
+MAX_FILENAME_BYTES = 255
+MAX_MEMBER_NAME_BYTES = 255
+
+#: The two hard bounds on the PDF scan (§4.2 step 3). Both travel in
+#: `PDF_UNINSPECTABLE`'s details, always together.
+PDF_MAX_INFLATED_BYTES = 52_428_800
+PDF_MAX_INFLATE_RATIO = 100
+
+_TEXT_MEDIA_TYPES = frozenset({"text/plain", "text/markdown"})
+_IMAGE_MEDIA_TYPES = frozenset({"image/png", "image/jpeg", "image/webp"})
+
+# --------------------------------------------------------------------------- #
+# Refusals (§11).
+# --------------------------------------------------------------------------- #
+
+#: The 11 `DOCUMENT_REJECTED` reasons of §11, which are 422 at the route.
+REJECTION_REASONS: frozenset[str] = frozenset(
+    {
+        "EMPTY_FILE",
+        "TYPE_MISMATCH",
+        "TEXT_NOT_UTF8",
+        "TEXT_CONTAINS_NUL",
+        "IMAGE_DECODE_FAILED",
+        "IMAGE_TOO_MANY_PIXELS",
+        "IMAGE_ANIMATED",
+        "PDF_MALFORMED",
+        "PDF_ACTIVE_CONTENT",
+        "PDF_ENCRYPTED",
+        "PDF_UNINSPECTABLE",
+    }
+)
+
+#: The three outcomes that are **not** 422 and therefore have no
+#: `details.reason`. `DocumentRejected` is the only exception mechanism in this
+#: module, so these are raised under the §11 `error.code` itself and the route
+#: maps the code straight to its status: 415, 413 and 413.
+NON_REJECTION_CODES: frozenset[str] = frozenset(
+    {"DOCUMENT_TYPE_UNSUPPORTED", "DOCUMENT_TOO_LARGE", "DOCUMENT_REENCODE_TOO_LARGE"}
+)
+
+#: The complete allowlist of `details` keys (§4.4). Anything else — decoder
+#: text, a filename, a measurement of the payload — is not a limit and has no
+#: business in a response body.
+DETAIL_KEYS: frozenset[str] = frozenset(
+    {
+        "max_bytes",
+        "max_pixels",
+        "max_side",
+        "max_frames",
+        "min_bytes",
+        "max_inflated_bytes",
+        "max_inflate_ratio",
+        "found",
+    }
+)
+
+#: One fixed message per code, for the same reason `icons._MESSAGES` is fixed:
+#: a message assembled from an exception, a filename or a dimension is an
+#: information channel out of the validator.
+_MESSAGES: dict[str, str] = {
+    "DOCUMENT_TYPE_UNSUPPORTED": "That file type cannot be uploaded as a document.",
+    "DOCUMENT_TOO_LARGE": "The upload is larger than the limit for its type.",
+    "DOCUMENT_REENCODE_TOO_LARGE": "The image is too large to store once re-encoded.",
+    "EMPTY_FILE": "The upload is empty.",
+    "TYPE_MISMATCH": "The file's contents do not match the type it was uploaded as.",
+    "TEXT_NOT_UTF8": "The text file is not valid UTF-8.",
+    "TEXT_CONTAINS_NUL": "The text file contains a NUL byte.",
+    "IMAGE_DECODE_FAILED": "The image could not be read as a valid image.",
+    "IMAGE_TOO_MANY_PIXELS": "The image is too large in pixel dimensions.",
+    "IMAGE_ANIMATED": "The image must be a single still frame, not an animation.",
+    "PDF_MALFORMED": "The PDF is malformed.",
+    "PDF_ACTIVE_CONTENT": "The PDF contains active content.",
+    "PDF_ENCRYPTED": "The PDF is encrypted and cannot be inspected.",
+    "PDF_UNINSPECTABLE": "The PDF could not be fully inspected, so it was refused.",
+}
+
+#: Fallback for a code this module does not know, so a future caller cannot turn
+#: a typo into a `KeyError` traceback (the `icons` precedent).
+_FALLBACK_MESSAGE = "The upload was refused."
+
+
+class DocumentRejected(Exception):
+    """An upload was refused. The **only** exception this module raises for a
+    rejected payload — validation, caps and the unsupported-type backstop alike.
+
+    `code` is the §11 `details.reason` for the 11 reasons of
+    :data:`REJECTION_REASONS`, and the §11 `error.code` itself for the three
+    non-422 outcomes of :data:`NON_REJECTION_CODES`. `details` carries only
+    :data:`DETAIL_KEYS`, and only the limit that was breached.
+
+    A non-allowlisted key is a bug in *this* module, not a refusal, so it raises
+    ``ValueError`` out of the constructor rather than publishing the key: on a
+    platform route that surfaces as the middleware's 500, which is the right
+    answer for "the validator tried to leak something".
+    """
+
+    def __init__(self, code: str, **details: int | str) -> None:
+        unknown = sorted(set(details) - DETAIL_KEYS)
+        if unknown:
+            raise ValueError(
+                "DocumentRejected details may only carry the allowlisted keys;"
+                f" refusing {', '.join(unknown)}"
+            )
+        self.code = code
+        self.details: dict[str, int | str] = dict(details)
+        super().__init__(_MESSAGES.get(code, _FALLBACK_MESSAGE))
+
+
+class DocumentContentMissing(RuntimeError):
+    """A revision row exists but its contents row does not (§3.3).
+
+    Deliberately neither an HTTP exception nor a :class:`DocumentRejected`: it
+    is a system fault, not a refusal, so it must reach the platform middleware
+    and become a **500 `INTERNAL_ERROR`**. A 404 here would hide a corrupted
+    aggregate behind "not found"; a `DocumentRejected` would blame the caller
+    for a row they never touched. Carries the revision id only — an id the
+    caller already named, never any content.
+    """
+
+
+@dataclass(frozen=True)
+class StoredDocument:
+    """What the route writes: the bytes, the **stored** type, and the final name.
+
+    `content_type` is the stored type, so an uploaded JPEG or WebP reads back
+    `image/png`; `filename` is the final sanitized name of §4.4, with the
+    extension set from `content_type`. `sha256` and `size_bytes` are over
+    `data` — the stored bytes, after any re-encode.
+    """
+
+    data: bytes
+    content_type: str
+    size_bytes: int
+    sha256: str
+    filename: str
+
+
+# --------------------------------------------------------------------------- #
+# Declared type and raw filename (§4.4, §5.4 step 6).
+# --------------------------------------------------------------------------- #
+
+
+def normalize_media_type(declared: str) -> str:
+    """Lower-case, parameters stripped: ``Text/Plain; charset=utf-8`` → ``text/plain``.
+
+    Returns the normalized string **even when it names no supported type** —
+    the route decides membership against :data:`DECLARED_MEDIA_TYPES` and needs
+    the normalized value for the idempotency fingerprint either way (§5.4
+    step 6), including for a request it is about to refuse with a 415.
+    """
+    return declared.split(";", 1)[0].strip().lower()
+
+
+def normalize_filename(raw: str) -> str:
+    """NFC + trim, and nothing else — the fingerprint input of §5.4 step 6.
+
+    Deliberately *not* the sanitizer: the fingerprint has to be computable
+    before validation knows the stored type, and two uploads whose raw names
+    differ must not collide under one idempotency key.
+    """
+    return unicodedata.normalize("NFC", raw).strip()
+
+
+# --------------------------------------------------------------------------- #
+# Filename sanitization (§4.4 steps 1-7).
+# --------------------------------------------------------------------------- #
+
+#: Punctuation Windows refuses in a filename. `/`, `\` and `..` are handled by
+#: step 1, and `CR`/`LF`/`"` are removed here as well as by step 2's control
+#: strip, which is what lets §5.7 treat any surviving control byte as a 500.
+_WINDOWS_RESERVED_CHARS = '<>:"|?*'
+
+#: Device names Windows resolves before it looks at the filesystem, so
+#: `CON.pdf` is a device, not a file. Prefixed rather than rejected.
+_WINDOWS_DEVICE_STEMS: frozenset[str] = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{digit}" for digit in range(1, 10)}
+    | {f"LPT{digit}" for digit in range(1, 10)}
+)
+
+#: Unicode categories dropped wholesale in step 2. `Cc` is exactly C0, DEL and
+#: C1; `Cs` is the lone surrogates a `surrogateescape`-decoded multipart header
+#: can carry, which would raise on `.encode("utf-8")` and make the stored name
+#: not valid UTF-8 at all.
+_DROPPED_CATEGORIES = frozenset({"Cc", "Cs"})
+
+_WHITESPACE_RUN = re.compile(r"\s+")
+_PATH_SEPARATORS = re.compile(r"[/\\]")
+
+#: Step 7's fallback stem, used when sanitization leaves nothing at all.
+_FALLBACK_STEM = "document"
+
+#: A collision loop that has tried this many suffixes is a bug, not a name
+#: clash; the bound keeps `archive_member_name` from spinning.
+_MAX_COLLISION_SUFFIXES = 10_000
+
+
+def _split_extension(name: str) -> tuple[str, str]:
+    """``("notes", ".exe")`` — the **last** dot-segment is the extension.
+
+    A leading dot is not an extension (`.gitignore` is a stem), which is why the
+    index must be strictly positive. Steps 1-3 have already stripped leading
+    dots by the time this runs on a sanitized name.
+    """
+    index = name.rfind(".")
+    if index <= 0:
+        return name, ""
+    return name[:index], name[index:]
+
+
+def _truncate_text(text: str, limit_bytes: int) -> str:
+    """`text` cut to at most `limit_bytes` of UTF-8, never splitting a codepoint.
+
+    ``errors="ignore"`` on the decode is what drops a half-written codepoint:
+    the cut is made on the encoded bytes, because the limit is a byte limit.
+    """
+    if limit_bytes <= 0:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= limit_bytes:
+        return text
+    return encoded[:limit_bytes].decode("utf-8", "ignore")
+
+
+def _sanitize_name(raw: str) -> str:
+    """§4.4 steps 1-4, shared by the stored name and by ZIP member names (§8)."""
+    # (1) The final path segment only: every `/`, `\` and `..` segment is gone,
+    #     so `../../etc/passwd` is `passwd` and nothing here is ever a path.
+    segments = [
+        segment
+        for segment in _PATH_SEPARATORS.split(raw)
+        if segment not in ("", ".", "..")
+    ]
+    name = segments[-1] if segments else ""
+    # (2) C0/C1 controls, lone surrogates and the Windows-reserved punctuation.
+    name = "".join(
+        character
+        for character in name
+        if unicodedata.category(character) not in _DROPPED_CATEGORIES
+        and character not in _WINDOWS_RESERVED_CHARS
+    )
+    # (3) NFC, internal whitespace runs collapsed to one space, leading and
+    #     trailing whitespace and dots stripped. Every whitespace character is
+    #     a plain space after the collapse, hence the two-character strip set.
+    name = _WHITESPACE_RUN.sub(" ", unicodedata.normalize("NFC", name)).strip(" .")
+    # (4) A reserved device stem is prefixed, not rejected: `CON.pdf` → `_CON.pdf`.
+    stem, _extension = _split_extension(name)
+    if stem.upper() in _WINDOWS_DEVICE_STEMS:
+        name = "_" + name
+    return name
+
+
+def _stored_filename(raw: str, stored_type: str) -> str:
+    """The final stored name: §4.4 steps 1-7 against the **stored** media type.
+
+    Steps 5-7 are here. The extension is *always* the stored type's — appended
+    when absent, replaced when different, lower-cased when it already matches —
+    so `report` → `report.txt`, `photo.JPG` → `photo.png` and `notes.exe` on a
+    PDF → `notes.pdf`, and the stored name can never contradict the stored type.
+    """
+    extension = EXTENSIONS[stored_type]
+    name = _sanitize_name(normalize_filename(raw))
+    stem, current = _split_extension(name)
+    if not current:
+        stem = name
+    # (6) 255 **bytes** of UTF-8 including the extension, whole codepoints only.
+    #     Re-stripping afterwards keeps step 3's "no trailing space or dot"
+    #     invariant true of the output, which a cut can otherwise reintroduce.
+    stem = _truncate_text(stem, MAX_FILENAME_BYTES - len(extension.encode("utf-8")))
+    stem = stem.rstrip(" .")
+    # (7) Nothing survived: a name is still required by three contracts.
+    if not stem:
+        stem = _FALLBACK_STEM
+    return stem + extension
+
+
+# --------------------------------------------------------------------------- #
+# Magic sniffing and the declared-vs-actual check (§11 `TYPE_MISMATCH`).
+# --------------------------------------------------------------------------- #
+
+#: The four families whose signature this module recognises, as
+#: ``(family, ((offset, prefix), ...))``. `%PDF-` rather than `%PDF-1.` so that
+#: a PDF 2.0 declared as an image is still a *mismatch* rather than a decode
+#: failure; the stricter header check belongs to the PDF validator.
+_MAGIC_FAMILIES: tuple[tuple[str, tuple[tuple[int, bytes], ...]], ...] = (
+    ("pdf", ((0, b"%PDF-"),)),
+    ("png", ((0, b"\x89PNG\r\n\x1a\n"),)),
+    ("jpeg", ((0, b"\xff\xd8\xff"),)),
+    ("webp", ((0, b"RIFF"), (8, b"WEBP"))),
+)
+
+#: The family a declared type commits to. Text commits to **none**: any
+#: recognised signature under `text/plain` is a mismatch, which is how a
+#: PDF-sniffing payload declared as text is refused.
+_DECLARED_FAMILIES: dict[str, str | None] = {
+    "text/plain": None,
+    "text/markdown": None,
+    "application/pdf": "pdf",
+    "image/png": "png",
+    "image/jpeg": "jpeg",
+    "image/webp": "webp",
+}
+
+
+def _sniff_family(raw: bytes) -> str | None:
+    """The known family `raw` begins with, or None for no recognisable signature."""
+    for family, parts in _MAGIC_FAMILIES:
+        if all(raw[offset : offset + len(prefix)] == prefix for offset, prefix in parts):
+            return family
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# PDF — a bounded decoding scan, fail closed (§4.2).
+# --------------------------------------------------------------------------- #
+
+#: `%PDF-1.<digit>` at offset 0, literally as §4.2 step 1 writes it.
+_PDF_HEADER = re.compile(rb"%PDF-1\.[0-9]")
+
+#: `%%EOF` must appear in this many trailing bytes. A classic `trailer` keyword
+#: is deliberately **not** demanded: an xref-stream PDF — the kind that holds
+#: `/ObjStm` at all — has none, so requiring one would refuse every modern file.
+_PDF_EOF_WINDOW = 1024
+
+_PDF_WHITESPACE = b"\x00\t\n\x0c\r "
+
+#: Characters that end a name or keyword token. PDF's own delimiter set plus
+#: whitespace; everything else is a "regular character".
+_PDF_NON_REGULAR = frozenset(_PDF_WHITESPACE + b"()<>[]{}/%")
+
+#: One name token: `/` followed by regular characters. Compiled rather than
+#: hand-walked because a 20 MiB file of a million tiny objects carries millions
+#: of names, and a per-character Python loop over those is the only thing in
+#: this scan that would not be linear *in practice* as well as in theory.
+_PDF_NAME = re.compile(rb"/([^\x00\t\n\x0c\r ()<>\[\]{}/%]*)")
+
+#: The forbidden token classes of §4.2 step 6 — matched as **whole tokens**, so
+#: `/JavaScripts` and `/AAPL` are not matches.
+_PDF_ACTIVE_NAMES: frozenset[bytes] = frozenset(
+    {
+        b"JavaScript",
+        b"JS",
+        b"Launch",
+        b"EmbeddedFile",
+        b"OpenAction",
+        b"AA",
+        b"RichMedia",
+        b"XFA",
+        b"SubmitForm",
+        b"ImportData",
+    }
+)
+
+_PDF_ENCRYPT_NAME = b"Encrypt"
+
+#: Names worth decoding at all. Every other token is settled by one set lookup,
+#: which is what keeps the scan cheap on a file of a million names.
+_PDF_INTERESTING: frozenset[bytes] = _PDF_ACTIVE_NAMES | {_PDF_ENCRYPT_NAME}
+
+_HEX_DIGITS = frozenset(b"0123456789abcdefABCDEF")
+
+#: How much of a chunk boundary a name may straddle. The longest forbidden class
+#: is `EmbeddedFile`, 36 bytes once every character is `#xx`-escaped; 64 leaves
+#: room and keeps the carry a constant.
+_PDF_NAME_CARRY = 64
+
+#: Inflate output handed to the scanner at a time. Peak memory for the whole
+#: scan is the input plus this, not the 50 MiB budget.
+_PDF_INFLATE_CHUNK = 65_536
+
+#: How far back from a `stream` keyword the matching dictionary is looked for,
+#: and how much of it is tokenized. A dictionary larger than this is not one
+#: this heuristic will reason about.
+_PDF_MAX_DICT_BYTES = 65_536
+
+#: One token of a stream dictionary. Literal and hex strings are matched so
+#: their contents cannot be mistaken for structure; a literal string with an
+#: escaped `)` is tokenized imperfectly, which is tolerable because every way
+#: this can misread a `/Filter` lands on a refusal (see `_scan_pdf_streams`).
+_PDF_DICT_TOKEN = re.compile(
+    rb"<<|>>|\[|\]|/[^\x00\t\n\x0c\r ()<>\[\]{}/%]*|\([^)]*\)|<[^<>]*>"
+    rb"|%[^\r\n]*|[^\x00\t\n\x0c\r ()<>\[\]{}/%]+"
+)
+
+
+def _pdf_uninspectable() -> DocumentRejected:
+    """The one `PDF_UNINSPECTABLE` refusal, always carrying **both** bounds.
+
+    §11 says "details carries max_inflated_bytes and max_inflate_ratio", with no
+    per-cause variation, so a caller never has to work out which bound a given
+    file tripped — the answer is "one of these two".
+    """
+    return DocumentRejected(
+        "PDF_UNINSPECTABLE",
+        max_inflated_bytes=PDF_MAX_INFLATED_BYTES,
+        max_inflate_ratio=PDF_MAX_INFLATE_RATIO,
+    )
+
+
+def _decode_pdf_name(token: bytes) -> bytes | None:
+    """A name token's bytes with every `#xx` escape decoded, or None if malformed.
+
+    §4.2 step 2: a PDF name may hex-escape any character, so `/J#61vaScript`
+    *is* `/JavaScript` and must be compared decoded. A `#` not followed by two
+    hex digits is a malformed escape, which the caller turns into
+    `PDF_MALFORMED`.
+    """
+    if b"#" not in token:
+        return token
+    out = bytearray()
+    index = 0
+    length = len(token)
+    while index < length:
+        byte = token[index]
+        if byte != 0x23:  # '#'
+            out.append(byte)
+            index += 1
+            continue
+        pair = token[index + 1 : index + 3]
+        if len(pair) != 2 or pair[0] not in _HEX_DIGITS or pair[1] not in _HEX_DIGITS:
+            return None
+        out.append(int(pair, 16))
+        index += 3
+    return bytes(out)
+
+
+@dataclass
+class _NameFindings:
+    """What a name scan saw. Verdicts are ordered by the caller, not by arrival."""
+
+    encrypted: bool = False
+    malformed: bool = False
+    active: bytes | None = None
+
+
+def _record_name(token: bytes, found: _NameFindings) -> None:
+    """Decode one name token and fold it into `found`."""
+    if token in _PDF_INTERESTING:
+        decoded: bytes | None = token
+    elif b"#" in token:
+        decoded = _decode_pdf_name(token)
+        if decoded is None:
+            found.malformed = True
+            return
+    else:
+        return
+    if decoded == _PDF_ENCRYPT_NAME:
+        found.encrypted = True
+    elif decoded in _PDF_ACTIVE_NAMES and found.active is None:
+        found.active = decoded
+
+
+def _scan_names(data: bytes, found: _NameFindings) -> None:
+    """Fold every name token in `data` into `found`.
+
+    Returns early on `/Encrypt`: it is refused first (§4.2 step 6), so nothing
+    found after it can change the answer.
+    """
+    for match in _PDF_NAME.finditer(data):
+        _record_name(match.group(1), found)
+        if found.encrypted:
+            return
+
+
+class _ChunkNameScanner:
+    """:func:`_scan_names` over a stream arriving in chunks.
+
+    A name straddling a chunk boundary is carried forward rather than split in
+    two, which is what makes the inflate incremental without weakening the
+    match. A name longer than :data:`_PDF_NAME_CARRY` is not one of the classes
+    this gate looks for, so it is scanned as-is rather than buffered.
+    """
+
+    def __init__(self, found: _NameFindings) -> None:
+        self._found = found
+        self._carry = b""
+
+    def feed(self, chunk: bytes) -> None:
+        data = self._carry + chunk
+        self._carry = b""
+        end = len(data)
+        for match in _PDF_NAME.finditer(data):
+            if match.end() == end and end - match.start() <= _PDF_NAME_CARRY:
+                self._carry = data[match.start() :]
+                return
+            _record_name(match.group(1), self._found)
+
+    def finish(self) -> None:
+        carry, self._carry = self._carry, b""
+        for match in _PDF_NAME.finditer(carry):
+            _record_name(match.group(1), self._found)
+
+
+def _is_pdf_token(data: bytes, start: int, length: int) -> bool:
+    """True when `data[start:start+length]` stands alone as a keyword token.
+
+    This is what keeps `endstream` from being read as `stream`.
+    """
+    before = data[start - 1 : start] if start else b""
+    after = data[start + length : start + length + 1]
+    return (not before or before[0] in _PDF_NON_REGULAR) and (
+        not after or after[0] in _PDF_NON_REGULAR
+    )
+
+
+def _locate_stream_body(data: bytes, keyword_end: int) -> tuple[bytes | None, int]:
+    """``(body, resume_offset)`` for the stream whose keyword ends at `keyword_end`.
+
+    The body runs from after the keyword's end-of-line to the next `endstream`
+    keyword, less the one end-of-line the spec puts in front of `endstream` and
+    does not count as stream data — which matters only because the body's length
+    is the denominator of the 100:1 ratio. `/Length` is deliberately not
+    consulted: it is routinely an indirect reference, and resolving one is the
+    object graph §4.2 refuses to build. ``None`` means the body could not be
+    located at all, which the caller turns into a refusal for any stream that
+    claims to be Flate.
+    """
+    start = keyword_end
+    if data[start : start + 2] == b"\r\n":
+        start += 2
+    elif data[start : start + 1] in (b"\n", b"\r"):
+        start += 1
+    end = data.find(b"endstream", start)
+    if end < 0:
+        return None, len(data)
+    body_end = end
+    if data[body_end - 2 : body_end] == b"\r\n":
+        body_end -= 2
+    elif data[body_end - 1 : body_end] in (b"\n", b"\r"):
+        body_end -= 1
+    return data[start : max(body_end, start)], end + len(b"endstream")
+
+
+def _match_dict_start(data: bytes, close: int, floor: int) -> int | None:
+    """The offset of the `<<` that matches the `>>` at `close`, or None.
+
+    Walks backwards counting nesting, so a stream dictionary carrying a nested
+    `/DecodeParms << … >>` resolves to its own opening rather than the inner
+    one. Bounded by `floor`.
+    """
+    depth = 0
+    index = close
+    while index >= floor:
+        pair = data[index : index + 2]
+        if pair == b">>":
+            depth += 1
+            index -= 2
+        elif pair == b"<<":
+            depth -= 1
+            if depth == 0:
+                return index
+            index -= 2
+        else:
+            index -= 1
+    return None
+
+
+def _stream_dict_tokens(data: bytes, keyword_start: int) -> list[bytes]:
+    """The tokens of the dictionary belonging to the `stream` at `keyword_start`.
+
+    Empty when there is none to be found: a dictionary further away than
+    :data:`_PDF_MAX_DICT_BYTES`, one whose `>>` cannot be matched, or anything
+    other than whitespace sitting between `>>` and the keyword. A stream whose
+    dictionary is unknown is not known to claim Flate and is not known to be an
+    `/ObjStm`, so its body is skipped rather than inflated.
+    """
+    floor = max(0, keyword_start - _PDF_MAX_DICT_BYTES)
+    close = data.rfind(b">>", floor, keyword_start)
+    if close < 0:
+        return []
+    if data[close + 2 : keyword_start].strip(_PDF_WHITESPACE):
+        return []
+    start = _match_dict_start(data, close, floor)
+    if start is None:
+        return []
+    return _PDF_DICT_TOKEN.findall(data[start : close + 2])
+
+
+def _dict_value_tokens(tokens: list[bytes], key: bytes) -> list[bytes]:
+    """The few tokens following the first `/key` in `tokens`.
+
+    Names are compared decoded, so `/F#69lter` is `/Filter`. The search is not
+    depth-aware: a `/Filter` inside a nested dictionary would be read as the
+    stream's own. That is deliberate and safe in one direction only — every way
+    this can misread a filter ends in a refusal, never in an uninspected stream
+    (see :func:`_scan_pdf_streams`).
+    """
+    for index, token in enumerate(tokens):
+        if token.startswith(b"/") and _decode_pdf_name(token[1:]) == key:
+            return tokens[index + 1 : index + 5]
+    return []
+
+
+def _claims_flate(tokens: list[bytes]) -> bool:
+    """True only when `/Filter` is exactly FlateDecode, bare or as `[/FlateDecode]`.
+
+    A filter chain, an unknown filter, an indirect reference (`5 0 R`) and an
+    absent `/Filter` all answer False: this gate inflates what it is certain
+    about and refuses the `/ObjStm`s it is not.
+    """
+    value = _dict_value_tokens(tokens, b"Filter")
+    if not value:
+        return False
+    if value[0].startswith(b"/"):
+        return _decode_pdf_name(value[0][1:]) == b"FlateDecode"
+    if value[0] == b"[":
+        return (
+            len(value) >= 3
+            and value[1].startswith(b"/")
+            and _decode_pdf_name(value[1][1:]) == b"FlateDecode"
+            and value[2] == b"]"
+        )
+    return False
+
+
+def _is_object_stream(tokens: list[bytes]) -> bool:
+    """True when the dictionary declares `/Type /ObjStm`."""
+    value = _dict_value_tokens(tokens, b"Type")
+    return bool(value) and value[0].startswith(b"/") and _decode_pdf_name(value[0][1:]) == b"ObjStm"
+
+
+def _inflate_and_scan(body: bytes, found: _NameFindings, total: int) -> int:
+    """Inflate one FlateDecode stream under both bounds, scanning as it goes.
+
+    Returns the running total of inflated bytes for the file. Every way this can
+    fail — a zlib error, a truncated stream, the per-file 50 MiB budget, a ratio
+    strictly over 100:1 — is `PDF_UNINSPECTABLE`, because "parsed as much as we
+    could" is exactly what §4.2 refuses to do.
+    """
+    scanner = _ChunkNameScanner(found)
+    decompressor = zlib.decompressobj()
+    pending = body
+    produced = 0
+    ratio_cap = PDF_MAX_INFLATE_RATIO * len(body)
+    try:
+        while pending and not decompressor.eof:
+            room = PDF_MAX_INFLATED_BYTES - total
+            if room <= 0:
+                raise _pdf_uninspectable()
+            chunk = decompressor.decompress(pending, min(_PDF_INFLATE_CHUNK, room))
+            pending = decompressor.unconsumed_tail
+            produced += len(chunk)
+            total += len(chunk)
+            # Strictly greater: exactly 100:1 is inside the bound.
+            if produced > ratio_cap:
+                raise _pdf_uninspectable()
+            scanner.feed(chunk)
+    except zlib.error:
+        # `from None`: zlib's message quotes stream internals.
+        raise _pdf_uninspectable() from None
+    if not decompressor.eof:
+        raise _pdf_uninspectable()
+    scanner.finish()
+    return total
+
+
+def _scan_pdf_streams(data: bytes, found: _NameFindings) -> None:
+    """§4.2 steps 3-5: inflate every FlateDecode stream and scan the output.
+
+    Linear and iterative: each `stream` keyword is found with `bytes.find`, its
+    body is skipped in one jump, and nothing is recursed into or held. A
+    `/ObjStm` this gate cannot inflate — no filter, another filter, a chain, an
+    indirect reference — is refused outright, which is the whole of step 5.
+    """
+    total = 0
+    position = 0
+    while True:
+        keyword = data.find(b"stream", position)
+        if keyword < 0:
+            return
+        if not _is_pdf_token(data, keyword, len(b"stream")):
+            position = keyword + len(b"stream")
+            continue
+        body, position = _locate_stream_body(data, keyword + len(b"stream"))
+        tokens = _stream_dict_tokens(data, keyword)
+        flate = _claims_flate(tokens)
+        if _is_object_stream(tokens) and not flate:
+            raise _pdf_uninspectable()
+        if flate:
+            if body is None:
+                raise _pdf_uninspectable()
+            total = _inflate_and_scan(body, found, total)
+
+
+def _scan_pdf(raw: bytes) -> None:
+    """The §4.2 gate. Returns for an acceptable PDF, raises otherwise.
+
+    Verdict order is §4.2's own, with `/Encrypt` hoisted to the front because
+    step 6 says it is refused first — an encrypted file cannot be inspected at
+    all, so nothing found afterwards is trustworthy: structure (step 1), then
+    `/Encrypt`, then a malformed name escape (step 2), then the bounded inflate
+    and everything it cannot see into (steps 3-5), then active content (step 6).
+    """
+    if not _PDF_HEADER.match(raw):
+        raise DocumentRejected("PDF_MALFORMED")
+    if b"%%EOF" not in raw[-_PDF_EOF_WINDOW:]:
+        raise DocumentRejected("PDF_MALFORMED")
+
+    found = _NameFindings()
+    _scan_names(raw, found)
+    if found.encrypted:
+        raise DocumentRejected("PDF_ENCRYPTED")
+    if found.malformed:
+        raise DocumentRejected("PDF_MALFORMED")
+
+    decoded = _NameFindings()
+    _scan_pdf_streams(raw, decoded)
+    if decoded.encrypted:
+        raise DocumentRejected("PDF_ENCRYPTED")
+    if decoded.malformed:
+        raise DocumentRejected("PDF_MALFORMED")
+
+    active = found.active or decoded.active
+    if active is not None:
+        # The key class only — never the object, the offset or the surrounding
+        # bytes. Every member of `_PDF_ACTIVE_NAMES` is ASCII by construction.
+        raise DocumentRejected("PDF_ACTIVE_CONTENT", found=active.decode("ascii"))
+
+
+# --------------------------------------------------------------------------- #
+# Text and images.
+# --------------------------------------------------------------------------- #
+
+
+def _validate_text(raw: bytes) -> None:
+    """Strict UTF-8, no NUL — and not one byte changed (§4.1).
+
+    No BOM-sniff fallback, no BOM strip, no line-ending normalization of any
+    kind: a BOM, a CRLF, a lone CR and a missing trailing newline are all bytes
+    the uploader meant to keep. Decoding is asked first because "is this text at
+    all" has to be settled before "what is in the text".
+    """
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        # `from None`: the decoder's message quotes the offending bytes.
+        raise DocumentRejected("TEXT_NOT_UTF8") from None
+    if b"\x00" in raw:
+        raise DocumentRejected("TEXT_CONTAINS_NUL")
+
+
+def _image_rejection(code: str, cap: int) -> DocumentRejected:
+    """One `IconRejected` code, mapped to this module's contract (§4.3)."""
+    if code == "ICON_TOO_LARGE":  # Unreachable: the cap is checked first.
+        return DocumentRejected("DOCUMENT_TOO_LARGE", max_bytes=cap)
+    if code == "ICON_OUTPUT_TOO_LARGE":
+        return DocumentRejected("DOCUMENT_REENCODE_TOO_LARGE", max_bytes=MAX_STORED_BYTES)
+    if code == "ICON_EMPTY":  # Unreachable: empty is checked first.
+        return DocumentRejected("EMPTY_FILE", min_bytes=MIN_INPUT_BYTES)
+    if code == "ICON_DIMENSIONS_EXCEEDED":
+        return DocumentRejected(
+            "IMAGE_TOO_MANY_PIXELS",
+            max_side=icons.MAX_SOURCE_SIDE,
+            max_pixels=icons.MAX_SOURCE_PIXELS,
+        )
+    if code == "ICON_ANIMATED":
+        return DocumentRejected("IMAGE_ANIMATED", max_frames=1)
+    # ICON_UNSUPPORTED_FORMAT and ICON_INVALID_IMAGE alike: the declared type
+    # already chose the validator, so "not the format it claims" is a decode
+    # failure here, not a mismatch.
+    return DocumentRejected("IMAGE_DECODE_FAILED")
+
+
+def _reencode_image(raw: bytes, cap: int) -> bytes:
+    """The icon pipeline with document limits: 10 MiB in, no downscale, 20 MiB out.
+
+    Every image family stores as PNG and every byte of the input's metadata is
+    gone by construction, because `normalize_icon` rebuilds the image from raw
+    pixel data rather than stripping a list of chunks.
+    """
+    try:
+        normalized = icons.normalize_icon(
+            raw,
+            max_input_bytes=cap,
+            target_side=None,
+            max_output_bytes=MAX_STORED_BYTES,
+        )
+    except icons.IconRejected as rejection:
+        # `from None`: `IconRejected` carries no payload text, but chaining it
+        # would print the icon contract's own wording under a document code.
+        raise _image_rejection(rejection.code, cap) from None
+    return normalized.data
+
+
+# --------------------------------------------------------------------------- #
+# The entry point (§4.4, §5.4 steps 5 and 8).
+# --------------------------------------------------------------------------- #
+
+
+def validate_upload(raw: bytes, declared_type: str, filename: str) -> StoredDocument:
+    """Validate `raw` as `declared_type` and return what to store, or raise.
+
+    The order is §5.4's: an unsupported declared type, then the cap for the
+    declared type, then the content. The declared type chooses the validator and
+    the cap; the bytes are then held to it, and bytes carrying the signature of a
+    *different* known family are `TYPE_MISMATCH` rather than being revalidated
+    as what they really are.
+    """
+    media_type = normalize_media_type(declared_type)
+    if media_type not in DECLARED_MEDIA_TYPES:
+        raise DocumentRejected("DOCUMENT_TYPE_UNSUPPORTED")
+    cap = MAX_INPUT_BYTES[media_type]
+    data = bytes(raw)
+    if len(data) > cap:
+        raise DocumentRejected("DOCUMENT_TOO_LARGE", max_bytes=cap)
+    if not data:
+        raise DocumentRejected("EMPTY_FILE", min_bytes=MIN_INPUT_BYTES)
+
+    # The declared type chose the validator; bytes that are demonstrably another
+    # known family disagree with it. An image declared as another image family
+    # counts: the alternative is to silently honour the magic over the
+    # declaration, which would make the declared type decorative.
+    sniffed = _sniff_family(data)
+    if sniffed is not None and sniffed != _DECLARED_FAMILIES[media_type]:
+        raise DocumentRejected("TYPE_MISMATCH")
+
+    if media_type in _TEXT_MEDIA_TYPES:
+        _validate_text(data)
+        stored_type, stored = media_type, data
+    elif media_type == "application/pdf":
+        _scan_pdf(data)
+        stored_type, stored = media_type, data
+    else:
+        assert media_type in _IMAGE_MEDIA_TYPES  # the six types leave no fourth family
+        stored_type, stored = "image/png", _reencode_image(data, cap)
+
+    # Backstop. Unreachable today: text and PDF caps are already at or under
+    # this number and the re-encode is bounded by `max_output_bytes`.
+    if len(stored) > MAX_STORED_BYTES:
+        raise DocumentRejected("DOCUMENT_REENCODE_TOO_LARGE", max_bytes=MAX_STORED_BYTES)
+
+    return StoredDocument(
+        data=stored,
+        content_type=stored_type,
+        size_bytes=len(stored),
+        sha256=hashlib.sha256(stored).hexdigest(),
+        filename=_stored_filename(filename, stored_type),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Reading content back (§3.3, §5.7).
+# --------------------------------------------------------------------------- #
+
+
+def read_revision_content(session: Session, revision_id: int) -> tuple[bytes, str, str]:
+    """``(data, content_type, sha256)`` for one revision, or raise.
+
+    A plain column SELECT joining revisions to contents — no ORM identity map,
+    no relationship load, nothing that would pull the bytes into a session that
+    then holds them. Called **only after authorization**, and the one function
+    in this module that touches the contents table.
+
+    Containment (§3.6) is the caller's: this takes a bare `revision_id`, so the
+    route must already have established that the revision belongs to the
+    document in the path. A missing row raises :class:`DocumentContentMissing`,
+    which is a 500 by design.
+
+    The ORM classes are imported lazily so that nothing at import time depends
+    on the document tables existing — `document_storage` is usable, and
+    testable, before the migration lands.
+    """
+    from . import models
+
+    row = session.execute(
+        select(
+            models.DeliveryDocumentRevisionContent.data,
+            models.DeliveryDocumentRevision.content_type,
+            models.DeliveryDocumentRevision.sha256,
+        )
+        .join(
+            models.DeliveryDocumentRevision,
+            models.DeliveryDocumentRevision.id
+            == models.DeliveryDocumentRevisionContent.revision_id,
+        )
+        .where(models.DeliveryDocumentRevision.id == revision_id)
+    ).one_or_none()
+    if row is None:
+        raise DocumentContentMissing(
+            f"revision {revision_id} has no contents row; the aggregate is incomplete"
+        )
+    data, content_type, sha256 = row
+    return bytes(data), content_type, sha256
+
+
+# --------------------------------------------------------------------------- #
+# Export serialization (§8).
+# --------------------------------------------------------------------------- #
+
+MANIFEST_MEMBER = "manifest.json"
+CHECKSUMS_MEMBER = "SHA256SUMS"
+
+#: Every member carries the same fixed timestamp — the ZIP epoch — so two
+#: exports of the same snapshot are byte-identical. A real clock here would make
+#: the archive's digest depend on when it was built.
+_ZIP_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
+
+#: Fixed deflate level for both the probe below and the member actually written,
+#: so "did DEFLATE help?" is answered about the bytes that get stored.
+_ZIP_COMPRESSLEVEL = 9
+
+#: Unix, 0644. Fixed for the same reason as the timestamp.
+_ZIP_CREATE_SYSTEM = 3
+_ZIP_EXTERNAL_ATTR = 0o644 << 16
+
+#: Already-compressed media: never worth deflating, and deflating it is how a
+#: 500 MiB export becomes a 500 MiB export plus CPU.
+_STORED_CONTENT_TYPES = frozenset({"image/png", "application/pdf"})
+
+
+@dataclass(frozen=True)
+class ExportEntry:
+    """One revision in an export, exactly the seven fields of §4.4.
+
+    `member_path` is the full `revisions/<document_id>/<name>`, already through
+    :func:`archive_member_name`, and is the same string as the manifest's
+    `path` by construction — one producer, so they cannot drift. `data` is read
+    **once**, at the moment its member is written, so a caller may supply a
+    sequence of lazy records rather than every byte of the export at once.
+    """
+
+    document_id: int
+    revision_no: int
+    member_path: str
+    content_type: str
+    size_bytes: int
+    sha256: str
+    data: bytes
+
+
+def serialize_manifest(manifest: dict[str, Any]) -> bytes:
+    """The exact `manifest.json` bytes: UTF-8, `ensure_ascii=False`, key order kept.
+
+    Exposed because §8's preflight has to measure *these* bytes — "`len()` of the
+    encoded manifest.json bytes, never a character count" — and a second
+    serializer would be a second answer.
+    """
+    return json.dumps(manifest, ensure_ascii=False).encode("utf-8")
+
+
+def checksums_line(digest: str, path: str) -> str:
+    """One `sha256sum`-compatible line: ``<hex>  <path>\\n``, two spaces."""
+    return f"{digest}  {path}\n"
+
+
+def _deflated_size(data: bytes) -> int:
+    """How many bytes raw DEFLATE would spend on `data`.
+
+    DEFLATE can *expand* incompressible input, and §8's preflight is only an
+    upper bound because a member that would expand is written STORED instead —
+    so the serializer has to actually ask rather than assume.
+    """
+    compressor = zlib.compressobj(_ZIP_COMPRESSLEVEL, zlib.DEFLATED, -15)
+    return len(compressor.compress(data)) + len(compressor.flush())
+
+
+def _write_member(archive: zipfile.ZipFile, path: str, data: bytes, *, stored: bool) -> None:
+    """Add one member, STORED unless DEFLATE actually shrinks it."""
+    info = zipfile.ZipInfo(path, date_time=_ZIP_TIMESTAMP)
+    info.create_system = _ZIP_CREATE_SYSTEM
+    info.external_attr = _ZIP_EXTERNAL_ATTR
+    info.compress_type = zipfile.ZIP_STORED
+    if not stored and _deflated_size(data) < len(data):
+        info.compress_type = zipfile.ZIP_DEFLATED
+    archive.writestr(info, data, compresslevel=_ZIP_COMPRESSLEVEL)
+
+
+def build_export_zip(
+    entries: Sequence[ExportEntry],
+    manifest: dict[str, Any],
+    *,
+    spool: IO[bytes],
+) -> tuple[int, str]:
+    """Serialize the export into `spool`; return ``(bytes_written, manifest_sha256)``.
+
+    Leonardo builds the manifest data; this writes the archive. Member order is
+    frozen: `manifest.json`, `SHA256SUMS`, then `entries` in the order given.
+    `SHA256SUMS` lists every member **including `manifest.json`** and the only
+    member it cannot list is itself, which is why the manifest's digest also
+    travels in `X-Sigma-Manifest-SHA256`.
+
+    `entries` is walked twice and `.data` is touched exactly once per entry:
+    the first pass reads only `member_path` and `sha256`, which `SHA256SUMS`
+    needs before any content member is written, and the second writes the bytes
+    one entry at a time.
+
+    `spool` is written to and **not** closed — it is the caller's
+    `SpooledTemporaryFile`, and §8's final ceiling check reads it afterwards.
+    `bytes_written` is the archive's own length, measured from where writing
+    began.
+    """
+    manifest_bytes = serialize_manifest(manifest)
+    manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+
+    lines = [checksums_line(manifest_sha256, MANIFEST_MEMBER)]
+    lines.extend(checksums_line(entry.sha256, entry.member_path) for entry in entries)
+    checksums_bytes = "".join(lines).encode("utf-8")
+
+    start = spool.tell()
+    with zipfile.ZipFile(spool, "w", allowZip64=True) as archive:
+        _write_member(archive, MANIFEST_MEMBER, manifest_bytes, stored=False)
+        _write_member(archive, CHECKSUMS_MEMBER, checksums_bytes, stored=False)
+        for entry in entries:
+            _write_member(
+                archive,
+                entry.member_path,
+                bytes(entry.data),
+                stored=entry.content_type in _STORED_CONTENT_TYPES,
+            )
+    spool.seek(0, io.SEEK_END)
+    return spool.tell() - start, manifest_sha256
+
+
+def archive_member_name(filename: str, revision_no: int, *, taken: set[str]) -> str:
+    """``"<revision_no>-<name>"``, unique within `taken`, which it then joins.
+
+    §4.4 steps 1-4 only — the extension is **kept as given**, because the stored
+    name reaching here already carries the stored type's extension and an
+    archive member is not a new upload. The final path component is capped at
+    255 bytes *after* the prefix and any collision suffix, and the suffix goes
+    before the extension (`name.pdf`, `name (2).pdf`), so a truncated name
+    cannot swallow the thing that makes it unique.
+
+    `taken` is one set per document directory; `revision_no` leads the name, so
+    a collision needs two revisions whose sanitized names match after
+    truncation.
+    """
+    base = _sanitize_name(normalize_filename(filename)) or _FALLBACK_STEM
+    stem, extension = _split_extension(base)
+    if not extension:
+        stem = base
+    prefix = f"{revision_no}-"
+
+    candidate = _compose_member(prefix, stem, "", extension)
+    suffix = 1
+    while candidate in taken:
+        suffix += 1
+        if suffix > _MAX_COLLISION_SUFFIXES:
+            raise RuntimeError("archive_member_name could not find a free member name")
+        candidate = _compose_member(prefix, stem, f" ({suffix})", extension)
+    taken.add(candidate)
+    return candidate
+
+
+def _compose_member(prefix: str, stem: str, suffix: str, extension: str) -> str:
+    """`prefix + stem + suffix + extension`, trimmed to 255 bytes on the stem.
+
+    The stem is the only part that may be cut: the prefix identifies the
+    revision, the suffix is what resolves a collision, and the extension is what
+    makes the member openable. An extension so long that it cannot fit beside
+    them is dropped rather than allowed to push the name over the cap.
+    """
+    fixed = len((prefix + suffix + extension).encode("utf-8"))
+    if fixed > MAX_MEMBER_NAME_BYTES:
+        extension = ""
+        fixed = len((prefix + suffix).encode("utf-8"))
+    trimmed = _truncate_text(stem, MAX_MEMBER_NAME_BYTES - fixed).rstrip(" .")
+    return _truncate_text(prefix + trimmed + suffix + extension, MAX_MEMBER_NAME_BYTES)
