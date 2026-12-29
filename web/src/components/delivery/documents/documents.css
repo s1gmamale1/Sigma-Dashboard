@@ -58,10 +58,24 @@
   white-space: nowrap;
 }
 
-.docs__row--archived td {
-  /* Archived is a state, not a disabled control: the row stays fully readable
-     and its contrast stays AA. The cue is the chip; this is only a tint. */
-  background: var(--surface-wash);
+/* Archived is a state, not a disabled control: the row stays fully readable and
+   its contrast stays AA — and that is why it is marked on its leading edge
+   rather than tinted.
+
+   A `--surface-wash` behind the row composited *under* the row's status chip,
+   whose own fill is translucent by design: on the dark theme the rejected chip
+   (`--error` #ff453a on `--error-bg` over `--surface`) has 4.65:1 to spare over
+   nothing, and lifting the base by the wash took it to **3.54:1**, under AA.
+   No tint survives that arithmetic — the next-lightest opaque token,
+   `--surface-2`, still only reaches 4.03:1 — so the cue moved off the
+   background entirely. Nothing composites under text here, which leaves every
+   mark on an archived row at exactly the ratio it has on a plain one.
+
+   The marker is the same device `.docs-revision--restored` uses below, in
+   `--secondary` rather than `--accent`: a different fact, a different colour.
+   The state itself is still named in words by the Archived chip. */
+.docs__row--archived {
+  border-inline-start: 3px solid var(--secondary);
 }
 
 .docs__title {

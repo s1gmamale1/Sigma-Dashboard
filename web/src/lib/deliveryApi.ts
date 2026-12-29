@@ -1282,6 +1282,39 @@ export interface UseDeliveryWriteOptions<V, T> {
    * `aria-disabled` control, a race with the media query) cannot get one out.
    */
   blocked?: boolean;
+  /**
+   * "This refusal left the reads behind the screen stale."
+   *
+   * 412 and 428 say so by their status, and an unknown outcome says so by not
+   * knowing — those three are refetched for every surface. A **409** does not:
+   * most of them are a fact about the record the screen is already showing
+   * ("another revision landed first", "that revision already carries a
+   * decision", "this document is archived"), and the copy for those states tells
+   * the person the screen has been reloaded. That sentence is a claim, and this
+   * is the option that makes it true; a surface whose copy makes no such claim
+   * leaves it unset and nothing is re-asked.
+   *
+   * Asked once, when the refusal arrives, and only for a refusal the server
+   * answered — a never-sent request and a concealed one never reach it.
+   */
+  staleAfter?: (error: ApiError) => boolean;
+  /**
+   * Is this refusal about the **object** the write named, or about something
+   * else entirely? Default: about the object.
+   *
+   * A 401, the password-change 403 and the generic 403/404 all mean the records
+   * this screen is showing may no longer be the visitor's to see, so they are
+   * buried and the session is reconciled. But an area can define a 403 that is
+   * decided *before* any object is looked up — W6's
+   * `APPROVAL_REQUIRES_HUMAN_SESSION` refuses the credential **kind**, not the
+   * document — and burying on one replaces the record with the generic
+   * not-found, taking the one sentence that explains the refusal with it.
+   *
+   * Returning `false` skips the burial only; the error is still published, and
+   * the write is still refused. Fails closed: anything the caller does not
+   * recognise keeps the concealment.
+   */
+  conceals?: (error: ApiError) => boolean;
 }
 
 export interface DeliveryWrite<V, T> {
@@ -1332,7 +1365,7 @@ export interface DeliveryWrite<V, T> {
  *   with `aria-disabled` cannot double-submit.
  */
 export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): DeliveryWrite<V, T> {
-  const { run, invalidate, onSuccess, projectId, authority, guards, blocked = false } = options;
+  const { run, invalidate, onSuccess, projectId, authority, guards, blocked = false, staleAfter, conceals } = options;
   const client = useQueryClient();
   const { user, isMocked } = useAuth();
   const preview = isMocked || user?.isMocked === true;
@@ -1381,6 +1414,12 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
   blockedRef.current = blocked;
   const guardsRef = useRef(guards);
   guardsRef.current = guards;
+  // Both read inside the handler, after the response: refs for the same reason
+  // as everything above — `submit` and `retry` stay stable across renders.
+  const staleAfterRef = useRef(staleAfter);
+  staleAfterRef.current = staleAfter;
+  const concealsRef = useRef(conceals);
+  concealsRef.current = conceals;
 
   const scope = readScope(DELIVERY_NAMESPACE, user, preview, "projects");
   const floors = floorsOf(client);
@@ -1467,13 +1506,23 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
         // of whichever project the screen has since moved to.
         // `aggregates`: a refused write is also refused in the cross-project
         // queue, where the same task record sits with its own Accept.
-        if (refusalRef.current(apiError, project, { aggregates: true })) {
+        // `conceals` is the one exception: a refusal an area decides before it
+        // looks the object up is not about the object, and burying the records
+        // takes the sentence explaining it off the screen with them.
+        if (concealsRef.current?.(apiError) !== false && refusalRef.current(apiError, project, { aggregates: true })) {
           return { ok: false, error: apiError, unknown: false };
         }
         // 412/428 mean the record moved on: refetch so the screen stops showing
         // the version the write was refused for. A refusal the server answered
-        // changed nothing else, so nothing else is invalidated.
-        if (isVersionConflict(apiError) || isIfMatchRequired(apiError) || outcomeUnknown(apiError)) {
+        // changed nothing else, so nothing else is invalidated — unless the
+        // surface says this state is one that did leave its reads stale, which
+        // is what its own copy has already told the person.
+        if (
+          isVersionConflict(apiError) ||
+          isIfMatchRequired(apiError) ||
+          outcomeUnknown(apiError) ||
+          staleAfterRef.current?.(apiError) === true
+        ) {
           refetch(affected?.(vars, undefined as unknown as T) ?? []);
         }
         return { ok: false, error: apiError, unknown: outcomeUnknown(apiError) };

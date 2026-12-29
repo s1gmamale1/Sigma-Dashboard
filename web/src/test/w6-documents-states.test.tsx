@@ -1,16 +1,26 @@
 /**
- * W6 — the §12.3 tab gate: **every** forceable error state, as a rendered screen.
+ * W6 — the §12.3 tab gate: **every** forceable error state, in the DOM.
  *
  * Plan §12.3 holds the Documents tab to the 43 states of §11 (its 33 rows minus
  * row 27, plus row 27's 11 `DOCUMENT_REJECTED` reasons) at **1440 / 390 / 320 px**,
- * **light and dark** — 258 screens, "each driven by a mocked response carrying
- * that exact status, code and `details.reason`", because "an unexplained blank
- * panel is the failure these prevent".
+ * **light and dark**, "each driven by a mocked response carrying that exact
+ * status, code and `details.reason`", because "an unexplained blank panel is the
+ * failure these prevent".
+ *
+ * **What these 258 renders are, and are not.** What varies across them is what
+ * this environment can vary: the width is the media query the read-only rule
+ * asks — a stubbed `matchMedia`, not a laid-out window — and the theme is the
+ * `data-theme` attribute. jsdom computes no layout and paints no pixel, so not
+ * one of them is a check on spacing, overflow, touch targets or contrast. That
+ * half is the headless-Chrome capture (`capture.mjs` in the receipts), which
+ * lays the screens out at 1440×900, 1280×800, 390×844 and 320×640 and measures
+ * them. What *is* proved here, and is what §12.3 asks for, is that each of the
+ * 43 reaches the DOM through a surface a reader can be standing on, carries the
+ * reader's sentence, never shows the raw identifier, and is swallowed by neither
+ * a width nor a theme.
  *
  * `w6-documents-api.test.ts` proves the *copy* exists for all 43 and that no two
- * of the eleven reasons share a sentence. This file proves the other half: that
- * each state reaches the **DOM**, at each viewport and in each theme, with the
- * reader's sentence and without the raw identifier.
+ * of the eleven reasons share a sentence.
  *
  * **How each state is forced.** Every row is driven through the surface that is
  * reachable at *all three widths*, because at ≤ 860 px this tab renders no write
@@ -25,6 +35,15 @@
  *   never parsed, so `APPROVAL_REQUIRES_HUMAN_SESSION` could not arrive that
  *   way. A download is the one write-adjacent action the compact shell keeps
  *   (§5.8), and `fetchAttachment` does parse its refusal body.
+ *
+ *   Forcing it there is what *hid* a defect: row 8 is a refusal the decision
+ *   route raises before it looks the document up (§5.5), and on its own route it
+ *   was being treated as concealment, which replaced the record with the generic
+ *   not-found and took this very sentence off the screen. A state driven through
+ *   a surface that is not its own proves the copy, not the screen. Row 8 is now
+ *   also forced through `POST …/revisions/{id}/decision` in
+ *   `w6-documents-authority.test.tsx`, where it belongs; this entry stays for
+ *   the width and theme sweep.
  *
  * Rows 5 and 6 are two different facts the server tells apart by its own
  * sentence, which an eagerly-refused read never receives — so on this surface

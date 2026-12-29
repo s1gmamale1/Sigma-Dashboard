@@ -20,13 +20,14 @@
  * At ≤ 860 px: list, history, approval state and a single-revision download
  * only (§5.8, D10). No inline preview anywhere (§15, Spec-only).
  */
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 
 import NotFoundPage from "../../../routes/NotFoundPage";
 import { useCrumbTitle } from "../../../app/crumbTitles";
 import {
   guardKeys,
+  isActionLive,
   projectReadKeys,
   useDeliveryWrite,
   useVersionFloor,
@@ -59,7 +60,13 @@ import {
 } from "../shared";
 import { Panel, ScreenState, WriteNotice } from "../project/parts";
 import { DecisionDialog, RestoreDialog, UploadDialog } from "./dialogs";
-import { documentMessage, documentReasonText, isExplainedReason } from "./errors";
+import {
+  documentMessage,
+  documentReadsStale,
+  documentReasonText,
+  documentRefusalConceals,
+  isExplainedReason,
+} from "./errors";
 import { ApprovalLine, ArchivedChip, DecisionChip, Fact, Sha256, StoredFile } from "./parts";
 import { useAttachment } from "./useAttachment";
 import type { AttachmentTarget } from "./useAttachment";
@@ -133,6 +140,37 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
   const liveRevision = (revisionId: number) =>
     revisions.data?.items.find((item) => item.id === revisionId);
 
+  /**
+   * The action behind the open dialog, re-read from the live record on every
+   * render — and whether the server is still offering it.
+   *
+   * `useDeliveryWrite` refuses the request on the same question as it goes out,
+   * which is what stops a withdrawn action from being *performed*; this is what
+   * stops it from being **drawn**. Every control on this tab comes from
+   * `allowed_actions` and nothing else (§5.2, §6), and a confirmation still
+   * offering "Record approval" after a refetch decided the revision is a control
+   * drawn from authority the server has taken back — keyboard-reachable, and
+   * answering a press with a refusal the person had no way to see coming.
+   *
+   * The effect below is what clears the *state*: without it the dialog would be
+   * closed while `dialog` still named it, and the next refetch to offer the
+   * action again would silently reopen it.
+   */
+  const dialogAction =
+    dialog === null
+      ? null
+      : dialog.kind === "revision"
+        ? record?.allowed_actions?.["document.upload_revision"]
+        : dialog.kind === "decision"
+          ? liveRevision(dialog.revision.id)?.allowed_actions?.[
+              dialog.decision === "approved" ? "revision.approve" : "revision.reject"
+            ]
+          : liveRevision(dialog.revision.id)?.allowed_actions?.["revision.restore"];
+  const offered = dialog === null || isActionLive(dialogAction);
+  useEffect(() => {
+    if (!offered) setDialog(null);
+  }, [offered]);
+
   const upload = useDeliveryWrite<{ file: File; note: string }, DocumentWithRevision>({
     run: (body, ctx) =>
       documentsApi.uploadRevision(projectId, documentId, body, {
@@ -144,6 +182,8 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
     authority: () => record?.allowed_actions?.["document.upload_revision"],
     guards: () => guardKeys.document(projectId, documentId),
     blocked: held,
+    staleAfter: documentReadsStale,
+    conceals: documentRefusalConceals,
     onSuccess: () => setDialog(null),
   });
 
@@ -165,6 +205,8 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
       liveRevision(revision.id)?.allowed_actions?.[decision === "approved" ? "revision.approve" : "revision.reject"],
     guards: () => guardKeys.document(projectId, documentId),
     blocked: held,
+    staleAfter: documentReadsStale,
+    conceals: documentRefusalConceals,
     onSuccess: () => setDialog(null),
   });
 
@@ -182,6 +224,8 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
     authority: ({ revision }) => liveRevision(revision.id)?.allowed_actions?.["revision.restore"],
     guards: () => guardKeys.document(projectId, documentId),
     blocked: held,
+    staleAfter: documentReadsStale,
+    conceals: documentRefusalConceals,
     onSuccess: () => setDialog(null),
   });
 
@@ -197,6 +241,8 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
       record?.allowed_actions?.[archived ? "document.unarchive" : "document.archive"],
     guards: () => guardKeys.document(projectId, documentId),
     blocked: held,
+    staleAfter: documentReadsStale,
+    conceals: documentRefusalConceals,
   });
 
   /**
@@ -225,6 +271,33 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
     return null;
   };
   const attachment = useAttachment(projectId, resolveAttachment);
+
+  /**
+   * The record this screen's open dialog and held messages belong to.
+   *
+   * One component serves every `/projects/:projectId/documents/:documentId`, so
+   * moving between two records is a **prop change, not a remount**: an upload
+   * dialog holding a file chosen for document 41 stayed open across a navigation
+   * to 42 and sent that file to 42 under 42's own `If-Match`, and a held
+   * message's Try again — which re-sends the request the error is about — would
+   * have gone to the new record too. A dialog is about the record it was opened
+   * on; so is every sentence about a request.
+   *
+   * Adjusted during the render that first sees the new id (React's documented
+   * "adjust state while rendering" — no effect, so nothing is drawn from the old
+   * record against the new one) rather than afterwards.
+   */
+  const identity = `${projectId}/${documentId}`;
+  const [openedOn, setOpenedOn] = useState(identity);
+  if (openedOn !== identity) {
+    setOpenedOn(identity);
+    setDialog(null);
+    upload.reset();
+    decide.reset();
+    restore.reset();
+    archive.reset();
+    attachment.reset();
+  }
 
   // A refused document is indistinguishable from a missing one by contract
   // (§1.2), so the page is the generic not-found, decided before anything else.
@@ -317,6 +390,37 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
           readOnly={false}
           describe={documentMessage}
         />
+        {/* A refusal can withdraw the very action it refused — a 409
+            `REVISION_ALREADY_DECIDED` is answered, the reads it left stale are
+            re-asked, and the refetch comes back with `revision.approve` gone, so
+            the dialog that carried the explanation closes. The sentence is what
+            happened, so it stays, on the record the dialog was opened from.
+
+            One notice per write path, each with its own held retry (a retry is
+            the same request once more, so the callback cannot be another
+            write's), and each shown only while *no* dialog is open: while one is,
+            the message belongs in it, and rendering both would say it twice. */}
+        <WriteNotice
+          error={dialog === null ? upload.error : null}
+          onRetry={upload.canRetry ? upload.retry : undefined}
+          pending={upload.pending}
+          readOnly={readOnly}
+          describe={documentMessage}
+        />
+        <WriteNotice
+          error={dialog === null ? decide.error : null}
+          onRetry={decide.canRetry ? decide.retry : undefined}
+          pending={decide.pending}
+          readOnly={readOnly}
+          describe={documentMessage}
+        />
+        <WriteNotice
+          error={dialog === null ? restore.error : null}
+          onRetry={restore.canRetry ? restore.retry : undefined}
+          pending={restore.pending}
+          readOnly={readOnly}
+          describe={documentMessage}
+        />
       </Panel>
 
       <Panel title="Revision history">
@@ -363,7 +467,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
       </Panel>
 
       <UploadDialog
-        open={dialog?.kind === "revision" && !held}
+        open={dialog?.kind === "revision" && !held && offered}
         mode="revision"
         documentTitle={record?.title}
         limits={limits}
@@ -380,7 +484,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
       />
 
       <DecisionDialog
-        open={dialog?.kind === "decision" && !held}
+        open={dialog?.kind === "decision" && !held && offered}
         decision={dialog?.kind === "decision" ? dialog.decision : "approved"}
         revisionNo={dialog?.kind === "decision" ? dialog.revision.revision_no : 0}
         maxNoteBytes={limits?.max_note_bytes ?? null}
@@ -400,7 +504,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
       />
 
       <RestoreDialog
-        open={dialog?.kind === "restore" && !held}
+        open={dialog?.kind === "restore" && !held && offered}
         revisionNo={dialog?.kind === "restore" ? dialog.revision.revision_no : 0}
         nextRevisionNo={(record?.latest_revision_no ?? 0) + 1}
         maxNoteBytes={limits?.max_note_bytes ?? null}

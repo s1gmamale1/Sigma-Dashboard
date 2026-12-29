@@ -428,6 +428,42 @@ export function documentMessage(error: unknown): DeliveryMessage | null {
 }
 
 /* -------------------------------------------------------------------------- */
+/* What a refusal means for the screen around it                               */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Does this refusal leave this tab's reads stale? — `Copy.refetch`, read back
+ * out of the one table that owns it.
+ *
+ * Every entry with `refetch: true` has a hint that *says so* ("The history has
+ * been reloaded", "The screen has been reloaded with it"), and a sentence like
+ * that is a claim: `useDeliveryWrite` refetches for 412, 428 and an unknown
+ * outcome on its own, but the twelve 409s here are states only this table knows
+ * about. Passed to the write hook as `staleAfter` so the copy and the refetch
+ * cannot drift apart — there is one list, and it is the one the person reads.
+ */
+export function documentReadsStale(error: unknown): boolean {
+  return documentMessage(error)?.refetch === true;
+}
+
+/**
+ * Is this refusal about the document, or about the credential that sent it?
+ *
+ * §11 row 8 is the one 403 on this tab that is decided *before* any object is
+ * looked up (§5.5: `require_human_session` runs on the decision route ahead of
+ * the lookup), so it says nothing about whether this document exists or is
+ * visible. Treated as a concealment it buried the project's reads and replaced
+ * the record with the generic not-found — which took its own explanation, the
+ * one §12.3 lists for that row, off the screen.
+ *
+ * Everything else keeps the burial, including every other 403: a refusal this
+ * table does not recognise is a refusal of the record.
+ */
+export function documentRefusalConceals(error: unknown): boolean {
+  return documentErrorCode(error) !== "APPROVAL_REQUIRES_HUMAN_SESSION";
+}
+
+/* -------------------------------------------------------------------------- */
 /* `allowed_actions.reason`, rendered                                          */
 /* -------------------------------------------------------------------------- */
 

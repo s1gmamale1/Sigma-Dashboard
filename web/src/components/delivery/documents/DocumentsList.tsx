@@ -20,11 +20,12 @@
  * exports rendering no control at all — not hidden with CSS, which would leave
  * them in the tab order.
  */
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 
 import {
   guardKeys,
+  isActionLive,
   projectReadKeys,
   useDeliveryWrite,
   useVersionFloor,
@@ -51,7 +52,7 @@ import {
 } from "../shared";
 import { Panel, ScreenState, WriteNotice } from "../project/parts";
 import { UploadDialog } from "./dialogs";
-import { documentMessage } from "./errors";
+import { documentMessage, documentReadsStale, documentRefusalConceals } from "./errors";
 import { ArchivedChip, DecisionChip, StoredFile, historyText, latestRevisionText } from "./parts";
 import { useAttachment } from "./useAttachment";
 import type { AttachmentTarget } from "./useAttachment";
@@ -92,6 +93,22 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
   const liveRow = (documentId: number) => rows?.find((item) => item.id === documentId);
 
   /**
+   * Is the server still offering the create this dialog was opened on?
+   *
+   * The write hook asks the same question as the request goes out, which stops a
+   * withdrawn action from being *performed*. This is what stops it from being
+   * **drawn**: every control on this tab comes from `allowed_actions` and nothing
+   * else (§5.2, §6), so a refetch that withdraws `document.create` takes the
+   * confirmation with it, exactly as it takes the button that opened it. The
+   * effect clears the state as well as the render, or the next refetch to offer
+   * the action again would silently reopen the dialog.
+   */
+  const offered = !creating || isActionLive(documents.data?.allowed_actions?.["document.create"]);
+  useEffect(() => {
+    if (!offered) setCreating(false);
+  }, [offered]);
+
+  /**
    * The row this screen last wrote to, and whether the list has caught up.
    *
    * A landed archive bumps `version` and is *invalidated*, not patched, so for
@@ -120,6 +137,8 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
     projectId,
     authority: () => documents.data?.allowed_actions?.["document.create"],
     guards: () => null,
+    staleAfter: documentReadsStale,
+    conceals: documentRefusalConceals,
     blocked: readOnly,
     onSuccess: () => setCreating(false),
   });
@@ -136,6 +155,8 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
     authority: ({ document, archived }) =>
       liveRow(document.id)?.allowed_actions?.[archived ? "document.unarchive" : "document.archive"],
     guards: ({ document }) => guardKeys.document(projectId, document.id),
+    staleAfter: documentReadsStale,
+    conceals: documentRefusalConceals,
     blocked: readOnly,
   });
 
@@ -337,6 +358,17 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
           readOnly={false}
           describe={documentMessage}
         />
+        {/* A refusal can withdraw the action it refused, which closes the dialog
+            that was carrying its explanation. The sentence stays, on the panel
+            the dialog was opened from — and only while no dialog is open, or it
+            would be said twice. */}
+        <WriteNotice
+          error={creating ? null : create.error}
+          onRetry={create.canRetry ? create.retry : undefined}
+          pending={create.pending}
+          readOnly={readOnly}
+          describe={documentMessage}
+        />
 
         {readOnly ? (
           <p className="support docs__readonly">
@@ -347,7 +379,7 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
       </Panel>
 
       <UploadDialog
-        open={creating && !readOnly}
+        open={creating && !readOnly && offered}
         mode="create"
         limits={limits}
         pending={create.pending}
