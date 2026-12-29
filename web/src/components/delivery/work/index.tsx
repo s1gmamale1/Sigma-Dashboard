@@ -505,9 +505,12 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
   /** The card a decision is open on, as its own write target. */
   const decisionTarget = (taskId: number | null): WriteTarget => ({
     key: [...guardKeys.project(projectId), "task", taskId],
+    /* The project *and* the card, like every other entry this board's notice
+       draws — a decision's outcome is read on that list once its dialog has
+       closed, and a bare title there has nothing to place it against. */
     label: taskId === null
       ? project.data?.name ?? `Project ${projectId}`
-      : byId(taskId)?.title ?? `Task ${taskId}`,
+      : rowLabel(project.data?.name ?? `Project ${projectId}`, byId(taskId)?.title ?? `Task ${taskId}`),
   });
   const writes = useTaskWrites(
     projectId,
@@ -548,6 +551,12 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
   };
   const accepting = decidable(acceptingId, "task.accept");
   const reopening = decidable(reopeningId, "task.reopen");
+  /**
+   * Is each decision dialog actually on screen? The same expression it is drawn
+   * with, named once so the panel notice below cannot drift from it.
+   */
+  const acceptOpen = accepting !== null && !readOnly;
+  const reopenOpen = reopening !== null && !readOnly;
   /** The new-task dialog is a write control too, under the project's own action. */
   const canCreate = isActionLive(project.data?.allowed_actions?.["task.create"]);
   const closeDialogs = useCallback(() => {
@@ -588,6 +597,30 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
     setFollowTaskId(null);
   }, [loaded]);
 
+  /**
+   * Every press on this board still waiting on an answer, decisions included.
+   *
+   * A decision dialog closes on things that are not the person reading its
+   * sentence: `useCloseWhenReadOnly` closes it when the window narrows past the
+   * compact breakpoint, and `decidable` closes it the moment a refetch withdraws
+   * the action — which is exactly what a refusal of that action tends to cause.
+   * Fail an Accept, start its Try again, narrow the window, and the second
+   * failure had nowhere to be: the dialog had gone, and because closing leaves
+   * the hook's identity member `null` (read as *unchanged*, deliberately) the
+   * failure was not routed to the shell's outlived notice either. It was filed,
+   * and drawn nowhere. The same sentence as `ScopeEditor`'s and the reviews
+   * queue's, which carry this list for the same reason.
+   *
+   * Only while the dialog that owns it is shut: while it is open the sentence
+   * belongs in it, and rendering both would say it twice.
+   */
+  const outcomes = [
+    ...writes.patch.outstanding,
+    ...writes.submit.outstanding,
+    ...(acceptOpen ? [] : writes.accept.outstanding),
+    ...(reopenOpen ? [] : writes.reopen.outstanding),
+  ].sort((a, b) => a.at - b.at);
+
   /** A filter change starts the board again: a wider page of the old filter is
       not a page of the new one. */
   const refilter = (apply: () => void) => {
@@ -617,10 +650,15 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
           quiet over a move that never landed. See `WriteNoticeList`.
 
           The board is one mounted component for every project; the entries go
-          when the project does, because the hook's own identity closes them. */}
+          when the project does, because the hook's own identity closes them.
+
+          The two decisions join it whenever their own dialog is shut — see
+          `outcomes` above. */}
       <WriteNoticeList
-        outcomes={[...writes.patch.outstanding, ...writes.submit.outstanding].sort((a, b) => a.at - b.at)}
-        pending={writes.patch.pending || writes.submit.pending}
+        outcomes={outcomes}
+        pending={
+          writes.patch.pending || writes.submit.pending || writes.accept.pending || writes.reopen.pending
+        }
         readOnly={readOnly}
         skin={WORK_NOTICE_SKIN}
       />
@@ -695,7 +733,7 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
           question again as they run — a retry is the same request once more, so
           it is refused on the same fact the confirm is. */}
       <AcceptDialog
-        open={accepting !== null && !readOnly}
+        open={acceptOpen}
         taskTitle={accepting?.title ?? ""}
         /* The row this decision is on — the held message's own half of the
            hook's `identity`, which no caller can reach from outside. */
@@ -710,7 +748,7 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
         }}
       />
       <ReopenDialog
-        open={reopening !== null && !readOnly}
+        open={reopenOpen}
         taskTitle={reopening?.title ?? ""}
         identity={`${projectId}:${reopening?.id ?? "none"}`}
         onClose={() => setReopeningId(null)}
@@ -1205,6 +1243,29 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
             update: isActionLive(data.allowed_actions?.["task.update"]),
             scope: isActionLive(data.allowed_actions?.[data.committed ? "task.uncommit" : "task.commit"]),
           };
+          /** The expression each decision dialog is drawn with, named once. */
+          const acceptOpen = accepting && !readOnly && live.accept;
+          const reopenOpen = reopening && !readOnly && live.reopen;
+          /**
+           * Both decisions, wherever their dialog is not.
+           *
+           * The dialog is the only place a decision's outcome was ever said, and
+           * it closes on things that are not the person reading that sentence:
+           * `useCloseWhenReadOnly` closes it when the window narrows past the
+           * compact breakpoint, and `live.accept`/`live.reopen` close it the
+           * moment a refetch withdraws the action — which is what a refusal of
+           * that action tends to cause. Fail an Accept, start its Try again,
+           * narrow the window, and the second failure was filed and drawn
+           * nowhere: closing leaves the hook's identity *unchanged* (this screen
+           * is one task's either way), so the shell's outlived notice never sees
+           * it either.
+           *
+           * Only while the owning dialog is shut, or the sentence is said twice.
+           */
+          const decisions = [
+            ...(acceptOpen ? [] : writes.accept.outstanding),
+            ...(reopenOpen ? [] : writes.reopen.outstanding),
+          ].sort((a, b) => a.at - b.at);
           return (
           <>
             <header className="delivery-task__head">
@@ -1260,6 +1321,17 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
             <WriteNotice write={writes.submit} label="submit" readOnly={readOnly} identity={`${projectId}:${taskId}`} />
             <WriteNotice write={writes.patch} label="update" readOnly={readOnly} identity={`${projectId}:${taskId}`} />
             <WriteNotice write={writes.commit} label="scope" readOnly={readOnly} identity={`${projectId}:${taskId}`} />
+            {/* Where an Accept's or a Reopen's outcome lives once its dialog has
+                closed on its own — one entry per decision, each naming the task
+                it was pressed on, each offering a re-send only while the server
+                still offers that decision and the shell still draws write
+                controls. See `decisions` above. */}
+            <WriteNoticeList
+              outcomes={decisions}
+              pending={writes.accept.pending || writes.reopen.pending}
+              readOnly={readOnly}
+              skin={WORK_NOTICE_SKIN}
+            />
 
             <section className="d-card delivery-task__facts" aria-label="Task fields">
               <dl className="delivery-task__fields">
@@ -1337,7 +1409,7 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
             ) : null}
 
             <AcceptDialog
-              open={accepting && !readOnly && live.accept}
+              open={acceptOpen}
               taskTitle={data.title}
               identity={`${projectId}:${data.id}`}
               onClose={() => setAccepting(false)}
@@ -1349,7 +1421,7 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
               }
             />
             <ReopenDialog
-              open={reopening && !readOnly && live.reopen}
+              open={reopenOpen}
               taskTitle={data.title}
               identity={`${projectId}:${data.id}`}
               onClose={() => setReopening(false)}
