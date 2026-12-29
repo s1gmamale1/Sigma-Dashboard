@@ -44,7 +44,7 @@ SCHEMA_VERSION = 1
 _MEMBER_ROOT = "revisions"
 
 #: One `SHA256SUMS` line is `<64 hex><two spaces><path><newline>`.
-_CHECKSUM_LINE_FIXED = 64 + 2 + 1
+_CHECKSUM_LINE_FIXED = limits.CHECKSUM_LINE_FIXED_BYTES
 
 
 class _LazyEntry:
@@ -199,6 +199,11 @@ def plan_export(
     manifest_documents: list[dict[str, Any]] = []
     stored_bytes = 0
     checksum_bytes = _CHECKSUM_LINE_FIXED + len(storage.MANIFEST_MEMBER.encode("utf-8"))
+    # Charged from the **actual** encoded path length, twice per member, because a ZIP
+    # writes the path into the local header and again into the central directory; the
+    # flat 256 bytes this replaced understated a permitted 255-byte name (M2).
+    zip_overhead = limits.zip_member_overhead(len(storage.MANIFEST_MEMBER.encode("utf-8")))
+    zip_overhead += limits.zip_member_overhead(len(storage.CHECKSUMS_MEMBER.encode("utf-8")))
     for document in documents:
         rows = by_document.get(document.id, [])
         taken: set[str] = set()
@@ -208,8 +213,10 @@ def plan_export(
                 revision.original_filename, revision.revision_no, taken=taken
             )
             member_path = f"{_MEMBER_ROOT}/{document.id}/{member_name}"
+            path_bytes = len(member_path.encode("utf-8"))
             stored_bytes += revision.size_bytes
-            checksum_bytes += _CHECKSUM_LINE_FIXED + len(member_path.encode("utf-8"))
+            checksum_bytes += _CHECKSUM_LINE_FIXED + path_bytes
+            zip_overhead += limits.zip_member_overhead(path_bytes)
             entries.append(
                 _LazyEntry(
                     db,
@@ -261,12 +268,29 @@ def plan_export(
         "documents": manifest_documents,
     }
 
-    # The preflight, measured on the **encoded** manifest bytes and never on a
-    # character count: a benign 2000-byte Unicode note can reach ~6 bytes of JSON per
-    # source byte, which is why an "approximately 2 MiB of metadata" estimate was wrong.
+    # The preflight, in two halves that are deliberately not interchangeable.
+    #
+    # **The published bound first** (§5.2, I6). `limits.export_size_bound` is the *same*
+    # function `allowed_actions` calls, over the same three numbers, so the capability and
+    # this refusal cannot disagree: there is no longer a band in which a read publishes
+    # `eligible: true` and the very next request answers 413.
+    if (
+        limits.export_size_bound(
+            document_count=len(documents),
+            revision_count=len(entries),
+            stored_bytes=stored_bytes,
+        )
+        > limits.EXPORT_MAX_BYTES
+    ):
+        raise limits.export_too_large()
+    # **Then the measured manifest**, on the **encoded** bytes and never on a character
+    # count: a benign 2000-byte Unicode note can reach ~6 bytes of JSON per source byte,
+    # which is why an "approximately 2 MiB of metadata" estimate was wrong. The bound
+    # above charges every text column at its §11 ceiling, so this check can only fire if
+    # that bound is not an upper bound after all — it is the measurement that keeps the
+    # bound honest rather than a second, looser rule.
     metadata_bytes = len(storage.serialize_manifest(manifest)) + checksum_bytes
-    overhead = limits.ZIP_MEMBER_OVERHEAD_BYTES * (len(entries) + 2)
-    if stored_bytes + metadata_bytes + overhead > limits.EXPORT_MAX_BYTES:
+    if stored_bytes + metadata_bytes + zip_overhead > limits.EXPORT_MAX_BYTES:
         raise limits.export_too_large()
 
     return ExportPlan(

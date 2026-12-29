@@ -40,6 +40,7 @@ import tempfile
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 from sqlalchemy import func, insert, literal, select
 from sqlalchemy.orm import Session
@@ -273,8 +274,19 @@ def _refuse(code: str | None) -> None:
     raise _REFUSALS[code]()
 
 
+def _human_session(request: Request) -> bool:
+    """Did this request authenticate with a cookie session (§5.5)?
+
+    Read on every documents route, not only on the decision route, because the published
+    `revision.approve` / `revision.reject` capabilities are gated on it too — a bearer
+    caller is refused 403 before any object is looked up, so advertising those actions to
+    one would publish a capability the write can never honour (I7).
+    """
+    return request_credential(request).kind == "session"
+
+
 def _document_read(
-    db: Session, document: DeliveryDocument, *, actor, authority: str
+    db: Session, document: DeliveryDocument, *, actor, authority: str, human_session: bool
 ) -> DocumentRead:
     """The write's response body: the whole document, capabilities included (§5.0).
 
@@ -285,7 +297,9 @@ def _document_read(
     refetch when that matters.
     """
     db.flush()
-    return reads.load_documents(db, [document], actor=actor, authority=authority)[0]
+    return reads.load_documents(
+        db, [document], actor=actor, authority=authority, human_session=human_session
+    )[0]
 
 
 # --------------------------------------------------------------------------- #
@@ -306,6 +320,7 @@ _ORDERS = {
     responses=QUERY_VALIDATION_RESPONSE,
 )
 def list_documents(
+    request: Request,
     project_id: int,
     include_archived: bool = Query(default=False),
     order: DocumentOrder = Query(default="-updated_at"),
@@ -334,7 +349,13 @@ def list_documents(
     ).all()
     actor = delivery_authz.actor_of(user)
     export_facts = reads.project_export_facts(db, project.id)
-    items = reads.load_documents(db, list(rows), actor=actor, authority=authority)
+    items = reads.load_documents(
+        db,
+        list(rows),
+        actor=actor,
+        authority=authority,
+        human_session=_human_session(request),
+    )
     return ok(
         DocumentList(
             items=items,
@@ -348,6 +369,37 @@ def list_documents(
 # --------------------------------------------------------------------------- #
 # Export (§8) — an audited read. Declared before `/documents/{document_id}`.
 # --------------------------------------------------------------------------- #
+
+#: How much of an archive `SpooledTemporaryFile` keeps in memory before spilling to disk.
+EXPORT_SPOOL_MEMORY_BYTES = 8 * 1024 * 1024
+
+#: How much of the spool is read into memory at a time while streaming. The point of the
+#: whole arrangement is that this, and not the bundle size, is the resident cost.
+EXPORT_STREAM_CHUNK_BYTES = 64 * 1024
+
+
+def _stream_spool(spool, chunk_size: int | None = None):
+    """Yield the prepared archive in bounded chunks and close the spool exactly once.
+
+    `finally` rather than a background task: it runs whether the response completed, the
+    client disconnected mid-stream (Starlette closes the generator) or the generator was
+    never iterated at all (it is closed on collection), so there is no path that leaks
+    the temporary file.
+
+    The chunk size is resolved at call time, not captured as a default, so a test can
+    shrink it and watch a small bundle arrive in several pieces instead of having to
+    build a 500 MiB one.
+    """
+    chunk_size = EXPORT_STREAM_CHUNK_BYTES if chunk_size is None else chunk_size
+    try:
+        while True:
+            chunk = spool.read(chunk_size)
+            if not chunk:
+                return
+            yield chunk
+    finally:
+        spool.close()
+
 
 _EXPORT_RESPONSES: dict[int | str, dict] = {
     200: {
@@ -399,39 +451,57 @@ def _run_export(
         exported_at=utc_now(),
     )
     # `SpooledTemporaryFile` keeps a small bundle in memory and spills a large one to
-    # disk; a 500 MiB `bytes` object is exactly what it exists to avoid.
-    with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as spool:
+    # disk; a 500 MiB `bytes` object is exactly what it exists to avoid — which is why the
+    # spool is **streamed** rather than `read()` in one call (I4). The old
+    # `payload = spool.read()` defeated the whole mechanism: it materialized the entire
+    # archive, up to the 500 MiB ceiling, in one `bytes` object the moment before the
+    # response was built.
+    # Deliberately not a `with`: ownership passes to `_stream_spool`, whose `finally`
+    # closes it after the body has been sent. A context manager here would close the
+    # archive before the first byte left the process.
+    spool = tempfile.SpooledTemporaryFile(  # noqa: SIM115 - closed by `_stream_spool`
+        max_size=EXPORT_SPOOL_MEMORY_BYTES
+    )
+    try:
         bytes_written, manifest_sha256 = export_mod.write_archive(plan, spool)
         spool.seek(0)
-        payload = spool.read()
-
-    resource = (
-        f"delivery_document:{document_id}"
-        if document_id is not None
-        else f"delivery_project:{project.id}"
-    )
-    audited.record_read(
-        db,
-        actor,
-        action="delivery.document.exported",
-        resource=resource,
-        detail={
-            "document_count": plan.document_count,
-            "revision_count": plan.revision_count,
-            "manifest_sha256": manifest_sha256,
-            "bytes": bytes_written,
-        },
-        project_id=project.id,
-    )
-    return Response(
-        content=payload,
-        media_type="application/zip",
-        headers={
+        resource = (
+            f"delivery_document:{document_id}"
+            if document_id is not None
+            else f"delivery_project:{project.id}"
+        )
+        # §7 step 3: every header exists before step 4 commits the audit row, so a
+        # `Content-Disposition` that cannot be built leaves no row behind (I3).
+        headers = {
             "Content-Disposition": content_disposition(plan.filename),
             "X-Content-Type-Options": "nosniff",
             "X-Sigma-Manifest-SHA256": manifest_sha256,
-        },
+            "Content-Length": str(bytes_written),
+        }
+        audited.record_read(
+            db,
+            actor,
+            action="delivery.document.exported",
+            resource=resource,
+            detail={
+                "document_count": plan.document_count,
+                "revision_count": plan.revision_count,
+                "manifest_sha256": manifest_sha256,
+                "bytes": bytes_written,
+            },
+            project_id=project.id,
+        )
+    except BaseException:
+        # Nothing was sent, so nothing owns the spool yet: close it here or the temporary
+        # file outlives the request. Past this point the iterator's `finally` owns it.
+        spool.close()
+        raise
+    return StreamingResponse(
+        _stream_spool(spool),
+        media_type="application/zip",
+        headers=headers,
     )
+
 
 
 @router.get(
@@ -457,6 +527,7 @@ def export_project_documents(
     summary="Read one document",
 )
 def read_document(
+    request: Request,
     project_id: int,
     document_id: int,
     response: Response,
@@ -467,7 +538,13 @@ def read_document(
     project, authority = require_readable_project(db, user, project_id)
     document = _load_document(db, project.id, document_id)
     actor = delivery_authz.actor_of(user)
-    read = reads.load_documents(db, [document], actor=actor, authority=authority)[0]
+    read = reads.load_documents(
+        db,
+        [document],
+        actor=actor,
+        authority=authority,
+        human_session=_human_session(request),
+    )[0]
     response.headers[ETAG_HEADER] = etag(document.version)
     return ok(read, limits.published_limits())
 
@@ -496,6 +573,7 @@ def export_document(
     responses=QUERY_VALIDATION_RESPONSE,
 )
 def list_revisions(
+    request: Request,
     project_id: int,
     document_id: int,
     limit: int = Query(default=limits.DEFAULT_PAGE_LIMIT, ge=1, le=limits.MAX_PAGE_LIMIT),
@@ -524,6 +602,7 @@ def list_revisions(
         actor=delivery_authz.actor_of(user),
         authority=authority,
         document=_facts(db, document),
+        human_session=_human_session(request),
     )
     return ok(RevisionList(items=items, total=total))
 
@@ -534,6 +613,7 @@ def list_revisions(
     summary="Read one revision",
 )
 def read_revision(
+    request: Request,
     project_id: int,
     document_id: int,
     revision_id: int,
@@ -552,6 +632,7 @@ def read_revision(
         actor=delivery_authz.actor_of(user),
         authority=authority,
         document=_facts(db, document),
+        human_session=_human_session(request),
     )[0]
     response.headers[ETAG_HEADER] = etag(document.version)
     return ok(item)
@@ -619,15 +700,13 @@ def download_revision(
         "sha256": sha256,
         "bytes": len(payload),
     }
-    audited.record_read(
-        db,
-        actor,
-        action="delivery.document.downloaded",
-        resource=revision_resource,
-        detail=detail,
-        project_id=project.id,
-    )
 
+    # §7 step 3 in full: the **whole response object exists** before step 4 writes the
+    # audit row. `content_disposition` is not a formatting detail — it re-asserts §4.4 on
+    # a stored name and raises `UnsanitizedFilename`, a 500, when that assertion fails
+    # (I3). Building it after the commit meant a header-preparation failure left a
+    # committed "downloaded" row describing bytes nobody ever received; the audit trail
+    # may only ever name a response that was really prepared.
     headers = {
         "Content-Disposition": content_disposition(filename),
         "X-Content-Type-Options": "nosniff",
@@ -636,7 +715,17 @@ def download_revision(
     if content_type == "application/pdf":
         headers["Content-Security-Policy"] = "sandbox"
     served_type = "text/plain" if content_type.startswith("text/") else content_type
-    return Response(content=payload, media_type=served_type, headers=headers)
+    prepared = Response(content=payload, media_type=served_type, headers=headers)
+
+    audited.record_read(
+        db,
+        actor,
+        action="delivery.document.downloaded",
+        resource=revision_resource,
+        detail=detail,
+        project_id=project.id,
+    )
+    return prepared
 
 
 # --------------------------------------------------------------------------- #
@@ -644,13 +733,22 @@ def download_revision(
 # --------------------------------------------------------------------------- #
 
 
-def _require_document_write_authority(db: Session, user: User, project_id: int) -> int:
-    """Step 2: object authority, **before** the body is read. Returns the actor's id.
+def _require_document_write_authority(
+    db: Session, user: User, project_id: int, document_id: int | None = None
+) -> int:
+    """Step 2: object authority **and containment**, before the body. Returns the actor's id.
 
     Advisory in the same sense every pre-lock read is — `run_write` re-resolves the same
-    authority under the locks before anything is stored. Its job here is that an
-    unauthorized caller, including a project `member`, gets the generic 404 without a
-    single byte of their upload being consumed.
+    authority *and* reloads the document under the locks before anything is stored. Its
+    job here is that an unauthorized caller, including a project `member`, and a caller
+    naming a document that does not exist or belongs to another project both get the
+    generic 404 without a single byte of their upload being consumed.
+
+    **Containment is resolved here, not after the body** (§3.6, I8). `PUT …/revisions`
+    used to authorize the project only, read and validate up to 20 MiB, and discover the
+    missing or cross-project document afterwards — so a stranger probing document ids
+    could be told apart by *which* refusal came back and at what cost, and the one answer
+    §1.2 promises for "no access or no such object" was not the one they got.
 
     It ends by **ending its own transaction**: the body read that follows can last up to
     `UPLOAD_READ_DEADLINE_SECONDS`, and holding a transaction across it would pin a
@@ -664,6 +762,8 @@ def _require_document_write_authority(db: Session, user: User, project_id: int) 
         raise not_found()
     if project_authority(db, user, project) not in _WRITE_AUTHORITY:
         raise not_found()
+    if document_id is not None:
+        _load_document(db, project.id, document_id)
     actor_id = user.id
     db.rollback()
     return actor_id
@@ -879,7 +979,11 @@ def _store_document(
             project_id=ctx.project.id,
         )
         read = _document_read(
-            ctx.db, document, actor=delivery_authz.actor_of(ctx.actor), authority=ctx.authority
+            ctx.db,
+            document,
+            actor=delivery_authz.actor_of(ctx.actor),
+            authority=ctx.authority,
+            human_session=_human_session(request),
         )
         return 201, DocumentWritten(document=read, revision=read.latest_revision)
 
@@ -916,7 +1020,9 @@ async def upload_revision(
     No `title` part: renaming a document is not a revision, and a `title` here is an
     unknown field rather than a silently ignored one.
     """
-    actor_id = await run_in_threadpool(_require_document_write_authority, db, user, project_id)
+    actor_id = await run_in_threadpool(
+        _require_document_write_authority, db, user, project_id, document_id
+    )
     parts = await read_upload(request, allow_title=False)
     fields = _validated_fields(parts, require_title=False)
     body = _fingerprint_body(parts, fields)
@@ -943,8 +1049,12 @@ def _store_revision(
 
     def perform(ctx: WriteContext) -> tuple[int, DocumentWritten]:
         assert ctx.project is not None
-        expected = parse_if_match(request)
+        # **Containment first, then the precondition** (§3.6, I8). A document that does
+        # not exist, or belongs to another project, is the generic 404 — never a 428 or a
+        # 412 that would confirm it exists to a caller who may not see it. The reload is
+        # also the recheck: the pre-body lookup ran outside the locks.
         document = _load_document(ctx.db, ctx.project.id, document_id)
+        expected = parse_if_match(request)
         facts = _facts(ctx.db, document)
         # The CAS is the first *write* statement inside `perform`, after authorization
         # and after replay, and the only statement that reads `If-Match` (§10). The
@@ -986,7 +1096,11 @@ def _store_revision(
             project_id=ctx.project.id,
         )
         read = _document_read(
-            ctx.db, document, actor=delivery_authz.actor_of(ctx.actor), authority=ctx.authority
+            ctx.db,
+            document,
+            actor=delivery_authz.actor_of(ctx.actor),
+            authority=ctx.authority,
+            human_session=_human_session(request),
         )
         return 200, DocumentWritten(document=read, revision=read.latest_revision)
 
@@ -1068,9 +1182,10 @@ def decide_revision(
 
     def perform(ctx: WriteContext) -> tuple[int, DecisionWritten]:
         assert ctx.project is not None
-        expected = parse_if_match(request)
+        # Containment for both ids before `If-Match` is even parsed (§3.6, I8).
         document = _load_document(ctx.db, ctx.project.id, document_id)
         revision = _load_revision(ctx.db, document.id, revision_id)
+        expected = parse_if_match(request)
         facts = _facts(ctx.db, document)
         existing = ctx.db.scalar(
             select(DeliveryDocumentApproval.id).where(
@@ -1117,7 +1232,11 @@ def decide_revision(
             project_id=ctx.project.id,
         )
         read = _document_read(
-            ctx.db, document, actor=delivery_authz.actor_of(ctx.actor), authority=ctx.authority
+            ctx.db,
+            document,
+            actor=delivery_authz.actor_of(ctx.actor),
+            authority=ctx.authority,
+            human_session=_human_session(request),
         )
         decided = read.latest_revision.approval
         assert decided is not None  # the row above is this document's latest revision
@@ -1139,6 +1258,18 @@ def decide_revision(
 # --------------------------------------------------------------------------- #
 # Restore (§5.6)
 # --------------------------------------------------------------------------- #
+
+
+class RestoreContentsMissing(RuntimeError):
+    """A restore's `INSERT … SELECT` copied no contents row (§3.3, I2).
+
+    Deliberately not a coded refusal and not a 404: the source revision row exists and
+    was contained, so a missing contents row is a corrupted aggregate this API cannot
+    produce — the same judgement `DocumentContentMissing` already makes on download.
+    It reaches the platform middleware and becomes **500 `INTERNAL_ERROR`**, and because
+    it is raised inside `perform` the runner rolls back the revision, the audit row and
+    the idempotency receipt with it. Carries no bytes and no identifiers.
+    """
 
 
 @router.post(
@@ -1167,9 +1298,10 @@ def restore_revision(
 
     def perform(ctx: WriteContext) -> tuple[int, DocumentWritten]:
         assert ctx.project is not None
-        expected = parse_if_match(request)
+        # Containment for both ids before `If-Match` is even parsed (§3.6, I8).
         document = _load_document(ctx.db, ctx.project.id, document_id)
         source = _load_revision(ctx.db, document.id, revision_id)
+        expected = parse_if_match(request)
         facts = _facts(ctx.db, document)
         document = versioned_update(
             ctx.db, DeliveryDocument, document.id, expected, {}, now=ctx.now
@@ -1199,7 +1331,7 @@ def restore_revision(
         )
         # The bytes never leave the database: no read into Python, no second copy in
         # memory, and nothing that could differ from what `sha256` already names.
-        ctx.db.execute(
+        copied = ctx.db.execute(
             insert(DeliveryDocumentRevisionContent).from_select(
                 ["revision_id", "data"],
                 select(literal(revision.id), DeliveryDocumentRevisionContent.data).where(
@@ -1207,6 +1339,17 @@ def restore_revision(
                 ),
             )
         )
+        # **`INSERT … SELECT` copies however many rows the `SELECT` found, including
+        # none** (I2). With the source contents row missing, the old code committed a
+        # revision row whose `sha256` named bytes that did not exist and answered 201, and
+        # the gap only surfaced on the next download as a 500. One row or nothing: the
+        # `RuntimeError` reaches the platform middleware as 500 `INTERNAL_ERROR` and
+        # `run_write` rolls the whole attempt back, so no revision, no audit row and no
+        # receipt survive it.
+        if copied.rowcount != 1:
+            raise RestoreContentsMissing(
+                "restore copied no contents row; the source revision's bytes are missing"
+            )
         audit(
             ctx.db,
             ctx.actor,
@@ -1220,7 +1363,11 @@ def restore_revision(
             project_id=ctx.project.id,
         )
         read = _document_read(
-            ctx.db, document, actor=delivery_authz.actor_of(ctx.actor), authority=ctx.authority
+            ctx.db,
+            document,
+            actor=delivery_authz.actor_of(ctx.actor),
+            authority=ctx.authority,
+            human_session=_human_session(request),
         )
         return 201, DocumentWritten(document=read, revision=read.latest_revision)
 
@@ -1255,8 +1402,11 @@ def _archive_write(
 
     def perform(ctx: WriteContext) -> tuple[int, DocumentState]:
         assert ctx.project is not None
-        expected = parse_if_match(request)
+        # Containment before the precondition (§3.6, I8): row 14's 428 is for a document
+        # the caller can see, and a document they cannot see answers 404 whatever headers
+        # the request carried.
         document = _load_document(ctx.db, ctx.project.id, document_id)
+        expected = parse_if_match(request)
         facts = _facts(ctx.db, document)
         document = versioned_update(
             ctx.db,
@@ -1285,7 +1435,11 @@ def _archive_write(
             project_id=ctx.project.id,
         )
         read = _document_read(
-            ctx.db, document, actor=delivery_authz.actor_of(ctx.actor), authority=ctx.authority
+            ctx.db,
+            document,
+            actor=delivery_authz.actor_of(ctx.actor),
+            authority=ctx.authority,
+            human_session=_human_session(request),
         )
         return 200, DocumentState(document=read)
 

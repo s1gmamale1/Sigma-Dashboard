@@ -38,11 +38,28 @@ UPLOAD_READ_DEADLINE_SECONDS = 30.0
 MAX_TITLE_LENGTH = 200
 MAX_NOTE_BYTES = 2_000
 
-#: A hard ceiling on a streamed text part, so the parser's buffers are bounded before
-#: any model runs. It is deliberately above both limits above: the §11 refusals for an
-#: over-long `title` or `note` are pydantic's `VALIDATION_ERROR`, and a part that blows
-#: past even this is a malformed envelope rather than a too-long field.
-MAX_TEXT_PART_BYTES = 8_192
+#: The **streaming** ceiling on each text part, in bytes, and it is the §11 limit itself
+#: rather than slack above it (§5.4 step 4: `title` and `note` are capped *as they
+#: stream*). `title` is 200 *characters*, so its byte bound is 200 × the longest UTF-8
+#: encoding of one codepoint — the smallest byte count that cannot be 200 characters.
+#: A part that crosses its own bound is refused on that byte with the **same**
+#: `VALIDATION_ERROR` the model would have answered, so the refusal's code does not
+#: depend on how much of the body had already arrived (M1).
+MAX_TITLE_PART_BYTES = MAX_TITLE_LENGTH * 4
+TEXT_PART_BYTE_CAPS = {"title": MAX_TITLE_PART_BYTES, "note": MAX_NOTE_BYTES}
+
+#: The pydantic error each streaming text refusal reproduces, so a `title` refused at
+#: byte 801 and one refused by the model at character 201 are indistinguishable.
+TEXT_PART_ERRORS = {
+    "title": {
+        "type": "string_too_long",
+        "msg": f"String should have at most {MAX_TITLE_LENGTH} characters",
+    },
+    "note": {
+        "type": "value_error",
+        "msg": f"Value error, must be at most {MAX_NOTE_BYTES} bytes of UTF-8",
+    },
+}
 
 #: Bytes of part *headers* the parser will buffer before calling the envelope malformed.
 MAX_PART_HEADER_BYTES = 8_192
@@ -69,11 +86,70 @@ MAX_PAGE_LIMIT = 100
 #: 4300-digit conversion limit, a `ValueError` in the middle of a route.
 MAX_LENGTH_DIGITS = 19
 
-#: Per-member ZIP overhead the export preflight charges: a local file header (30 bytes
-#: + the name) plus a central-directory entry (46 bytes + the name), rounded up with
-#: slack for the data descriptor and any Zip64 extra field. Deliberately generous: the
-#: preflight is an upper bound, and the spool check is the guarantee.
-ZIP_MEMBER_OVERHEAD_BYTES = 256
+#: Per-member ZIP overhead that does **not** depend on the member's name: a local file
+#: header (30 bytes), a central-directory entry (46), a data descriptor (16) and a Zip64
+#: extra field in each of the two (20 + 20), rounded up. The name itself is charged
+#: separately and **twice**, because a ZIP stores the path in the local header *and* in
+#: the central directory — the flat `256` this replaced understated a permitted 255-byte
+#: name by more than 350 bytes per member (M2).
+ZIP_MEMBER_FIXED_BYTES = 160
+
+#: The longest member path §8 can produce: `revisions/<document_id>/<member name>`, with
+#: the name capped at `document_storage.MAX_FILENAME_BYTES` and the id bounded by the
+#: platform's own id ceiling. Used only by the **count-based** bound below, where no
+#: actual name is known; the preflight itself measures the real paths.
+MAX_MEMBER_PATH_BYTES = len("revisions/") + MAX_LENGTH_DIGITS + 1 + storage.MAX_FILENAME_BYTES
+
+
+def zip_member_overhead(path_bytes: int) -> int:
+    """Upper-bound ZIP overhead for one member whose path encodes to `path_bytes`."""
+    return ZIP_MEMBER_FIXED_BYTES + 2 * path_bytes
+
+
+#: One `SHA256SUMS` line is `<64 hex><two spaces><path><newline>`.
+CHECKSUM_LINE_FIXED_BYTES = 64 + 2 + 1
+
+#: Worst-case expansion of one source byte inside a JSON string. `serialize_manifest`
+#: uses `ensure_ascii=False`, so a printable non-ASCII byte costs itself — but a C0
+#: control byte is written `\uXXXX`, six bytes for one.
+JSON_ESCAPE_FACTOR = 6
+
+#: An upper bound on the `manifest.json` bytes one revision contributes: its fixed keys
+#: and numeric/timestamp values, its `original_filename` and `note` at their §11 ceilings
+#: and fully escaped, its `path`, and an approval object carrying another maximal note.
+MANIFEST_BYTES_PER_REVISION = (
+    512
+    + JSON_ESCAPE_FACTOR * (storage.MAX_FILENAME_BYTES + MAX_NOTE_BYTES)
+    + MAX_MEMBER_PATH_BYTES
+    + (256 + JSON_ESCAPE_FACTOR * MAX_NOTE_BYTES)
+)
+
+#: The same bound for one document: fixed keys, five ids/timestamps and a maximal title.
+MANIFEST_BYTES_PER_DOCUMENT = 512 + JSON_ESCAPE_FACTOR * MAX_TITLE_PART_BYTES
+
+#: The manifest's own envelope — `schema_version`, `exported_at`, `exporter_user_id` and
+#: the project object — plus its `SHA256SUMS` line.
+MANIFEST_BYTES_FIXED = 512 + CHECKSUM_LINE_FIXED_BYTES + 64
+
+
+def export_size_bound(*, document_count: int, revision_count: int, stored_bytes: int) -> int:
+    """The export's size as the **capability** and the **preflight** both charge it (§8).
+
+    One function, two callers, which is the whole point: `allowed_actions` has only
+    counts and stored bytes to work with, so an endpoint that charged anything this
+    cannot see could answer 413 right after publishing `eligible: true` (I6). It is a
+    true upper bound on the assembled bundle — every per-row text field is charged at its
+    §11 ceiling, fully JSON-escaped, and every member path at its longest — so the
+    preflight's own measured manifest can only ever come in *under* it.
+    """
+    metadata = (
+        MANIFEST_BYTES_FIXED
+        + MANIFEST_BYTES_PER_DOCUMENT * document_count
+        + (MANIFEST_BYTES_PER_REVISION + CHECKSUM_LINE_FIXED_BYTES + MAX_MEMBER_PATH_BYTES)
+        * revision_count
+    )
+    overhead = zip_member_overhead(MAX_MEMBER_PATH_BYTES) * (revision_count + 2)
+    return stored_bytes + metadata + overhead
 
 #: What `meta.limits` publishes on the two reads that carry it (§5.0). Keys are the
 #: **six declared** types, not the four stored ones — a client validates what it is
@@ -168,6 +244,25 @@ def multipart_invalid(errors: list[dict]) -> DeliveryError:
 def multipart_field_error(field: str, message: str, kind: str) -> dict:
     """One `details.errors` entry. `loc` is the part name, never its contents."""
     return {"loc": ["body", field], "msg": message, "type": kind}
+
+
+def text_part_too_long(field: str) -> DeliveryError:
+    """The streaming half of the §11 `title`/`note` caps (§5.4 step 4, M1).
+
+    Rendered **identically** to the model's own refusal — 422 `VALIDATION_ERROR`,
+    `details.errors` with one `{type, loc, msg}` entry — because a field that cannot
+    possibly satisfy its §11 limit must answer the same code whether it was caught while
+    the body was still arriving or by `UploadFields` afterwards. The only difference is
+    `Connection: close`, which every refusal raised mid-body carries (§5.4c).
+    """
+    error = TEXT_PART_ERRORS[field]
+    return DeliveryError(
+        422,
+        "VALIDATION_ERROR",
+        "Request validation failed",
+        {"errors": [{"type": error["type"], "loc": ["body", field], "msg": error["msg"]}]},
+        headers=dict(CLOSE_CONNECTION),
+    )
 
 
 def upload_timeout(deadline: float) -> DeliveryError:
@@ -298,21 +393,25 @@ __all__ = [
     "EXPORT_MAX_DOCUMENTS",
     "EXPORT_MAX_REVISIONS",
     "MAX_LENGTH_DIGITS",
+    "MAX_MEMBER_PATH_BYTES",
     "MAX_NOTE_BYTES",
     "MAX_PAGE_LIMIT",
     "MAX_PART_HEADER_BYTES",
     "MAX_REVISIONS_PER_DOCUMENT",
-    "MAX_TEXT_PART_BYTES",
     "MAX_TITLE_LENGTH",
+    "MAX_TITLE_PART_BYTES",
     "REQUEST_MAX_BYTES",
+    "TEXT_PART_BYTE_CAPS",
+    "TEXT_PART_ERRORS",
     "UPLOAD_READ_DEADLINE_SECONDS",
-    "ZIP_MEMBER_OVERHEAD_BYTES",
+    "ZIP_MEMBER_FIXED_BYTES",
     "approval_requires_human_session",
     "audit_write_failed",
     "document_archived",
     "document_not_archived",
     "document_too_large",
     "export_empty",
+    "export_size_bound",
     "export_too_large",
     "multipart_field_error",
     "multipart_invalid",
@@ -324,6 +423,8 @@ __all__ = [
     "revision_not_latest",
     "self_approval_forbidden",
     "storage_rejection",
+    "text_part_too_long",
     "type_unsupported",
     "upload_timeout",
+    "zip_member_overhead",
 ]

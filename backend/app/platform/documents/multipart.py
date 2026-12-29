@@ -147,25 +147,28 @@ class MultipartScanner:
     # ---------------------------------------------------------------- feed #
 
     def feed(self, chunk: bytes) -> None:
-        """One chunk from `request.stream()`. Raises on the first limit observed."""
+        """One chunk from `request.stream()`. Raises on the first limit observed.
+
+        **The envelope ceiling is a byte position, not a per-chunk verdict** (§5.4b, I1).
+        Only the bytes that sit at or below `REQUEST_MAX_BYTES` are handed to the parser;
+        anything past that offset is never looked at, so a part-level refusal carried by
+        a later byte of the same chunk can no longer overtake an envelope overflow the
+        client had already committed. The consequence is the property the rule is really
+        about: the answer is identical whether the body arrives one byte at a time, in odd
+        chunks or in one piece, because `_drain` is a pure function of the byte sequence
+        fed to it and this method now feeds the same prefix in every case.
+
+        Everything after the closing delimiter is the RFC 2046 epilogue: still counted
+        toward the total, otherwise discarded.
+        """
         if not chunk:
             return
+        consumable = limits.REQUEST_MAX_BYTES - self.total_bytes
         self.total_bytes += len(chunk)
-        if not self.closed:
-            self._buffer += chunk
+        accepted = chunk if len(chunk) <= consumable else chunk[: max(consumable, 0)]
+        if accepted and not self.closed:
+            self._buffer += accepted
             self._drain()
-        # The running envelope total, judged **after** this chunk has been processed.
-        #
-        # "First observed wins" means first by **byte offset**, not by whichever check is
-        # written first, and both limits can be crossed inside one chunk: the envelope
-        # sits exactly 64 KiB above the largest per-type cap, so a single 64 KiB chunk can
-        # carry the byte that breaks the cap *and* the byte that breaks the envelope. The
-        # cap's byte always comes first in that chunk (the part body is a subset of the
-        # envelope), so draining first is what gives the correct code. Memory stays
-        # bounded either way, because `_drain` holds back only a delimiter's worth.
-        #
-        # Everything after the closing delimiter is the RFC 2046 epilogue: still counted
-        # toward this total, otherwise discarded.
         if self.total_bytes > limits.REQUEST_MAX_BYTES:
             raise limits.request_too_large()
 
@@ -274,7 +277,10 @@ class MultipartScanner:
                 cap=storage.MAX_INPUT_BYTES[media_type],
             )
         else:
-            self._current = _Part(name=name, cap=limits.MAX_TEXT_PART_BYTES)
+            # §5.4 step 4: a text part is capped at its own §11 limit **as it streams**,
+            # not at generous framing slack that would defer the refusal until the file
+            # body had been read too (M1).
+            self._current = _Part(name=name, cap=limits.TEXT_PART_BYTE_CAPS[name])
 
     def _write(self, data: bytes) -> None:
         if not data:
@@ -288,9 +294,10 @@ class MultipartScanner:
                 # At cap + 1, not at the end of the part: the refusal is about the cap,
                 # so it must fire on the byte that crosses it (§5.4 step 5).
                 raise limits.document_too_large(part.cap)
-            raise limits.multipart_invalid(
-                [limits.multipart_field_error(part.name, "this field is too long to read", "too_long")]
-            )
+            # A text part past its §11 byte bound cannot satisfy the model, so it answers
+            # the model's own `VALIDATION_ERROR` rather than a framing code — the refusal
+            # must not change identity with the byte it was caught on (M1).
+            raise limits.text_part_too_long(part.name)
         part.chunks.append(data)
 
     def _end_part(self) -> None:
@@ -313,21 +320,63 @@ class MultipartScanner:
 def _parse_headers(raw: bytes) -> dict[str, str]:
     """Part headers as a lower-cased mapping. A malformed line is a framing error.
 
-    Decoded as latin-1, never UTF-8: a header is bytes, and the only two values this
-    route reads from one (`Content-Disposition`, `Content-Type`) are then handled as
-    text. A `filename*` extension is deliberately **not** honoured — the stored name is
-    `validate_upload`'s output whatever arrives, so a second decoding rule here would
-    only widen what reaches the sanitizer.
+    **Decoded as UTF-8, with latin-1 as the fallback** (I5). RFC 7578 §5.1 is explicit
+    that a `filename` in a `multipart/form-data` part is UTF-8, and every browser and
+    `curl` sends it that way, so decoding the header bytes as latin-1 turned a benign
+    `名.txt` into five mojibake codepoints *before* §4.4 ever saw it — the sanitizer
+    cannot undo a decode. A name that is not valid UTF-8 is not a framing error either:
+    it falls back to latin-1, which cannot fail, and reaches the sanitizer as the bytes
+    it was. Nothing else this function returns is affected, because the only other value
+    the route reads from a part header (`Content-Type`) is ASCII by its own grammar.
     """
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode("latin-1")
     headers: dict[str, str] = {}
-    for line in raw.split(_CRLF):
+    for line in text.split(_CRLF.decode("ascii")):
         if not line:
             continue
-        name, separator, value = line.decode("latin-1").partition(":")
+        name, separator, value = line.partition(":")
         if not separator or not name.strip():
             raise _framing_error("a multipart part header is malformed")
         headers[name.strip().lower()] = value.strip()
     return headers
+
+
+def _decode_extended(raw: str) -> str | None:
+    """RFC 5987/8187 `charset'language'pct-encoded` → text, or `None` if unusable.
+
+    Honoured on `filename*` because RFC 7578 §4.2 names it as the way a client states a
+    name's encoding explicitly, and a client that bothered to say so is the one whose
+    name we are most able to get right. Only the two charsets the RFC defines are
+    accepted; anything else, or a percent escape that does not decode, is ignored in
+    favour of the plain `filename`, never raised — a name is not framing.
+    """
+    charset, _, remainder = raw.partition("'")
+    _language, separator, encoded = remainder.partition("'")
+    if not separator:
+        return None
+    label = charset.strip().lower()
+    if label not in ("utf-8", "iso-8859-1"):
+        return None
+    out = bytearray()
+    index = 0
+    while index < len(encoded):
+        character = encoded[index]
+        if character == "%":
+            digits = encoded[index + 1 : index + 3]
+            if len(digits) != 2 or not all(c in "0123456789abcdefABCDEF" for c in digits):
+                return None
+            out.append(int(digits, 16))
+            index += 3
+            continue
+        out.extend(character.encode("utf-8"))
+        index += 1
+    try:
+        return out.decode("utf-8" if label == "utf-8" else "latin-1")
+    except UnicodeDecodeError:
+        return None
 
 
 def _parse_disposition(value: str) -> tuple[str | None, str | None]:
@@ -335,6 +384,10 @@ def _parse_disposition(value: str) -> tuple[str | None, str | None]:
 
     Quoted values may carry a backslash escape; everything else is taken literally. A
     disposition that is not `form-data` names no part of this request.
+
+    `filename*` **wins over** `filename` when it decodes (RFC 7578 §4.2, I5): it is the
+    client stating the name's encoding rather than leaving the server to assume one, and
+    RFC 8187 requires the extended form to be preferred wherever both are present.
     """
     main, _, parameters = value.partition(";")
     if main.strip().lower() != "form-data":
@@ -345,7 +398,9 @@ def _parse_disposition(value: str) -> tuple[str | None, str | None]:
         if not separator:
             continue
         found[key.strip().lower()] = _unquote(raw.strip())
-    return found.get("name"), found.get("filename")
+    extended = found.get("filename*")
+    filename = _decode_extended(extended) if extended is not None else None
+    return found.get("name"), filename if filename is not None else found.get("filename")
 
 
 def _split_parameters(raw: str) -> list[str]:

@@ -58,13 +58,14 @@ class RevisionFacts:
 class ExportFacts:
     """What the export ceiling is measured against at read time.
 
-    These are the **count and stored-byte** halves of §8's preflight. The export's own
-    preflight additionally charges the encoded `manifest.json`, the encoded
-    `SHA256SUMS` and per-member ZIP overhead, so a bundle within a few hundred kilobytes
-    of the ceiling can still be refused by the write after this published `eligible`
-    said yes. That asymmetry is deliberate and documented in `docs/API.md`: a read
-    cannot measure a manifest it has not assembled without loading every revision's
-    filename and note on every list request.
+    The three numbers one aggregate query already returns — and they are **all** the
+    export's own preflight judges its byte ceiling by, because both call
+    `limits.export_size_bound` over exactly these (I6). The earlier asymmetry, where this
+    charged stored bytes alone while the endpoint also charged metadata and ZIP overhead,
+    left a band in which a read published `eligible: true` and the very next request
+    answered 413 `EXPORT_TOO_LARGE` with nothing having changed; §5.2 does not allow a
+    published capability to contradict the write it describes, so the exception that used
+    to be documented here is gone rather than explained.
     """
 
     document_count: int
@@ -165,7 +166,14 @@ def eligible_export(facts: ExportFacts) -> str | None:
     if (
         facts.document_count > limits.EXPORT_MAX_DOCUMENTS
         or facts.revision_count > limits.EXPORT_MAX_REVISIONS
-        or facts.stored_bytes > limits.EXPORT_MAX_BYTES
+        # The endpoint's own first byte check, called here with the same three numbers,
+        # so the published `reason` is the code the real export returns (I6, test row 10).
+        or limits.export_size_bound(
+            document_count=facts.document_count,
+            revision_count=facts.revision_count,
+            stored_bytes=facts.stored_bytes,
+        )
+        > limits.EXPORT_MAX_BYTES
     ):
         return "EXPORT_TOO_LARGE"
     return None

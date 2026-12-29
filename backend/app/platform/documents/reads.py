@@ -223,16 +223,28 @@ def revision_actions(
     authority: str,
     document: authz.DocumentFacts,
     revision: authz.RevisionFacts,
+    *,
+    human_session: bool,
 ) -> RevisionActions:
+    """`human_session` is **authentication, not authority** (§5.5), and it is the first
+    thing the decision route checks — so a capability that left it out advertised a write
+    that necessarily answers 403 `APPROVAL_REQUIRES_HUMAN_SESSION` (I7).
+
+    It gates `authorized`, never `eligible`: `full` gives an unauthorized action
+    `reason: null`, which is exactly right here, because publishing *why* would tell a
+    bearer-holding stranger and a bearer-holding manager apart — the one thing §5.5's
+    ordering exists to prevent.
+    """
     may_write = authz.authorize_document_write(actor, authority)
     may_read = authz.authorize_document_read(authority)
+    may_decide = may_write and human_session
     decision = authz.eligible_revision_decision(actor, document, revision)
     return RevisionActions(
         revision_download=full(may_read, authz.eligible_revision_download(document)),
         # Approve and reject share one eligibility and one precedence; two keys exist
         # because a screen renders two controls, not because the rules differ.
-        revision_approve=full(may_write, decision),
-        revision_reject=full(may_write, decision),
+        revision_approve=full(may_decide, decision),
+        revision_reject=full(may_decide, decision),
         revision_restore=full(may_write, authz.eligible_revision_restore(document, revision)),
     )
 
@@ -265,6 +277,7 @@ def _revision_read(
     actor: Actor,
     authority: str,
     document: authz.DocumentFacts,
+    human_session: bool,
 ) -> RevisionRead:
     return RevisionRead(
         id=revision.id,
@@ -281,7 +294,11 @@ def _revision_read(
         created_at=revision.created_at,
         approval=_approval_out(approval, users),
         allowed_actions=revision_actions(
-            actor, authority, document, revision_facts(revision, approval)
+            actor,
+            authority,
+            document,
+            revision_facts(revision, approval),
+            human_session=human_session,
         ),
     )
 
@@ -292,6 +309,7 @@ def load_documents(
     *,
     actor: Actor,
     authority: str,
+    human_session: bool,
 ) -> list[DocumentRead]:
     """One page of documents, fully hydrated, in a fixed five statements.
 
@@ -351,6 +369,7 @@ def load_documents(
                     actor=actor,
                     authority=authority,
                     document=facts,
+                    human_session=human_session,
                 ),
                 allowed_actions=document_actions(
                     actor,
@@ -374,6 +393,7 @@ def load_revisions(
     actor: Actor,
     authority: str,
     document: authz.DocumentFacts,
+    human_session: bool,
 ) -> list[RevisionRead]:
     """One page of revisions, in a fixed two statements plus the user batch."""
     approvals = _approvals_for(db, [revision.id for revision in revisions])
@@ -390,6 +410,7 @@ def load_revisions(
             actor=actor,
             authority=authority,
             document=document,
+            human_session=human_session,
         )
         for revision in revisions
     ]
