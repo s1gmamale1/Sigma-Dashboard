@@ -1331,7 +1331,7 @@ def restore_revision(
         )
         # The bytes never leave the database: no read into Python, no second copy in
         # memory, and nothing that could differ from what `sha256` already names.
-        copied = ctx.db.execute(
+        ctx.db.execute(
             insert(DeliveryDocumentRevisionContent).from_select(
                 ["revision_id", "data"],
                 select(literal(revision.id), DeliveryDocumentRevisionContent.data).where(
@@ -1346,7 +1346,17 @@ def restore_revision(
         # `RuntimeError` reaches the platform middleware as 500 `INTERNAL_ERROR` and
         # `run_write` rolls the whole attempt back, so no revision, no audit row and no
         # receipt survive it.
-        if copied.rowcount != 1:
+        #
+        # Counted rather than read off `CursorResult.rowcount`, which is **not portable
+        # here**: psycopg reports `-1` for this statement through the ORM session, so a
+        # `rowcount != 1` check refused every healthy restore on PostgreSQL while passing
+        # on SQLite. This is a primary-key lookup on the row just written.
+        copied = ctx.db.scalar(
+            select(func.count())
+            .select_from(DeliveryDocumentRevisionContent)
+            .where(DeliveryDocumentRevisionContent.revision_id == revision.id)
+        )
+        if copied != 1:
             raise RestoreContentsMissing(
                 "restore copied no contents row; the source revision's bytes are missing"
             )

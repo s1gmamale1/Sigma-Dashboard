@@ -705,7 +705,10 @@ rows its `SELECT` found, including **none** — so a source revision whose conte
 bytes that do not exist, answer 201, and surface the gap only on the next download. Anything but one
 row is **500 `INTERNAL_ERROR`** and the whole attempt rolls back: no revision row, no contents row,
 no audit row and no idempotency receipt. A 404 would be wrong here — the revision row exists and was
-contained — for the same reason `DocumentContentMissing` is a 500 on download.
+contained — for the same reason `DocumentContentMissing` is a 500 on download. **Counted, not read
+off `CursorResult.rowcount`**: psycopg reports `-1` for this statement through the ORM session, so a
+`rowcount` check refuses every healthy restore on PostgreSQL while passing on SQLite. The check is a
+primary-key `COUNT(*)` on the row just written.
 
 ### 5.7 Download
 

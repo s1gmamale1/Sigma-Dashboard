@@ -191,8 +191,21 @@ def _append_only(table: str, operation: str) -> str:
     return APPEND_ONLY_MESSAGE.format(table=table, operation=operation)
 
 
+def _blob_literal(dialect: str) -> str:
+    """One raw byte, spelled the way each engine spells it.
+
+    `x'00'` is a **bit string** on PostgreSQL, so `SET data = x'00'` failed there with
+    "column \"data\" is of type bytea but expression is of type bit" — a type error from
+    the statement's own literal, raised before the trigger was ever consulted. The old
+    `except DatabaseError: continue` accepted that as proof the trigger worked, which is
+    exactly the hole M3 names; with the message now asserted, the literal has to be one
+    the engine will actually accept.
+    """
+    return "x'00'" if dialect == "sqlite" else "decode('00', 'hex')"
+
+
 def _statements(
-    document_id: int, revision_id: int, approval_id: int
+    document_id: int, revision_id: int, approval_id: int, dialect: str
 ) -> list[tuple[str, str, str]]:
     """The 9 statements of row 1b, each as `(label, sql, expected message)`."""
     return [
@@ -208,7 +221,7 @@ def _statements(
         ),
         (
             "update content",
-            "UPDATE delivery_document_revision_contents SET data = x'00' "
+            f"UPDATE delivery_document_revision_contents SET data = {_blob_literal(dialect)} "
             f"WHERE revision_id = {revision_id}",
             _append_only("delivery_document_revision_contents", "UPDATE"),
         ),
@@ -255,7 +268,7 @@ def test_row1b_nine_raw_statements_are_refused_by_the_database(history):
     engine = db.get_bind().dialect.name
     allowed: list[str] = []
     wrong: list[tuple[str, str]] = []
-    for label, sql, expected in _statements(document_id, revision_id, approval_id):
+    for label, sql, expected in _statements(document_id, revision_id, approval_id, engine):
         db.rollback()
         try:
             db.execute(text(sql))

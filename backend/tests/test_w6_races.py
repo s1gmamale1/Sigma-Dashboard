@@ -644,11 +644,20 @@ def _decide(
 #: generic 404 (§1.2) — a revoked *authority* must not be distinguishable from a document
 #: that was never there.
 REVOCATIONS = {
-    "logout": ("UPDATE auth_sessions SET revoked_at = :now WHERE user_id = :uid", 401),
-    "deactivate": ("UPDATE users SET active = :off WHERE id = :uid", 404),
-    "demote": ("UPDATE users SET role = 'viewer' WHERE id = :uid", 404),
+    "logout": (("UPDATE auth_sessions SET revoked_at = :now WHERE user_id = :uid",), 401),
+    "deactivate": (("UPDATE users SET active = :off WHERE id = :uid",), 404),
+    "demote": (("UPDATE users SET role = 'viewer' WHERE id = :uid",), 404),
     "membership": (
-        "DELETE FROM delivery_project_members WHERE project_id = :pid AND user_id = :uid",
+        (
+            # **The project lock first, exactly as every application path takes it.**
+            # `lock_project` (`concurrency.py:379-404`) bumps `write_seq` on the
+            # `delivery_projects` row, and that is what serializes membership writes —
+            # a bare `DELETE FROM delivery_project_members` takes no lock at all, so on
+            # PostgreSQL it would commit inside the window and this arm would be
+            # measuring a path the API does not have rather than the claim in §12.2.
+            "UPDATE delivery_projects SET write_seq = write_seq + 1 WHERE id = :pid",
+            "DELETE FROM delivery_project_members WHERE project_id = :pid AND user_id = :uid",
+        ),
         404,
     ),
 }
@@ -672,12 +681,13 @@ def revocation_env(file_env):
 
 
 def _apply_revocation(factory, kind: str, *, pid: int, uid: int) -> None:
-    statement, _status = REVOCATIONS[kind]
+    statements, _status = REVOCATIONS[kind]
     with factory() as rival:
-        rival.execute(
-            text(statement),
-            {"now": utc_now(), "uid": uid, "pid": pid, "off": False},
-        )
+        for statement in statements:
+            rival.execute(
+                text(statement),
+                {"now": utc_now(), "uid": uid, "pid": pid, "off": False},
+            )
         rival.commit()
 
 
@@ -828,18 +838,35 @@ def test_s12_2_5b_a_late_revocation_is_serialized_behind_the_write(
     dialect = _dialect(factory)
     csrf = cookie_login(client, "manager")
 
+    # PostgreSQL's logout is §12.2's one exception: `auth_sessions` is held by nothing in
+    # positions 1-3, so that revocation **can** commit inside the window. Everything else,
+    # and everything on SQLite, is held back until this write commits.
+    serialized = dialect == "sqlite" or kind != "logout"
+
     log = CheckpointLog()
     barrier = threading.Barrier(2)
     gate = threading.Event()
     lane_hooks(log, barrier, "post_perform", gate=gate)
     results: dict[str, object] = {}
 
+    # **Which side of the gate the revocation sits on is the engine's answer, not a
+    # convenience.** Where the locks serialize it, the gate is set *first* so the
+    # revoking statement is provably in flight while the write holds positions 1-3 and
+    # still lands after it — the serialization §12.2 claims. Where they do not (a logout
+    # on PostgreSQL writes only `auth_sessions`, which positions 1-3 do not hold), the
+    # revocation is committed *before* the gate opens, which is the only way to drive the
+    # window `lock_credential` exists to close rather than racing for it.
+    revoke_first = not serialized
+
     def revoke():
         barrier.wait(timeout=BARRIER_TIMEOUT)
         log.record("revoke", "revoke.attempted")
-        # The write lane is released by this, and only after the statement below is
-        # genuinely in flight — so "it landed afterwards" is about the lock, not about
-        # which thread happened to get there first.
+        if revoke_first:
+            _apply_revocation(factory, kind, pid=pid, uid=manager_id)
+            log.record("revoke", "revoke.committed")
+            gate.set()
+            log.record("revoke", "lane.finished(0)")
+            return
         gate.set()
         _apply_revocation(factory, kind, pid=pid, uid=manager_id)
         log.record("revoke", "revoke.committed")
@@ -875,7 +902,6 @@ def test_s12_2_5b_a_late_revocation_is_serialized_behind_the_write(
     assert "gate.timeout" not in log.events("write"), log.entries
     assert "revoke.committed" in log.events("revoke"), log.entries
 
-    serialized = dialect == "sqlite" or kind != "logout"
     if serialized:
         assert results["write"].status_code == 200, results["write"].text
         assert _strictly_before(
