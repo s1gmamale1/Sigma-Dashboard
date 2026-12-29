@@ -13,9 +13,9 @@
 import { useProjectMembers } from "../../../lib/deliveryApi";
 import { deliveryApi, guardKeys, projectReadKeys, useDeliveryWrite } from "../../../lib/deliveryApi";
 import type { ActionState, DeletedOut, MemberList, MemberOut } from "../../../lib/deliveryApi";
-import { ActionButton, useMobileReadOnly, useWriteSubject } from "../shared";
+import { ActionButton, rowLabel, useMobileReadOnly } from "../shared";
 import { AddMemberForm } from "./AddMemberForm";
-import { Panel, ScreenState, WriteNotice } from "./parts";
+import { Panel, ScreenState, WriteNoticeList } from "./parts";
 
 type Member = MemberList["items"][number];
 
@@ -45,6 +45,10 @@ export function MembersPanel({ projectId, addAction, projectName }: MembersPanel
    * so this is what closes the generation the previous project's notice and
    * retry belonged to. The member rows live inside it, which is why the project
    * is the identity and the member row is only the guard.
+   *
+   * The *name* each write reports under is the row's, though — see `rowLabel`
+   * below. "That change could not be saved · Academy Platform" is true of a
+   * removed member and says nothing about which one.
    */
   const identity = { key: guardKeys.project(projectId), label: projectName ?? `Project ${projectId}` };
 
@@ -70,7 +74,11 @@ export function MembersPanel({ projectId, addAction, projectName }: MembersPanel
       }),
     invalidate: () => projectReadKeys(projectId),
     projectId,
-    identity,
+    /* The project is the key — a role change is submitted straight from its row,
+       and nothing on this panel selects that row — but the *name* is resolved as
+       the request goes out, so a failure reported after the person has left the
+       project says which member it was about rather than only which project. */
+    identity: { key: identity.key, label: ({ member }) => rowLabel(identity.label, member.display_name) },
     authority: ({ member }) => liveActions(member.id)?.["member.update"],
     guards: ({ member }) => guardKeys.member(projectId, member.id),
     blocked: readOnly,
@@ -84,23 +92,26 @@ export function MembersPanel({ projectId, addAction, projectName }: MembersPanel
       }),
     invalidate: () => projectReadKeys(projectId),
     projectId,
-    identity,
+    /* Named by the member it removes, for the same reason the patch is. */
+    identity: { key: identity.key, label: (member) => rowLabel(identity.label, member.display_name) },
     authority: (member) => liveActions(member.id)?.["member.delete"],
     guards: (member) => guardKeys.member(projectId, member.id),
     blocked: readOnly,
   });
 
   /**
-   * Which of the two writes this panel's one notice is about.
+   * Every outcome this panel is still waiting on, one per member and operation.
    *
-   * Recorded as the press is made. Derived from which write is *carrying* an
-   * error it named the wrong row: fail a role change for member 31, then fail a
-   * removal of member 32, and the notice showed 31's sentence — because `patch`
-   * came first in the expression — under one Try again that patched 31 again.
-   * Both writes name the same project, so the hook's own generation cannot tell
-   * them apart; this is the part only the handler knows.
+   * One notice about one write cannot serve a table: both hooks hold a single
+   * `error`, and both are above every row, so whichever press was made second
+   * took the first's only voice. Fail a role change for member 31, then fail a
+   * removal of member 32, and the notice showed 31's sentence — `patch` came
+   * first in the `??` expression — under a Try again that patched 31 again. Fail
+   * 31's change, start its retry and remove 32 successfully, and when 31's retry
+   * failed there was nothing on screen at all: 32 was the newest press and 32
+   * had nothing to report. See `OutstandingWrite`.
    */
-  const notice = useWriteSubject<"patch" | "remove">();
+  const outcomes = [...patch.outstanding, ...remove.outstanding].sort((a, b) => a.at - b.at);
 
   return (
     <Panel title="Members">
@@ -132,10 +143,9 @@ export function MembersPanel({ projectId, addAction, projectName }: MembersPanel
                         action={member.allowed_actions?.["member.update"]}
                         pending={patch.pending}
                         className="action action--quiet"
-                        onClick={() => {
-                          notice.start("patch");
-                          void patch.submit({ member, kind: member.kind === "manager" ? "member" : "manager" });
-                        }}
+                        onClick={() =>
+                          void patch.submit({ member, kind: member.kind === "manager" ? "member" : "manager" })
+                        }
                       >
                         {member.kind === "manager" ? "Make member" : "Make manager"}
                       </ActionButton>
@@ -143,10 +153,7 @@ export function MembersPanel({ projectId, addAction, projectName }: MembersPanel
                         action={member.allowed_actions?.["member.delete"]}
                         pending={remove.pending}
                         className="action action--quiet"
-                        onClick={() => {
-                          notice.start("remove");
-                          void remove.submit(member);
-                        }}
+                        onClick={() => void remove.submit(member)}
                       >
                         Remove
                       </ActionButton>
@@ -160,16 +167,13 @@ export function MembersPanel({ projectId, addAction, projectName }: MembersPanel
       />
       {/* A retry is a write: the compact shell takes its control with every
           other one, and so does a refetch that withdraws the action behind the
-          intent being held — `canRetry` is that same authority, re-read on
-          every render. The message it explains stays either way.
+          row it would re-send — `canRetry` is that same authority, per entry and
+          re-read on every render. The message it explains stays either way.
 
-          Which write it is about was recorded when the press was made, never
-          derived from which one is carrying an error — see `useWriteSubject`. */}
-      <WriteNotice
-        {...notice.notice({ patch, remove }, projectId)}
-        pending={patch.pending || remove.pending}
-        readOnly={readOnly}
-      />
+          One entry per member and operation, each naming its own row, so a
+          failure is never replaced by a press on another member — see
+          `WriteNoticeList`. */}
+      <WriteNoticeList outcomes={outcomes} pending={patch.pending || remove.pending} readOnly={readOnly} />
       {readOnly ? null : (
         <AddMemberForm projectId={projectId} action={addAction} projectName={projectName} />
       )}

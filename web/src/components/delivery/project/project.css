@@ -385,6 +385,13 @@
    a grid item stretches by default, which drew Try again a whole panel wide. */
 .delivery-notice > .action { justify-self: start; }
 .delivery-notice__message { font-weight: 600; color: var(--error); }
+/* Which row an outcome is about, where a panel holds more than one at once.
+   Quieter than the sentence it introduces, and separated from the entry above it
+   so the list reads as one block per row rather than one long paragraph; the
+   first entry pays nothing, because the host's own gap already separates it from
+   the table. */
+.delivery-notice__subject { color: var(--text-2); font-weight: 600; }
+.delivery-notice > * + .delivery-notice__subject { margin-block-start: var(--sp-2); }
 
 /* ---- 10b. The read state -----------------------------------------------
    `.delivery-read-state` is in the shared sheet (`shared/delivery.css`): the

@@ -24,7 +24,7 @@ import {
 } from "../../../lib/deliveryApi";
 import type { ProgressOut, TaskOut, TaskRefs } from "../../../lib/deliveryApi";
 import { formatTimestamp } from "../../w3/primitives";
-import { ActionButton, Dialog, isActionLive, useCloseWhenReadOnly, useMobileReadOnly } from "../shared";
+import { ActionButton, Dialog, isActionLive, rowLabel, useCloseWhenReadOnly, useMobileReadOnly } from "../shared";
 import { Panel, WriteNotice } from "./parts";
 
 const HISTORY_LIMIT = 5;
@@ -108,7 +108,10 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
    */
   const taskIdentity = {
     key: [...guardKeys.project(projectId), "task", intent !== null && intent.kind !== "baseline" ? intent.taskId : null],
-    label: intentTask?.title ?? identity.label,
+    /* The project *and* the task, like the key. A bare task title has nothing
+       to place it against on the screen a failure outlives, and a bare project
+       name is true of every press this editor makes. */
+    label: intentTask ? rowLabel(identity.label, intentTask.title) : identity.label,
   };
 
   const baseline = useDeliveryWrite<{ reason: string }, unknown>({

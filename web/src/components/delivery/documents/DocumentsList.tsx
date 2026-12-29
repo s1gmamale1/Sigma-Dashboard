@@ -46,12 +46,13 @@ import {
   Pagination,
   countLabel,
   draftRefresh,
+  rowLabel,
   useCloseWhenReadOnly,
   useLastValidPage,
   useMobileReadOnly,
   useSupersededWait,
 } from "../shared";
-import { Panel, ScreenState, WriteNotice } from "../project/parts";
+import { Panel, ScreenState, WriteNotice, WriteNoticeList } from "../project/parts";
 import { UploadDialog } from "./dialogs";
 import { documentMessage, documentReadsStale, documentRefusalConceals } from "./errors";
 import { ArchivedChip, DecisionChip, StoredFile, historyText, latestRevisionText } from "./parts";
@@ -147,9 +148,13 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
    * the same answer the shell's breadcrumb trail gives for a record it cannot
    * name yet.
    */
+  /* Named separately from `target` so a per-row label can build on it: a
+     `WriteTarget`'s own `label` is the union of a string and a function of the
+     variables, which is not a string a row name may be appended to. */
+  const targetName = `Project ${projectId}`;
   const target: WriteTarget = {
     key: guardKeys.project(projectId),
-    label: `Project ${projectId}`,
+    label: targetName,
   };
 
   const create = useDeliveryWrite<{ file: File; title?: string; note: string }, DocumentWithRevision>({
@@ -182,7 +187,11 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
     authority: ({ document, archived }) =>
       liveRow(document.id)?.allowed_actions?.[archived ? "document.unarchive" : "document.archive"],
     guards: ({ document }) => guardKeys.document(projectId, document.id),
-    identity: target,
+    /* The key is the project — nothing on this screen selects the row being
+       archived, the press *is* the selection — but the name is resolved as the
+       request goes out, so a failure reported once the person has moved on says
+       which document it was about rather than only which project. */
+    identity: { key: target.key, label: ({ document }) => rowLabel(targetName, document.title) },
     // The same §11 table this screen's notices are drawn from, for the notice
     // raised on whatever screen a failure that outlived this one lands on.
     describe: documentMessage,
@@ -405,12 +414,16 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
             reach: the held sentence and the callback behind its Try again are
             the notice's own state, and this tab is the same mounted component
             on every project. */}
-        <WriteNotice
-          error={archive.error}
-          onRetry={archive.canRetry ? archive.retry : undefined}
+        {/* Archive serves every row through one hook, and a hook holds one
+            `error`: archiving document 3, failing, and then archiving document 7
+            replaced 3's sentence with a request about another document — and
+            when 7 succeeded the panel went quiet over a change that never
+            landed. One entry per document instead, each naming its own row and
+            re-sending its own request. */}
+        <WriteNoticeList
+          outcomes={archive.outstanding}
           pending={archive.pending}
           readOnly={readOnly}
-          identity={String(projectId)}
           describe={documentMessage}
         />
         <WriteNotice

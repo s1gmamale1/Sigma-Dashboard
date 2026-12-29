@@ -18,8 +18,8 @@ import { useEffect, useRef, useState } from "react";
 import { ApiError, isPasswordChangeRequired } from "../../../lib/api";
 import { deliveryApi, guardKeys, projectReadKeys, useDeliveryRefusal, useDeliveryWrite } from "../../../lib/deliveryApi";
 import type { DeletedOut, IconDetail, IconUploaded } from "../../../lib/deliveryApi";
-import { ActionButton, isActionLive, useWriteSubject } from "../shared";
-import { WriteNotice } from "./parts";
+import { ActionButton, isActionLive, rowLabel } from "../shared";
+import { WriteNoticeList } from "./parts";
 
 /** The client-side hint. The server's own cap is what actually decides. */
 const SIZE_HINT_BYTES = 2 * 1024 * 1024;
@@ -105,7 +105,16 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
    * sibling re-renders it rather than remounting it — so this is what closes the
    * generation the previous project's notice and retry belonged to.
    */
-  const identity = { key: guardKeys.project(projectId), label: projectName };
+  const identity = {
+    key: guardKeys.project(projectId),
+    /* The whole target, not only the project: a notice reading "Academy
+       Platform" is true of every press this panel — and of every press the
+       Members table and the board make — so it tells the person nothing about
+       the one that failed. What these two writes are about is this project's
+       icon, and unlike a member or a milestone there is only ever one of it, so
+       the name is fixed rather than resolved from the variables. */
+    label: rowLabel(projectName, "project icon"),
+  };
 
   const upload = useDeliveryWrite<File, IconUploaded>({
     run: (file, ctx) =>
@@ -135,20 +144,22 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
   });
 
   /**
-   * Which of the two writes this panel's notice is about.
+   * Both writes' outstanding outcomes, each under its own name.
    *
-   * Recorded when the request is started, never derived from which write is
-   * *carrying* an error: pressing Try again clears that error, so one render
-   * later the derived answer was the other write's retry — or, with no icon yet,
-   * `undefined`, which deleted the button the keyboard was on and dropped focus
-   * to `<body>` mid-upload. With an icon present it was worse than a lost
-   * focus: the upload's Try again became the icon's delete.
+   * Never derived from which write is *carrying* an error: pressing Try again
+   * clears that error, so one render later the derived answer was the other
+   * write's retry — or, with no icon yet, `undefined`, which deleted the button
+   * the keyboard was on and dropped focus to `<body>` mid-upload. With an icon
+   * present it was worse than a lost focus: the upload's Try again became the
+   * icon's delete.
    *
-   * Shared with every other panel that serves more than one write — see
-   * `useWriteSubject` — so the message and the retry are read from the same
-   * answer rather than from two different expressions.
+   * Both operations name the *same* object — the icon routes are guarded on the
+   * project's version — so the entry key carries the operation as well as the
+   * target: a delete that succeeded is not an answer to an upload that failed,
+   * and collapsing the two is how the panel came to go quiet over an upload
+   * whose retry failed after a successful remove. See `OutstandingWrite`.
    */
-  const notice = useWriteSubject<"upload" | "remove">();
+  const outcomes = [...upload.outstanding, ...remove.outstanding].sort((a, b) => a.at - b.at);
 
   const onPick = (file: File | null) => {
     setHint(null);
@@ -161,7 +172,6 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
       if (inputRef.current) inputRef.current.value = "";
       return;
     }
-    notice.start("upload");
     void upload.submit(file);
   };
 
@@ -245,7 +255,6 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
                      deletes nothing. */
                   onClick={() => {
                     if (!canRemove || readOnly) return;
-                    notice.start("remove");
                     void remove.submit(undefined);
                   }}
                 >
@@ -253,14 +262,13 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
                 </ActionButton>
               ) : null}
               {hint ? <p className="support" role="status">{hint}</p> : null}
-              {/* Both the message and the retry follow the write that was
-                  *started* — not whichever one happens to be holding an error,
-                  which is the thing pressing Try again clears. The message was
-                  still the `??` expression's: a failed upload followed by a
-                  failed delete showed the upload's sentence over the delete's
-                  Try again. */}
-              <WriteNotice
-                {...notice.notice({ upload, remove }, projectId)}
+              {/* Each outcome keeps its own sentence and its own retry. The
+                  message used to come from `upload.error ?? remove.error` while
+                  the retry came from the write that was started, so the two
+                  disagreed: a failed upload followed by a failed delete showed
+                  the upload's sentence over the delete's Try again. */}
+              <WriteNoticeList
+                outcomes={outcomes}
                 pending={upload.pending || remove.pending}
                 readOnly={readOnly}
               />

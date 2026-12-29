@@ -525,8 +525,11 @@ describe("finding 6 — the members notice is about the press that was made", ()
    * member 31 was patched again. The sentence on screen had been 31's all along
    * and nothing on it said so.
    *
-   * The subject is recorded as the press is made, and the notice draws its
-   * message *and* its retry from that one write.
+   * Each target now keeps its own outcome, named by its own row and re-sent by
+   * its own Try again (review 2, finding 3), so this case asks for both halves:
+   * 32's control re-sends 32's removal, *and* 31's failure is still on the panel
+   * beside it. A notice with one voice, whichever of the two writes it picked,
+   * could only ever have lost the other.
    */
   it("re-sends member 32's removal, not member 31's patch", async () => {
     const user = userEvent.setup();
@@ -552,7 +555,15 @@ describe("finding 6 — the members notice is about the press that was made", ()
     await waitFor(() => expect(writesSent()).toHaveLength(2));
     expect(writesSent()[1]).toMatchObject({ method: "DELETE" });
 
-    await user.click(await screen.findByRole("button", { name: "Try again" }));
+    /* Two outcomes, each under the row it is about — and each with its own
+       control, so neither press is answered by the other's. */
+    const subjects = screen
+      .getAllByRole("button", { name: "Try again" })
+      .map((button) => document.getElementById(button.getAttribute("aria-describedby") ?? "")?.textContent);
+    expect(subjects).toEqual(["Academy Platform — Anna Karimova", "Academy Platform — Davron Saidov"]);
+
+    const retry = screen.getAllByRole("button", { name: "Try again" })[1];
+    await user.click(retry);
     await waitFor(() => expect(writesSent()).toHaveLength(3));
 
     expect(writesSent()[2].method).toBe("DELETE");
@@ -594,6 +605,12 @@ describe("G2 — the icon panel's notice names the operation and the project", (
    * sentence on screen was the older upload's 413 — which is not retryable, so
    * the notice drew no control at all — while the delete that had just failed
    * with an unknown outcome had an intent waiting and nothing offering it.
+   *
+   * Each operation now keeps its own outcome (review 2, finding 3) — the icon
+   * routes guard the same object, so the entry key carries the operation too —
+   * which is why the upload's 413 is still readable beside the delete's. The one
+   * thing this case has always been about holds either way: the Try again on
+   * screen is the delete's, because the upload's refusal offers none.
    */
   it("explains the delete that failed, and re-sends that one", async () => {
     const user = userEvent.setup();
@@ -619,7 +636,12 @@ describe("G2 — the icon panel's notice names the operation and the project", (
     expect(writesSent()[1].method).toBe("DELETE");
 
     expect(await screen.findByText(/could not be confirmed/)).toBeInTheDocument();
-    expect(screen.queryByText(/larger than the server accepts/)).toBeNull();
+    /* Not lost: a failed upload is still a failed upload after a delete fails
+       beside it, and the person was never told otherwise. */
+    expect(screen.getByText(/larger than the server accepts/)).toBeInTheDocument();
+    /* One control, and it is the delete's: a 413 is refused outright, so the
+       upload's entry offers nothing to press. */
+    expect(screen.getAllByRole("button", { name: "Try again" })).toHaveLength(1);
 
     await user.click(await screen.findByRole("button", { name: "Try again" }));
     await waitFor(() => expect(writesSent()).toHaveLength(3));

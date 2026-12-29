@@ -6,11 +6,11 @@
  * rounded percentage is what makes 99.6% read as finished; completion is
  * `complete`, a field, and it is the only thing that says "Complete".
  */
-import { useEffect, useId, useRef, useState } from "react";
+import { Fragment, useEffect, useId, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 
 import type { ApiError } from "../../../lib/api";
-import type { ProgressOut, ProjectSummary } from "../../../lib/deliveryApi";
+import type { OutstandingWrite, ProgressOut, ProjectSummary } from "../../../lib/deliveryApi";
 import { deliveryMessage, useRetryControl, type DeliveryMessage } from "../shared";
 
 /** The contract's `Ratio`, named through the summary that carries it. */
@@ -357,6 +357,178 @@ export function WriteNotice({ error, onRetry, pending = false, readOnly = false,
           ) : null}
         </>
       ) : null}
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Several outcomes at once, one per target                                     */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The class and role vocabulary a notice host is drawn with.
+ *
+ * Two sheets own notices in this area — `project.css`'s `.delivery-notice` and
+ * `work.css`'s `.delivery-work__notice` — and both are styled, focus-managed and
+ * asserted against by name. The list below serves panels under either, so the
+ * names are a parameter rather than a third sheet nobody would keep in step.
+ */
+export interface NoticeSkin {
+  host: string;
+  subject: string;
+  message: string;
+  role: "status" | "alert";
+}
+
+export const PROJECT_NOTICE_SKIN: NoticeSkin = {
+  host: "delivery-notice",
+  subject: "delivery-notice__subject",
+  message: "delivery-notice__message",
+  role: "status",
+};
+
+export const WORK_NOTICE_SKIN: NoticeSkin = {
+  host: "delivery-work__notice",
+  subject: "delivery-work__notice-subject",
+  message: "delivery-work__notice-text",
+  role: "alert",
+};
+
+export interface WriteNoticeListProps {
+  /**
+   * Every outcome still outstanding across the writes this notice serves —
+   * `[...patch.outstanding, ...remove.outstanding]` — one entry per target.
+   */
+  outcomes: readonly OutstandingWrite[];
+  /** A request is out on this surface, so no Try again may start a second one. */
+  pending?: boolean;
+  /** The compact shell renders no write control, and a retry is a write. */
+  readOnly?: boolean;
+  /** How to turn each error into copy. Defaults to the W5 vocabulary. */
+  describe?: (error: unknown) => DeliveryMessage | null;
+  skin?: NoticeSkin;
+}
+
+/**
+ * A panel's outcomes, each naming the row it is about and each with its own
+ * "Try again".
+ *
+ * This replaces a single notice per *operation*. A panel serves many rows
+ * through one hook, and a hook holds one error, so the press made second used to
+ * take the press made first's only voice: a failed role change for member 31
+ * followed by a successful removal of member 32 left nothing on screen at all,
+ * and a failed removal of 32 replaced 31's sentence under a Try again that
+ * patched 31. Neither the row nor the operation was recoverable from what was
+ * drawn. Here each entry carries its own target's name, its own words and its
+ * own re-send.
+ *
+ * There is no held message-and-callback pair, which every single-outcome notice
+ * needs: an entry is kept in `outstanding` until its own retry *settles*, so the
+ * message a person is reading and the button they are on both survive the
+ * request they started, without this component holding a copy of either.
+ *
+ * Mounted in every state with only its contents conditional — a `role="status"`
+ * that appears with its text is not a live region, because the text arrives with
+ * the node — and out of the layout while empty, so a gapped grid parent keeps no
+ * track for it.
+ */
+export function WriteNoticeList({
+  outcomes,
+  pending = false,
+  readOnly = false,
+  describe = deliveryMessage,
+  skin = PROJECT_NOTICE_SKIN,
+}: WriteNoticeListProps) {
+  const shown = outcomes
+    .map((outcome) => ({ outcome, detail: describe(outcome.error) }))
+    .filter((entry): entry is { outcome: OutstandingWrite; detail: DeliveryMessage } => entry.detail !== null);
+  /**
+   * Which entries have a retry of their own in flight.
+   *
+   * Per id, not one flag for the panel: two rows may be waiting at once, and
+   * `aria-disabled` on the one that is not retrying would refuse a press nothing
+   * is stopping. Lowered only by the press that raised it.
+   */
+  const [retrying, setRetrying] = useState<readonly string[]>([]);
+  const again = (outcome: OutstandingWrite) => {
+    if (readOnly || pending || retrying.includes(outcome.id) || !outcome.canRetry) return;
+    setRetrying((was) => [...was, outcome.id]);
+    void Promise.resolve(outcome.retry()).finally(() => {
+      setRetrying((was) => was.filter((id) => id !== outcome.id));
+    });
+  };
+
+  /**
+   * Where the keyboard stands once the button it was on has gone.
+   *
+   * An entry leaves when its write finally lands, and its button leaves on its
+   * own when the action behind it is withdrawn — the element deleted is the one
+   * the keyboard was on either way, and on a panel nothing takes its place. This
+   * host is mounted in every state, so it can hold the focus: only from
+   * `<body>`, so a visitor who has moved on keeps their place.
+   */
+  const host = useRef<HTMLDivElement | null>(null);
+  /**
+   * The name of each entry's subject line, so its own Try again can point at it.
+   *
+   * Through `aria-describedby` rather than the accessible *name*: with several
+   * entries the panel holds several buttons reading "Try again", and the row
+   * each one belongs to is the description a screen reader needs to tell them
+   * apart. The visible word stays one word, which is what the eye needs beside
+   * the sentence it sits under.
+   */
+  const group = useId();
+  const nameOfSubject = (id: string) => `${group}${id}`.replace(/[^\w:-]+/g, "-");
+  const buttons = shown.filter(({ outcome, detail }) => detail.retryable && outcome.canRetry && !readOnly).length;
+  const wasButtons = useRef(0);
+  useEffect(() => {
+    const went = buttons < wasButtons.current;
+    wasButtons.current = buttons;
+    if (!went) return;
+    if (document.activeElement !== document.body) return;
+    host.current?.focus();
+  }, [buttons]);
+
+  return (
+    <div
+      className={skin.host}
+      role={skin.role}
+      data-empty={shown.length > 0 ? undefined : "true"}
+      ref={host}
+      tabIndex={-1}
+    >
+      {/* Flat children rather than a wrapper per entry: the host is a grid whose
+          `> .action` rule is what keeps a Try again from stretching the whole
+          panel wide, and a wrapper would take every entry out of that rule. The
+          subject line is the separator between one row's outcome and the next. */}
+      {shown.map(({ outcome, detail }) => (
+        <Fragment key={outcome.id}>
+          {/* Which row this is about. A panel notice that named only the project
+              was true of every press the panel can make, which is to say it told
+              the person nothing about the one that failed. */}
+          <p className={skin.subject} id={nameOfSubject(outcome.id)}>{outcome.label}</p>
+          <p className={skin.message}>{detail.message}</p>
+          {detail.hint ? <p className="support">{detail.hint}</p> : null}
+          {Object.entries(detail.fields).map(([field, text]) => (
+            <p className="support" key={`${outcome.id}:${field}`}>{field}: {text}</p>
+          ))}
+          {/* Drawn from this entry's own live authority and refused on it again
+              in the handler — a retry is the same write once more. The entry
+              outlives its own request, so the button is never deleted under the
+              keyboard by the press that is holding it. */}
+          {detail.retryable && outcome.canRetry && !readOnly ? (
+            <button
+              type="button"
+              className="action action--quiet"
+              aria-disabled={pending || retrying.includes(outcome.id) ? true : undefined}
+              aria-describedby={nameOfSubject(outcome.id)}
+              onClick={() => again(outcome)}
+            >
+              Try again
+            </button>
+          ) : null}
+        </Fragment>
+      ))}
     </div>
   );
 }

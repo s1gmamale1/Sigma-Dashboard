@@ -31,13 +31,13 @@ import {
   DraftWaiting,
   draftRefresh,
   isActionLive,
+  rowLabel,
   useCloseWhenReadOnly,
   useMobileReadOnly,
   usePinnedDraft,
-  useWriteSubject,
 } from "../shared";
 import type { DraftRefresh } from "../shared";
-import { Panel, ScreenState, WriteNotice } from "./parts";
+import { Panel, ScreenState, WriteNotice, WriteNoticeList } from "./parts";
 
 type Milestone = MilestoneList["items"][number];
 
@@ -110,12 +110,22 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
    * The *edited row*, on top of the project — the dialog patch's full write
    * target.
    *
-   * `editingId` is the row the dialog is open on (`"new"` belongs to the create,
-   * which is a different write). A patch refused for milestone X, cancelled, and
-   * then opened on Y handed Y's dialog X's sentence and X's Try again, because
-   * this hook belongs to the screen and the screen never changed. Closing the
-   * dialog leaves this member `null`, which the hook reads as *unchanged*: the
-   * sentence survives on the panel notice until another row is really opened.
+   * `editingId` is the row the dialog is open on. A patch refused for milestone
+   * X, cancelled, and then opened on Y handed Y's dialog X's sentence and X's
+   * Try again, because this hook belongs to the screen and the screen never
+   * changed. Closing the dialog leaves this member `null`, which the hook reads
+   * as *unchanged*: the sentence survives on the panel notice until another row
+   * is really opened.
+   *
+   * `"new"` is **not** that absence. It belongs to the create — a different
+   * write, into the collection rather than into a row — and it is the one state
+   * in which this patch has no target at all, so it is named here rather than
+   * folded in with "the dialog is closed". Read as unchanged it kept the patch
+   * alive across the one sequence where that matters: save milestone 51, leave
+   * the response hanging, let the breakpoint close the editor, then open New
+   * milestone and start typing. 51's answer landed into a generation that was
+   * still 51's, and `onSuccess` — `setEditingId(null)` — closed the create
+   * dialog over the person's own draft, as if they had cancelled it.
    *
    * This is only true while the *only* presses going through that hook are the
    * dialog's. A card's Close/Reopen is not a selection — it **is** the press, on
@@ -127,7 +137,7 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
    * other direct action on this screen.
    */
   const editedIdentity = {
-    key: [...guardKeys.project(projectId), "milestone", typeof editingId === "number" ? editingId : null],
+    key: [...guardKeys.project(projectId), "milestone", editingId],
     label:
       typeof editingId === "number"
         ? rows?.find((item) => item.id === editingId)?.title ?? `Milestone ${editingId}`
@@ -169,8 +179,9 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
    * value: nothing on this screen selects the card being closed, so there is no
    * render state for `identity` to name, and sharing the dialog's hook put each
    * one's refusal in front of the other's reader. The project is the whole
-   * target here, exactly as it is for the delete beside it, and the panel notice
-   * below is where this press reports — see `useWriteSubject`.
+   * *key* here, exactly as it is for the delete beside it; the row is carried by
+   * the label, resolved as the press goes out. The panel notice below is where
+   * this press reports, under its own card's name — see `WriteNoticeList`.
    *
    * The version is the one the card is showing: this is a press, not a draft.
    */
@@ -184,7 +195,10 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
       ),
     invalidate: () => projectReadKeys(projectId),
     projectId,
-    identity,
+    /* The project is the key — nothing on this screen selects the card being
+       closed — but the *name* is resolved as the press goes out, so a notice
+       raised after the person has left says which milestone it was. */
+    identity: { key: identity.key, label: (milestone) => rowLabel(identity.label, milestone.title) },
     authority: (milestone) => liveActions(milestone.id)?.["milestone.update"],
     guards: (milestone) => guardKeys.milestone(projectId, milestone.id),
     blocked: readOnly,
@@ -198,17 +212,35 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
       }),
     invalidate: () => projectReadKeys(projectId),
     projectId,
-    identity,
+    /* Named by the row it deletes, for the same reason `toggle` is. */
+    identity: { key: identity.key, label: (milestone) => rowLabel(identity.label, milestone.title) },
     authority: (milestone) => liveActions(milestone.id)?.["milestone.delete"],
     guards: (milestone) => guardKeys.milestone(projectId, milestone.id),
     blocked: readOnly,
   });
 
   /**
-   * Which of the panel's two direct actions its one notice is about — recorded
-   * as the press is made, never derived from which write is carrying an error.
+   * Every outcome the panel's two direct actions are still waiting on — one per
+   * milestone and operation.
+   *
+   * Both hooks sit above every card and each holds a single `error`, so a notice
+   * about one write could only ever report the press made last: a failed Close
+   * on milestone 51 went the moment 52's Close was pressed, and a delete of 52
+   * that succeeded left nothing on screen for 51 at all. See `OutstandingWrite`.
+   * The dialog's own patch is in here too, but only once the dialog has gone:
+   * it reports in the editor while the editor is open — saying it twice would be
+   * the duplicate the documents panel avoids the same way — and the editor is
+   * closed by things that are not the person reading the sentence. The compact
+   * breakpoint closes it through `useCloseWhenReadOnly`, and a refusal can
+   * withdraw the very action it refused. Before this the explanation went with
+   * the dialog and the save was never reported anywhere, which is what the
+   * comment on `editedIdentity` has always claimed does not happen.
    */
-  const notice = useWriteSubject<"toggle" | "remove">();
+  const outcomes = [
+    ...toggle.outstanding,
+    ...remove.outstanding,
+    ...(editingId === null ? patch.outstanding : []),
+  ].sort((a, b) => a.at - b.at);
 
   return (
     <section className="delivery-screen" aria-label="Milestones">
@@ -240,14 +272,8 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
                       readOnly={readOnly}
                       pending={patch.pending || toggle.pending || remove.pending}
                       onEdit={() => setEditingId(milestone.id)}
-                      onToggle={() => {
-                        notice.start("toggle");
-                        void toggle.submit(milestone);
-                      }}
-                      onDelete={() => {
-                        notice.start("remove");
-                        void remove.submit(milestone);
-                      }}
+                      onToggle={() => void toggle.submit(milestone)}
+                      onDelete={() => void remove.submit(milestone)}
                     />
                   </li>
                 ))}
@@ -255,13 +281,13 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
             )
           }
         />
-        {/* A retry is a write: the compact shell takes its control, and so
-            does a refetch that withdraws the action behind the held intent.
-            The write it is about was recorded when the press was made — the
+        {/* A retry is a write: the compact shell takes its control, and so does
+            a refetch that withdraws the action behind the row it would re-send.
+            One entry per milestone and operation, each naming its own card — the
             dialog's own patch reports in the dialog, not here. */}
-        <WriteNotice
-          {...notice.notice({ toggle, remove }, projectId)}
-          pending={toggle.pending || remove.pending}
+        <WriteNoticeList
+          outcomes={outcomes}
+          pending={patch.pending || toggle.pending || remove.pending}
           readOnly={readOnly}
         />
       </Panel>

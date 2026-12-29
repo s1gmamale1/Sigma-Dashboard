@@ -33,7 +33,7 @@ import {
   useProjectMemberCandidates,
 } from "../../../lib/deliveryApi";
 import type { ActionState, MemberCandidateList, MemberOut } from "../../../lib/deliveryApi";
-import { isActionLive, useMobileReadOnly } from "../shared";
+import { isActionLive, rowLabel, useMobileReadOnly } from "../shared";
 import { ScreenState, WriteNotice } from "./parts";
 
 /** One page of the picker. The route allows 1–100; a picker wants a short list. */
@@ -68,6 +68,10 @@ export function AddMemberForm({ projectId, action, projectName }: AddMemberFormP
     [offset, q],
   );
   const candidates = useProjectMemberCandidates(projectId, params, authorized);
+  /* Declared above the write because its identity reads it: the candidate's
+     name is resolved as the request goes out, from the list the person chose
+     from. */
+  const items = candidates.data?.items ?? [];
 
   const add = useDeliveryWrite<{ user_id: number; kind: "manager" | "member" }, MemberOut>({
     run: (body, ctx) => deliveryApi.addMember(projectId, body, { idempotencyKey: ctx.idempotencyKey }),
@@ -81,10 +85,19 @@ export function AddMemberForm({ projectId, action, projectName }: AddMemberFormP
      * picker, and an add refused for candidate X ("that person is already a
      * member") is not a sentence about candidate Y. Picking another candidate
      * closes the generation X's message and retry belonged to.
+     *
+     * The name is the candidate's too, resolved as the request goes out: a
+     * refusal reported once the picker has moved on — or once the person has
+     * left the project — named only "Academy Platform", which is true of every
+     * press this form makes and tells them nothing about which one failed.
      */
     identity: {
       key: [...guardKeys.project(projectId), "candidate", userId],
-      label: projectName ?? `Project ${projectId}`,
+      label: (body) =>
+        rowLabel(
+          projectName ?? `Project ${projectId}`,
+          items.find((candidate) => candidate.user_id === body.user_id)?.display_name ?? `Account ${body.user_id}`,
+        ),
     },
     // The project record's own `member.add`, re-read by the panel above on
     // every render. Unmounting this form is what usually answers a withdrawal
@@ -101,7 +114,6 @@ export function AddMemberForm({ projectId, action, projectName }: AddMemberFormP
     onSuccess: () => { setUserId(""); setKind("member"); },
   });
 
-  const items = candidates.data?.items ?? [];
   const chosen = items.find((candidate) => String(candidate.user_id) === userId) ?? null;
   // The chosen candidate decides the kinds on offer. A selection that was
   // "manager" falls back the moment it points at a candidate the write would

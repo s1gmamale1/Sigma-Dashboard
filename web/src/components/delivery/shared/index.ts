@@ -23,10 +23,8 @@ export type {
 export { MOBILE_QUERY, useCloseWhenReadOnly, useCompactShell, useMobileReadOnly } from "./useMobileReadOnly";
 export { useRetryControl } from "./useRetryControl";
 export type { RetryControl } from "./useRetryControl";
-export { useWriteSubject } from "./useWriteSubject";
-export type { SubjectNotice, SubjectWrite, WriteSubject } from "./useWriteSubject";
 export { Pagination, lastPageOffset, useLastValidPage } from "./Pagination";
 export type { LastValidPageOptions, PaginationProps } from "./Pagination";
 export { AcceptDialog, ReopenDialog, ACCEPT_NOTE_MAX, REOPEN_REASON_MAX } from "./TaskDecisionDialogs";
-export { countLabel } from "./text";
+export { countLabel, rowLabel } from "./text";
 export type { DecisionDialogProps } from "./TaskDecisionDialogs";

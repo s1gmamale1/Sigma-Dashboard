@@ -68,11 +68,16 @@ import {
   deliveryMessage,
   draftRefresh,
   isActionLive,
+  rowLabel,
   useCloseWhenReadOnly,
   useMobileReadOnly,
   usePinnedDraft,
 } from "../shared";
 import type { DraftRefresh } from "../shared";
+/* The board's own notices are a list of per-card outcomes, and that list is one
+   component for the whole area — drawn here with the work sheet's own class and
+   role names (`NoticeSkin`) rather than copied into a second implementation. */
+import { WORK_NOTICE_SKIN, WriteNoticeList } from "../project/parts";
 import "./work.css";
 
 export interface WorkBoardProps {
@@ -172,8 +177,24 @@ interface TaskAuthority {
  * surface remembers.
  */
 interface TaskWriteTargets {
-  /** Patch, create, submit and commit: presses on a row or the collection. */
-  screen: WriteTarget;
+  /**
+   * Patch, create, submit and commit: presses on a row or the collection.
+   *
+   * A plain name, because this is the record the *screen* is of — the key and
+   * the label say the same thing, and `taskName` below is what adds the row.
+   */
+  screen: { key: readonly unknown[]; label: string };
+  /**
+   * How a press on one task is named once its screen has moved on.
+   *
+   * The key cannot hold that task: a move, a submit and a commit are each
+   * pressed straight from the card, with nothing on the board selecting it. The
+   * *name* can, because it is resolved as the request goes out — and on the
+   * board it has to, or a failure reported after the person walks away names the
+   * project and leaves out which of its forty cards moved. The record screen is
+   * already one task, so there it is simply that task's own title.
+   */
+  taskName: (task: TaskRefs) => string;
   /** The row the accept dialog is open on — the board picks one card at a time. */
   accept: WriteTarget;
   /** The row the reopen dialog is open on. */
@@ -212,11 +233,20 @@ function useTaskWrites(projectId: number, live: TaskAuthority, targets: TaskWrit
   const options = { invalidate, projectId, blocked: live.readOnly, identity: targets.screen };
   const taskAction = (taskId: number, action: keyof TaskRefs["allowed_actions"]) =>
     live.actionsFor(taskId)?.[action];
+  /* The screen's key, named by the card the press was made on — see
+     `TaskWriteTargets.taskName`. The key stays the screen's because no selection
+     on the board points at that card; only the report needs the row. */
+  const onCard = <V extends { task: TaskRefs }>(): WriteTarget<V> => ({
+    key: targets.screen.key,
+    label: (vars) => targets.taskName(vars.task),
+  });
   return {
     patch: useDeliveryWrite<TaskPatchVars, TaskOut>({
       run: (v, ctx) =>
         deliveryApi.patchTask(projectId, v.task.id, v.body, { ifMatch: v.version, idempotencyKey: ctx.idempotencyKey }),
       ...options,
+      /* Named by the card it moves — see `onCard`. */
+      identity: onCard<TaskPatchVars>(),
       authority: (v) => taskAction(v.task.id, "task.update"),
       guards: (v) => guardKeys.task(projectId, v.task.id),
     }),
@@ -225,6 +255,8 @@ function useTaskWrites(projectId: number, live: TaskAuthority, targets: TaskWrit
       // what makes a retry after a timeout safe.
       run: (v, ctx) => deliveryApi.createTask(projectId, v.body, { idempotencyKey: ctx.idempotencyKey }),
       ...options,
+      /* The one write here with no card: a create is named by the collection it
+         creates into, which is what `targets.screen` already is. */
       // A create guards nothing: there is no task row yet.
       guards: () => null,
       authority: () => live.create,
@@ -233,6 +265,8 @@ function useTaskWrites(projectId: number, live: TaskAuthority, targets: TaskWrit
       run: (v, ctx) =>
         deliveryApi.submitTask(projectId, v.task.id, { note: v.note }, { ifMatch: v.task.version, idempotencyKey: ctx.idempotencyKey }),
       ...options,
+      /* Named by the card it submits — see `onCard`. */
+      identity: onCard<{ task: TaskRefs; note: string }>(),
       authority: (v) => taskAction(v.task.id, "task.submit"),
       guards: (v) => guardKeys.task(projectId, v.task.id),
     }),
@@ -260,6 +294,8 @@ function useTaskWrites(projectId: number, live: TaskAuthority, targets: TaskWrit
           : deliveryApi.uncommitTask(projectId, v.task.id, { reason: v.reason }, headers);
       },
       ...options,
+      /* Named by the card it commits — see `onCard`. */
+      identity: onCard<{ task: TaskRefs; reason: string; on: boolean }>(),
       // Commit and uncommit are one write with two directions, so the intent's
       // own direction picks the action it is authorized by.
       authority: (v) => taskAction(v.task.id, v.on ? "task.commit" : "task.uncommit"),
@@ -483,6 +519,11 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
     {
       // The board's cards, its create and its moves are the project's.
       screen: { key: guardKeys.project(projectId), label: project.data?.name ?? `Project ${projectId}` },
+      /* A move, a submit or a commit is pressed on one card, and that card is
+         the half of the target the key cannot hold: nothing on the board selects
+         it. Resolved as the request goes out, so a failure read after the person
+         has left names the card and not only the project. */
+      taskName: (task) => rowLabel(project.data?.name ?? `Project ${projectId}`, task.title),
       // Its decisions are one card's. Accepting task 41, failing, cancelling and
       // then opening Accept on 42 put 41's sentence and 41's Try again in 42's
       // dialog: the project never changed, and this hook lives above the cards.
@@ -566,10 +607,23 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
         onAssignee={(value) => refilter(() => setAssigneeId(value))}
         onCommitted={(value) => refilter(() => setCommitted(value))}
       />
-      {/* The board is one mounted component for every project, so its held
-          message needs telling which project it belongs to. */}
-      <WriteNotice write={writes.patch} label="move" readOnly={readOnly} identity={String(projectId)} />
-      <WriteNotice write={writes.submit} label="submit" readOnly={readOnly} identity={String(projectId)} />
+      {/* One entry per card and operation, each naming its own card and each
+          re-sending its own request.
+
+          Two notices, one per write, could only ever report the press made last:
+          both hooks sit above every card and each holds a single `error`, so
+          moving card 7, failing, and then moving card 9 replaced 7's sentence
+          with a request about another card — and when 9 succeeded the board went
+          quiet over a move that never landed. See `WriteNoticeList`.
+
+          The board is one mounted component for every project; the entries go
+          when the project does, because the hook's own identity closes them. */}
+      <WriteNoticeList
+        outcomes={[...writes.patch.outstanding, ...writes.submit.outstanding].sort((a, b) => a.at - b.at)}
+        pending={writes.patch.pending || writes.submit.pending}
+        readOnly={readOnly}
+        skin={WORK_NOTICE_SKIN}
+      />
       <ScreenState
         state={tasks}
         empty="No tasks on this project."
@@ -1091,7 +1145,9 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
      component, so both ids are part of what it is about — and the decisions
      here are about that same one task, selection and all, so there is no second
      scale to name. */
-  const record: WriteTarget = {
+  /* A plain name rather than a `WriteTarget`'s union: this one target serves
+     the screen (which takes a string) and both decisions alike. */
+  const record: { key: readonly unknown[]; label: string } = {
     key: guardKeys.task(projectId, taskId),
     label: task.data?.title ?? `Task ${taskId}`,
   };
@@ -1105,7 +1161,9 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
       create: undefined,
       readOnly,
     },
-    { screen: record, accept: record, reopen: record },
+    /* This screen is one task's, so the row and the record are the same thing:
+       the card's own name is the screen's name, with nothing to add to it. */
+    { screen: record, taskName: () => record.label, accept: record, reopen: record },
   );
   // The trail names the task, not its id, for as long as this record is open.
   useCrumbTitle(`/projects/${projectId}/work/${taskId}`, task.data?.title);

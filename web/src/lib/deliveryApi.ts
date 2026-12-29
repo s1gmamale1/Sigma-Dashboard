@@ -18,7 +18,7 @@
  * delivery read, a 403/404 buries the projects area, a pending password change
  * routes away, and a session change clears the cache exactly as it does for W3.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { QueryClient } from "@tanstack/react-query";
 
@@ -1334,6 +1334,17 @@ function sameTarget(a: readonly unknown[], b: readonly unknown[]): boolean {
   return a.length === b.length && JSON.stringify(a) === JSON.stringify(b);
 }
 
+/**
+ * What this request's target is called, as the request goes out.
+ *
+ * A string where the target is the record the screen is of; a function of the
+ * variables where the row is a submit-time value and this is the only moment it
+ * is known. See `WriteTarget.label`.
+ */
+function nameOf<V>(label: string | ((vars: V) => string), vars: V): string {
+  return typeof label === "function" ? label(vars) : label;
+}
+
 /** `projectId` as the options allow it — a value, a function of the variables, or unset. */
 function projectOfWrite<V>(
   subject: number | null | undefined | ((vars: V) => number | null),
@@ -1388,6 +1399,88 @@ export interface WriteSuperseded {
 export type WriteResult<T> = WriteSuccess<T> | WriteFailure | WriteSuperseded;
 
 /**
+ * One press whose outcome is still outstanding, as a screen-level notice reads
+ * it — **one entry per target**, not one per surface.
+ *
+ * A panel's notice used to be about whichever of its writes was last pressed,
+ * and a write holds one error: a panel serving many rows through one hook
+ * therefore had one voice for all of them, and the newest press took it. Fail
+ * member 31's role change, start its retry, remove member 32 successfully, then
+ * let 31's retry fail, and nothing was left on screen — 32's press was the
+ * latest and 32 had nothing to report. Fail 31's role change and then press
+ * 32's, and 31's sentence is replaced by a request about another person
+ * altogether; if 32 then succeeds the panel goes quiet over a change that never
+ * landed. Either way a row's failure was lost without anybody being told.
+ *
+ * So every target keeps its own outcome, in its own words, under its own "Try
+ * again" — which re-sends *that* row's request, the one pressed on it, with the
+ * `Idempotency-Key` it was minted with and the `If-Match` it was minted
+ * against. A list, because a person may be waiting on more than one answer at
+ * once, ordered oldest first so an entry already on screen keeps its place when
+ * another arrives beside it.
+ */
+export interface OutstandingWrite {
+  /**
+   * Unique across every hook the screen owns: this operation's own id, and the
+   * object the request was for.
+   *
+   * The operation is half of it because two operations on one object are two
+   * things a person may be waiting on — an icon upload and an icon delete are
+   * both guarded on the project, and a delete that succeeded is not an answer to
+   * an upload that failed.
+   */
+  id: string;
+  /** The object's full name, as this write's `identity.label` resolved it. */
+  label: string;
+  error: ApiError;
+  /** The server's answer left the outcome unknown; the retry reuses the key. */
+  unknown: boolean;
+  /** When this outcome was filed, across every hook the screen owns. */
+  at: number;
+  /** Re-send *this* request: the same key, the same body, the same `If-Match`. */
+  retry: () => Promise<unknown>;
+  /**
+   * Would it be allowed to go out right now?
+   *
+   * This entry's own row's live authority, re-read on every render, and the
+   * read-only gate — the same question the control that launched it asks, and
+   * the same answer: a refetch that withdraws the action takes this button too,
+   * and the sentence explaining what happened stays.
+   */
+  canRetry: boolean;
+}
+
+/** One hook's record of a target whose outcome is still outstanding. */
+interface OutcomeEntry<V, T> {
+  id: string;
+  label: string;
+  error: ApiError;
+  at: number;
+  intent: WriteIntent<V, T>;
+}
+
+/**
+ * The order outcomes were filed in, across every hook a screen owns.
+ *
+ * Module-level because a screen merges several hooks' lists into one notice and
+ * they have to interleave: a per-hook counter would sort every member patch
+ * ahead of every member removal however the answers actually arrived.
+ */
+let outcomeOrdinal = 0;
+
+/**
+ * The object a request was for, as an entry key.
+ *
+ * `guards(vars)` already names it — that is the object `If-Match` locks — so
+ * this is the write target the audit means rather than a second notion of one.
+ * A write that guards nothing (a create: there is no row yet) is keyed on the
+ * collection alone, which is exactly what its target is.
+ */
+function targetIdOf(operation: string, guarded: readonly unknown[] | null): string {
+  return `${operation}|${guarded ? JSON.stringify(guarded) : "collection"}`;
+}
+
+/**
  * The record a write surface is writing to **right now**.
  *
  * Required, and the third option required for the same reason `authority` and
@@ -1400,7 +1493,7 @@ export type WriteResult<T> = WriteSuccess<T> | WriteFailure | WriteSuperseded;
  * time. Answering it here is what makes the reset structural: the hook opens a
  * new generation the moment the identity changes, so no caller can forget.
  */
-export interface WriteTarget {
+export interface WriteTarget<V = unknown> {
   /**
    * The record, as key members — `["project", 42]`, `guardKeys.task(…)`, the
    * selected row's id. Compared member by member; a change is a new generation.
@@ -1424,8 +1517,23 @@ export interface WriteTarget {
    * How a notice names that record once the screen has moved on — a title, not
    * an id, because an id is not a label. Changing it alone is not a new
    * identity: a refetch that renames a project must not drop a pending write.
+   *
+   * It names the **whole** target, like `key` — and where the two can differ,
+   * this is the one that must still be whole. A press that submits a row
+   * straight into a screen-level notice has no selection for `key` to hold (a
+   * member's role change, a milestone card's Close, a board card's move: the row
+   * is a submit-time value and nothing on the screen is pointing at it), so the
+   * key is the screen's own record and the notice naming "Academy Platform" is
+   * all the person was told about a change to one member of it.
+   *
+   * A **function of the variables** is therefore allowed, and is how such a
+   * surface names the row: it is called as the request goes out — the one moment
+   * the row is known — and the answer travels with the intent, so a retry that
+   * fails two records later still says which member, candidate or task it was
+   * for. A plain string is the right answer wherever the target really is the
+   * record the screen is of.
    */
-  label: string;
+  label: string | ((vars: V) => string);
 }
 
 export interface UseDeliveryWriteOptions<V, T> {
@@ -1439,8 +1547,11 @@ export interface UseDeliveryWriteOptions<V, T> {
    * gone, and a "Try again" drawn from them would re-send its request under its
    * `Idempotency-Key` and its `If-Match`, which is not a press the new record's
    * reader may be invited to make.
+   *
+   * Its `label` may be a function of the variables, for the surfaces whose row
+   * is only known as the press is made — see `WriteTarget.label`.
    */
-  identity: WriteTarget;
+  identity: WriteTarget<V>;
   /**
    * The area's own words for a refusal, for the one notice this hook raises
    * itself: the one on the screen a failed write outlived (`OutlivedWrite`).
@@ -1590,6 +1701,17 @@ export interface DeliveryWrite<V, T> {
    * is what happened.
    */
   canRetry: boolean;
+  /**
+   * Every press through this hook whose outcome is still outstanding, one entry
+   * per **target** — see `OutstandingWrite`.
+   *
+   * What a screen-level notice is drawn from, in place of `error`: `error` is
+   * one slot for a surface that may serve forty rows through one hook, so the
+   * row pressed second took the row pressed first's only voice. A single-target
+   * surface (a dialog, a form) reads `error` as before — there it is the same
+   * one fact, and this list is that fact with nothing else in it.
+   */
+  outstanding: OutstandingWrite[];
   reset: () => void;
 }
 
@@ -1625,7 +1747,54 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
   const [status, setStatus] = useState<WriteStatus>("idle");
   const [error, setError] = useState<ApiError | null>(null);
   const [data, setData] = useState<T | null>(null);
-  const pendingRef = useRef(false);
+  /**
+   * Which generations have a request in flight — not *whether* one does.
+   *
+   * The flag it replaces belonged to the surface, and the surface outlives the
+   * record: nothing aborts a write, so a save pressed on project 41 is still out
+   * when the screen re-renders on 42, and 42's first press met a guard held by a
+   * request about another record. It was refused as a repeat — the one refusal
+   * that means "wait, this is already saving" — on a screen where nothing was
+   * being saved, and refused *silently*, because that branch published nothing
+   * at all. The press did nothing and said nothing.
+   *
+   * So the guard is per generation, which is per record. Two requests may then
+   * be in flight at once — the record the person left and the one they are on —
+   * which was always true of the network; only the *display* was ever single.
+   * Each attempt adds its own generation on the way out and removes it in
+   * `finally`, so one settling cannot clear another's guard, and a repeat is
+   * only ever a second press about the same record.
+   */
+  const pendingRef = useRef<Set<number>>(new Set());
+  /**
+   * This hook's own id, so a merged notice can tell its entries from a sibling
+   * hook's and React can key them — see `OutstandingWrite.id`.
+   */
+  const operation = useId();
+  /**
+   * Every target this hook has an outstanding outcome for — see
+   * `OutstandingWrite`. Display state, so an identity change and `reset()` clear
+   * it exactly as they clear `error`.
+   */
+  const [outcomes, setOutcomes] = useState<OutcomeEntry<V, T>[]>([]);
+  /**
+   * File an outcome against its own target, replacing that target's previous
+   * one and leaving every other target's alone.
+   *
+   * The ordinal of an entry already on screen is **kept**: a retry that fails
+   * again is the same row's answer once more, and letting it jump to the end of
+   * the list would move a sentence the person is already reading.
+   */
+  const fileOutcome = useCallback((entry: Omit<OutcomeEntry<V, T>, "at">) => {
+    setOutcomes((prev) => {
+      const at = prev.find((held) => held.id === entry.id)?.at ?? (outcomeOrdinal += 1);
+      return [...prev.filter((held) => held.id !== entry.id), { ...entry, at }].sort((a, b) => a.at - b.at);
+    });
+  }, []);
+  /** This target has answered; it has nothing outstanding any more. */
+  const clearOutcome = useCallback((id: string) => {
+    setOutcomes((prev) => (prev.some((held) => held.id === id) ? prev.filter((held) => held.id !== id) : prev));
+  }, []);
   /**
    * Is the surface that owns this hook still on screen?
    *
@@ -1721,7 +1890,9 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
   const concealsRef = useRef(conceals);
   concealsRef.current = conceals;
   // The name travels with the intent, so the notice a failure raises on another
-  // screen says what this screen called the record while it was here.
+  // screen says what this screen called the record while it was here. A function
+  // is read as the request goes out, which is when a submit-time row is known —
+  // see `WriteTarget.label`.
   const labelRef = useRef(identity.label);
   labelRef.current = identity.label;
   const describeRef = useRef(describe);
@@ -1763,6 +1934,10 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
     setStatus("idle");
     setError(null);
     setData(null);
+    /* The per-target outcomes are the same display state at another scale: every
+       one of them is a sentence about a row of the record that has just left,
+       under a Try again that would re-send that record's request. */
+    setOutcomes([]);
   }
 
   const scope = readScope(DELIVERY_NAMESPACE, user, preview, "projects");
@@ -1785,9 +1960,39 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
   const perform = useCallback(
     async (intent: WriteIntent<V, T>): Promise<WriteResult<T>> => {
       const { vars, key, run: send, guarded, project, invalidate: affected, generation, label } = intent;
-      // A control that keeps focus while pending stays clickable on purpose
-      // (aria-disabled, not disabled), so the refusal lives here.
-      if (pendingRef.current) return { ok: false, error: inFlight(), unknown: false };
+      // The generation the *intent* was minted in, not the one this attempt
+      // starts in: that is the whole point — by the time it settles,
+      // `generationRef` may belong to the record that replaced this one, and a
+      // retry of a request minted before the move is still about the old one.
+      // An owner that has gone altogether counts the same way: see `mountedRef`.
+      const superseded = () => generation !== generationRef.current || !mountedRef.current;
+      /**
+       * A control that keeps focus while pending stays clickable on purpose
+       * (aria-disabled, not disabled), so the refusal lives here — and it is a
+       * refusal of a second press about *this* request's own record, the only
+       * press that is a repeat of it. See `pendingRef`.
+       *
+       * Published, not merely returned: a press that disappeared without a word
+       * is what this branch used to be. The status is deliberately left as it
+       * is — the request this refuses is still out, and `pending` is how every
+       * control on the surface knows that — so the sentence stands beside a
+       * surface that is still saving, which is exactly what it says. And only on
+       * the screen it belongs to: a repeat of an intent whose screen has gone is
+       * reported by the attempt already in flight, wherever that reports.
+       */
+      const target = targetIdOf(operation, guarded);
+      if (pendingRef.current.has(generation)) {
+        const already = inFlight();
+        if (!superseded()) {
+          setError(already);
+          /* Filed against the row it is about, like every other outcome: on a
+             panel serving many rows, "this change is already being saved" has to
+             say which change, and the request it refers to is still out and will
+             replace this entry with its own answer. */
+          fileOutcome({ id: target, label, error: already, intent });
+        }
+        return { ok: false, error: already, unknown: false };
+      }
       /**
        * Nothing goes out from a surface that renders no write controls, and
        * nothing goes out on authority the server has withdrawn — the first
@@ -1803,20 +2008,35 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
        */
       const stop = blockedRef.current ? readOnlySurface() : !isActionLive(authorityRef.current(vars)) ? withdrawn() : null;
       if (stop) {
-        setError(stop);
-        setStatus("error");
+        /* Reported on the screen the press belongs to — or, where that screen
+           has moved on, on the one the person is reading now, exactly as every
+           other failure of this request is. A `setError` here would put a
+           sentence about the record they left on top of the record they are on;
+           dropping it would be the silence this notice exists to end. */
+        if (superseded()) {
+          publishOutlived(outlived, { label, error: stop, describe: describeRef.current, scope: scopeOfWrites });
+        } else {
+          setError(stop);
+          setStatus("error");
+          fileOutcome({ id: target, label, error: stop, intent });
+        }
         return { ok: false, error: stop, unknown: false };
       }
-      pendingRef.current = true;
-      intentRef.current = intent;
-      // The generation the *intent* was minted in, not the one this attempt
-      // starts in: that is the whole point — by the time it settles,
-      // `generationRef` may belong to the record that replaced this one, and a
-      // retry of a request minted before the move is still about the old one.
-      // An owner that has gone altogether counts the same way: see `mountedRef`.
-      const superseded = () => generation !== generationRef.current || !mountedRef.current;
-      setStatus("pending");
-      setError(null);
+      pendingRef.current.add(generation);
+      /* The retained intent is what a Try again re-sends, so only a request that
+         may publish here may be recorded here: an attempt minted in a generation
+         that has since closed must not replace the intent the *current* record's
+         notice is holding. */
+      if (!superseded()) intentRef.current = intent;
+      /* Pending is a statement about this surface, so an attempt that may not
+         publish here does not make it. A retained retry re-sent after the screen
+         moved on — the W5 contract, deliberately kept — set the new record to
+         pending and then, superseded, never cleared it: Save stayed disabled, on
+         a record nothing was saving, for good. */
+      if (!superseded()) {
+        setStatus("pending");
+        setError(null);
+      }
       try {
         const response = await send(vars, { idempotencyKey: key });
         const result: WriteSuccess<T> = { ok: true, ...response };
@@ -1856,6 +2076,10 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
         }
         setData(response.data);
         setStatus("success");
+        /* This target has answered, so it has nothing outstanding — and only
+           this one: a role change that landed for member 32 is not an answer to
+           the removal of member 31 that failed beside it. */
+        clearOutcome(target);
         refetch(affected?.(vars, response.data) ?? []);
         onSuccessRef.current?.(result, vars);
         return result;
@@ -1873,6 +2097,10 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
         if (!outlivedScreen) {
           setError(apiError);
           setStatus("error");
+          /* And against the row it was for, which is what a shared notice reads:
+             `error` is one slot, so on a panel serving many rows the press made
+             second used to take the press made first's only voice. */
+          fileOutcome({ id: target, label, error: apiError, intent });
         }
         // A refusal is not an ordinary error: a 401 ends the session every
         // cached record was read under, the password-change 403 is about the
@@ -1938,14 +2166,16 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
         }
         return { ok: false, error: apiError, unknown: outcomeUnknown(apiError) };
       } finally {
-        pendingRef.current = false;
+        // Its own generation only: another record's attempt may be in flight
+        // beside this one, and its guard is not this one's to clear.
+        pendingRef.current.delete(generation);
       }
     },
     // `scope` is spread for the same reason `refetch` spreads it: the members
     // are the visitor identity, and a session change has to rewrite the key a
     // floor is published under.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [refetch, floors, outlived, ...scope],
+    [refetch, floors, outlived, operation, fileOutcome, clearOutcome, ...scope],
   );
 
   /**
@@ -1961,7 +2191,10 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
         key: newIdempotencyKey(),
         run: runRef.current,
         generation: generationRef.current,
-        label: labelRef.current,
+        // Resolved here, with the row in hand, and carried: by the time a
+        // failure is reported the picker may point elsewhere and the row may
+        // have left the read entirely.
+        label: nameOf(labelRef.current, vars),
         guarded: guardsRef.current(vars),
         project: projectOfWrite(projectIdRef.current, vars),
         invalidate: invalidateRef.current,
@@ -1985,6 +2218,7 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
     setStatus("idle");
     setError(null);
     setData(null);
+    setOutcomes([]);
   }, []);
 
   /**
@@ -2007,6 +2241,33 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
     intentRef.current.generation === generationRef.current &&
     isActionLive(authority(intentRef.current.vars));
 
+  /**
+   * The same gate, per outstanding target.
+   *
+   * Each entry answers it from *its own* row — a role change refused for member
+   * 31 is offered again only while the server still offers `member.update` on
+   * member 31 — and from the same live read the launching control is drawn
+   * from, re-evaluated here on every render. An entry whose row has left the
+   * list answers `undefined`, which fails closed: the sentence stays, the
+   * button goes.
+   *
+   * The generation is checked for the reason the single `canRetry` checks it:
+   * the intent outlives an identity change on purpose, but the *offer* does not
+   * travel with it. In practice an identity change empties this list anyway.
+   */
+  const outstanding: OutstandingWrite[] = outcomes.map((entry) => ({
+    id: entry.id,
+    label: entry.label,
+    error: entry.error,
+    unknown: outcomeUnknown(entry.error),
+    at: entry.at,
+    retry: () => perform(entry.intent),
+    canRetry:
+      !blocked &&
+      entry.intent.generation === generationRef.current &&
+      isActionLive(authority(entry.intent.vars)),
+  }));
+
   return {
     status,
     pending: status === "pending",
@@ -2016,6 +2277,7 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
     submit,
     retry,
     canRetry,
+    outstanding,
     reset,
   };
 }
