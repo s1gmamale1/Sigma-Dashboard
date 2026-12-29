@@ -532,6 +532,113 @@ def test_active_content_after_a_very_long_name_inside_an_objstm_is_found() -> No
 
 
 # --------------------------------------------------------------------------- #
+# An `/ObjStm` is never exempted from the predictor rule (§4.2.5).
+# --------------------------------------------------------------------------- #
+
+#: Each case declares `/Type /ObjStm` *and* wears the clothes of a stream whose
+#: predictor this gate tolerates. The exemption exists because every producer
+#: writes a predictor on a cross-reference stream or an image XObject, whose
+#: inflated bytes are still scanned; it was never meant to cover an `/ObjStm`,
+#: whose inflated bytes **are** the object graph the scan has to read. Reading
+#: `/Subtype` before noticing `/Type /ObjStm` is the fail-open: the stream is
+#: inflated, the predictor is not undone, and whatever the de-predicted bytes
+#: say goes unseen.
+_OBJSTM_WEARING_AN_EXEMPTION: tuple[tuple[str, bytes], ...] = (
+    (
+        "an object stream also claiming /Subtype /Image",
+        b"1 0 obj\n<</Type/ObjStm/Subtype/Image/N 1/First 6/Filter/FlateDecode"
+        b"/DecodeParms<</Predictor 12/Columns 5>>>>\nstream\n"
+        + _flate(b"2 0 <</T/P>>")
+        + b"\nendstream\nendobj",
+    ),
+    (
+        "an object stream claiming /Subtype /Image with a TIFF predictor",
+        b"1 0 obj\n<</Type/ObjStm/Subtype/Image/N 1/First 6/Filter/FlateDecode"
+        b"/DecodeParms<</Predictor 2/Colors 1/BitsPerComponent 8/Columns 5>>>>\nstream\n"
+        + _flate(b"2 0 <</T/P>>")
+        + b"\nendstream\nendobj",
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("label", "body"),
+    _OBJSTM_WEARING_AN_EXEMPTION,
+    ids=[c[0] for c in _OBJSTM_WEARING_AN_EXEMPTION],
+)
+def test_an_objstm_is_refused_whatever_else_its_dictionary_claims(label: str, body: bytes) -> None:
+    assert _rejects(fixtures.pdf_document(body), label).code == "PDF_UNINSPECTABLE", label
+
+
+# --------------------------------------------------------------------------- #
+# A numeric token is bounded before it is converted (§4.2.5).
+# --------------------------------------------------------------------------- #
+
+#: Every `/DecodeParms` key this gate reads a number from. A digit string long
+#: enough to pass CPython's own `int()` limit is file input like any other, so
+#: each one has to answer `PDF_UNINSPECTABLE` rather than raise `ValueError` out
+#: of the module as a 500.
+_PREDICTOR_PARAM_KEYS: tuple[bytes, ...] = tuple(storage._PDF_PREDICTOR_PARAMS)
+
+#: Comfortably past `sys.int_info.str_digits_check_threshold` (4 300).
+_OVERSIZED_DIGITS = b"9" * 5_000
+
+
+def _xref_with_parms(parms: bytes) -> bytes:
+    return fixtures.pdf_document(
+        b"1 0 obj\n<</Type/XRef/W[1 2 1]/Size 4/Filter/FlateDecode"
+        b"/DecodeParms<<" + parms + b">>>>\nstream\n"
+        b"" + _flate(b"\x02\x00\x00\x00\x00" * 4) + b"\nendstream\nendobj"
+    )
+
+
+def test_every_decodeparms_number_this_gate_reads_is_covered() -> None:
+    """The case list below is the whole parameter table, so a new entry cannot
+    be added with an unbounded conversion behind it."""
+    assert set(_PREDICTOR_PARAM_KEYS) == {
+        b"Predictor",
+        b"Colors",
+        b"BitsPerComponent",
+        b"Columns",
+        b"EarlyChange",
+    }
+
+
+@pytest.mark.parametrize(
+    "key", _PREDICTOR_PARAM_KEYS, ids=[k.decode() for k in _PREDICTOR_PARAM_KEYS]
+)
+def test_an_oversized_numeric_token_is_refused_not_raised(key: bytes) -> None:
+    """A 5 000-digit value under any parameter key: refused, never a
+    `ValueError`. `/Predictor` is the one that reaches `int()` first, and the
+    rest are reached by the parameter sweep behind it, so each needs a valid
+    `/Predictor` beside it to be read at all."""
+    parms = b"/Predictor 12" if key != b"Predictor" else b""
+    parms += b"/" + key + b" " + _OVERSIZED_DIGITS
+    assert _rejects(_xref_with_parms(parms), key.decode()).code == "PDF_UNINSPECTABLE"
+
+
+def test_a_long_run_of_leading_zeros_is_still_the_value_it_writes() -> None:
+    """The bound is on the number, not on the token: `0...05` is five, however
+    many zeros it is padded with, and an xref stream with a predictor this gate
+    recognises is still accepted."""
+    _accepts(_xref_with_parms(b"/Predictor 12/Columns " + b"0" * 5_000 + b"5"))
+
+
+def test_the_numeric_reader_refuses_an_oversized_token_rather_than_converting() -> None:
+    """The bound sits in the reader itself, so every caller gets it: an
+    oversized token answers None instead of reaching `int()`, where CPython's
+    own digit limit would raise. The two conversions in this module go through
+    it, which is what keeps that true as more are added."""
+    assert storage._pdf_integer(_OVERSIZED_DIGITS) is None
+    assert storage._pdf_integer(b"0" * 5_000 + b"5") == 5
+    assert storage._pdf_integer(b"12") == 12
+    assert storage._pdf_integer(b"0") == 0
+    assert storage._pdf_integer(b"-1") is None
+    assert storage._pdf_integer(b"1 0 R") is None
+    assert storage._pdf_integer(storage._PDF_INDIRECT_ITEM) is None
+
+
+# --------------------------------------------------------------------------- #
 # Cost is still bounded by construction.
 # --------------------------------------------------------------------------- #
 

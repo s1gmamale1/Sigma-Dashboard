@@ -1079,13 +1079,42 @@ _PDF_PREDICTOR_PARAMS: dict[bytes, tuple[int, int]] = {
 }
 
 
+#: How many digits a numeric token may carry before this gate stops reading it.
+#: Every bound in :data:`_PDF_PREDICTOR_PARAMS` fits in five digits, so ten is
+#: already far past anything a producer writes.
+_PDF_MAX_INTEGER_DIGITS = 10
+
+
+def _pdf_integer(value: Any) -> int | None:
+    """The integer this token writes, or None when it is not one to read.
+
+    Every `int()` over file input in this module goes through here, because
+    `int()` is not total over digit strings: past CPython's own
+    `sys.int_info.str_digits_check_threshold` (4 300 by default) it raises
+    `ValueError`, and that limit counts the *token's* digits, so a value of five
+    padded with 5 000 zeros raises as readily as a 5 000-digit number. A token
+    this module will not convert is a token it cannot vouch for, which is the
+    caller's refusal rather than an exception out of the gate.
+
+    Leading zeros are stripped before the bound is applied, so the bound is on
+    the number and not on however the file chose to pad it.
+    """
+    if not isinstance(value, bytes) or not _PDF_INTEGER.fullmatch(value):
+        return None
+    digits = value.lstrip(b"0") or b"0"
+    if len(digits) > _PDF_MAX_INTEGER_DIGITS:
+        return None
+    return int(digits)
+
+
 def _predictor_params_sane(nested: dict[bytes, Any]) -> bool:
     """True when every `/DecodeParms` entry is a known direct integer in range."""
     for key, value in nested.items():
         bounds = _PDF_PREDICTOR_PARAMS.get(key)
-        if bounds is None or not isinstance(value, bytes) or not _PDF_INTEGER.fullmatch(value):
+        if bounds is None:
             return False
-        if not bounds[0] <= int(value) <= bounds[1]:
+        number = _pdf_integer(value)
+        if number is None or not bounds[0] <= number <= bounds[1]:
             return False
     return True
 
@@ -1117,9 +1146,15 @@ def _flate_stream_is_inspectable(entries: dict[bytes, Any]) -> bool:
     predictor = nested.get(b"Predictor")
     if predictor is None or predictor == b"1":
         return True
-    if not isinstance(predictor, bytes) or not _PDF_INTEGER.fullmatch(predictor):
+    # The exemption below is about streams whose *inflated* bytes are still
+    # scanned; an `/ObjStm`'s inflated bytes are the object graph the scan has
+    # to read, so a predictor it will not undo is refused here, before anything
+    # else the dictionary claims is looked at. Otherwise a stream that declares
+    # both `/Type /ObjStm` and `/Subtype /Image` buys the exemption outright.
+    if _is_object_stream(entries):
         return False
-    if int(predictor) not in _PDF_PREDICTORS or not _predictor_params_sane(nested):
+    number = _pdf_integer(predictor)
+    if number is None or number not in _PDF_PREDICTORS or not _predictor_params_sane(nested):
         return False
     return (
         _direct_name(entries.get(b"Type")) == b"XRef"
