@@ -27,7 +27,11 @@ interface ThemeContextValue {
   toggleTheme: () => void;
 }
 
-const ThemeContext = createContext<ThemeContextValue | null>(null);
+/* Exported so a decorative consumer (the bubble field) can read the resolved
+   theme where there is one and fall back to the stylesheet's own "auto"
+   resolution where there is not — the login and not-found screens render
+   outside the shell, and a decoration may not require a provider. */
+export const ThemeContext = createContext<ThemeContextValue | null>(null);
 
 const DARK_QUERY = "(prefers-color-scheme: dark)";
 
@@ -75,10 +79,16 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   const resolvedTheme: ResolvedTheme =
     preference === "system" ? systemTheme : preference;
 
-  // tokens.css keys dark off [data-theme="dark"] on the root, with a
-  // prefers-color-scheme fallback for the first paint before React mounts.
+  /* tokens.css keys dark off [data-theme="dark"] on the root. index.html sets
+     the attribute synchronously before the first paint, so this effect is what
+     keeps it true afterwards — a preference change, or the OS flipping under a
+     "system" preference. Writing only on a difference matters: setting the
+     same value still invalidates style for the whole document, which is the
+     post-mount restyle the bootstrap exists to avoid. */
   useEffect(() => {
-    document.documentElement.setAttribute("data-theme", resolvedTheme);
+    if (document.documentElement.getAttribute("data-theme") !== resolvedTheme) {
+      document.documentElement.setAttribute("data-theme", resolvedTheme);
+    }
   }, [resolvedTheme]);
 
   const setPreference = useCallback((next: ThemePreference) => {

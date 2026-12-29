@@ -1,0 +1,1487 @@
+/**
+ * The delivery (W5) data layer: typed transport, reads and the one write hook.
+ *
+ * Types come from the generated contract by path alias (`@contracts/api`,
+ * `web/tsconfig.json`), never copied: `api.d.ts` is types-only, so every import
+ * here is `import type` and erases at build time — Vite never resolves a module
+ * outside `web/`. A delivery field that disappears from the contract is a
+ * frontend type error, which is the point (plan §8.1).
+ *
+ * Transport stays `./api`: the cookie/CSRF behaviour, the `X-Sigma-Auth-State`
+ * handling and the rule that no Authorization header leaves that module are
+ * unchanged here. This file adds only what the delivery routes need on top —
+ * `If-Match`, `Idempotency-Key`, `ETag` read back off the response, raw binary
+ * bodies for the icon PUT, and a bounded deadline on every call.
+ *
+ * Concealment is the W3 machinery, reused rather than re-implemented: reads go
+ * through `useScopedQuery` in the `"w5"` namespace, so a 401 buries every
+ * delivery read, a 403/404 buries the projects area, a pending password change
+ * routes away, and a session change clears the cache exactly as it does for W3.
+ */
+import { useCallback, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import type { QueryClient } from "@tanstack/react-query";
+
+import type {
+  SchemaActionState,
+  SchemaActivityList,
+  SchemaDeliveryErrorBody,
+  SchemaDeletedOut,
+  SchemaIconDetail,
+  SchemaIconUploaded,
+  SchemaMemberCandidate,
+  SchemaMemberCandidateList,
+  SchemaMemberList,
+  SchemaMemberOut,
+  SchemaMilestoneCreate,
+  SchemaMilestoneList,
+  SchemaMilestoneOut,
+  SchemaMilestonePatch,
+  SchemaPortfolioActions,
+  SchemaProgressOut,
+  SchemaProjectActions,
+  SchemaProjectDetail,
+  SchemaProjectList,
+  SchemaProjectPatch,
+  SchemaProjectOut,
+  SchemaProjectSummary,
+  SchemaBackendAppPlatformDeliverySchemasProjectCreate,
+  SchemaReviewItem,
+  SchemaReviewList,
+  SchemaScopeEventItem,
+  SchemaTaskActions,
+  SchemaTaskCreate,
+  SchemaTaskDetail,
+  SchemaTaskList,
+  SchemaTaskOut,
+  SchemaTaskPatch,
+  SchemaTaskRefs,
+} from "@contracts/api";
+import { AUTH_STATE_HEADER_NAME, ApiError, apiFetch, parseETagVersion } from "./api";
+import type { ReadNamespace } from "./readNamespaces";
+import { readScope, useRefusalHandler, useScopedQuery } from "./w3Api";
+import { useAuth } from "./auth";
+
+/* -------------------------------------------------------------------------- */
+/* Contract types, re-exported under screen-readable names                     */
+/* -------------------------------------------------------------------------- */
+
+export type ActionState = SchemaActionState;
+export type DeliveryErrorCode = SchemaDeliveryErrorBody["code"];
+export type PortfolioActions = SchemaPortfolioActions;
+export type ProjectActions = SchemaProjectActions;
+export type TaskActions = SchemaTaskActions;
+export type ProjectSummary = SchemaProjectSummary;
+export type ProjectList = SchemaProjectList;
+export type ProjectDetail = SchemaProjectDetail;
+export type ProgressOut = SchemaProgressOut;
+export type MilestoneList = SchemaMilestoneList;
+export type MilestoneOut = SchemaMilestoneOut;
+export type ActivityList = SchemaActivityList;
+export type ScopeEventItem = SchemaScopeEventItem;
+export type MemberList = SchemaMemberList;
+export type MemberOut = SchemaMemberOut;
+export type MemberCandidate = SchemaMemberCandidate;
+export type MemberCandidateList = SchemaMemberCandidateList;
+export type TaskList = SchemaTaskList;
+export type TaskRefs = SchemaTaskRefs;
+export type TaskDetail = SchemaTaskDetail;
+export type TaskOut = SchemaTaskOut;
+export type TaskStatus = TaskRefs["status"];
+export type ReviewList = SchemaReviewList;
+export type ReviewItem = SchemaReviewItem;
+export type IconDetail = SchemaIconDetail;
+export type IconUploaded = SchemaIconUploaded;
+export type DeletedOut = SchemaDeletedOut;
+export type TaskCreate = SchemaTaskCreate;
+export type TaskPatch = SchemaTaskPatch;
+export type MilestoneCreate = SchemaMilestoneCreate;
+export type MilestonePatch = SchemaMilestonePatch;
+export type ProjectPatch = SchemaProjectPatch;
+export type ProjectOut = SchemaProjectOut;
+export type ProjectCreate = SchemaBackendAppPlatformDeliverySchemasProjectCreate;
+
+/** The four board columns, in the order `order=board` returns them. */
+export const TASK_STATUSES = ["todo", "in_progress", "in_review", "accepted"] as const;
+
+/**
+ * Is the server *still* offering this action?
+ *
+ * The one predicate every write surface in the area asks — the launching button,
+ * the dialog it opens, the confirm handler, and the retry, which is the same
+ * request once more. It lives here, beside `ActionState` and inside the module
+ * that owns the write path, so `useDeliveryWrite` can refuse on it without the
+ * library reaching up into a component: a gate only the components applied is a
+ * gate each new surface has to remember, and four of them did not.
+ *
+ * "Still offering" and not merely "not hidden": `authorized: false` is an action
+ * this visitor does not have, and `eligible: false` is one the server has
+ * already refused — sending it would be a request we know the answer to.
+ * `eligible: null` is "not decidable at read time", where the write itself is
+ * the answer, so it counts as live. An absent state fails closed, which is also
+ * the authority rule. `resolveAction` in the shared UI builds its three-way
+ * visibility on top of this, so the button and the handler cannot disagree.
+ */
+export function isActionLive(state: ActionState | undefined | null): boolean {
+  return !!state && state.authorized && state.eligible !== false;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Transport                                                                   */
+/* -------------------------------------------------------------------------- */
+
+const BASE = "/api/v1/platform";
+
+/**
+ * The statuses a delivery call acts on from the status line alone, without
+ * waiting for the body behind it — the same set, and for the same reason, as the
+ * W3 reads: a 403 or 404 is the generic concealment answer and a 401 ends the
+ * session, and none of those decisions needs anything the body could add.
+ *
+ * Writes do **not** opt in: their 4xx bodies carry the `error.code` the screens
+ * map to copy (`VERSION_CONFLICT`, `SELF_ACCEPTANCE_FORBIDDEN`, the 422 field
+ * errors), so a write reads its body.
+ */
+const EAGER_REFUSAL_STATUSES = [401, 403, 404] as const;
+
+/**
+ * How long one delivery call may take in total — the response *and* its body.
+ * React Query cannot time out a fetch nobody aborts, so without this a hung
+ * proxy leaves a read pending forever and a write pending with an unknown
+ * outcome.
+ */
+export const DELIVERY_TIMEOUT_MS = 15_000;
+
+/**
+ * What a call that ran out of time rejects with. Deliberately none of the
+ * statuses that mean something — not 401/403/404, so it is never read as a
+ * refusal and never buries a record, and not 0, because "we gave up" is not
+ * "the API is unreachable". 408 is the neutral status the rest of this app
+ * already treats as an uncertain outcome.
+ */
+function timedOut(path: string): ApiError {
+  return new ApiError("The request took too long to answer.", {
+    status: 408,
+    code: "delivery_timeout",
+    rawDetail: path,
+  });
+}
+
+export interface DeliveryResponse<T> {
+  data: T;
+  /** The object's `version`, read off `ETag`, or null when the route sends none. */
+  version: number | null;
+  /** The server replayed a stored idempotency receipt rather than writing again. */
+  replayed: boolean;
+}
+
+interface CallOptions {
+  method?: string;
+  /** JSON request body; serialized here so no call site forgets the header. */
+  json?: unknown;
+  /** Raw bytes with their own media type — the icon PUT, which is not JSON. */
+  binary?: { body: BodyInit; contentType: string };
+  /** The guarded object's version. Sent as a quoted `If-Match`. */
+  ifMatch?: number | null;
+  idempotencyKey?: string | null;
+  signal?: AbortSignal;
+  /** Container guard for the payload; throws `malformed_response` on a miss. */
+  shape?: (data: unknown) => void;
+}
+
+/**
+ * One delivery call, bounded. Our own controller is chained to the caller's so
+ * React Query's unmount/cancel aborts keep their own reason: an unmount abort
+ * is not a timeout, and only our deadline is re-raised as one.
+ */
+async function call<T>(path: string, options: CallOptions = {}): Promise<DeliveryResponse<T>> {
+  const { method = "GET", json, binary, ifMatch, idempotencyKey, signal, shape } = options;
+  const controller = new AbortController();
+  const forwardAbort = () => controller.abort(signal?.reason);
+  signal?.throwIfAborted();
+  signal?.addEventListener("abort", forwardAbort, { once: true });
+  let expired = false;
+  const deadline = setTimeout(() => {
+    expired = true;
+    controller.abort();
+  }, DELIVERY_TIMEOUT_MS);
+
+  const headers: Record<string, string> = {};
+  // The quoted form the contract requires. `If-Match` guards the row the write
+  // targets, which is not always the row it returns — the caller names the
+  // version, because only the screen knows which object the route guards.
+  if (typeof ifMatch === "number") headers["If-Match"] = `"${ifMatch}"`;
+  if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
+  if (binary) headers["Content-Type"] = binary.contentType;
+
+  try {
+    const response = await apiFetch<T>(`${BASE}${path}`, {
+      method,
+      headers,
+      body: binary ? binary.body : json === undefined ? undefined : JSON.stringify(json),
+      signal: controller.signal,
+      eagerErrorStatuses: method === "GET" ? EAGER_REFUSAL_STATUSES : undefined,
+    });
+    shape?.(response.data);
+    return {
+      data: response.data,
+      version: parseETagVersion(response.headers),
+      replayed: response.headers.get("idempotency-replayed") !== null,
+    };
+  } catch (error) {
+    if (expired && !signal?.aborted) throw timedOut(path);
+    throw error;
+  } finally {
+    clearTimeout(deadline);
+    signal?.removeEventListener("abort", forwardAbort);
+  }
+}
+
+/**
+ * One delivery read whose body is bytes, bounded the same way `call` is.
+ *
+ * Written out rather than routed through `apiFetch` because that module's
+ * success path is the `{data, meta, error}` envelope, and an image is not one.
+ * Everything else is deliberately identical: `credentials: "include"` (ADR
+ * 0003 — the cookie is the credential, and there is no signed URL for these
+ * bytes), no Authorization header, one deadline over the response and the body
+ * together, and a refusal raised as an `ApiError` with its status and its
+ * `X-Sigma-Auth-State` so the caller can conceal and reconcile like any other.
+ */
+async function readBytes(path: string, signal?: AbortSignal): Promise<Blob> {
+  const controller = new AbortController();
+  const forwardAbort = () => controller.abort(signal?.reason);
+  signal?.throwIfAborted();
+  signal?.addEventListener("abort", forwardAbort, { once: true });
+  let expired = false;
+  const deadline = setTimeout(() => {
+    expired = true;
+    controller.abort();
+  }, DELIVERY_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${BASE}${path}`, {
+      method: "GET",
+      headers: { Accept: "image/*" },
+      credentials: "include",
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      // Let go of a body nobody will read, so it does not hold its connection
+      // open behind a status we have already acted on.
+      try {
+        void Promise.resolve(response.body?.cancel?.()).catch(() => {});
+      } catch {
+        /* Nothing to release. */
+      }
+      throw new ApiError(`Request failed with status ${response.status}.`, {
+        status: response.status,
+        code: response.status === 404 ? "not_found" : response.status === 401 ? "unauthenticated" : "api_error",
+        authState: response.headers?.get?.(AUTH_STATE_HEADER_NAME.toLowerCase()) ?? undefined,
+      });
+    }
+    return await response.blob();
+  } catch (error) {
+    if (expired && !signal?.aborted) throw timedOut(path);
+    if (error instanceof ApiError) throw error;
+    throw new ApiError("Could not reach the Sigma API.", { status: 0, code: "network_error" });
+  } finally {
+    clearTimeout(deadline);
+    signal?.removeEventListener("abort", forwardAbort);
+  }
+}
+
+/**
+ * Takes an `object` rather than an index-signature record so the typed param
+ * interfaces below pass without each gaining a catch-all key — a catch-all is
+ * what would let a misspelled filter reach the server unnoticed.
+ */
+/* -------------------------------------------------------------------------- */
+/* Runtime shape guards                                                        */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The generated types are a *compile-time* guarantee; a 200 carrying something
+ * else is a runtime one. Without a guard the screens read `data.items.length`
+ * off whatever arrived, and a proxy's or a mis-routed handler's payload crashes
+ * the page instead of showing "unavailable" — the W3 reads learned this the same
+ * way, which is why their parsers reject a malformed 200 as `malformed_response`
+ * rather than letting it through.
+ *
+ * These are container checks, not field-by-field parsers: the contract's own
+ * types cover the fields, and duplicating 60 of them here would be the stale
+ * copy §8.1 exists to avoid. What is checked is exactly what a screen indexes
+ * into before it can show anything — the collection and its total.
+ */
+function malformed(): never {
+  throw new ApiError("The server sent a delivery response this app could not read.", {
+    status: 200,
+    code: "malformed_response",
+  });
+}
+
+function expectObject(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return malformed();
+  return value as Record<string, unknown>;
+}
+
+/** Every delivery list is `{items: [...], total: n}` on every code path. */
+function expectList(value: unknown): void {
+  const row = expectObject(value);
+  if (!Array.isArray(row.items)) malformed();
+  if (typeof row.total !== "number" || !Number.isInteger(row.total) || row.total < 0) malformed();
+}
+
+/** A single record is identified by its own integer id on every code path. */
+function expectRecord(value: unknown, idField: string): void {
+  const row = expectObject(value);
+  if (typeof row[idField] !== "number") malformed();
+}
+
+function query(params: object): string {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === null) continue;
+    if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") continue;
+    search.set(key, String(value));
+  }
+  const text = search.toString();
+  return text ? `?${text}` : "";
+}
+
+/**
+ * A delivery path id is an integer in the contract, and a router param is a
+ * string that may be anything a visitor typed. A param this app cannot turn
+ * into one is not asked for at all: the read is disabled and the screen shows
+ * its own not-found, rather than sending `/projects/NaN` and relying on the
+ * server's generic 404.
+ */
+export function parseRecordId(value: string | undefined): number | null {
+  if (typeof value !== "string" || !/^\d+$/.test(value)) return null;
+  const id = Number(value);
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Every operation the screens need                                            */
+/* -------------------------------------------------------------------------- */
+
+export interface TaskListParams {
+  milestone_id?: number | null;
+  status?: TaskStatus | null;
+  assignee_user_id?: number | null;
+  committed?: boolean | null;
+  order?: "id" | "board" | "review_age";
+  limit?: number;
+  offset?: number;
+}
+
+export interface ReviewListParams {
+  project_id?: number | null;
+  submitted_by_user_id?: number | null;
+  assignee_user_id?: number | null;
+  limit?: number;
+  offset?: number;
+}
+
+export interface PageParams {
+  limit?: number;
+  offset?: number;
+}
+
+/**
+ * Every `/projects/**` and `/reviews` operation the W5 screens call, typed from
+ * the contract. The repo-link routes are deliberately absent: no screen in this
+ * wave shows repository evidence.
+ *
+ * Which writes carry which header follows the backend, not a guess
+ * (`delivery/routes.py`, `delivery/tasks.py`, `delivery/icon_routes.py`):
+ * creates take `Idempotency-Key` as **required** and no `If-Match`; updates and
+ * the task actions take `If-Match` as required and `Idempotency-Key` as
+ * optional; `scope/baseline` and the icon PUT take both.
+ */
+export const deliveryApi = {
+  /* reads */
+  projects: (params: { status?: string | null } & PageParams = {}, signal?: AbortSignal) =>
+    call<ProjectList>(`/projects${query(params)}`, { signal, shape: expectList }),
+  project: (projectId: number, signal?: AbortSignal) =>
+    call<ProjectDetail>(`/projects/${projectId}`, { signal, shape: (data) => expectRecord(data, "id") }),
+  progress: (projectId: number, signal?: AbortSignal) =>
+    call<ProgressOut>(`/projects/${projectId}/progress`, { signal, shape: (data) => expectRecord(data, "project_id") }),
+  milestones: (projectId: number, signal?: AbortSignal) =>
+    call<MilestoneList>(`/projects/${projectId}/milestones`, { signal, shape: expectList }),
+  members: (projectId: number, signal?: AbortSignal) =>
+    call<MemberList>(`/projects/${projectId}/members`, { signal, shape: expectList }),
+  /**
+   * The accounts `POST /{project_id}/members` would accept right now.
+   *
+   * Authorization here is `member.add`'s, not "authority ≠ none" like its
+   * sibling reads, so a manager who may add members may read it while a plain
+   * member gets the same generic 404 the write would answer.
+   */
+  memberCandidates: (
+    projectId: number,
+    params: { q?: string | null } & PageParams = {},
+    signal?: AbortSignal,
+  ) =>
+    call<MemberCandidateList>(`/projects/${projectId}/member-candidates${query(params)}`, {
+      signal,
+      shape: expectList,
+    }),
+  activity: (projectId: number, params: { kind?: string | null } & PageParams = {}, signal?: AbortSignal) =>
+    call<ActivityList>(`/projects/${projectId}/activity${query(params)}`, { signal, shape: expectList }),
+  tasks: (projectId: number, params: TaskListParams = {}, signal?: AbortSignal) =>
+    call<TaskList>(`/projects/${projectId}/tasks${query(params)}`, { signal, shape: expectList }),
+  task: (projectId: number, taskId: number, params: PageParams = {}, signal?: AbortSignal) =>
+    call<TaskDetail>(`/projects/${projectId}/tasks/${taskId}${query(params)}`, { signal, shape: (data) => expectRecord(data, "id") }),
+  reviews: (params: ReviewListParams = {}, signal?: AbortSignal) =>
+    call<ReviewList>(`/reviews${query(params)}`, { signal, shape: expectList }),
+  /**
+   * The icon's **bytes**. `GET /{id}/icon` answers an image, not an envelope —
+   * the metadata a screen shows comes with the project record's `icon` field —
+   * so this is the one read that cannot go through `apiFetch`, which validates
+   * a JSON envelope on every 2xx. What it does share is everything that matters:
+   * the session cookie, the 15-second deadline over the response *and* its
+   * body, and an `ApiError` carrying the status and `X-Sigma-Auth-State` so a
+   * refusal reaches the same handling every other delivery call's does.
+   */
+  iconBytes: (projectId: number, signal?: AbortSignal) => readBytes(`/projects/${projectId}/icon`, signal),
+
+  /* writes — project. The create carries `Idempotency-Key` only: there is no
+     project row to guard yet, which is §3.0.3's one lock-order exemption. */
+  createProject: (body: ProjectCreate, ctx: WriteHeaders) =>
+    call<ProjectOut>(`/projects`, { method: "POST", json: body, ...ctx }),
+  /* `ProjectOut`, not `ProjectDetail`: the write answers the bare row (no
+     `allowed_actions`, `counts`, `managers` or `icon`) — see
+     `patch_project`'s `write_envelope(ProjectOut)` and
+     `Envelope_ProjectOut_` in the generated contract. A caller that needs the
+     detail record reads it back through `projectReadKeys`. */
+  patchProject: (projectId: number, body: ProjectPatch, ctx: WriteHeaders) =>
+    call<ProjectOut>(`/projects/${projectId}`, { method: "PATCH", json: body, ...ctx }),
+  setBaseline: (projectId: number, body: { reason: string }, ctx: WriteHeaders) =>
+    call<unknown>(`/projects/${projectId}/scope/baseline`, { method: "POST", json: body, ...ctx }),
+
+  /* writes — milestones */
+  createMilestone: (projectId: number, body: MilestoneCreate, ctx: WriteHeaders) =>
+    call<MilestoneOut>(`/projects/${projectId}/milestones`, { method: "POST", json: body, ...ctx }),
+  patchMilestone: (projectId: number, milestoneId: number, body: MilestonePatch, ctx: WriteHeaders) =>
+    call<MilestoneOut>(`/projects/${projectId}/milestones/${milestoneId}`, { method: "PATCH", json: body, ...ctx }),
+  deleteMilestone: (projectId: number, milestoneId: number, ctx: WriteHeaders) =>
+    call<DeletedOut>(`/projects/${projectId}/milestones/${milestoneId}`, { method: "DELETE", ...ctx }),
+
+  /* writes — members */
+  addMember: (projectId: number, body: { user_id: number; kind: "manager" | "member" }, ctx: WriteHeaders) =>
+    call<MemberOut>(`/projects/${projectId}/members`, { method: "POST", json: body, ...ctx }),
+  patchMember: (projectId: number, memberId: number, body: { kind: "manager" | "member" }, ctx: WriteHeaders) =>
+    call<MemberOut>(`/projects/${projectId}/members/${memberId}`, { method: "PATCH", json: body, ...ctx }),
+  deleteMember: (projectId: number, memberId: number, ctx: WriteHeaders) =>
+    call<DeletedOut>(`/projects/${projectId}/members/${memberId}`, { method: "DELETE", ...ctx }),
+
+  /* writes — tasks */
+  createTask: (projectId: number, body: TaskCreate, ctx: WriteHeaders) =>
+    call<TaskOut>(`/projects/${projectId}/tasks`, { method: "POST", json: body, ...ctx }),
+  patchTask: (projectId: number, taskId: number, body: TaskPatch, ctx: WriteHeaders) =>
+    call<TaskOut>(`/projects/${projectId}/tasks/${taskId}`, { method: "PATCH", json: body, ...ctx }),
+  submitTask: (projectId: number, taskId: number, body: { note: string }, ctx: WriteHeaders) =>
+    call<TaskOut>(`/projects/${projectId}/tasks/${taskId}/submit`, { method: "POST", json: body, ...ctx }),
+  acceptTask: (projectId: number, taskId: number, body: { note: string }, ctx: WriteHeaders) =>
+    call<TaskOut>(`/projects/${projectId}/tasks/${taskId}/accept`, { method: "POST", json: body, ...ctx }),
+  reopenTask: (projectId: number, taskId: number, body: { reason: string }, ctx: WriteHeaders) =>
+    call<TaskOut>(`/projects/${projectId}/tasks/${taskId}/reopen`, { method: "POST", json: body, ...ctx }),
+  commitTask: (projectId: number, taskId: number, body: { reason: string }, ctx: WriteHeaders) =>
+    call<TaskOut>(`/projects/${projectId}/tasks/${taskId}/commit`, { method: "POST", json: body, ...ctx }),
+  uncommitTask: (projectId: number, taskId: number, body: { reason: string }, ctx: WriteHeaders) =>
+    call<TaskOut>(`/projects/${projectId}/tasks/${taskId}/uncommit`, { method: "POST", json: body, ...ctx }),
+
+  /* writes — icon. Raw bytes with their own media type: not multipart, not JSON. */
+  putIcon: (projectId: number, bytes: BodyInit, contentType: string, ctx: WriteHeaders) =>
+    call<IconUploaded>(`/projects/${projectId}/icon`, {
+      method: "PUT",
+      binary: { body: bytes, contentType },
+      ...ctx,
+    }),
+  deleteIcon: (projectId: number, ctx: WriteHeaders) =>
+    call<DeletedOut>(`/projects/${projectId}/icon`, { method: "DELETE", ...ctx }),
+};
+
+export interface WriteHeaders {
+  ifMatch?: number | null;
+  idempotencyKey?: string | null;
+  signal?: AbortSignal;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Error classification                                                        */
+/* -------------------------------------------------------------------------- */
+
+const DELIVERY_CODES = new Set<string>([
+  "IF_MATCH_REQUIRED", "IF_MATCH_INVALID", "IDEMPOTENCY_KEY_REQUIRED", "IDEMPOTENCY_KEY_INVALID",
+  "IDEMPOTENCY_KEY_REUSED", "IDEMPOTENCY_IN_PROGRESS", "VERSION_CONFLICT", "SLUG_TAKEN",
+  "INVALID_TRANSITION", "ALREADY_MEMBER", "MEMBER_ROLE_NOT_ELIGIBLE", "LAST_MANAGER",
+  "MEMBER_HAS_TASKS", "MILESTONE_TITLE_TAKEN", "MILESTONE_NOT_EMPTY", "ASSIGNEE_NOT_MEMBER",
+  "FIELD_NOT_PERMITTED", "WEIGHT_INVALID", "WEIGHT_IMMUTABLE", "SCOPE_UNCHANGED",
+  "CANNOT_UNCOMMIT_ACCEPTED", "BASELINE_UNCHANGED", "SELF_ACCEPTANCE_FORBIDDEN",
+  "TASK_NOT_IN_REVIEW", "PROJECT_ALREADY_LINKED", "REPO_ALREADY_LINKED", "ICON_EMPTY",
+  "ICON_TOO_LARGE", "ICON_UNSUPPORTED_FORMAT", "ICON_INVALID_IMAGE", "ICON_DIMENSIONS_EXCEEDED",
+  "ICON_ANIMATED", "ICON_UPLOAD_TIMEOUT", "USER_HAS_DELIVERY_HISTORY", "WRITE_CONFLICT_RETRY",
+]);
+
+/** The stable `error.code` a delivery refusal carries, or null for anything else. */
+export function deliveryErrorCode(error: unknown): DeliveryErrorCode | null {
+  if (!(error instanceof ApiError)) return null;
+  return DELIVERY_CODES.has(error.code) ? (error.code as DeliveryErrorCode) : null;
+}
+
+/** 412: the caller's `If-Match` named a version the row has moved past. */
+export function isVersionConflict(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 412;
+}
+
+/** 428: the route requires `If-Match` and this request carried none. */
+export function isIfMatchRequired(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 428;
+}
+
+/** 409: a business conflict on an object the caller may see. */
+export function isBusinessConflict(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 409;
+}
+
+/** The version the row has actually reached, when a 412 published one. */
+export function currentVersionOf(error: unknown): number | null {
+  if (!(error instanceof ApiError)) return null;
+  const value = error.details?.current_version;
+  return typeof value === "number" && Number.isSafeInteger(value) ? value : null;
+}
+
+/**
+ * The 422 field errors, keyed by field name. Covers every shape the platform
+ * emits, because a screen should not have to know which one arrived:
+ *
+ * - `details.errors` — what the API actually answers. The envelope handler in
+ *   `backend/app/main.py` turns a `RequestValidationError` into
+ *   `{error: {code: "VALIDATION_ERROR", details: {errors: [{type, loc, msg}]}}}`
+ *   (`safe_validation_errors` keeps exactly those three keys, dropping
+ *   pydantic's `input`/`ctx`/`url` so a 422 cannot echo the submitted value
+ *   back). This is the shape every delivery and platform route produces.
+ * - `details.detail` — FastAPI's own raw array, for anything answering outside
+ *   that handler. `api.ts`'s `parseError` wraps a bare top-level
+ *   `{detail: [...]}` body as `details.detail`, so it arrives here under that
+ *   key; kept as a fallback rather than removed.
+ * - a flat `details` map of field -> message, which a delivery refusal raises
+ *   for the fields it names itself.
+ */
+export function fieldErrors(error: unknown): Record<string, string> {
+  if (!(error instanceof ApiError) || error.status !== 422) return {};
+  const out: Record<string, string> = {};
+  const details = error.details;
+  if (!details) return out;
+  const rows = Array.isArray(details.errors) ? details.errors : details.detail;
+  if (Array.isArray(rows)) {
+    for (const entry of rows) {
+      if (typeof entry !== "object" || entry === null) continue;
+      const row = entry as { loc?: unknown; msg?: unknown };
+      const loc = Array.isArray(row.loc) ? row.loc.filter((part) => typeof part === "string") : [];
+      const field = loc.length > 0 ? String(loc[loc.length - 1]) : "";
+      if (field && typeof row.msg === "string") out[field] = row.msg;
+    }
+    return out;
+  }
+  for (const [key, value] of Object.entries(details)) {
+    if (typeof value === "string") out[key] = value;
+  }
+  return out;
+}
+
+/**
+ * The refusals this client raises itself, before anything is sent.
+ *
+ * They are `status: 0` like a dropped connection, and that is the whole problem
+ * they had: `outcomeUnknown` reads status 0 as "it may have been written", so
+ * the notice offered a Try again and said the change *might* have landed. For a
+ * request that never left the browser both are false, and "retrying is safe —
+ * it will not apply the change twice" is a sentence about a request that does
+ * not exist.
+ */
+const NOT_SENT_CODES = new Set([
+  /** The server has withdrawn the action this write performs. */
+  "action_withdrawn",
+  /** The compact shell renders no write control, and a retry is a write. */
+  "read_only_surface",
+  /** The same intent is already in flight. */
+  "write_in_flight",
+  /** `retry()` with nothing retained to re-send. */
+  "no_intent",
+]);
+
+/**
+ * Was this failure raised here rather than answered by the server? Then nothing
+ * reached the API, nothing changed, and there is no receipt to replay.
+ */
+export function wasNotSent(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 0 && NOT_SENT_CODES.has(error.code);
+}
+
+/**
+ * Did this failure leave the server's state unknown? A refusal the server
+ * answered (every 4xx except 408) changed nothing, so retrying is a fresh
+ * intent. A deadline, a dropped connection or a 5xx may or may not have
+ * written, which is exactly when the same `Idempotency-Key` has to go back out.
+ */
+export function outcomeUnknown(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return true;
+  // A request this client refused to send is the one certainty in the set.
+  if (wasNotSent(error)) return false;
+  if (error.status === 408 || error.status === 0) return true;
+  return error.status >= 500;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Idempotency keys                                                            */
+/* -------------------------------------------------------------------------- */
+
+/** A fresh key for a fresh user intent. */
+export function newIdempotencyKey(): string {
+  const webCrypto = globalThis.crypto;
+  if (webCrypto && typeof webCrypto.randomUUID === "function") return webCrypto.randomUUID();
+  // No UUID source (older jsdom, a hardened embed): still unique enough for a
+  // per-request receipt, and never derived from anything the user typed.
+  const random = () => Math.random().toString(36).slice(2, 10);
+  return `${Date.now().toString(36)}-${random()}-${random()}`;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Cache keys and reads                                                        */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The cache key of every delivery read, relative to the visitor scope
+ * `useScopedQuery` prepends. A write names the keys it invalidates from this
+ * same table, so "which reads does this write affect" is one readable answer
+ * rather than a string duplicated per call site.
+ */
+export const deliveryKeys = {
+  projects: (params: Record<string, unknown> = {}) => ["projects", params] as const,
+  project: (projectId: number) => ["project", projectId] as const,
+  progress: (projectId: number) => ["progress", projectId] as const,
+  milestones: (projectId: number) => ["milestones", projectId] as const,
+  members: (projectId: number) => ["members", projectId] as const,
+  memberCandidates: (projectId: number, params: Record<string, unknown> = {}) =>
+    ["member-candidates", projectId, params] as const,
+  activity: (projectId: number, params: Record<string, unknown> = {}) => ["activity", projectId, params] as const,
+  tasks: (projectId: number, params: Record<string, unknown> = {}) => ["tasks", projectId, params] as const,
+  task: (projectId: number, taskId: number) => ["task", projectId, taskId] as const,
+  reviews: (params: Record<string, unknown> = {}) => ["reviews", params] as const,
+  icon: (projectId: number) => ["icon", projectId] as const,
+};
+
+/** Everything under one project — what a project-scoped write invalidates. */
+export function projectReadKeys(projectId: number): readonly (readonly unknown[])[] {
+  return [
+    deliveryKeys.project(projectId),
+    deliveryKeys.progress(projectId),
+    deliveryKeys.milestones(projectId),
+    deliveryKeys.members(projectId),
+    // The candidate list is "accounts not already on this project", so every
+    // membership write changes it — a stale page offers an account whose add
+    // would answer 409 ALREADY_MEMBER. Keyed by prefix: the search term and the
+    // page are part of the key, and all of them are now wrong.
+    ["member-candidates", projectId],
+    ["activity", projectId],
+    ["tasks", projectId],
+    ["task", projectId],
+    deliveryKeys.icon(projectId),
+    ["projects"],
+    ["reviews"],
+  ];
+}
+
+export const DELIVERY_NAMESPACE: ReadNamespace = "w5";
+
+/**
+ * The read families whose key names one project: `[family, projectId, …]`.
+ *
+ * Every delivery read lives in the one `projects` area, so the area is not the
+ * unit a refusal is about — the project is. A 404 for project 999 is the
+ * generic "no access or no such project" for *that* project and says nothing
+ * about project 12, which is why the burial below is narrowed to the keys that
+ * name the refused project. `projects` and `reviews` are deliberately absent:
+ * both span projects, so a refusal on either really is the area's.
+ */
+const PROJECT_SCOPED_READS = new Set([
+  "project", "progress", "milestones", "members", "member-candidates", "activity", "tasks", "task", "icon",
+]);
+
+/** The project a cache key is about, or null when the key spans projects. */
+function projectOfKey(key: readonly unknown[]): number | null {
+  if (typeof key[0] !== "string" || !PROJECT_SCOPED_READS.has(key[0])) return null;
+  return typeof key[1] === "number" ? key[1] : null;
+}
+
+/**
+ * The cross-project queue: `GET /reviews`, one cache entry holding rows from
+ * every project.
+ *
+ * A row is not a summary of a task, it *is* the task record — the whole
+ * `TaskRefs` with its own `allowed_actions` — and the queue renders it with a
+ * live Accept and Reopen beside it. So when a write against one project's task
+ * is refused, the refused record is still on screen there: a 404 left both
+ * queue rows, the title, the description and an enabled confirmation dialog up.
+ * The queue is one entry, so burying it takes the other projects' rows with it;
+ * that is the honest answer for an aggregate whose latest word about any row is
+ * now in doubt, and the entry is stale, so the queue re-asks.
+ *
+ * `projects` is not here: a portfolio row is a project summary the list route
+ * authorized on its own, and burying it on a refused write against one of them
+ * is exactly the area-wide burial that was wrong the first time round.
+ */
+const AGGREGATE_READS = new Set(["reviews"]);
+
+/**
+ * "Bury only what belongs to this project" — see `conceal` in `w3Api`.
+ *
+ * `aggregates` widens it to the cross-project queue above. A *write* names the
+ * object the person was acting on, and the queue is the other place that same
+ * record is shown with its own controls; a refused *read* of one project leaves
+ * the queue alone, since it is answering for every other project too.
+ */
+function withinProject(projectId: number, aggregates = false) {
+  return (relativeKey: readonly unknown[]) => {
+    if (projectOfKey(relativeKey) === projectId) return true;
+    return aggregates && typeof relativeKey[0] === "string" && AGGREGATE_READS.has(relativeKey[0]);
+  };
+}
+
+/** How wide a refusal reaches inside the area it was answered for. */
+export interface RefusalScope {
+  /** Also bury the cross-project queue showing the named project's records. */
+  aggregates?: boolean;
+}
+
+/**
+ * The refusal handling every delivery call shares: concealment scoped to the
+ * project when the caller names one, the session reconciliation and the
+ * password-change route-away. Used by the write hook and by the icon's binary
+ * read, which is not a React Query read and so cannot inherit it from one.
+ */
+export function useDeliveryRefusal() {
+  const handle = useRefusalHandler(DELIVERY_NAMESPACE, "projects");
+  return (error: unknown, projectId?: number | null, scope: RefusalScope = {}): boolean =>
+    handle(error, typeof projectId === "number" ? withinProject(projectId, scope.aggregates) : undefined);
+}
+
+/** One delivery read. `enabled=false` asks nothing at all. */
+function useDeliveryQuery<T>(
+  key: readonly unknown[],
+  fetcher: (signal: AbortSignal) => Promise<DeliveryResponse<T>>,
+  enabled = true,
+) {
+  const projectId = projectOfKey(key);
+  const query = useScopedQuery<DeliveryResponse<T>>(
+    DELIVERY_NAMESPACE,
+    "projects",
+    key,
+    async (signal) => fetcher(signal),
+    enabled,
+    projectId === null ? undefined : withinProject(projectId),
+  );
+  return {
+    ...query,
+    data: query.data?.data,
+    /** The `ETag` version of the object this read returned, for the next write. */
+    version: query.data?.version ?? null,
+  };
+}
+
+export function useProjects(params: { status?: string | null } & PageParams = {}, enabled = true) {
+  const key = useMemo(() => deliveryKeys.projects(params as Record<string, unknown>), [params]);
+  return useDeliveryQuery<ProjectList>(key, (signal) => deliveryApi.projects(params, signal), enabled);
+}
+
+export function useProject(projectId: number | null) {
+  return useDeliveryQuery<ProjectDetail>(
+    deliveryKeys.project(projectId ?? -1),
+    (signal) => deliveryApi.project(projectId as number, signal),
+    projectId !== null,
+  );
+}
+
+export function useProjectProgress(projectId: number | null) {
+  return useDeliveryQuery<ProgressOut>(
+    deliveryKeys.progress(projectId ?? -1),
+    (signal) => deliveryApi.progress(projectId as number, signal),
+    projectId !== null,
+  );
+}
+
+export function useProjectMilestones(projectId: number | null) {
+  return useDeliveryQuery<MilestoneList>(
+    deliveryKeys.milestones(projectId ?? -1),
+    (signal) => deliveryApi.milestones(projectId as number, signal),
+    projectId !== null,
+  );
+}
+
+export function useProjectMembers(projectId: number | null) {
+  return useDeliveryQuery<MemberList>(
+    deliveryKeys.members(projectId ?? -1),
+    (signal) => deliveryApi.members(projectId as number, signal),
+    projectId !== null,
+  );
+}
+
+/**
+ * The member picker's candidates. `enabled` is the project's `member.add`
+ * authorization: this read answers 404 where the write refuses, so asking
+ * without it would turn an unauthorized picker into a not-found banner.
+ */
+export function useProjectMemberCandidates(
+  projectId: number | null,
+  params: { q?: string | null } & PageParams = {},
+  enabled = true,
+) {
+  const key = useMemo(
+    () => deliveryKeys.memberCandidates(projectId ?? -1, params as Record<string, unknown>),
+    [projectId, params],
+  );
+  return useDeliveryQuery<MemberCandidateList>(
+    key,
+    (signal) => deliveryApi.memberCandidates(projectId as number, params, signal),
+    projectId !== null && enabled,
+  );
+}
+
+export function useProjectActivity(
+  projectId: number | null,
+  params: { kind?: string | null } & PageParams = {},
+) {
+  const key = useMemo(
+    () => deliveryKeys.activity(projectId ?? -1, params as Record<string, unknown>),
+    [projectId, params],
+  );
+  return useDeliveryQuery<ActivityList>(
+    key,
+    (signal) => deliveryApi.activity(projectId as number, params, signal),
+    projectId !== null,
+  );
+}
+
+export function useProjectTasks(projectId: number | null, params: TaskListParams = {}) {
+  const key = useMemo(
+    () => deliveryKeys.tasks(projectId ?? -1, params as Record<string, unknown>),
+    [projectId, params],
+  );
+  return useDeliveryQuery<TaskList>(
+    key,
+    (signal) => deliveryApi.tasks(projectId as number, params, signal),
+    projectId !== null,
+  );
+}
+
+/**
+ * The board's tasks as every page up to `pages`, concatenated.
+ *
+ * `GET /{project_id}/tasks` caps `limit` at 100, so a project with more than
+ * 100 tasks is only reachable through `offset` — one request per page inside a
+ * single read, so the board stays one loading state and one cache entry. The
+ * key still starts `["tasks", projectId]`, which is what a project write
+ * invalidates.
+ *
+ * `total` and the envelope come from the last page the server answered, and the
+ * walk stops as soon as it holds everything the server counted: a page that
+ * comes back short (or empty) ends it rather than asking past the end.
+ */
+export function useProjectTaskPages(
+  projectId: number | null,
+  params: Omit<TaskListParams, "limit" | "offset">,
+  pages: number,
+  pageSize: number,
+) {
+  const key = useMemo(
+    () => [...deliveryKeys.tasks(projectId ?? -1, params as Record<string, unknown>), "pages", pages, pageSize] as const,
+    [projectId, params, pages, pageSize],
+  );
+  return useDeliveryQuery<TaskList>(
+    key,
+    async (signal) => {
+      const items: TaskList["items"] = [];
+      let last: DeliveryResponse<TaskList> | null = null;
+      for (let page = 0; page < Math.max(1, pages); page += 1) {
+        const response = await deliveryApi.tasks(
+          projectId as number,
+          { ...params, limit: pageSize, offset: page * pageSize },
+          signal,
+        );
+        last = response;
+        for (const task of response.data.items) items.push(task);
+        // An empty page is the end of the list; `total` is the server's own
+        // count of the filtered set, so holding that many is also the end.
+        if (response.data.items.length === 0 || items.length >= response.data.total) break;
+      }
+      // `pages >= 1` always, so the loop ran at least once and answered.
+      const answer = last as DeliveryResponse<TaskList>;
+      return { ...answer, data: { ...answer.data, items } };
+    },
+    projectId !== null,
+  );
+}
+
+export function useTask(projectId: number | null, taskId: number | null, params: PageParams = {}) {
+  const key = useMemo(
+    () => [...deliveryKeys.task(projectId ?? -1, taskId ?? -1), params] as const,
+    [projectId, taskId, params],
+  );
+  return useDeliveryQuery<TaskDetail>(
+    key,
+    (signal) => deliveryApi.task(projectId as number, taskId as number, params, signal),
+    projectId !== null && taskId !== null,
+  );
+}
+
+export function useReviews(params: ReviewListParams = {}, enabled = true) {
+  const key = useMemo(() => deliveryKeys.reviews(params as Record<string, unknown>), [params]);
+  return useDeliveryQuery<ReviewList>(key, (signal) => deliveryApi.reviews(params, signal), enabled);
+}
+
+/* -------------------------------------------------------------------------- */
+/* The version floor: what this app has already written                        */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The object a guarded write names — what its `If-Match` is about.
+ *
+ * Deliberately not `deliveryKeys`: those name *reads*, and a read is not the
+ * unit a version guards. One milestone row is guarded on its own version while
+ * the list it lives in is one cache entry, and the project's icon routes are
+ * guarded on the **project's** version rather than on the icon's. So the
+ * guarded object gets its own names.
+ */
+export const guardKeys = {
+  project: (projectId: number) => ["project", projectId] as const,
+  task: (projectId: number, taskId: number) => ["task", projectId, taskId] as const,
+  milestone: (projectId: number, milestoneId: number) => ["milestone", projectId, milestoneId] as const,
+  member: (projectId: number, memberId: number) => ["member", projectId, memberId] as const,
+};
+
+/**
+ * The newest version each guarded object has been seen at, per `QueryClient`.
+ *
+ * A successful write answers with the row it just created — a new version — but
+ * the cache is not patched from a write response (it carries no
+ * `allowed_actions`, so the screen's authority has to be read again), it is
+ * *invalidated*, and the refetch takes a round trip. For the length of that
+ * trip the cached record is one version behind what the server holds, and a
+ * draft opened in that window would pin the superseded version and be refused
+ * with a 412 its own save had caused. This is the one fact kept from the write
+ * response so that cannot happen: the version, and nothing else.
+ *
+ * Per `QueryClient` because the floors are about one visitor's session — the
+ * key below carries the read scope on top, so a session change cannot serve a
+ * floor read under the old one. Nothing but integers is held, and only for
+ * objects this app has actually written to.
+ */
+interface VersionFloors {
+  held: Map<string, number>;
+  listeners: Set<() => void>;
+}
+
+const FLOORS = new WeakMap<QueryClient, VersionFloors>();
+
+function floorsOf(client: QueryClient): VersionFloors {
+  let found = FLOORS.get(client);
+  if (found === undefined) {
+    found = { held: new Map<string, number>(), listeners: new Set<() => void>() };
+    FLOORS.set(client, found);
+  }
+  return found;
+}
+
+function floorKey(scope: readonly unknown[], object: readonly unknown[]): string {
+  return JSON.stringify([...scope, ...object]);
+}
+
+/**
+ * Raise the floor to the version a write answered with — the **max** of what is
+ * already known and what came back, never a step down. An `ETag`-stripping
+ * proxy is covered by the body's own `version`, exactly as the reads are.
+ */
+function raiseVersionFloor(
+  floors: VersionFloors,
+  scope: readonly unknown[],
+  object: readonly unknown[],
+  version: number | null,
+) {
+  if (version === null) return;
+  const key = floorKey(scope, object);
+  const held = floors.held.get(key);
+  if (held !== undefined && held >= version) return;
+  floors.held.set(key, version);
+  for (const listener of Array.from(floors.listeners)) listener();
+}
+
+/** The `version` a write response body carries, when it carries one. */
+function bodyVersion(data: unknown): number | null {
+  const value = (data as { version?: unknown } | null | undefined)?.version;
+  return typeof value === "number" ? value : null;
+}
+
+/**
+ * The newest version this app knows the named object has reached, or `null`.
+ *
+ * What a draft compares the record it would seed from against: a record older
+ * than this is one a write of our own has already superseded, so there is no
+ * single moment for fields and version to be read from yet — see
+ * `usePinnedDraft`. It is only ever raised by a write that *landed*, so a
+ * record the refetch brings back always catches up with it.
+ */
+export function useVersionFloor(object: readonly unknown[] | null): number | null {
+  const client = useQueryClient();
+  const { user, isMocked } = useAuth();
+  const preview = isMocked || user?.isMocked === true;
+  const scope = readScope(DELIVERY_NAMESPACE, user, preview, "projects");
+  const key = object === null ? null : floorKey(scope, object);
+  const floors = floorsOf(client);
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      floors.listeners.add(listener);
+      return () => {
+        floors.listeners.delete(listener);
+      };
+    },
+    [floors],
+  );
+  const snapshot = useCallback(() => (key === null ? null : floors.held.get(key) ?? null), [floors, key]);
+  return useSyncExternalStore(subscribe, snapshot, snapshot);
+}
+
+/* -------------------------------------------------------------------------- */
+/* The write hook                                                              */
+/* -------------------------------------------------------------------------- */
+
+export type WriteStatus = "idle" | "pending" | "error" | "success";
+
+/**
+ * One request, as it was when it **started** — and for as long as it lives,
+ * retries included.
+ *
+ * Its variables, its one `Idempotency-Key`, the very function that performs it,
+ * and the objects it is *about*: which object's version it guards, which project
+ * a refusal of it refuses, and which reads it moved. Every one of those is read
+ * synchronously as the request goes out and carried with it; none is looked up
+ * again after the `await`.
+ *
+ * Navigation is the reason. These screens are one mounted component per route
+ * pattern, so walking from project A to an already-cached project B re-renders
+ * the same hook with B's callbacks while A's write is still in flight — and a
+ * callback read after the response lands answers for B. That is how A's landed
+ * version became *B's* version floor: B's editor then waited for a refetch that
+ * was never coming, with Save blocked, on a record the server had never moved.
+ * A refusal of A's write would have buried B's records for the same reason.
+ *
+ * `authority` and `blocked` are deliberately **not** here: "is the server still
+ * offering this?" and "may this surface write at all?" are questions about the
+ * moment the request goes out, not about the moment it was pressed, and they are
+ * asked before anything is sent rather than after.
+ */
+interface WriteIntent<V, T> {
+  vars: V;
+  key: string;
+  run: UseDeliveryWriteOptions<V, T>["run"];
+  /** The object whose `If-Match` this write names, and whose floor it raises. */
+  guarded: readonly unknown[] | null;
+  /** The project a refusal of this write is scoped to; `null` for the area. */
+  project: number | null;
+  /** The reads this write affects, called with the answer once there is one. */
+  invalidate: UseDeliveryWriteOptions<V, T>["invalidate"];
+}
+
+/** `projectId` as the options allow it — a value, a function of the variables, or unset. */
+function projectOfWrite<V>(
+  subject: number | null | undefined | ((vars: V) => number | null),
+  vars: V,
+): number | null {
+  return typeof subject === "function" ? subject(vars) : subject ?? null;
+}
+
+export interface WriteContext {
+  /** The key to send. The same value comes back on a retry of the same intent. */
+  idempotencyKey: string;
+}
+
+export interface WriteSuccess<T> {
+  ok: true;
+  data: T;
+  version: number | null;
+  replayed: boolean;
+}
+export interface WriteFailure {
+  ok: false;
+  error: ApiError;
+  /** The server's answer left the outcome unknown; `retry()` reuses the key. */
+  unknown: boolean;
+}
+export type WriteResult<T> = WriteSuccess<T> | WriteFailure;
+
+export interface UseDeliveryWriteOptions<V, T> {
+  /** Perform the call. The hook supplies the key; the caller supplies `If-Match`. */
+  run: (vars: V, ctx: WriteContext) => Promise<DeliveryResponse<T>>;
+  /**
+   * The reads this write affects, relative to the visitor scope. Every write
+   * response lacks `allowed_actions`, so a screen may never patch its cache from
+   * one: it refetches.
+   *
+   * Captured as the request starts and called with the answer when it lands, so
+   * the reads refetched are the ones this write moved — not the ones belonging
+   * to a project the screen navigated to in the meantime.
+   */
+  invalidate?: (vars: V, data: T) => readonly (readonly unknown[])[];
+  onSuccess?: (result: WriteSuccess<T>, vars: V) => void;
+  /**
+   * The project this write is about, when it is about one. A function where
+   * only the variables know — the Reviews queue writes across projects.
+   *
+   * It is what a refusal is scoped to: a 403/404 on a write against project 12
+   * buries project 12's cached reads and leaves every other project alone. A
+   * write with no project — `POST /projects` — leaves it unset, and a refusal
+   * there is the area's.
+   *
+   * Resolved as the request starts and carried with it, like `guards`: the
+   * project a refusal refuses is the one the request was sent for.
+   */
+  projectId?: number | null | ((vars: V) => number | null);
+  /**
+   * The server action this write performs, re-read from the **live** record.
+   *
+   * Required, and required for a reason: "is the server still offering this?"
+   * was asked by each screen separately, and the screens that forgot were found
+   * one at a time — four panel retries, one dialog, one disclosure. Every write
+   * goes through this hook, so this is the one place the question can be asked
+   * for all of them, and a new surface cannot be written without answering it.
+   *
+   * It is called with the intent's own variables each time the request goes out,
+   * on the first attempt and on every retry, and it is read through a ref — so
+   * it closes over the *current* render's read. That is what makes a withdrawn
+   * authorization bite: the intent keeps the row it was minted for (the version
+   * the key was minted against), while the authority is looked up in the list as
+   * the last refetch left it. A write whose record has left the read entirely
+   * returns `undefined`, which fails closed.
+   *
+   * Give it the action behind the control that launched the write — the same
+   * `ActionState` the button is rendered from. Then the button and the handler
+   * can only ever agree.
+   */
+  authority: (vars: V) => ActionState | undefined | null;
+  /**
+   * The object this write's `If-Match` guards — `guardKeys.task(…)` and
+   * friends — or `null` for a write that guards nothing (a create).
+   *
+   * Required, and for the same reason `authority` is: a landed write moves the
+   * guarded row's version, the cache does not learn that until the refetch
+   * answers, and a draft opened in between would pin the version the write
+   * replaced. Answering here is what publishes the new version as a floor, so
+   * the next draft on that object cannot open behind it. A surface that forgot
+   * would hand its own visitors a 412 they caused themselves, which is exactly
+   * the kind of per-surface omission this codebase has paid for before.
+   *
+   * It names the *guarded* object, not the one the response describes: the icon
+   * routes return an icon and are guarded on the project.
+   *
+   * Asked once, as the request starts, and the answer travels with the request
+   * to the end — including through a retry, which is the same request about the
+   * same row. Unlike `authority` this is deliberately *not* re-read afterwards:
+   * it says what this write is about, and that cannot change while it is in
+   * flight, however far the screen around it has navigated. See `WriteIntent`.
+   */
+  guards: (vars: V) => readonly unknown[] | null;
+  /**
+   * This surface renders no write control at all — the compact shell, where the
+   * projects screens are read-only.
+   *
+   * The message a failed desktop write left stays readable through a rotation,
+   * but every control that would send a request goes, and a retry is a request.
+   * Passing it here refuses the write itself rather than only hiding a button,
+   * so a handler reached any other way (an Enter on a field, a focus-held
+   * `aria-disabled` control, a race with the media query) cannot get one out.
+   */
+  blocked?: boolean;
+}
+
+export interface DeliveryWrite<V, T> {
+  status: WriteStatus;
+  pending: boolean;
+  error: ApiError | null;
+  /** True while `error` is a failure whose server-side outcome is unknown. */
+  unknown: boolean;
+  data: T | null;
+  submit: (vars: V) => Promise<WriteResult<T>>;
+  /**
+   * Re-send the last intent: the **same** `Idempotency-Key`, and the same
+   * request it was minted for — the same target, body and `If-Match`.
+   *
+   * Refused on exactly what `submit` is refused on, re-read at the moment it
+   * runs: the surface being read-only, and the server still offering the action
+   * behind the retained intent.
+   */
+  retry: () => Promise<WriteResult<T>>;
+  /**
+   * Is there an intent to re-send, and would it be allowed to go out?
+   *
+   * What a "Try again" control is *rendered* from — the render-time half of the
+   * same question `retry()` asks as it runs. A refetch that withdraws the
+   * action takes the button with it, exactly as it takes the button that
+   * launched the write; the notice explaining what happened stays, because that
+   * is what happened.
+   */
+  canRetry: boolean;
+  reset: () => void;
+}
+
+/**
+ * The one write path the delivery screens use.
+ *
+ * - `Idempotency-Key` is minted per **intent**. A retry after a timeout, a
+ *   dropped connection or a 5xx re-sends the same key, so a write that did land
+ *   replays its stored receipt instead of writing twice; a new `submit()` is a
+ *   new intent and mints a new key.
+ * - `If-Match` comes from the caller, because only the screen knows which object
+ *   the route guards — 412 and 428 are reported, never worked around, and both
+ *   refetch the affected reads so the person sees the row as it now is.
+ * - Every settled write invalidates the reads it affects: write responses carry
+ *   no `allowed_actions`, so the screen's authority has to be re-read. A 412 or
+ *   428 invalidates too — the record moved, and the stale copy on screen is the
+ *   reason the write was refused.
+ * - The handler refuses repeats while pending, so a control that keeps focus
+ *   with `aria-disabled` cannot double-submit.
+ */
+export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): DeliveryWrite<V, T> {
+  const { run, invalidate, onSuccess, projectId, authority, guards, blocked = false } = options;
+  const client = useQueryClient();
+  const { user, isMocked } = useAuth();
+  const preview = isMocked || user?.isMocked === true;
+  const [status, setStatus] = useState<WriteStatus>("idle");
+  const [error, setError] = useState<ApiError | null>(null);
+  const [data, setData] = useState<T | null>(null);
+  const pendingRef = useRef(false);
+  /**
+   * The intent in flight or last settled — see `WriteIntent`. The function it
+   * holds matters as much as the key: a screen closes over the version it was
+   * holding when the person pressed, so re-running the *current* one would send
+   * a newer `If-Match` under a key minted for the older request — and if the
+   * first attempt did commit, that second request would overwrite whatever
+   * landed in between. The objects it holds travel for the same reason: a retry
+   * is the same request once more, about the same row of the same project.
+   */
+  const intentRef = useRef<WriteIntent<V, T> | null>(null);
+  // Read through refs so `submit` stays stable across renders: a control that
+  // holds focus while pending must not be re-created mid-press.
+  const runRef = useRef(run);
+  runRef.current = run;
+  const invalidateRef = useRef(invalidate);
+  invalidateRef.current = invalidate;
+  const onSuccessRef = useRef(onSuccess);
+  onSuccessRef.current = onSuccess;
+  // Through a ref like the rest: `submit` stays stable across renders, because
+  // a control that holds focus while pending must not be re-created mid-press.
+  const refusal = useDeliveryRefusal();
+  const refusalRef = useRef(refusal);
+  refusalRef.current = refusal;
+  const projectIdRef = useRef(projectId);
+  projectIdRef.current = projectId;
+  /**
+   * The live authority, and whether this surface may write at all.
+   *
+   * Through refs for the same reason as everything above — `submit` and `retry`
+   * stay stable across renders, because a control that holds focus while
+   * pending must not be re-created mid-press — and, more importantly, because a
+   * ref is what makes the lookup *live*. A closure captured once would answer
+   * with the read as it was when the person pressed; this answers with the read
+   * as the last refetch left it.
+   */
+  const authorityRef = useRef(authority);
+  authorityRef.current = authority;
+  const blockedRef = useRef(blocked);
+  blockedRef.current = blocked;
+  const guardsRef = useRef(guards);
+  guardsRef.current = guards;
+
+  const scope = readScope(DELIVERY_NAMESPACE, user, preview, "projects");
+  const floors = floorsOf(client);
+
+  const refetch = useCallback(
+    (keys: readonly (readonly unknown[])[]) => {
+      for (const key of keys) {
+        void client.invalidateQueries({ queryKey: [...scope, ...key] });
+      }
+    },
+    // The scope members are the visitor identity; spreading them keeps the
+    // callback honest when a session change rewrites the scope.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [client, ...scope],
+  );
+
+  const perform = useCallback(
+    async (intent: WriteIntent<V, T>): Promise<WriteResult<T>> => {
+      const { vars, key, run: send, guarded, project, invalidate: affected } = intent;
+      // A control that keeps focus while pending stays clickable on purpose
+      // (aria-disabled, not disabled), so the refusal lives here.
+      if (pendingRef.current) return { ok: false, error: inFlight(), unknown: false };
+      /**
+       * Nothing goes out from a surface that renders no write controls, and
+       * nothing goes out on authority the server has withdrawn — the first
+       * attempt and every retry alike, since a retry *is* the request again.
+       *
+       * Read here, as the request is about to go out, rather than when the
+       * control was drawn: between the two sits the refetch every write
+       * performs, which is exactly where a demotion, a handed-over acceptance
+       * or a self-acceptance refusal arrives. The error is published so the
+       * person is told why their press did nothing; it is classified as
+       * never-sent, so the notice does not offer to try again and does not
+       * claim the change may have landed.
+       */
+      const stop = blockedRef.current ? readOnlySurface() : !isActionLive(authorityRef.current(vars)) ? withdrawn() : null;
+      if (stop) {
+        setError(stop);
+        setStatus("error");
+        return { ok: false, error: stop, unknown: false };
+      }
+      pendingRef.current = true;
+      intentRef.current = intent;
+      setStatus("pending");
+      setError(null);
+      try {
+        const response = await send(vars, { idempotencyKey: key });
+        const result: WriteSuccess<T> = { ok: true, ...response };
+        /**
+         * The row has moved, and this is the first — for a while, the only —
+         * place that knows it. Published *before* anything below, because
+         * `onSuccess` is what closes an edit dialog, and the person may reopen
+         * it in the same breath: the floor has to be standing by the time the
+         * next draft asks what version this object is at.
+         *
+         * `guarded` is the object this request named when it *started*, not the
+         * one this hook's props name now — the two differ for exactly as long as
+         * a write outlives the screen it was pressed on. See `WriteIntent`.
+         */
+        if (guarded) {
+          raiseVersionFloor(floors, scope, guarded, response.version ?? bodyVersion(response.data));
+        }
+        setData(response.data);
+        setStatus("success");
+        refetch(affected?.(vars, response.data) ?? []);
+        onSuccessRef.current?.(result, vars);
+        return result;
+      } catch (cause) {
+        const apiError =
+          cause instanceof ApiError
+            ? cause
+            : new ApiError("The write could not be completed.", { status: 0, code: "network_error" });
+        setError(apiError);
+        setStatus("error");
+        // A refusal is not an ordinary error: a 401 ends the session every
+        // cached record was read under, the password-change 403 is about the
+        // account, and a 403/404 refuses the object this write named. Each one
+        // buries what it refuses and reconciles, exactly as a refused read
+        // does — otherwise the records the server just refused stay on screen
+        // behind the error, and nobody asks who is still signed in. Nothing is
+        // invalidated afterwards: a refetch would re-ask for what was refused.
+        // `project` is the one this request was sent for, read when it started:
+        // a refusal must bury the records of the project that was refused, not
+        // of whichever project the screen has since moved to.
+        // `aggregates`: a refused write is also refused in the cross-project
+        // queue, where the same task record sits with its own Accept.
+        if (refusalRef.current(apiError, project, { aggregates: true })) {
+          return { ok: false, error: apiError, unknown: false };
+        }
+        // 412/428 mean the record moved on: refetch so the screen stops showing
+        // the version the write was refused for. A refusal the server answered
+        // changed nothing else, so nothing else is invalidated.
+        if (isVersionConflict(apiError) || isIfMatchRequired(apiError) || outcomeUnknown(apiError)) {
+          refetch(affected?.(vars, undefined as unknown as T) ?? []);
+        }
+        return { ok: false, error: apiError, unknown: outcomeUnknown(apiError) };
+      } finally {
+        pendingRef.current = false;
+      }
+    },
+    // `scope` is spread for the same reason `refetch` spreads it: the members
+    // are the visitor identity, and a session change has to rewrite the key a
+    // floor is published under.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [refetch, floors, ...scope],
+  );
+
+  /**
+   * A new press is a new intent, so it takes a fresh key and the call as the
+   * screen means it *now* — along with the objects the screen means now, read
+   * here rather than after the response, because by then this hook may belong to
+   * another project entirely. See `WriteIntent`.
+   */
+  const submit = useCallback(
+    (vars: V) =>
+      perform({
+        vars,
+        key: newIdempotencyKey(),
+        run: runRef.current,
+        guarded: guardsRef.current(vars),
+        project: projectOfWrite(projectIdRef.current, vars),
+        invalidate: invalidateRef.current,
+      }),
+    [perform],
+  );
+
+  // The same request once more: the same key, the same call, and the same
+  // objects it was always about.
+  const retry = useCallback(() => {
+    const intent = intentRef.current;
+    if (!intent) return Promise.resolve<WriteResult<T>>({ ok: false, error: nothingToRetry(), unknown: false });
+    return perform(intent);
+  }, [perform]);
+
+  const reset = useCallback(() => {
+    intentRef.current = null;
+    setStatus("idle");
+    setError(null);
+    setData(null);
+  }, []);
+
+  /**
+   * The render-time half of the retry gate.
+   *
+   * Evaluated on every render from the retained intent and the live read, so a
+   * refetch that withdraws the action re-renders this screen and the control
+   * goes — the notice it sat under stays. Reading `intentRef` during render is
+   * safe here because nothing else ever sees it: the intent is written in the
+   * same tick as the `status`/`error` change that caused this render, so there
+   * is no state this could be a frame behind.
+   */
+  const canRetry = !blocked && intentRef.current !== null && isActionLive(authority(intentRef.current.vars));
+
+  return {
+    status,
+    pending: status === "pending",
+    error,
+    unknown: error !== null && outcomeUnknown(error),
+    data,
+    submit,
+    retry,
+    canRetry,
+    reset,
+  };
+}
+
+function inFlight(): ApiError {
+  return new ApiError("This change is already being saved.", { status: 0, code: "write_in_flight" });
+}
+
+function nothingToRetry(): ApiError {
+  return new ApiError("There is nothing to retry.", { status: 0, code: "no_intent" });
+}
+
+/** The server is no longer offering the action this write performs. */
+function withdrawn(): ApiError {
+  return new ApiError("This change is no longer available to you.", { status: 0, code: "action_withdrawn" });
+}
+
+/** The compact shell renders no write control, and a retry is a write. */
+function readOnlySurface(): ApiError {
+  return new ApiError("This screen is read-only on a small screen.", { status: 0, code: "read_only_surface" });
+}

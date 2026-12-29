@@ -1,0 +1,430 @@
+/**
+ * Milestones — `GET`, `POST`, `PATCH` and `DELETE
+ * /projects/{id}/milestones`.
+ *
+ * Create carries an `Idempotency-Key` and no `If-Match` (there is no milestone
+ * row yet); update, close/reopen and delete carry `If-Match` on the **milestone
+ * row's** own version. Closing and reopening are the same `status` patch, so
+ * they are one write with one guard rather than two controls racing each other.
+ *
+ * Every control is the row's `allowed_actions`, never a role: MILESTONE_NOT_EMPTY
+ * is actionable (empty the milestone first), so a delete refused for that reason
+ * stays on screen with the reason.
+ */
+import { useState } from "react";
+
+import {
+  deliveryApi,
+  guardKeys,
+  projectReadKeys,
+  useDeliveryWrite,
+  useProject,
+  useProjectMilestones,
+  useVersionFloor,
+} from "../../../lib/deliveryApi";
+import type { ActionState, DeletedOut, MilestoneList, MilestoneOut, MilestonePatch } from "../../../lib/deliveryApi";
+import { formatDate } from "../../w3/primitives";
+import {
+  ActionButton,
+  Dialog,
+  DraftConflict,
+  DraftWaiting,
+  draftRefresh,
+  isActionLive,
+  useCloseWhenReadOnly,
+  useMobileReadOnly,
+  usePinnedDraft,
+} from "../shared";
+import type { DraftRefresh } from "../shared";
+import { Panel, ScreenState, WriteNotice } from "./parts";
+
+type Milestone = MilestoneList["items"][number];
+
+/** What the milestone dialog holds — the three fields both writes carry. */
+interface MilestoneDraft {
+  title: string;
+  description: string;
+  dueDate: string;
+}
+
+export interface ProjectScreenProps {
+  projectId: number;
+}
+
+export function ProjectMilestones({ projectId }: ProjectScreenProps) {
+  const milestones = useProjectMilestones(projectId);
+  const project = useProject(projectId);
+  const readOnly = useMobileReadOnly();
+  /**
+   * What is being edited is a milestone **id**, not a copy of the row.
+   *
+   * The dialog's write is guarded on the row's `version`, and a 412 refetches
+   * the list underneath it — so a snapshot taken when the dialog opened sends
+   * the version the server has already moved past, every time, however many
+   * times the person presses Save. The row is read out of the live list
+   * instead, which is also what closes the dialog when the record is refused or
+   * deleted out from under it.
+   */
+  const [editingId, setEditingId] = useState<number | "new" | null>(null);
+  const rows = milestones.data?.items;
+  const row: Milestone | null = editingId === "new" ? null : rows?.find((item) => item.id === editingId) ?? null;
+  /**
+   * The create action, as the latest read left it — and the edited row's own.
+   *
+   * "The row is still in the list" is not the same question as "the server is
+   * still offering this edit": a refetch may answer with the same milestone
+   * carrying a narrower authority, and the card's Edit button reads that
+   * `ActionState` and disappears with it. A dialog gated on the record alone was
+   * the one control left acting on authority the server had withdrawn.
+   */
+  const createAction = project.data?.allowed_actions?.["milestone.create"];
+  const canCreate = isActionLive(createAction);
+  const canEdit = row !== null && isActionLive(row.allowed_actions?.["milestone.update"]);
+  const editing: Milestone | "new" | null =
+    editingId === "new" ? (canCreate ? "new" : null) : canEdit ? row : null;
+  useCloseWhenReadOnly(readOnly, () => setEditingId(null));
+
+  /**
+   * The milestone row as the **latest** read holds it, by id.
+   *
+   * The intent keeps the row the person pressed on — its `version` is what the
+   * `Idempotency-Key` was minted against — but its `allowed_actions` are a
+   * snapshot, and the refetch every write performs is where a withdrawal
+   * arrives. A row that has left the list answers `undefined`: closed.
+   */
+  const liveActions = (milestoneId: number) =>
+    rows?.find((item) => item.id === milestoneId)?.allowed_actions;
+
+  /**
+   * `version` travels with the intent instead of being read off `milestone` as
+   * the request goes out, because the two callers mean different moments by it.
+   * Close/reopen on a card is a press: the version it acts on is the one the
+   * card is showing. The edit dialog is a *draft* — its fields were seeded when
+   * it opened — so the only record those fields may replace is the one they were
+   * read from. Letting a background refetch advance it is how a stale draft came
+   * to be authorized against a record it had never seen.
+   */
+  const patch = useDeliveryWrite<{ milestone: Milestone; body: MilestonePatch; version: number | null }, MilestoneOut>({
+    run: ({ milestone, body, version }, ctx) =>
+      deliveryApi.patchMilestone(projectId, milestone.id, body, {
+        ifMatch: version,
+        idempotencyKey: ctx.idempotencyKey,
+      }),
+    invalidate: () => projectReadKeys(projectId),
+    projectId,
+    authority: ({ milestone }) => liveActions(milestone.id)?.["milestone.update"],
+    guards: ({ milestone }) => guardKeys.milestone(projectId, milestone.id),
+    blocked: readOnly,
+    onSuccess: () => setEditingId(null),
+  });
+
+  const remove = useDeliveryWrite<Milestone, DeletedOut>({
+    run: (milestone, ctx) =>
+      deliveryApi.deleteMilestone(projectId, milestone.id, {
+        ifMatch: milestone.version,
+        idempotencyKey: ctx.idempotencyKey,
+      }),
+    invalidate: () => projectReadKeys(projectId),
+    projectId,
+    authority: (milestone) => liveActions(milestone.id)?.["milestone.delete"],
+    guards: (milestone) => guardKeys.milestone(projectId, milestone.id),
+    blocked: readOnly,
+  });
+
+  return (
+    <section className="delivery-screen" aria-label="Milestones">
+      <Panel
+        title="Milestones"
+        actions={
+          readOnly ? null : (
+            <ActionButton
+              action={project.data?.allowed_actions?.["milestone.create"]}
+              onClick={() => setEditingId("new")}
+            >
+              New milestone
+            </ActionButton>
+          )
+        }
+      >
+        <ScreenState
+          state={milestones}
+          empty="No milestones on this project."
+          ready={(list: MilestoneList) =>
+            list.items.length === 0 ? (
+              <p className="support">No milestones on this project.</p>
+            ) : (
+              <ul className="delivery-cards">
+                {list.items.map((milestone) => (
+                  <li key={milestone.id}>
+                    <MilestoneCard
+                      milestone={milestone}
+                      readOnly={readOnly}
+                      pending={patch.pending || remove.pending}
+                      onEdit={() => setEditingId(milestone.id)}
+                      onToggle={() =>
+                        void patch.submit({
+                          milestone,
+                          body: { status: milestone.status === "open" ? "closed" : "open" },
+                          // A press, not a draft: the version it acts on is the
+                          // one this card is showing.
+                          version: milestone.version,
+                        })
+                      }
+                      onDelete={() => void remove.submit(milestone)}
+                    />
+                  </li>
+                ))}
+              </ul>
+            )
+          }
+        />
+        {/* A retry is a write: the compact shell takes its control, and so
+            does a refetch that withdraws the action behind the held intent.
+            Both branches are gated, not only the first — the branch is chosen
+            by which write carries the error, which is what a retry clears. */}
+        <WriteNotice
+          error={patch.error ?? remove.error}
+          onRetry={
+            patch.error
+              ? patch.canRetry ? patch.retry : undefined
+              : remove.canRetry ? remove.retry : undefined
+          }
+          pending={patch.pending || remove.pending}
+          readOnly={readOnly}
+        />
+      </Panel>
+
+      {/* Gated on the shell, not only on the launch button: a dialog opened at
+          a desktop width keeps its Save control through a rotation otherwise. */}
+      <MilestoneDialog
+        projectId={projectId}
+        target={readOnly ? null : editing}
+        createAction={createAction}
+        readOnly={readOnly}
+        // The list is where the edited row comes from, so the list's own read
+        // answers both "is there still a refetch to wait for?" and "did it ever
+        // come back?".
+        refresh={draftRefresh(milestones)}
+        onClose={() => setEditingId(null)}
+        onPatch={(body, version) => {
+          // The row may have been refused, deleted, or had this edit withdrawn
+          // while the dialog was open.
+          if (readOnly || !canEdit || row === null) return;
+          // `version` is the draft's own, pinned when it opened — never `row`'s,
+          // which a background refetch may have moved past these very fields.
+          void patch.submit({ milestone: row, body, version });
+        }}
+        patchPending={patch.pending}
+        patchError={patch.error}
+        onPatchRetry={patch.canRetry ? patch.retry : undefined}
+      />
+    </section>
+  );
+}
+
+function MilestoneCard({
+  milestone, readOnly, pending, onEdit, onToggle, onDelete,
+}: {
+  milestone: Milestone;
+  readOnly: boolean;
+  pending: boolean;
+  onEdit: () => void;
+  onToggle: () => void;
+  onDelete: () => void;
+}) {
+  const headingId = `milestone-${milestone.id}-title`;
+  const { rollup } = milestone;
+  return (
+    <article className="delivery-card" aria-labelledby={headingId}>
+      <header className="delivery-card__head">
+        <h3 className="delivery-card__title" id={headingId}>{milestone.title}</h3>
+        <span className={`chip ${milestone.status === "open" ? "chip--open" : "chip--ok"}`}>
+          {milestone.status === "open" ? "Open" : "Closed"}
+        </span>
+      </header>
+      {milestone.description ? <p className="delivery-card__description">{milestone.description}</p> : null}
+      <p className="support">
+        {rollup.accepted_task_count} of {rollup.committed_task_count} committed tasks accepted ·{" "}
+        {rollup.accepted_weight} of {rollup.committed_weight} weight
+        {milestone.due_date ? ` · due ${formatDate(milestone.due_date)}` : ""}
+        {rollup.complete ? " · complete" : ""}
+      </p>
+      {readOnly ? null : (
+        <div className="delivery-card__actions">
+          <ActionButton action={milestone.allowed_actions?.["milestone.update"]} pending={pending} className="action action--quiet" onClick={onEdit}>
+            Edit
+          </ActionButton>
+          <ActionButton action={milestone.allowed_actions?.["milestone.update"]} pending={pending} className="action action--quiet" onClick={onToggle}>
+            {milestone.status === "open" ? "Close" : "Reopen"}
+          </ActionButton>
+          <ActionButton action={milestone.allowed_actions?.["milestone.delete"]} pending={pending} className="action action--quiet" onClick={onDelete}>
+            Delete
+          </ActionButton>
+        </div>
+      )}
+    </article>
+  );
+}
+
+/** One dialog for both create and edit: the same fields, two different writes. */
+function MilestoneDialog({
+  projectId, target, createAction, readOnly, refresh, onClose, onPatch, patchPending, patchError, onPatchRetry,
+}: {
+  projectId: number;
+  target: Milestone | "new" | null;
+  /** `milestone.create`, as the latest read left it — the `ActionState` itself
+      rather than a boolean, because the write hook re-asks it as each request
+      goes out. The caller already closes this dialog when the server withdraws
+      it; the create and its retry are refused on the same fact, so a press that
+      raced the refetch sends nothing. */
+  createAction: ActionState | undefined;
+  /** The compact shell renders no write control, and a retry is a write. */
+  readOnly: boolean;
+  /** The milestone list read, as `draftRefresh()` — what bounds this wait. */
+  refresh: DraftRefresh;
+  onClose: () => void;
+  /** `version` is the draft's pinned version, which is what `If-Match` names. */
+  onPatch: (body: MilestonePatch, version: number | null) => void;
+  patchPending: boolean;
+  patchError: import("../../../lib/api").ApiError | null;
+  /** `undefined` once the server stops offering the edit behind the intent. */
+  onPatchRetry: (() => void) | undefined;
+}) {
+  const creating = target === "new";
+  const existing = target !== null && target !== "new" ? target : null;
+
+  /**
+   * The draft, seeded from the row being edited and pinned to the version that
+   * row was at — once per target, so a refetch under an open dialog throws away
+   * neither what is being typed nor the version it was typed against.
+   *
+   * Before the pin, only the fields were seeded once: the version was read off
+   * the live row as the request went out, so a tab switch (`revalidateFront`
+   * refetches) advanced it under these fields and a Save answered `200 OK` over
+   * somebody else's change where a 412 was the correct answer.
+   */
+  const draft = usePinnedDraft<MilestoneDraft, Milestone>({
+    identity: creating ? "new" : existing?.id ?? null,
+    record: existing,
+    seed: (row) => ({
+      title: row?.title ?? "",
+      description: row?.description ?? "",
+      dueDate: row?.due_date ?? "",
+    }),
+    versionOf: (row) => row.version,
+    /* Reopened straight after its own save, while the list refetch that save
+       set off is still out, this dialog would pin the version that save
+       replaced — and be refused with a 412 of its own making. A create guards
+       nothing, so it has no floor to be behind. */
+    floor: useVersionFloor(existing === null ? null : guardKeys.milestone(projectId, existing.id)),
+    /* And only while there is a refetch to wait for, and only until it has
+       taken too long: a floor this row never reaches must not leave the dialog
+       loading for good. */
+    refresh,
+  });
+  const { title, description, dueDate } = draft.fields;
+  const set = (patch: Partial<MilestoneDraft>) => draft.setFields((prev) => ({ ...prev, ...patch }));
+
+  const create = useDeliveryWrite<{ title: string; description: string; due_date: string | null; sort_order: number }, MilestoneOut>({
+    run: (body, ctx) => deliveryApi.createMilestone(projectId, body, { idempotencyKey: ctx.idempotencyKey }),
+    invalidate: () => projectReadKeys(projectId),
+    projectId,
+    // `createAction` is the project record's own `milestone.create` as the last
+    // read left it — the caller re-reads it on every render, so a withdrawal
+    // refuses the create *and* its retry here, not only the button above.
+    authority: () => createAction,
+    // A create guards nothing: there is no row yet for an `If-Match` to name.
+    guards: () => null,
+    blocked: readOnly,
+    onSuccess: () => onClose(),
+  });
+
+  const canCreate = isActionLive(createAction) && !readOnly;
+  const pending = creating ? create.pending : patchPending;
+
+  const submit = () => {
+    // Nothing goes out while the draft waits for the row this app has already
+    // moved past: there are no fields to send and no version to name.
+    if (pending || draft.waiting) return;
+    if (creating) {
+      if (!canCreate) return;
+      void create.submit({
+        title: title.trim(),
+        description: description.trim(),
+        due_date: dueDate.trim() === "" ? null : dueDate.trim(),
+        sort_order: 0,
+      });
+      return;
+    }
+    onPatch(
+      {
+        title: title.trim(),
+        description: description.trim(),
+        due_date: dueDate.trim() === "" ? null : dueDate.trim(),
+      },
+      draft.version,
+    );
+  };
+
+  return (
+    <Dialog
+      open={target !== null}
+      title={creating ? "New milestone" : "Edit milestone"}
+      busy={pending}
+      onClose={() => { if (!pending) { create.reset(); onClose(); } }}
+      footer={
+        <>
+          <button type="button" className="action action--quiet" aria-disabled={pending ? true : undefined} onClick={() => { if (!pending) { create.reset(); onClose(); } }}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="action"
+            aria-disabled={pending || draft.waiting ? true : undefined}
+            onClick={submit}
+          >
+            {creating ? "Create milestone" : "Save milestone"}
+          </button>
+        </>
+      }
+    >
+      <form className="delivery-form" onSubmit={(event) => { event.preventDefault(); submit(); }}>
+        {/* Fields and version are one fact about one moment, and in this window
+            there is no moment: a save of this visitor's own has moved the row
+            and the refetch has not answered yet, so the dialog says so rather
+            than offering the values that save replaced. */}
+        <DraftWaiting
+          waiting={draft.waiting}
+          stalled={draft.stalled}
+          onRetry={refresh.retry}
+        />
+        {draft.waiting ? null : (
+          <>
+            <label className="field-label" htmlFor="milestone-title">Title</label>
+            <input id="milestone-title" className="field" value={title} readOnly={pending} onChange={(event) => set({ title: event.target.value })} />
+            <label className="field-label" htmlFor="milestone-description">Description</label>
+            <textarea id="milestone-description" className="field" rows={3} value={description} readOnly={pending} onChange={(event) => set({ description: event.target.value })} />
+            <label className="field-label" htmlFor="milestone-due">Due date</label>
+            <input id="milestone-due" className="field" type="date" value={dueDate} readOnly={pending} onChange={(event) => set({ dueDate: event.target.value })} />
+          </>
+        )}
+        {/* The row moved while this draft was open. Reloading re-seeds these
+            fields *and* re-pins the version, together — which is what makes a
+            save possible again after the 412 a stale draft now gets. */}
+        <DraftConflict
+          behind={draft.behind}
+          liveVersion={draft.liveVersion}
+          onReload={draft.reload}
+          pending={pending}
+          readOnly={readOnly}
+        />
+        <WriteNotice
+          error={creating ? create.error : patchError}
+          onRetry={creating ? (create.canRetry ? create.retry : undefined) : onPatchRetry}
+          pending={pending}
+          readOnly={readOnly}
+        />
+      </form>
+    </Dialog>
+  );
+}

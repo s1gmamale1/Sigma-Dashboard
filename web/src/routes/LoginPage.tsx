@@ -1,5 +1,10 @@
 /**
- * Direction B "Paper Desk" login screen.
+ * Glass Console login screen.
+ *
+ * The login panel is one of the three places glass is allowed (chrome, sheets,
+ * this panel), and the only place the 72px orb, the --grad-sigma title and the
+ * one gradient hero button appear. The ambient bubble field sits behind it in
+ * the gutters, never under the copy.
  *
  * A single record card on the paper canvas: page title, two labelled fields and
  * one prominent action. What went wrong is *not* rendered here: the provider
@@ -10,35 +15,59 @@
 import { useId, useState, type CSSProperties, type FormEvent } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
+import { BubbleField } from "../app/BubbleField";
 import { AUTH_SIGNIN_MESSAGE_ID, useAuth } from "../lib/auth";
 import { PASSWORD_CHANGED_MESSAGE } from "../lib/authMessages";
 import { safeNextPath } from "../lib/redirect";
 
-/* Paper Desk roles, applied inline so the screen is correct on its own. The
-   component classes (.record/.field/.action) still carry the shared geometry. */
+/* Role tokens applied inline so the screen is correct on its own; the
+   component classes (.field/.action) still carry the shared geometry. */
 const styles: Record<string, CSSProperties> = {
   page: {
+    position: "relative",
     minBlockSize: "100dvh",
     display: "grid",
     placeItems: "center",
     padding: "var(--sp-5, 20px)",
-    background: "var(--canvas)",
+    /* No background here: `.app-shell::before` paints the aurora at z-index
+       -1, which sits BEHIND this element's own background. The canvas colour
+       is on <body>, where it belongs. */
     color: "var(--ink)",
   },
+  /* The glass panel: --glass-fill plus the blur, an inset top specular edge
+     and the float shadow, so the aurora and the bubbles read through it. */
   card: {
+    position: "relative",
+    zIndex: 2,
     inlineSize: "min(420px, 100%)",
     display: "grid",
     gap: "var(--sp-4, 16px)",
+    padding: "var(--sp-6, 32px)",
+    border: "1px solid var(--card-border)",
     borderRadius: "var(--r-record)",
-    background: "var(--surface)",
+    background: "var(--chrome-glass)",
+    backdropFilter: "blur(26px) saturate(170%)",
+    WebkitBackdropFilter: "blur(26px) saturate(170%)",
+    boxShadow: "inset 0 1px 0 var(--chrome-edge), var(--shadow-float)",
   },
-  title: { margin: 0, fontSize: "var(--fs-page-title, 28px)", lineHeight: "var(--lh-page-title, 36px)" },
+  /* The one gradient title a screen is allowed. */
+  title: {
+    margin: 0,
+    fontSize: "var(--fs-page-title, 34px)",
+    lineHeight: "var(--lh-page-title, 40px)",
+    fontWeight: 700,
+    letterSpacing: "-0.016em",
+    backgroundImage: "var(--grad-sigma)",
+    WebkitBackgroundClip: "text",
+    backgroundClip: "text",
+    color: "transparent",
+  },
   lede: { margin: 0, color: "var(--secondary)", fontSize: "var(--fs-support, 13px)" },
   form: { display: "grid", gap: "var(--sp-4, 16px)" },
   fieldRow: { display: "grid", gap: "var(--sp-1, 4px)" },
   label: { fontSize: "var(--fs-support, 13px)", fontWeight: 600 },
   input: { borderRadius: "var(--r-field)" },
-  submit: { inlineSize: "100%", borderRadius: "var(--r-action)" },
+  submit: { inlineSize: "100%", minBlockSize: "44px" },
   note: {
     margin: 0,
     paddingBlockStart: "var(--sp-4, 16px)",
@@ -147,9 +176,11 @@ export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = 
   }
 
   return (
-    <main style={styles.page}>
-      <div className="record" style={styles.card}>
-        <header style={{ display: "grid", gap: "var(--sp-1, 4px)" }}>
+    <main className="app-shell" style={styles.page}>
+      <BubbleField />
+      <div style={styles.card}>
+        <header style={{ display: "grid", gap: "var(--sp-1, 4px)", justifyItems: "start" }}>
+          <span className="sigma-orb" style={{ ["--orb" as string]: "72px" }} aria-hidden="true" />
           <h1 style={styles.title}>Sign in to Sigma</h1>
           <p style={styles.lede}>Use your Sigma platform account.</p>
         </header>
@@ -220,7 +251,7 @@ export default function LoginPage({ onSignedIn }: { onSignedIn?: () => void } = 
 
           <button
             type="submit"
-            className="action"
+            className="action action--hero"
             style={styles.submit}
             disabled={submitting}
             aria-busy={submitting}

@@ -1,0 +1,184 @@
+/**
+ * The projects area: portfolio, the workspace shell and its Overview,
+ * Milestones and Activity tabs.
+ *
+ * `projectId` is a prop, not a `useParams()` call per screen: the workspace
+ * shell parses the router param once, answers an unusable id with the generic
+ * not-found *without asking the server*, and passes the number down through the
+ * outlet. A screen that takes the number cannot send `/projects/NaN`.
+ *
+ * There is no Documents tab: the documents API does not exist in this build, and
+ * a dimmed tab that cannot be opened is a promise this build cannot keep.
+ */
+import { useState } from "react";
+import { NavLink, Outlet, useOutletContext, useParams } from "react-router-dom";
+
+import NotFoundPage from "../../../routes/NotFoundPage";
+import { useCrumbTitle } from "../../../app/crumbTitles";
+import { parseRecordId, useProject } from "../../../lib/deliveryApi";
+import { ActionButton, countLabel, draftRefresh, isActionLive, useCloseWhenReadOnly, useMobileReadOnly } from "../shared";
+import { IconPanel } from "./IconPanel";
+import { ProjectEditDialog } from "./ProjectEditDialog";
+import "./project.css";
+
+export { ProjectPortfolio } from "./Portfolio";
+export { ProjectOverview } from "./Overview";
+export { ProjectMilestones } from "./Milestones";
+export { ProjectActivity } from "./Activity";
+export { MembersPanel } from "./Members";
+export { AddMemberForm } from "./AddMemberForm";
+export { ScopeEditor } from "./ScopeEditor";
+export { IconPanel } from "./IconPanel";
+export { AcceptedTrend, ProgressBar, ScreenState, WriteNotice, ratioText } from "./parts";
+
+import { ProjectOverview } from "./Overview";
+import { ProjectMilestones } from "./Milestones";
+import { ProjectActivity } from "./Activity";
+
+/** What the workspace shell hands to every tab below it. */
+export interface WorkspaceContext {
+  projectId: number;
+}
+
+export function useWorkspaceContext(): WorkspaceContext {
+  return useOutletContext<WorkspaceContext>();
+}
+
+export interface ProjectScreenProps {
+  projectId: number;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Workspace shell — /projects/:projectId                                      */
+/* -------------------------------------------------------------------------- */
+
+const WORKSPACE_TABS = [
+  { to: ".", end: true, label: "Overview" },
+  { to: "work", end: false, label: "Work" },
+  { to: "milestones", end: false, label: "Milestones" },
+  { to: "activity", end: false, label: "Activity" },
+] as const;
+
+/**
+ * The shell every project tab renders inside — identity header, the four-tab
+ * sub-nav, and the outlet.
+ */
+export function ProjectWorkspace() {
+  const { projectId: raw } = useParams();
+  const projectId = parseRecordId(raw);
+  const project = useProject(projectId);
+  const mobileReadOnly = useMobileReadOnly();
+  const [editing, setEditing] = useState(false);
+  useCloseWhenReadOnly(mobileReadOnly, () => setEditing(false));
+  // The trail says "Academy Platform", not "12". Published while this shell is
+  // mounted and dropped with it, so no name outlives the record it came from.
+  useCrumbTitle(projectId === null ? null : `/projects/${projectId}`, project.data?.name);
+
+  // An id this app cannot turn into a record id is answered here, with no
+  // request at all — asking would only get the same generic 404 back.
+  if (projectId === null) return <NotFoundPage />;
+  // A refused project is indistinguishable from a missing one by contract, so
+  // the page is the generic not-found, decided before anything else renders.
+  if (project.denied) return <NotFoundPage />;
+
+  const record = project.data;
+  // The version the project's own writes are guarded on. The `ETag` is the
+  // authority; the body's `version` is the fallback for a proxy that strips it.
+  const version = project.version ?? record?.version ?? null;
+
+  return (
+    <div className="delivery-workspace" data-read-only={mobileReadOnly ? "true" : undefined}>
+      <header className="delivery-workspace__head">
+        {record ? (
+          <IconPanel
+            projectId={projectId}
+            projectName={record.name}
+            icon={record.icon}
+            projectVersion={version}
+            uploadAction={record.allowed_actions?.["icon.upload"]}
+            readOnly={mobileReadOnly}
+          />
+        ) : null}
+        <div className="delivery-workspace__identity">
+          {/* One title row and one meta line — the approved header is two lines
+              tall, and every fact the three-line version carried is still here,
+              joined rather than stacked. */}
+          <div className="delivery-workspace__titlerow">
+            <h1 className="page-title delivery-workspace__title">{record?.name ?? "Project"}</h1>
+            {record ? (
+              <span className={`chip ${record.status === "active" ? "chip--ok" : "chip--open"}`}>
+                {record.status === "active" ? "Active" : "Archived"}
+              </span>
+            ) : null}
+          </div>
+          {record ? (
+            <p className="delivery-workspace__meta support">
+              <span className="delivery-workspace__slug">{record.slug}</span>
+              <span>{countLabel(record.counts.members, "member")}</span>
+              {record.managers.length > 0 ? (
+                <span>
+                  {record.managers.length === 1 ? "Manager" : "Managers"}:{" "}
+                  {record.managers.map((manager) => manager.display_name).join(", ")}
+                </span>
+              ) : null}
+              {record.description ? <span>{record.description}</span> : null}
+            </p>
+          ) : project.isLoading ? (
+            <p className="support" role="status">Loading records…</p>
+          ) : (
+            <p className="support" role="status">This project is unavailable right now.</p>
+          )}
+        </div>
+        {record && !mobileReadOnly ? (
+          <div className="delivery-workspace__actions">
+            <ActionButton action={record.allowed_actions?.["project.update"]} onClick={() => setEditing(true)}>
+              Edit project
+            </ActionButton>
+          </div>
+        ) : null}
+      </header>
+
+      <nav className="delivery-workspace__tabs tabs" aria-label="Project sections">
+        {WORKSPACE_TABS.map((tab) => (
+          <NavLink key={tab.label} to={tab.to} end={tab.end} relative="path">
+            {tab.label}
+          </NavLink>
+        ))}
+      </nav>
+
+      <Outlet context={{ projectId } satisfies WorkspaceContext} />
+
+      {/* Open while the shell is wide *and* the server still offers the edit: a
+          refetch that demotes the visitor takes the Edit button above with it,
+          and this dialog is a write control too. */}
+      {record ? (
+        <ProjectEditDialog
+          open={editing && !mobileReadOnly && isActionLive(record.allowed_actions?.["project.update"])}
+          project={record}
+          version={version}
+          // What bounds the dialog's wait for a record its own save moved on:
+          // while this read is out there is an answer coming, once it is not the
+          // newest record this app holds is the newest there is, and if it never
+          // answers the dialog offers to ask again rather than spinning.
+          refresh={draftRefresh(project)}
+          onClose={() => setEditing(false)}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Route adapters                                                              */
+/* -------------------------------------------------------------------------- */
+
+/** Each tab's route element: read the shell's id, hand it over as a prop. */
+export function ProjectOverviewRoute() {
+  return <ProjectOverview projectId={useWorkspaceContext().projectId} />;
+}
+export function ProjectMilestonesRoute() {
+  return <ProjectMilestones projectId={useWorkspaceContext().projectId} />;
+}
+export function ProjectActivityRoute() {
+  return <ProjectActivity projectId={useWorkspaceContext().projectId} />;
+}

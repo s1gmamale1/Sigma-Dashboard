@@ -97,6 +97,7 @@ import {
   messageForError,
 } from "./authMessages";
 import { parseAreas } from "./areas";
+import { READ_NAMESPACES } from "./readNamespaces";
 export { canReadArea, canWriteArea, getUserAreas } from "./areas";
 import type { AreaMap, AuthState, AuthUser, ServerSessionKnowledge } from "./types";
 
@@ -1141,7 +1142,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // give is only seen by asking. `refetchType: "active"` refetches the
       // mounted observers whatever their staleTime, and leaves the rest to be
       // re-asked by whichever page mounts them next.
-      void queryClient?.invalidateQueries({ queryKey: ["w3"], refetchType: "active" });
+      //
+      // **Every** read family, from the one registry `useScopedQuery` is typed
+      // against. This was `["w3"]` alone, so the delivery reads — a whole second
+      // namespace — were never re-asked: a manager whose project access was
+      // withdrawn while the tab sat in the background came back to a re-checked
+      // session and the cached project still on screen, with its write controls
+      // drawn from the `allowed_actions` of the old read.
+      for (const namespace of READ_NAMESPACES) {
+        void queryClient?.invalidateQueries({ queryKey: [namespace], refetchType: "active" });
+      }
     };
     /**
      * One revalidation per return to the front. Switching tabs fires `blur`

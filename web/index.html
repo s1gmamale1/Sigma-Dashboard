@@ -8,6 +8,37 @@
   </head>
   <body>
     <div id="root"></div>
+    <!--
+      The theme, before the first paint.
+
+      ThemeProvider also writes `data-theme`, but it does so from an effect —
+      after React has mounted the whole tree. That flips the root attribute on a
+      painted document and restyles every node at once, which is both a visible
+      flash of the wrong theme and the window in which Chrome was handing axe a
+      stale inherited `color` (the rendered pass caught whole dark pages
+      reporting #000000 text that screenshots show as white). Resolving it here,
+      synchronously, means the document is only ever styled once.
+
+      Deliberately duplicated rather than imported: it has to run before the
+      module graph loads, and the one thing it shares with theme.tsx — the
+      storage key and the three preference values — is pinned by a unit test.
+    -->
+    <script>
+      (function () {
+        try {
+          var stored = window.localStorage.getItem("sigma-ui-theme");
+          var pref = stored === "light" || stored === "dark" || stored === "system" ? stored : "system";
+          var resolved = pref === "system"
+            ? (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")
+            : pref;
+          if (document.documentElement.getAttribute("data-theme") !== resolved) {
+            document.documentElement.setAttribute("data-theme", resolved);
+          }
+        } catch (error) {
+          /* Blocked storage costs the preference, not the page. */
+        }
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

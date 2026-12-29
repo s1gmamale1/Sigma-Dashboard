@@ -1,0 +1,68 @@
+/* The ambient bubble field is a decorative layer pinned behind the shell.
+   It never takes a pointer event and never rises above content: the stacking
+   order is bubbles (0) < aurora is painted by .app-shell::before at -1 on the
+   shell's own layer < content (2) < chrome (10) < sheets (60).
+
+   `overflow: hidden` is what lets a gutter bubble sit half off-canvas without
+   adding a scrollbar — a fixed layer that bleeds would widen the page. */
+.bubbles {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.bubbles canvas {
+  pointer-events: none;
+}
+
+/* The content column, carved out of the field.
+
+   The layout already keeps every sphere's centre in a gutter, but a bubble's
+   halo is wider than its sphere and the column is only as wide as the viewport
+   leaves it — at 1280 the gutter is the column's own 24px of padding. So the
+   guarantee is made here instead of in a screenshot: the field is masked to the
+   two gutter strips, fading out over the last stretch of each, and no bubble
+   pixel can be painted behind the breadcrumb, the page title or a card.
+
+   The stop is the same arithmetic as `columnEdge()` in BubbleField.tsx, read
+   off the layer's own width (it is `position: fixed; inset: 0`, so that is the
+   viewport the column is centred in), with `max()` for the widths at which the
+   column has stopped growing and only its padding is left.
+
+   Below 860px the column is full-bleed and the approved phone treatment puts
+   the bubbles in the bands behind the glass pill and the floating tab bar, so
+   no mask applies there. */
+@media (min-width: 861px) {
+  .bubbles {
+    --bubble-col: max(var(--sp-5), calc((100% - var(--workarea-max)) / 2 + var(--sp-5)));
+    /* The ramp is a share of the gutter, not a fixed 20px: at 1280 the gutter
+       is 24px, and a fixed ramp would leave it dimmed end to end. */
+    --bubble-fade: min(20px, calc(var(--bubble-col) * 0.55));
+    -webkit-mask-image: linear-gradient(
+      to right,
+      #000 0,
+      #000 calc(var(--bubble-col) - var(--bubble-fade)),
+      transparent var(--bubble-col),
+      transparent calc(100% - var(--bubble-col)),
+      #000 calc(100% - var(--bubble-col) + var(--bubble-fade)),
+      #000 100%
+    );
+    mask-image: linear-gradient(
+      to right,
+      #000 0,
+      #000 calc(var(--bubble-col) - var(--bubble-fade)),
+      transparent var(--bubble-col),
+      transparent calc(100% - var(--bubble-col)),
+      #000 calc(100% - var(--bubble-col) + var(--bubble-fade)),
+      #000 100%
+    );
+  }
+}
+
+/* Forced colours and reduced transparency are both requests for a plainer
+   surface; the field is pure decoration, so it goes. */
+@media (forced-colors: active), (prefers-reduced-transparency: reduce) {
+  .bubbles { display: none; }
+}

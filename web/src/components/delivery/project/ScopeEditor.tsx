@@ -1,0 +1,262 @@
+/**
+ * The scope editor — `POST /projects/{id}/scope/baseline`, plus committing and
+ * uncommitting individual tasks.
+ *
+ * A baseline is a snapshot of the committed scope, and it is the thing every
+ * later "scope changed by" statement is measured against, so it is never taken
+ * silently: the reason travels with the write and shows up in the scope history
+ * below. The baseline write is the one create that carries **both** guards —
+ * `Idempotency-Key` and an `If-Match` on the project row it also bumps.
+ *
+ * Committing and uncommitting a task are guarded on the **task** row's version,
+ * not the project's, because that is the row those routes lock.
+ */
+import { useMemo, useState } from "react";
+
+import {
+  deliveryApi,
+  guardKeys,
+  projectReadKeys,
+  useDeliveryWrite,
+  useProject,
+  useProjectActivity,
+  useProjectTasks,
+} from "../../../lib/deliveryApi";
+import type { ProgressOut, TaskOut, TaskRefs } from "../../../lib/deliveryApi";
+import { formatTimestamp } from "../../w3/primitives";
+import { ActionButton, Dialog, isActionLive, useCloseWhenReadOnly, useMobileReadOnly } from "../shared";
+import { Panel, WriteNotice } from "./parts";
+
+const HISTORY_LIMIT = 5;
+
+export interface ScopeEditorProps {
+  projectId: number;
+  progress: ProgressOut;
+}
+
+/**
+ * What a reason dialog is currently collecting a reason for.
+ *
+ * A task intent names the task's **id**, not a copy of the row: these writes
+ * are guarded on the task's own `version`, and a 412 refetches the list under
+ * the open dialog — a snapshot would keep naming the version the server has
+ * moved past, press after press.
+ */
+type Intent =
+  | { kind: "baseline" }
+  | { kind: "commit" | "uncommit"; taskId: number };
+
+export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
+  const project = useProject(projectId);
+  const readOnly = useMobileReadOnly();
+  const [intent, setIntent] = useState<Intent | null>(null);
+  const [reason, setReason] = useState("");
+
+  const taskParams = useMemo(() => ({ limit: 100, order: "id" as const }), []);
+  const tasks = useProjectTasks(projectId, taskParams);
+  const historyParams = useMemo(() => ({ limit: HISTORY_LIMIT, offset: 0 }), []);
+  const history = useProjectActivity(projectId, historyParams);
+  /** The row the open intent is about, as the last read left it. */
+  const intentTask: TaskRefs | null =
+    intent && intent.kind !== "baseline"
+      ? tasks.data?.items.find((task) => task.id === intent.taskId) ?? null
+      : null;
+  /**
+   * Is the server still offering *this* intent?
+   *
+   * "The row is still in the list" is not the same question. Every write
+   * refetches the project's reads, and a refetch may answer with the same task
+   * carrying a narrower authority — or with the baseline action withdrawn
+   * because this visitor was demoted. The row's own button reads that
+   * `ActionState` and disappears with it, so a dialog gated on the record alone
+   * was the one control left acting on authority the server had withdrawn.
+   */
+  const intentLive =
+    intent === null
+      ? false
+      : intent.kind === "baseline"
+        ? isActionLive(project.data?.allowed_actions?.["scope.baseline_set"])
+        : intentTask !== null &&
+          isActionLive(intentTask.allowed_actions?.[intent.kind === "commit" ? "task.commit" : "task.uncommit"]);
+
+  /** The task row as the **latest** read holds it, by id — never the intent's
+      snapshot, whose `allowed_actions` were read before the last refetch. */
+  const liveActions = (taskId: number) =>
+    tasks.data?.items.find((task) => task.id === taskId)?.allowed_actions;
+
+  const baseline = useDeliveryWrite<{ reason: string }, unknown>({
+    run: (body, ctx) =>
+      deliveryApi.setBaseline(projectId, body, {
+        ifMatch: project.version ?? project.data?.version ?? null,
+        idempotencyKey: ctx.idempotencyKey,
+      }),
+    invalidate: () => projectReadKeys(projectId),
+    projectId,
+    authority: () => project.data?.allowed_actions?.["scope.baseline_set"],
+    // Guarded on the project row, like the project's own patch.
+    guards: () => guardKeys.project(projectId),
+    blocked: readOnly,
+    onSuccess: () => closeDialog(),
+  });
+
+  const scopeTask = useDeliveryWrite<{ task: TaskRefs; commit: boolean; reason: string }, TaskOut>({
+    run: ({ task, commit, reason: text }, ctx) => {
+      const ctxHeaders = { ifMatch: task.version, idempotencyKey: ctx.idempotencyKey };
+      return commit
+        ? deliveryApi.commitTask(projectId, task.id, { reason: text }, ctxHeaders)
+        : deliveryApi.uncommitTask(projectId, task.id, { reason: text }, ctxHeaders);
+    },
+    invalidate: () => projectReadKeys(projectId),
+    projectId,
+    authority: ({ task, commit }) => liveActions(task.id)?.[commit ? "task.commit" : "task.uncommit"],
+    guards: ({ task }) => guardKeys.task(projectId, task.id),
+    blocked: readOnly,
+    onSuccess: () => closeDialog(),
+  });
+
+  function closeDialog() {
+    setIntent(null);
+    setReason("");
+  }
+
+  useCloseWhenReadOnly(readOnly, closeDialog);
+
+  const pending = baseline.pending || scopeTask.pending;
+
+  const submit = () => {
+    // Refused closed on the live action, not only on the record: the row may
+    // have been refused or deleted, or this change withdrawn, while the dialog
+    // was open.
+    if (!intent || pending || readOnly || !intentLive) return;
+    if (intent.kind === "baseline") {
+      void baseline.submit({ reason: reason.trim() });
+      return;
+    }
+    if (!intentTask) return;
+    void scopeTask.submit({ task: intentTask, commit: intent.kind === "commit", reason: reason.trim() });
+  };
+
+  return (
+    <Panel
+      title="Scope"
+      actions={
+        readOnly ? null : (
+          <ActionButton
+            action={project.data?.allowed_actions?.["scope.baseline_set"]}
+            pending={baseline.pending}
+            onClick={() => { setReason(""); setIntent({ kind: "baseline" }); }}
+          >
+            Set baseline
+          </ActionButton>
+        )
+      }
+    >
+      <p className="support">
+        {progress.baseline
+          ? `Committed scope is measured against baseline ${progress.baseline.sequence}.`
+          : "No baseline has been taken, so there is nothing to measure scope change against yet."}
+      </p>
+
+      {readOnly ? null : (
+        <ul className="delivery-list delivery-list--rows">
+          {(tasks.data?.items ?? []).map((task) => (
+            <li key={task.id} className="delivery-scope-row">
+              <span className="delivery-scope-row__title">{task.title}</span>
+              <span className="support">
+                {task.weight} weight · {task.committed ? "in scope" : "not in scope"}
+              </span>
+              {task.committed ? (
+                <ActionButton
+                  action={task.allowed_actions?.["task.uncommit"]}
+                  pending={pending}
+                  className="action action--quiet"
+                  onClick={() => { setReason(""); setIntent({ kind: "uncommit", taskId: task.id }); }}
+                >
+                  Take out of scope
+                </ActionButton>
+              ) : (
+                <ActionButton
+                  action={task.allowed_actions?.["task.commit"]}
+                  pending={pending}
+                  className="action action--quiet"
+                  onClick={() => { setReason(""); setIntent({ kind: "commit", taskId: task.id }); }}
+                >
+                  Commit to scope
+                </ActionButton>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+
+      <h3 className="delivery-subhead">Scope history</h3>
+      {(history.data?.items.length ?? 0) === 0 ? (
+        <p className="support">No scope changes have been recorded.</p>
+      ) : (
+        <ul className="delivery-list">
+          {(history.data?.items ?? []).map((event) => (
+            <li key={event.id}>
+              <span className="delivery-event__kind">{event.kind.replace(/_/g, " ")}</span>{" "}
+              {event.task_title ? `— ${event.task_title} ` : ""}
+              <span className="support">
+                {formatTimestamp(event.created_at)}
+                {event.actor ? ` · ${event.actor.display_name}` : ""}
+              </span>
+              {event.reason ? <p className="support">{event.reason}</p> : null}
+            </li>
+          ))}
+        </ul>
+      )}
+
+      <Dialog
+        open={intentLive && !readOnly}
+        title={
+          intent?.kind === "baseline"
+            ? "Set the scope baseline"
+            : intent?.kind === "commit"
+              ? "Commit this task to scope"
+              : "Take this task out of scope"
+        }
+        description="The reason is recorded in the scope history."
+        busy={pending}
+        onClose={() => { if (!pending) { baseline.reset(); scopeTask.reset(); closeDialog(); } }}
+        footer={
+          <>
+            <button type="button" className="action action--quiet" aria-disabled={pending ? true : undefined} onClick={() => { if (!pending) { baseline.reset(); scopeTask.reset(); closeDialog(); } }}>
+              Cancel
+            </button>
+            <button type="button" className="action" aria-disabled={pending ? true : undefined} onClick={submit}>
+              {intent?.kind === "baseline" ? "Save baseline" : "Save change"}
+            </button>
+          </>
+        }
+      >
+        <form className="delivery-form" onSubmit={(event) => { event.preventDefault(); submit(); }}>
+          <label className="field-label" htmlFor="scope-reason">Reason</label>
+          <textarea
+            id="scope-reason"
+            className="field"
+            rows={3}
+            value={reason}
+            readOnly={pending}
+            onChange={(event) => setReason(event.target.value)}
+          />
+          {/* Each branch carries its own write's `canRetry`, not the open
+              intent's liveness: the intent and the write being retried are the
+              same thing only while nothing has moved, and the branch is chosen
+              by which write holds the error — which the retry clears. */}
+          <WriteNotice
+            error={baseline.error ?? scopeTask.error}
+            onRetry={
+              baseline.error
+                ? baseline.canRetry ? baseline.retry : undefined
+                : scopeTask.canRetry ? scopeTask.retry : undefined
+            }
+            pending={pending}
+            readOnly={readOnly}
+          />
+        </form>
+      </Dialog>
+    </Panel>
+  );
+}

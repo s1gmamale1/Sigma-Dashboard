@@ -41,7 +41,10 @@ const CHROME_PATH = "/usr/bin/google-chrome";
 const PREVIEW_PORT = Number(process.env.SIGMA_VISUAL_PORT ?? 4175);
 const PREVIEW_URL = `http://127.0.0.1:${PREVIEW_PORT}`;
 const THEME_STORAGE_KEY = "sigma-ui-theme";
-const DEFAULT_OUT = "/workspace/qa-receipts/sigma-w1-fe";
+/* Receipts land inside the checkout by default (gitignored), so the script is
+   runnable on any machine. A QA box that files them elsewhere passes `--out`
+   or sets SIGMA_VISUAL_OUT rather than having its own path baked in here. */
+const DEFAULT_OUT = process.env.SIGMA_VISUAL_OUT || path.join(WEB_ROOT, "qa-out");
 
 /* Each Team section is its own case: the four tabs are deep-linkable through
    ?tab=, they render different column strips, and only one panel is mounted at
@@ -49,9 +52,32 @@ const DEFAULT_OUT = "/workspace/qa-receipts/sigma-w1-fe";
    ?tab=tonight is the default section, which is why plain /team is not repeated. */
 const ROUTES = [
   { name: "home", path: "/" },
-  { name: "projects", path: "/projects" },
-  { name: "project-overview", path: "/projects/demo" },
-  { name: "reviews", path: "/reviews" },
+  /* The W5 delivery screens are `mockOnly`: their record ids are the synthetic
+     fixture's, so against a live backend they would be the generic not-found
+     rather than the screen under test. The id in the path has to be numeric —
+     `parseRecordId` answers NotFound for anything else, which is why the old
+     `/projects/demo` case is gone. `expectHeading` / `expectRegion` is what
+     keeps each case honest if a route regresses into an empty state: the shell
+     renders either way, so `.frame` alone proves nothing about the screen. */
+  { name: "portfolio", path: "/projects", mockOnly: true, expectHeading: "Projects" },
+  { name: "project-overview", path: "/projects/12", mockOnly: true, expectHeading: "Academy Platform" },
+  { name: "project-board", path: "/projects/12/work", mockOnly: true, expectRegion: "Todo" },
+  {
+    /* The board with its create dialog open: a modal over real content is the
+       one state the static cases never reach, and where a focus trap, a glass
+       surface and a contrast failure all actually show up. */
+    name: "project-board-dialog",
+    path: "/projects/12/work",
+    mockOnly: true,
+    expectRegion: "Todo",
+    openDialog: "Add a task",
+  },
+  /* Every tab under the workspace shares its `<h1>` (the project's name), so a
+     tab is proved by a record only that tab renders. */
+  { name: "project-task", path: "/projects/12/work/301", mockOnly: true, expectText: "Daily attendance marks" },
+  { name: "project-milestones", path: "/projects/12/milestones", mockOnly: true, expectText: "Attendance rebuild" },
+  { name: "project-activity", path: "/projects/12/activity", mockOnly: true, expectText: "Baseline 2 after the November re-plan." },
+  { name: "reviews", path: "/reviews", mockOnly: true, expectHeading: "Reviews" },
   { name: "team-tonight", path: "/team?tab=tonight" },
   { name: "team-history", path: "/team?tab=history" },
   { name: "team-reports", path: "/team?tab=reports" },
@@ -394,6 +420,68 @@ async function checkCase({ browser, baseUrl, outDir, route, viewport, theme, men
     } else if (wantsSession && route.expectShell !== false) {
       const shell = await page.locator(".frame").count();
       if (shell === 0) record.failures.push("signed-in app shell (.frame) not rendered");
+    }
+
+    /* The screen itself, not just the shell around it. A delivery route whose
+       reads were concealed, 404'd or left loading still renders `.frame`, so
+       without this a whole screen could go missing and every case still pass. */
+    if (route.expectHeading) {
+      try {
+        await page.getByRole("heading", { level: 1, name: route.expectHeading }).first().waitFor({ timeout: 10000 });
+      } catch {
+        record.failures.push(`no level-1 heading "${route.expectHeading}" on this screen`);
+      }
+    }
+    if (route.expectRegion) {
+      try {
+        await page.getByRole("region", { name: route.expectRegion }).first().waitFor({ timeout: 10000 });
+      } catch {
+        record.failures.push(`no region "${route.expectRegion}" on this screen`);
+      }
+    }
+    if (route.expectText) {
+      try {
+        await page.getByText(route.expectText, { exact: false }).first().waitFor({ timeout: 10000 });
+      } catch {
+        record.failures.push(`the record "${route.expectText}" did not render on this screen`);
+      }
+    }
+
+    /* A modal over real content, checked where it actually lives: the trigger is
+       a write control, so it is absent at 390 by design (projects are read-only
+       on a phone) and the case records that rather than failing. */
+    if (route.openDialog) {
+      const trigger = page.getByRole("button", { name: route.openDialog }).first();
+      if ((await trigger.count()) === 0) {
+        record.dialogSkipped = `no "${route.openDialog}" control at this viewport`;
+        if (viewport.width > 860) {
+          record.failures.push(`no "${route.openDialog}" control to open the dialog with`);
+        }
+      } else {
+        await trigger.click();
+        const dialog = page.locator('[role="dialog"]').first();
+        try {
+          await dialog.waitFor({ state: "visible", timeout: 5000 });
+        } catch {
+          record.failures.push(`"${route.openDialog}" did not open a [role=dialog]`);
+        }
+        record.dialogVisible = await dialog.isVisible().catch(() => false);
+        record.dialogModal = (await dialog.getAttribute("aria-modal").catch(() => null)) === "true";
+        if (record.dialogVisible && !record.dialogModal) {
+          record.failures.push("[role=dialog] is not aria-modal=true");
+        }
+        /* Keyboard-only operation: the trap has to have moved focus inside the
+           dialog, or Tab walks the page behind it. */
+        const focusInside = await page.evaluate(() => {
+          const dialogEl = document.querySelector('[role="dialog"]');
+          return dialogEl !== null && dialogEl.contains(document.activeElement);
+        });
+        record.dialogFocusTrapped = focusInside;
+        if (record.dialogVisible && !focusInside) {
+          record.failures.push("focus is outside the open dialog");
+        }
+        await page.waitForTimeout(250);
+      }
     }
 
     const appliedTheme = await page.evaluate(() =>

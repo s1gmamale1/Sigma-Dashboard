@@ -23,6 +23,45 @@
   overflow: hidden;
   outline: none;
 }
+/* The section head: the title, and at most one quiet count beside it. */
+.w3-section__head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--sp-2); }
+
+/* Counts grouped from the rows the page was sent, drawn as bars. The number is
+   written beside its label, so the bar is decoration over a figure that is
+   already readable; it is aria-hidden and carries no text of its own. Every
+   bar is a count of rows on this screen — nothing is averaged or projected. */
+.w3-bars { display: grid; gap: var(--sp-3); margin: 0; padding: 0; list-style: none; }
+.w3-bars li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: var(--sp-1) var(--sp-3); }
+.w3-bars__label { min-width: 0; overflow-wrap: anywhere; font-weight: 600; }
+.w3-bars__count { font-size: var(--fs-section); line-height: var(--lh-section); font-weight: 600; }
+.w3-bars__rail {
+  grid-column: 1 / -1;
+  block-size: 8px; border-radius: 4px;
+  background: var(--fill);
+  overflow: hidden;
+}
+.w3-bars__fill { display: block; block-size: 100%; border-radius: inherit; background: var(--link); }
+
+/* A segmented window switch in a section head — one pressed option at a time,
+   stated with `aria-pressed` so the state is read, not inferred from a tint. */
+.w3-switch { display: inline-flex; gap: 2px; padding: 2px; border-radius: 999px; background: var(--surface-2); }
+.w3-switch .action {
+  min-block-size: 30px; padding: 0 var(--sp-3);
+  border: 0; border-radius: 999px;
+  background: transparent; color: var(--secondary);
+  font-size: var(--fs-micro); font-variant-numeric: tabular-nums;
+}
+/* The chosen window is a raised pill, not a tint: the state is carried by the
+   surface, the border and the weight as well as by `aria-pressed`. */
+.w3-switch .action[aria-pressed="true"] {
+  background: var(--surface); color: var(--ink); font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--card-border);
+}
+
+@media (max-width: 860px) {
+  .w3-switch .action { min-block-size: 44px; }
+}
+
 .w3-table-wrap { min-width: 0; max-width: 100%; display: grid; gap: var(--sp-2); }
 .w3-table { min-width: 0; max-width: 100%; overflow-x: auto; border: 1px solid var(--divider); border-radius: var(--r-record); background: var(--surface); }
 .w3-table:focus-visible { outline: var(--focus-ring); outline-offset: calc(var(--focus-offset) * -1); }
@@ -44,3 +83,35 @@
 .w3-access > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--sp-2); }
 .w3-access dd { margin: 0; color: var(--secondary); }
 @media (max-width: 600px) { .w3-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } .w3-controls label { flex-wrap: wrap; } }
+
+/* ---- Home: "What needs me" as rows -------------------------------------
+   One line per follow-up: initials, the person (a link where the visitor may
+   open the profile), the shift and kind under it, and the chase state as a
+   chip on the right. The labelled field stack this replaced spent five lines a
+   row restating field names and showed the raw attendance id. */
+.w3-followups { display: grid; gap: var(--sp-2); margin: 0; padding: 0; list-style: none; }
+.w3-followup {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--sp-3);
+  min-inline-size: 0;
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--card-border);
+  border-radius: var(--r-record);
+  background: var(--surface);
+}
+.w3-followup__avatar {
+  display: grid; place-items: center;
+  inline-size: 32px; block-size: 32px;
+  border-radius: 50%;
+  background: var(--surface-wash);
+  color: var(--ink);
+  font-size: var(--fs-micro); font-weight: 700; letter-spacing: 0.02em;
+}
+.w3-followup__who { display: grid; gap: 1px; min-inline-size: 0; }
+.w3-followup__name { font-weight: 600; overflow-wrap: anywhere; }
+.w3-followup__sub {
+  font-size: var(--fs-micro); line-height: var(--lh-micro);
+  color: var(--secondary); overflow-wrap: anywhere;
+}

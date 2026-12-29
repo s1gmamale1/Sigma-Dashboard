@@ -411,10 +411,10 @@ describe("dates", () => {
 
   it("renders Home's shift date and People's created date as dates", async () => {
     renderAt("/");
-    await screen.findByText("Shift date");
+    // The shift date is the follow-up row's subtitle now, not a labelled field.
+    const row = await personRow();
     expect(screen.queryByText("2026-01-05")).toBeNull();
-    const row = screen.getByText("Shift date").closest("div");
-    expect(within(row as HTMLElement).getByText(formatDate("2026-01-05"))).toBeTruthy();
+    expect(within(row).getByText(formatDate("2026-01-05"))).toBeTruthy();
   });
 
   it("renders the People directory's Created column as a date", async () => {
@@ -438,11 +438,13 @@ function homeWith(attention: Record<string, unknown>, peopleRead = true) {
   const areas = { ...serverAreas("admin"), people: { read: peopleRead, write: false } };
   return { role: "admin", areas, summary: { active_people: 12, pending_attendance_followups: 1, recent_reports_7d: 3, users_total: 15 }, needs_attention: [attention] };
 }
-/** The one "Person" row of the single follow-up on screen. */
+/** The single follow-up row on screen. "What needs me" is one compact row per
+ * follow-up now (initials, the person, the shift and kind, the chase state)
+ * rather than a labelled field stack, so the row itself is the unit the person
+ * assertions read — the person reference is still exactly one node in it. */
 async function personRow() {
   const needsMe = await screen.findByRole("region", { name: "What needs me" });
-  const label = await within(needsMe).findByText("Person");
-  return label.closest("div") as HTMLElement;
+  return (await within(needsMe).findByRole("listitem")) as HTMLElement;
 }
 
 describe("Home names the person a follow-up is about", () => {
@@ -711,5 +713,142 @@ describe("A blank display_name still names its link", () => {
     w3Payloads["/people"] = { items: [MARKER_PERSON], total: 1 };
     renderAt("/people");
     expect(await screen.findByRole("link", { name: MARKER_PERSON.display_name })).toHaveAttribute("href", "/people/71");
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* 5. Home's stage-5 visual pass                                               */
+/* -------------------------------------------------------------------------- */
+
+describe("Home greets the reader and keeps its rows compact", () => {
+  it("greets the signed-in user by the display name the session reports", async () => {
+    w3Payloads["/home"] = homeWith(NAMED_ATTENTION);
+    renderAt("/");
+    // The session's own display name — nothing stands in for it.
+    expect(await screen.findByText("Hello, Synthetic Admin")).toBeInTheDocument();
+    // The title stays the screen's name; the greeting sits above it.
+    expect(screen.getByRole("heading", { level: 1, name: "Home" })).toBeInTheDocument();
+  });
+
+  it("names today's date beside the greeting", async () => {
+    w3Payloads["/home"] = homeWith(NAMED_ATTENTION);
+    renderAt("/");
+    await screen.findByText("Hello, Synthetic Admin");
+    const today = new Date().toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" });
+    expect(screen.getByText(new RegExp(today.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")))).toBeInTheDocument();
+  });
+
+  it("carries the performance window the route backs, and reads its own totals", async () => {
+    w3Payloads["/performance"] = {
+      items: [
+        { person_id: 71, slug: "one", display_name: "Synthetic One", active: true, evaluation_count: 2, latest_rating: 87, feedback_count: 3 },
+        { person_id: 72, slug: "two", display_name: "Synthetic Two", active: true, evaluation_count: 1, latest_rating: 61, feedback_count: 0 },
+        // No evaluation yet: there is no score to draw, and none is invented.
+        { person_id: 73, slug: "three", display_name: "Synthetic Three", active: true, evaluation_count: 0, latest_rating: null, feedback_count: 1 },
+      ],
+      totals: { people_count: 3, evaluation_count: 3, feedback_count: 4 },
+    };
+    renderAt("/");
+    const scores = await screen.findByRole("list", { name: "Latest composite score per person" });
+    const bars = [...scores.querySelectorAll<HTMLElement>(".w3-bars__fill")];
+    // Only the people the route gave a composite score for, highest first and
+    // drawn against that highest score — no banding, no letter grade.
+    expect(bars).toHaveLength(2);
+    expect(bars[0].style.inlineSize).toBe("100%");
+    expect(bars[1].style.inlineSize).toBe(`${(61 / 87) * 100}%`);
+    /* The totals are the route's own `totals`, read off the panel as a whole:
+       each figure is its own node, so the sentence spans several elements. */
+    const panel = screen.getByRole("region", { name: "Performance" });
+    expect(panel.textContent).toContain("3 evaluations");
+    expect(panel.textContent).toContain("4 feedback entries");
+    expect(panel.textContent).toContain("Last 30 days");
+
+    // The switcher is `days`, which GET /performance?days=N takes (1–365).
+    const windows = screen.getByRole("group", { name: "Performance window" });
+    expect(within(windows).getAllByRole("button").map((button) => button.textContent)).toEqual(["7d", "30d", "90d"]);
+    fireEvent.click(within(windows).getByRole("button", { name: "90d" }));
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/performance?days=90"))).toBe(true),
+    );
+  });
+
+  it("draws each age bar in its own colour, scaled against the total", async () => {
+    /* Stage 6: the band groups follow-ups by how long they have waited, not by
+       `chase_state` — GET /home only ever returns `needs_chase`, so that chart
+       was always one bar. The dates are relative to the day the test runs,
+       because a bucket is a subtraction against today. */
+    const daysAgo = (days: number) => {
+      const day = new Date();
+      day.setDate(day.getDate() - days);
+      return `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}`;
+    };
+    w3Payloads["/home"] = {
+      ...homeWith(NAMED_ATTENTION),
+      needs_attention: [
+        { ...NAMED_ATTENTION, attendance_id: 91, shift_date: daysAgo(2) },
+        { ...NAMED_ATTENTION, attendance_id: 92, shift_date: daysAgo(3) },
+        { ...NAMED_ATTENTION, attendance_id: 93, shift_date: daysAgo(10) },
+      ],
+    };
+    renderAt("/");
+    const chart = await screen.findByRole("list", { name: /Follow-ups by age/ });
+    const fills = [...chart.querySelectorAll<HTMLElement>(".w3-bars__fill")];
+    expect(fills).toHaveLength(2);
+    // Two of three, then one of three — a share of the whole, not of the
+    // largest group (which would always draw the first bar full).
+    expect(fills[0].style.inlineSize).toBe(`${(2 / 3) * 100}%`);
+    expect(fills[1].style.inlineSize).toBe(`${(1 / 3) * 100}%`);
+    expect(fills[0].style.background).not.toBe(fills[1].style.background);
+  });
+
+  it("renders a follow-up as one row and never shows the attendance record id", async () => {
+    w3Payloads["/home"] = homeWith(NAMED_ATTENTION);
+    renderAt("/");
+    const row = await personRow();
+    // Initials, the person, the shift and kind, the chase state — and no id.
+    expect(within(row).getByText("SP")).toBeInTheDocument();
+    expect(within(row).getByRole("link", { name: "Synthetic Follow-up Person" })).toBeInTheDocument();
+    expect(within(row).getByText(formatDate("2026-01-05"))).toBeInTheDocument();
+    expect(within(row).getByText("Attendance follow-up")).toBeInTheDocument();
+    expect(within(row).getByText("Needs chase")).toBeInTheDocument();
+    expect(row.textContent).not.toContain(String(NAMED_ATTENTION.attendance_id));
+  });
+
+  it("links Reviews from Quick links exactly when the projects grant allows it", async () => {
+    w3Payloads["/home"] = homeWith(NAMED_ATTENTION);
+    renderAt("/");
+    const links = await screen.findByRole("region", { name: "Quick links" });
+    // GET /reviews is gated on the projects area, so it rides that grant.
+    expect(within(links).getByRole("link", { name: "Reviews" })).toHaveAttribute("href", "/reviews");
+  });
+
+  it("drops the Reviews link when the session cannot read projects", async () => {
+    const payload = homeWith(NAMED_ATTENTION);
+    w3Payloads["/home"] = { ...payload, areas: { ...payload.areas, projects: { read: false, write: false } } };
+    renderAt("/");
+    /* Waited on the read, not just on the region: until GET /home answers, the
+       rail draws from the session's own areas, so asserting on the region's
+       first render would read the pre-payload state. */
+    await personRow();
+    const links = screen.getByRole("region", { name: "Quick links" });
+    expect(within(links).queryByRole("link", { name: "Reviews" })).toBeNull();
+    expect(within(links).queryByRole("link", { name: "Projects" })).toBeNull();
+  });
+});
+
+describe("Home's follow-up avatar", () => {
+  it("takes initials from a real name only", async () => {
+    w3Payloads["/home"] = homeWith(NAMED_ATTENTION);
+    renderAt("/");
+    expect(within(await personRow()).getByText("SP")).toBeInTheDocument();
+  });
+
+  it("marks an unnamed person as unknown rather than initialling the reference", async () => {
+    // `Person #71` is a reference, so "P#" would be nobody's initials.
+    w3Payloads["/home"] = homeWith({ ...NAMED_ATTENTION, person_display_name: null });
+    renderAt("/");
+    const row = await personRow();
+    expect(within(row).getByText("?")).toBeInTheDocument();
+    expect(within(row).queryByText("P#")).toBeNull();
   });
 });

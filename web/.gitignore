@@ -1,3 +1,5 @@
 node_modules/
 dist/
 *.local
+# Default output of `npm run check:contrast` (report + screenshots).
+qa-out/

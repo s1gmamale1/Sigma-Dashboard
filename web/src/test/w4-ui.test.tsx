@@ -95,7 +95,8 @@ describe("Home: readable attention rows (QA 1)", () => {
   it("humanizes an attention value this build has no label for", async () => {
     payloads["/home"] = { ...homePayload("admin", 15), needs_attention: [{ ...attention, chase_state: "awaiting_manager" }] };
     mount("/");
-    await screen.findByText("Awaiting manager");
+    // The row and the breakdown group beside it both read it back as prose.
+    await screen.findAllByText("Awaiting manager");
     const needsMe = screen.getByRole("region", { name: "What needs me" });
     expect(within(needsMe).getByText("Awaiting manager")).toBeInTheDocument();
   });

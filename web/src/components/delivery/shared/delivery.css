@@ -1,0 +1,225 @@
+/* ============================================================================
+   Delivery screens — shared Glass Console styling.
+
+   Stage 2 provides this so stages 3+ compose it instead of inventing a second
+   visual language per screen. Everything here is built from the role tokens in
+   web/src/design/tokens.css: change a token, not a hex.
+
+   The invariant this sheet exists to hold: **data sits on opaque surfaces.**
+   Not one rule below sets a translucent fill or a backdrop filter on anything
+   that carries a field value. Glass lives on the chrome (the topbar, the tab
+   bar) and on the dialog, which is a sheet.
+   ========================================================================== */
+
+/* ---- 1. Solid data cards -----------------------------------------------
+   18px, opaque --surface, a 1px hairline, a soft shadow, and a top highlight
+   that fades out at both ends. The highlight is drawn, not blurred through. */
+.d-card {
+  position: relative;
+  min-inline-size: 0;
+  display: grid;
+  gap: var(--sp-3);
+  padding: var(--sp-5);
+  border: 1px solid var(--card-border);
+  border-radius: var(--r-record);
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+}
+.d-card::after {
+  content: ""; position: absolute; inset: 0 0 auto; block-size: 1px; pointer-events: none;
+  background: linear-gradient(90deg, transparent, var(--glass-highlight), transparent);
+}
+.d-card--flush { padding: 0; overflow: hidden; }
+.d-card__head {
+  display: flex; align-items: baseline; justify-content: space-between;
+  flex-wrap: wrap; gap: var(--sp-2) var(--sp-3);
+  min-inline-size: 0;
+}
+.d-card__head .d-card__actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); }
+.d-card__title { font-size: var(--fs-section); line-height: var(--lh-section); font-weight: 600; letter-spacing: -0.01em; }
+/* A figure is tabular and paired with its shape by the screen that owns it; a
+   bare number is not a data display. */
+.d-metric { font-size: var(--fs-figure); line-height: var(--lh-figure); font-weight: 600; font-variant-numeric: tabular-nums; }
+
+/* ---- 2. Dense rows ------------------------------------------------------
+   A queue is a list of rows with status pills, not a count. Rows are dense,
+   but every mark on them traces to a field. */
+.d-rows { display: grid; min-inline-size: 0; }
+.d-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--sp-1) var(--sp-3);
+  min-inline-size: 0;
+  padding: var(--sp-3) var(--sp-5);
+  border-block-end: 1px solid var(--divider);
+  text-align: start; color: inherit; text-decoration: none;
+  background: none;
+}
+.d-row:last-child { border-block-end: 0; }
+.d-row:hover { background: var(--surface-wash); }
+.d-row[aria-current="true"] { background: var(--selected); box-shadow: inset 3px 0 0 var(--accent); }
+.d-row__main { display: grid; gap: 2px; min-inline-size: 0; }
+.d-row__title { font-weight: 600; overflow-wrap: anywhere; }
+.d-row__meta {
+  grid-column: 1 / -1;
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1) var(--sp-2);
+  font-size: var(--fs-micro); color: var(--secondary);
+}
+.d-row__trail { display: flex; align-items: center; gap: var(--sp-2); }
+/* A column header strip over a row grid takes a px floor, never max-content:
+   under a max-content constraint the fr tracks grow and clip the narrow
+   trailing column. */
+.d-rows__head {
+  display: grid;
+  grid-template-columns: inherit;
+  padding: var(--sp-2) var(--sp-5);
+  border-block-end: 1px solid var(--divider);
+  font-size: var(--fs-caption); line-height: var(--lh-caption);
+  font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase;
+  color: var(--secondary);
+  background: var(--surface-2);
+}
+
+/* ---- 3. Chips -----------------------------------------------------------
+   Status is a capsule with its dot AND its label — never colour alone. An
+   unknown or absent record takes the outlined form and must not read as an
+   absence of the record itself. `.chip` in app.css carries the geometry; these
+   are the delivery semantics. */
+.d-chip--status { color: var(--neutral); background: var(--neutral-bg); }
+.d-chip--ok { color: var(--success); background: var(--success-bg); }
+.d-chip--attn { color: var(--attention); background: var(--attention-bg); }
+.d-chip--risk { color: var(--error); background: var(--error-bg); }
+.d-chip--info { color: var(--link); background: var(--selected); }
+.d-chip--unknown { color: var(--secondary); background: transparent; box-shadow: inset 0 0 0 1px var(--divider); }
+.d-chip--none { color: var(--secondary); background: transparent; box-shadow: inset 0 0 0 1px var(--divider); border-style: dashed; }
+/* A category, not a status: no dot, no semantic colour. */
+.d-topic {
+  display: inline-flex; align-items: center;
+  min-block-size: 24px; padding: 0 10px; border-radius: var(--r-pill);
+  background: var(--surface-wash); color: var(--secondary);
+  font-size: var(--fs-micro); font-weight: 600; white-space: nowrap;
+}
+.d-chips { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); min-inline-size: 0; }
+
+/* ---- 4. Buttons and form fields ----------------------------------------
+   `.action` and `.field` in app.css are the shared controls; these are the
+   delivery layouts around them. A control that may hold focus while its write
+   is out keeps `aria-disabled` / `readOnly` instead of the real attribute, and
+   app.css styles both as refused. */
+.d-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
+.d-actions--end { justify-content: flex-end; }
+.d-form { display: grid; gap: var(--sp-4); min-inline-size: 0; }
+.d-field { display: grid; gap: var(--sp-1); min-inline-size: 0; }
+.d-field > label { font-size: var(--fs-support); font-weight: 600; }
+.d-field__hint { font-size: var(--fs-micro); color: var(--secondary); }
+.d-field__error { display: flex; align-items: center; gap: var(--sp-1); font-size: var(--fs-micro); color: var(--error); }
+.d-field textarea.field { min-block-size: 96px; resize: vertical; }
+.d-filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); min-inline-size: 0; }
+.d-filters label { display: inline-flex; align-items: center; gap: var(--sp-2); font-size: var(--fs-support); color: var(--secondary); }
+
+/* ---- 5. Dialog (a sheet — the one place glass is allowed here) ---------- */
+.d-dialog__backdrop {
+  position: fixed; inset: 0; z-index: 60;
+  display: grid; place-items: center; padding: var(--sp-5);
+  background: rgba(0, 0, 0, 0.45);
+}
+.d-dialog {
+  inline-size: min(520px, 100%);
+  max-block-size: calc(100dvh - 48px);
+  overflow-y: auto;
+  display: grid; gap: var(--sp-3);
+  padding: var(--sp-5);
+  border: 1px solid var(--card-border);
+  border-radius: var(--r-record);
+  background: var(--chrome-glass);
+  color: var(--ink);
+  box-shadow: inset 0 1px 0 var(--chrome-edge), var(--shadow-float);
+}
+@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .d-dialog {
+    -webkit-backdrop-filter: blur(26px) saturate(170%);
+    backdrop-filter: blur(26px) saturate(170%);
+  }
+}
+.d-dialog:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
+.d-dialog__title { margin: 0; font-size: var(--fs-section); line-height: var(--lh-section); font-weight: 600; }
+.d-dialog__description { margin: 0; color: var(--secondary); font-size: var(--fs-support); }
+.d-dialog__body { display: grid; gap: var(--sp-2); min-inline-size: 0; }
+.d-dialog__footer { display: flex; flex-wrap: wrap; gap: var(--sp-2); justify-content: flex-end; }
+/* A dialog's data still sits on an opaque surface, even inside the sheet. */
+.d-dialog .d-card { box-shadow: none; }
+@media (prefers-reduced-transparency: reduce) {
+  .d-dialog { background: var(--surface); -webkit-backdrop-filter: none; backdrop-filter: none; }
+}
+
+/* ---- 6. Charts ----------------------------------------------------------
+   One hue per series, the same hue everywhere that series appears (line,
+   legend dot, axis ticks, tooltip swatch). The light theme draws every series
+   in the darker per-series value, which clears 3:1 against a white card where
+   the raw brand hue sits at 2.1-2.9:1; 11-12px axis ticks are small text and
+   take --axis-pct / --axis-count, never the brand hue.
+
+   Two series on one chart get two axes, each tinted to its series and each
+   named with its unit in the legend. A count on a percentage axis is a defect.
+   Every chart also needs role="img" + an aria-label naming the series and
+   their axes, and a polite live region when the period or filter changes —
+   that part belongs to the component, not to this sheet. */
+.d-chart { position: relative; min-inline-size: 0; }
+.d-chart__plot { display: block; inline-size: 100%; }
+.d-series-1 { color: var(--series-1); }
+.d-series-2 { color: var(--series-2); }
+.d-series-3 { color: var(--series-3); }
+.d-series-4 { color: var(--series-4); }
+.d-series-5 { color: var(--series-5); }
+.d-chart__line { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.d-chart__area { fill: currentColor; opacity: 0.14; stroke: none; }
+.d-chart__bar { fill: currentColor; }
+.d-chart__grid { stroke: var(--divider); stroke-width: 1; }
+.d-chart__axis { font-size: 11px; font-variant-numeric: tabular-nums; }
+.d-chart__axis--pct { fill: var(--axis-pct); }
+.d-chart__axis--count { fill: var(--axis-count); }
+.d-legend { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-4); font-size: var(--fs-micro); color: var(--secondary); }
+.d-legend__item { display: inline-flex; align-items: center; gap: var(--sp-2); }
+.d-legend__dot { inline-size: 8px; block-size: 8px; border-radius: 50%; background: currentColor; }
+/* A tooltip is chrome, so it may be glass; the card under it never is. */
+.d-chart__tooltip {
+  position: absolute; z-index: 20; pointer-events: none;
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-action);
+  background: var(--chrome-glass); color: var(--ink);
+  font-size: var(--fs-micro);
+  box-shadow: inset 0 1px 0 var(--chrome-edge), var(--shadow-float);
+}
+@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .d-chart__tooltip { -webkit-backdrop-filter: blur(22px) saturate(170%); backdrop-filter: blur(22px) saturate(170%); }
+}
+/* Progress: baseline, scope change and reopen history are the screen's job;
+   this is only the track. Completion is keyed on `complete`, never on this
+   bar's rounded width. */
+.d-track { block-size: 8px; border-radius: var(--r-pill); background: var(--track); overflow: hidden; }
+.d-track > span { display: block; block-size: 100%; inline-size: clamp(0%, var(--len, 0%), 100%); background: var(--grad-cool); }
+
+/* ---- 7. Mobile ----------------------------------------------------------
+   The shell breakpoint. Tap targets go to 44px and the dialog becomes a sheet
+   that slides up from the bottom edge. */
+@media (max-width: 860px) {
+  .d-card { padding: var(--sp-4); }
+  .d-row, .d-rows__head { padding-inline: var(--sp-4); }
+  .d-dialog__backdrop { padding: 0; align-items: end; }
+  .d-dialog {
+    inline-size: 100%;
+    max-block-size: 88dvh;
+    border-radius: var(--r-record) var(--r-record) 0 0;
+  }
+  .d-dialog__footer .action,
+  .d-actions .action { min-block-size: 44px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .d-dialog { transition: none; animation: none; }
+}
+@media (forced-colors: active) {
+  .d-card, .d-dialog { border: 1px solid CanvasText; }
+  .d-track > span { background: Highlight; forced-color-adjust: none; }
+}

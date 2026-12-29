@@ -1,0 +1,278 @@
+/**
+ * The project icon — `GET`, `PUT` and `DELETE /projects/{id}/icon`.
+ *
+ * The bytes are authorized on every request: no signed URL, no token in a query
+ * string, no public path. So the image is fetched like every other read, with
+ * the session cookie (`credentials: "include"`), turned into an object URL and
+ * **revoked** when it is replaced or the panel goes — an un-revoked blob URL
+ * holds the decoded image for the life of the document.
+ *
+ * The upload is raw bytes with their own media type, not `multipart/form-data`:
+ * `If-Match` carries the **project** version (both icon writes bump it) and
+ * `Idempotency-Key` is required. The server decides what is acceptable; the
+ * 2 MiB check here is only a hint so an obviously-too-large file is named before
+ * the upload rather than after it.
+ */
+import { useEffect, useRef, useState } from "react";
+
+import { ApiError, isPasswordChangeRequired } from "../../../lib/api";
+import { deliveryApi, guardKeys, projectReadKeys, useDeliveryRefusal, useDeliveryWrite } from "../../../lib/deliveryApi";
+import type { DeletedOut, IconDetail, IconUploaded } from "../../../lib/deliveryApi";
+import { ActionButton, isActionLive } from "../shared";
+import { WriteNotice } from "./parts";
+
+/** The client-side hint. The server's own cap is what actually decides. */
+const SIZE_HINT_BYTES = 2 * 1024 * 1024;
+
+const ACCEPTED = "image/png,image/jpeg,image/webp";
+
+export interface IconPanelProps {
+  projectId: number;
+  projectName: string;
+  icon: IconDetail | null;
+  /** The project row's version — what both icon writes are guarded on. */
+  projectVersion: number | null;
+  uploadAction: import("../../../lib/deliveryApi").ActionState | undefined;
+  readOnly: boolean;
+}
+
+export function IconPanel({ projectId, projectName, icon, projectVersion, uploadAction, readOnly }: IconPanelProps) {
+  const [objectUrl, setObjectUrl] = useState<string | null>(null);
+  const [hint, setHint] = useState<string | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  // The refusal handling every delivery call shares, through a ref so the read
+  // effect below does not re-run on each render of this panel.
+  const refusal = useDeliveryRefusal();
+  const refusalRef = useRef(refusal);
+  refusalRef.current = refusal;
+
+  // Re-fetched whenever the icon's own version changes — a replacement has new
+  // bytes behind the same URL, and the browser may not re-ask for them.
+  const stamp = icon ? `${icon.version}:${icon.sha256}` : null;
+  useEffect(() => {
+    if (stamp === null) {
+      setObjectUrl(null);
+      return;
+    }
+    // jsdom (and any hardened embed) has no object URLs; the monogram stands in
+    // rather than a broken image element.
+    if (typeof URL.createObjectURL !== "function") return;
+    let revoked = false;
+    let url: string | null = null;
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        // The shared bounded read: the same 15-second deadline over the
+        // response *and* its body as every other delivery call, so a stalled
+        // proxy cannot leave this request pending until the panel unmounts.
+        const blob = await deliveryApi.iconBytes(projectId, controller.signal);
+        if (revoked) return;
+        url = URL.createObjectURL(blob);
+        setObjectUrl(url);
+      } catch (error) {
+        if (revoked) return;
+        // A 401, or the 403 that means this account owes a password change, is
+        // about the session and not about this image: it buries the delivery
+        // cache and asks who is signed in, exactly as a refused read does.
+        //
+        // A 403/404 is **not** forwarded as a project refusal: this route
+        // answers one indistinguishable 404 for "no access *or* no icon"
+        // (`icon_routes.read_project_icon`), and the project header beside this
+        // panel has already been read successfully. Concealing the project over
+        // a deleted icon would hide a record the server is still serving.
+        if (error instanceof ApiError && (error.status === 401 || isPasswordChangeRequired(error))) {
+          refusalRef.current(error);
+          return;
+        }
+        // Anything else — refused bytes, a timeout, an unreachable API — is
+        // simply no icon: the monogram shows.
+      }
+    })();
+    return () => {
+      revoked = true;
+      controller.abort();
+      if (url) URL.revokeObjectURL(url);
+      setObjectUrl(null);
+    };
+  }, [projectId, stamp]);
+
+  const upload = useDeliveryWrite<File, IconUploaded>({
+    run: (file, ctx) =>
+      deliveryApi.putIcon(projectId, file, file.type, {
+        ifMatch: projectVersion,
+        idempotencyKey: ctx.idempotencyKey,
+      }),
+    invalidate: () => projectReadKeys(projectId),
+    projectId,
+    // Both props are the live record as the header re-reads it each render.
+    authority: () => uploadAction,
+    // The icon routes are guarded on the **project's** version, not the icon's.
+    guards: () => guardKeys.project(projectId),
+    blocked: readOnly,
+  });
+
+  const remove = useDeliveryWrite<void, DeletedOut>({
+    run: (_vars, ctx) =>
+      deliveryApi.deleteIcon(projectId, { ifMatch: projectVersion, idempotencyKey: ctx.idempotencyKey }),
+    invalidate: () => projectReadKeys(projectId),
+    projectId,
+    authority: () => icon?.allowed_actions?.["icon.delete"],
+    guards: () => guardKeys.project(projectId),
+    blocked: readOnly,
+  });
+
+  /**
+   * Which of the two writes this panel's notice is about.
+   *
+   * Recorded when the request is started, never derived from which write is
+   * *carrying* an error: pressing Try again clears that error, so one render
+   * later the derived answer was the other write's retry — or, with no icon yet,
+   * `undefined`, which deleted the button the keyboard was on and dropped focus
+   * to `<body>` mid-upload. With an icon present it was worse than a lost
+   * focus: the upload's Try again became the icon's delete.
+   */
+  const [subject, setSubject] = useState<"upload" | "remove" | null>(null);
+
+  const onPick = (file: File | null) => {
+    setHint(null);
+    if (!file) return;
+    // The control is rendered from the live action; the handler refuses on the
+    // same fact, so a pick that raced a refetch uploads nothing.
+    if (!isActionLive(uploadAction) || readOnly) return;
+    if (file.size > SIZE_HINT_BYTES) {
+      setHint("That image is over 2 MB. Use a smaller one.");
+      if (inputRef.current) inputRef.current.value = "";
+      return;
+    }
+    setSubject("upload");
+    void upload.submit(file);
+  };
+
+  const label = icon ? "Replace the project icon" : "Add a project icon";
+  const error = upload.error ?? remove.error;
+  /* An `<img>` whose bytes 404, decode-fail or are refused draws the browser's
+     broken-image glyph, which is worse than no icon at all. `onError` puts the
+     initials back, keyed on the URL that failed so a replacement gets a fresh
+     try rather than inheriting the previous failure. */
+  const [broken, setBroken] = useState<string | null>(null);
+  const showImage = objectUrl !== null && broken !== objectUrl;
+  /* The controls are a disclosure, not a permanent column: a raw file input and
+     a stacked "Remove icon" button under the project's name is chrome standing
+     where the header should be reading the project's identity. */
+  const [open, setOpen] = useState(false);
+  /* `isActionLive`, not `authorized === true`: this disclosure stays open across
+     a refetch, so an `eligible: false` the server has already decided would
+     otherwise leave a picker that uploads into a refusal. The file input cannot
+     carry a reason the way `ActionButton` does, so it fails closed instead. */
+  const canUpload = isActionLive(uploadAction);
+  const canRemove = icon !== null && isActionLive(icon.allowed_actions?.["icon.delete"]);
+
+  return (
+    <div className="delivery-icon">
+      <div className="delivery-icon__frame" data-has-image={showImage ? "true" : undefined}>
+        {showImage ? (
+          // Decorative: the project name is the heading right beside it, so an
+          // alt text would be read twice.
+          <img
+            className="delivery-icon__image"
+            src={objectUrl ?? undefined}
+            alt=""
+            width={icon?.width}
+            height={icon?.height}
+            onError={() => setBroken(objectUrl)}
+          />
+        ) : (
+          <span className="delivery-icon__monogram" aria-hidden="true">
+            {initials(projectName)}
+          </span>
+        )}
+      </div>
+      {readOnly || !(canUpload || canRemove) ? null : (
+        <>
+          <button
+            type="button"
+            className="action action--quiet delivery-icon__toggle"
+            aria-expanded={open}
+            onClick={() => setOpen((was) => !was)}
+          >
+            Project icon
+          </button>
+          {open ? (
+            <div className="delivery-icon__controls">
+              {canUpload ? (
+                <>
+                  {/* The file input itself stays — it is the accessible control
+                      the browser's picker is bound to, and it keeps its id — but
+                      it is drawn by its own label, so no "Choose File" chrome
+                      and no 350px-wide input land in the header column. */}
+                  <input
+                    ref={inputRef}
+                    id={`project-${projectId}-icon`}
+                    className="delivery-icon__file"
+                    type="file"
+                    accept={ACCEPTED}
+                    readOnly={upload.pending}
+                    onChange={(event) => onPick(event.target.files?.[0] ?? null)}
+                  />
+                  <label className="action action--quiet delivery-icon__pick" htmlFor={`project-${projectId}-icon`}>
+                    {label}
+                  </label>
+                </>
+              ) : null}
+              {icon ? (
+                <ActionButton
+                  action={icon.allowed_actions?.["icon.delete"]}
+                  pending={remove.pending}
+                  className="action action--quiet"
+                  /* The button is drawn from the live action; the handler
+                     refuses on the same fact, so a press that raced a refetch
+                     deletes nothing. */
+                  onClick={() => {
+                    if (!canRemove || readOnly) return;
+                    setSubject("remove");
+                    void remove.submit(undefined);
+                  }}
+                >
+                  Remove icon
+                </ActionButton>
+              ) : null}
+              {hint ? <p className="support" role="status">{hint}</p> : null}
+              {/* The retry follows the write that was *started*, and that
+                  write's own live authority — not whichever one happens to be
+                  holding an error, which is the thing pressing Try again
+                  clears. */}
+              <WriteNotice
+                error={error instanceof ApiError ? error : null}
+                onRetry={
+                  subject === "upload"
+                    ? upload.canRetry ? upload.retry : undefined
+                    : subject === "remove"
+                      ? remove.canRetry ? remove.retry : undefined
+                      : undefined
+                }
+                pending={upload.pending || remove.pending}
+                readOnly={readOnly}
+              />
+            </div>
+          ) : null}
+        </>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Up to two initials from the project's name.
+ *
+ * Split on whitespace, so "Academy Platform" is AP and "Parent Portal" is PP; a
+ * one-word name keeps one letter rather than two from the same word, which
+ * would read as an abbreviation the project does not have.
+ */
+function initials(name: string): string {
+  const words = name.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return "?";
+  const first = [...words[0]][0];
+  if (words.length === 1) return first.toUpperCase();
+  return `${first}${[...words[words.length - 1]][0]}`.toUpperCase();
+}

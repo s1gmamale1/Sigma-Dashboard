@@ -2,8 +2,13 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { ApiError } from "../../lib/api";
 import "./w3.css";
 
-export function PageHead({ title, description, preview, children }: { title: string; description: string; preview: boolean; children?: ReactNode }) {
-  return <div className="page-head"><div className="page-head__text"><span className="overline">Workspace / Overview</span><h1 className="page-title">{title}</h1><p className="support">{description}</p></div><div className="page-head__actions">{preview && <span className="chip chip--mock">MOCKED</span>}{children}</div></div>;
+/**
+ * `overline` defaults to the breadcrumb every W3 screen carries. Home passes a
+ * greeting instead: the title stays "Home" (it is the screen's name, and the
+ * app's own landmark for "signed in"), so the personal line belongs above it.
+ */
+export function PageHead({ title, description, preview, overline = "Workspace / Overview", children }: { title: string; description: string; preview: boolean; overline?: ReactNode; children?: ReactNode }) {
+  return <div className="page-head"><div className="page-head__text"><span className="overline">{overline}</span><h1 className="page-title">{title}</h1><p className="support">{description}</p></div><div className="page-head__actions">{preview && <span className="chip chip--mock">MOCKED</span>}{children}</div></div>;
 }
 export function Empty({ children = "No records to show." }: { children?: ReactNode }) {
   return <div className="empty"><p>{children}</p></div>;
@@ -114,8 +119,12 @@ export function QueryState({ query }: { query: { preview: boolean; isLoading: bo
 export function Metrics({ values, labels }: { values?: Record<string, unknown>; labels: Record<string, string> }) {
   return <dl className="w3-metrics">{Object.entries(labels).map(([key, label]) => <div className="record" key={key}><dt className="support">{label}</dt><dd className="w3-number">{typeof values?.[key] === "number" ? String(values[key]) : "—"}</dd></div>)}</dl>;
 }
-export function Section({ title, children }: { title: string; children: ReactNode }) {
-  return <section className="record w3-section" aria-label={title}><h2 className="section-title">{title}</h2>{children}</section>;
+/** `meta` is the approved head-right slot: a count, a chip — never an action. */
+export function Section({ title, meta, children }: { title: string; meta?: ReactNode; children: ReactNode }) {
+  return <section className="record w3-section" aria-label={title}>
+    <div className="w3-section__head"><h2 className="section-title">{title}</h2>{meta}</div>
+    {children}
+  </section>;
 }
 /**
  * A table inside its own scroll region. Narrow viewports cannot fit the wider

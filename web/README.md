@@ -95,8 +95,8 @@ theme. For each case it asserts:
 
 It writes `<out>/contrast-report.json` plus
 `<out>/screenshots/b-<route>-<W>x<H>-<theme>.png` (and
-`b-home-390x844-<theme>-menu-open.png`), defaulting `<out>` to
-`/workspace/qa-receipts/sigma-w1-fe`, and exits **1** on any contrast violation,
+`b-home-390x844-<theme>-menu-open.png`), defaulting `<out>` to `web/qa-out`
+(gitignored; override with `--out` or `SIGMA_VISUAL_OUT`). It exits **1** on any contrast violation,
 horizontal overflow, scroll failure, console error or page error — **0** when
 clean.
 
@@ -148,7 +148,7 @@ Guarded routes need a session, so `npm run check:contrast` signs in first with a
 
 ```bash
 SIGMA_E2E_USER=<synthetic user> SIGMA_E2E_PASSWORD=<synthetic password> \
-  npm run check:contrast -- --url http://127.0.0.1:4174 --out /workspace/qa-receipts/sigma-w1-fe
+  npm run check:contrast -- --url http://127.0.0.1:4174 --out ./qa-out
 ```
 
 The `/login` cases run signed out. Each case fails if the browser ends on a different path than the route under test.
