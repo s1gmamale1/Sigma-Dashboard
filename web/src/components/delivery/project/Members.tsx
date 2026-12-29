@@ -13,7 +13,7 @@
 import { useProjectMembers } from "../../../lib/deliveryApi";
 import { deliveryApi, guardKeys, projectReadKeys, useDeliveryWrite } from "../../../lib/deliveryApi";
 import type { ActionState, DeletedOut, MemberList, MemberOut } from "../../../lib/deliveryApi";
-import { ActionButton, useMobileReadOnly } from "../shared";
+import { ActionButton, useMobileReadOnly, useWriteSubject } from "../shared";
 import { AddMemberForm } from "./AddMemberForm";
 import { Panel, ScreenState, WriteNotice } from "./parts";
 
@@ -90,6 +90,18 @@ export function MembersPanel({ projectId, addAction, projectName }: MembersPanel
     blocked: readOnly,
   });
 
+  /**
+   * Which of the two writes this panel's one notice is about.
+   *
+   * Recorded as the press is made. Derived from which write is *carrying* an
+   * error it named the wrong row: fail a role change for member 31, then fail a
+   * removal of member 32, and the notice showed 31's sentence — because `patch`
+   * came first in the expression — under one Try again that patched 31 again.
+   * Both writes name the same project, so the hook's own generation cannot tell
+   * them apart; this is the part only the handler knows.
+   */
+  const notice = useWriteSubject<"patch" | "remove">();
+
   return (
     <Panel title="Members">
       <ScreenState
@@ -120,7 +132,10 @@ export function MembersPanel({ projectId, addAction, projectName }: MembersPanel
                         action={member.allowed_actions?.["member.update"]}
                         pending={patch.pending}
                         className="action action--quiet"
-                        onClick={() => void patch.submit({ member, kind: member.kind === "manager" ? "member" : "manager" })}
+                        onClick={() => {
+                          notice.start("patch");
+                          void patch.submit({ member, kind: member.kind === "manager" ? "member" : "manager" });
+                        }}
                       >
                         {member.kind === "manager" ? "Make member" : "Make manager"}
                       </ActionButton>
@@ -128,7 +143,10 @@ export function MembersPanel({ projectId, addAction, projectName }: MembersPanel
                         action={member.allowed_actions?.["member.delete"]}
                         pending={remove.pending}
                         className="action action--quiet"
-                        onClick={() => void remove.submit(member)}
+                        onClick={() => {
+                          notice.start("remove");
+                          void remove.submit(member);
+                        }}
                       >
                         Remove
                       </ActionButton>
@@ -145,17 +163,10 @@ export function MembersPanel({ projectId, addAction, projectName }: MembersPanel
           intent being held — `canRetry` is that same authority, re-read on
           every render. The message it explains stays either way.
 
-          Which write to re-send is decided by which one is *carrying* the
-          error, which is the thing a retry clears — so the notice holds the
-          pair it started with rather than re-reading this expression mid-flight.
-          Both branches are gated, not just the first. */}
+          Which write it is about was recorded when the press was made, never
+          derived from which one is carrying an error — see `useWriteSubject`. */}
       <WriteNotice
-        error={patch.error ?? remove.error}
-        onRetry={
-          patch.error
-            ? patch.canRetry ? patch.retry : undefined
-            : remove.canRetry ? remove.retry : undefined
-        }
+        {...notice.notice({ patch, remove }, projectId)}
         pending={patch.pending || remove.pending}
         readOnly={readOnly}
       />

@@ -270,19 +270,35 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
             readOnly={pending}
             onChange={(event) => setReason(event.target.value)}
           />
-          {/* Each branch carries its own write's `canRetry`, not the open
-              intent's liveness: the intent and the write being retried are the
-              same thing only while nothing has moved, and the branch is chosen
-              by which write holds the error — which the retry clears. */}
+          {/* The write this dialog is *open on* decides what it shows, not
+              whichever write happens to be holding an error.
+
+              The two differ after the compact-breakpoint closure, which closes
+              this dialog without resetting either write: fail a baseline, narrow
+              the window, widen it, open task Y's dialog — and Y's dialog carried
+              the baseline's sentence over the baseline's Try again, because
+              `baseline.error` is first in the expression. The retry still reads
+              its own write's live `canRetry`, which is the authority the launch
+              button reads. */}
           <WriteNotice
-            error={baseline.error ?? scopeTask.error}
+            error={(intent?.kind === "baseline" ? baseline : scopeTask).error}
             onRetry={
-              baseline.error
+              intent?.kind === "baseline"
                 ? baseline.canRetry ? baseline.retry : undefined
                 : scopeTask.canRetry ? scopeTask.retry : undefined
             }
             pending={pending}
             readOnly={readOnly}
+            /* The held message-and-callback pair is this notice's own state, so
+               it is told which intent it belongs to: a Try again in flight on
+               task X otherwise carried X's sentence into Y's dialog. */
+            identity={
+              intent === null
+                ? `${projectId}:none`
+                : intent.kind === "baseline"
+                  ? `${projectId}:baseline`
+                  : `${projectId}:task:${intent.taskId}`
+            }
           />
         </form>
       </Dialog>

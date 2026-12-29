@@ -281,6 +281,7 @@ function WriteNotice({
   label,
   onRetry,
   readOnly = false,
+  identity,
 }: {
   /**
    * `canRetry` is the authority the Try again control is drawn from: the same
@@ -315,6 +316,17 @@ function WriteNotice({
    * `data-read-only="true"`, and pressing it issued the write.
    */
   readOnly?: boolean;
+  /**
+   * What the held message below is **about**.
+   *
+   * The hook drops its own `error` when the record changes, but the held message
+   * is this component's state and no caller can reach it: a Try again in flight
+   * on project 41's board, or on task 41's record screen, carried 41's sentence
+   * onto the screen that replaced it. Both screens are one mounted component per
+   * route pattern, so the move is a prop change and this notice is never
+   * remounted.
+   */
+  identity?: string;
 }) {
   const detail = deliveryMessage(write.error);
   /**
@@ -328,6 +340,21 @@ function WriteNotice({
    */
   const [retrying, setRetrying] = useState(false);
   const held = useRef<ReturnType<typeof deliveryMessage>>(null);
+  /* Which retry `retrying` is about. Raised per press and lowered only by the
+     press that raised it: the completion of a retry started on the record before
+     this one otherwise clears a flag that is not its own. */
+  const run = useRef(0);
+  /* Dropped during the render that first sees a new record — React's documented
+     "adjust state while rendering", never an effect, so nothing is committed
+     holding the old record's sentence against the new one. The request already
+     out still settles; it simply has nowhere left to report. */
+  const [shownFor, setShownFor] = useState(identity);
+  if (shownFor !== identity) {
+    setShownFor(identity);
+    held.current = null;
+    run.current += 1;
+    setRetrying(false);
+  }
   if (detail) held.current = detail;
   const shown = detail ?? (retrying ? held.current : null);
   /* Drawn from the live action, and refused on it again in the handler — a
@@ -337,8 +364,11 @@ function WriteNotice({
 
   const again = () => {
     if (retrying || !offered) return;
+    const mine = (run.current += 1);
     setRetrying(true);
-    void Promise.resolve(onRetry ? onRetry() : write.retry()).finally(() => setRetrying(false));
+    void Promise.resolve(onRetry ? onRetry() : write.retry()).finally(() => {
+      if (run.current === mine) setRetrying(false);
+    });
   };
 
   /**
@@ -536,8 +566,10 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
         onAssignee={(value) => refilter(() => setAssigneeId(value))}
         onCommitted={(value) => refilter(() => setCommitted(value))}
       />
-      <WriteNotice write={writes.patch} label="move" readOnly={readOnly} />
-      <WriteNotice write={writes.submit} label="submit" readOnly={readOnly} />
+      {/* The board is one mounted component for every project, so its held
+          message needs telling which project it belongs to. */}
+      <WriteNotice write={writes.patch} label="move" readOnly={readOnly} identity={String(projectId)} />
+      <WriteNotice write={writes.submit} label="submit" readOnly={readOnly} identity={String(projectId)} />
       <ScreenState
         state={tasks}
         empty="No tasks on this project."
@@ -597,6 +629,7 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
       />
       <CreateTaskDialog
         open={creating && !readOnly && canCreate}
+        projectId={projectId}
         authorized={canCreate}
         onClose={() => setCreating(false)}
         milestones={milestones.data}
@@ -610,6 +643,9 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
       <AcceptDialog
         open={accepting !== null && !readOnly}
         taskTitle={accepting?.title ?? ""}
+        /* The row this decision is on — the held message's own half of the
+           hook's `identity`, which no caller can reach from outside. */
+        identity={`${projectId}:${accepting?.id ?? "none"}`}
         onClose={() => setAcceptingId(null)}
         pending={writes.accept.pending}
         error={writes.accept.error}
@@ -622,6 +658,7 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
       <ReopenDialog
         open={reopening !== null && !readOnly}
         taskTitle={reopening?.title ?? ""}
+        identity={`${projectId}:${reopening?.id ?? "none"}`}
         onClose={() => setReopeningId(null)}
         pending={writes.reopen.pending}
         error={writes.reopen.error}
@@ -859,6 +896,7 @@ function BoardCard({
  */
 function CreateTaskDialog({
   open,
+  projectId,
   authorized,
   onClose,
   milestones,
@@ -866,6 +904,9 @@ function CreateTaskDialog({
   write,
 }: {
   open: boolean;
+  /** The collection this create creates into — what the notice's held message
+      is about, since one mounted board serves every project. */
+  projectId: number;
   /**
    * `task.create`, as the latest read left it. The caller already closes this
    * dialog when the server withdraws it; the handlers below refuse on the same
@@ -1019,7 +1060,7 @@ function CreateTaskDialog({
         </select>
         {fields.assignee_user_id ? <p className="d-field__error">{fields.assignee_user_id}</p> : null}
       </div>
-      <WriteNotice write={write} label="create" onRetry={write.canRetry ? again : undefined} />
+      <WriteNotice write={write} label="create" onRetry={write.canRetry ? again : undefined} identity={String(projectId)} />
     </Dialog>
   );
 }
@@ -1156,9 +1197,11 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
                 </ActionButton>
               </div>
             )}
-            <WriteNotice write={writes.submit} label="submit" readOnly={readOnly} />
-            <WriteNotice write={writes.patch} label="update" readOnly={readOnly} />
-            <WriteNotice write={writes.commit} label="scope" readOnly={readOnly} />
+            {/* One mounted component serves every task, so a walk from task
+                41 to 42 is a prop change: the held message is told. */}
+            <WriteNotice write={writes.submit} label="submit" readOnly={readOnly} identity={`${projectId}:${taskId}`} />
+            <WriteNotice write={writes.patch} label="update" readOnly={readOnly} identity={`${projectId}:${taskId}`} />
+            <WriteNotice write={writes.commit} label="scope" readOnly={readOnly} identity={`${projectId}:${taskId}`} />
 
             <section className="d-card delivery-task__facts" aria-label="Task fields">
               <dl className="delivery-task__fields">
@@ -1238,6 +1281,7 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
             <AcceptDialog
               open={accepting && !readOnly && live.accept}
               taskTitle={data.title}
+              identity={`${projectId}:${data.id}`}
               onClose={() => setAccepting(false)}
               pending={writes.accept.pending}
               error={writes.accept.error}
@@ -1249,6 +1293,7 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
             <ReopenDialog
               open={reopening && !readOnly && live.reopen}
               taskTitle={data.title}
+              identity={`${projectId}:${data.id}`}
               onClose={() => setReopening(false)}
               pending={writes.reopen.pending}
               error={writes.reopen.error}
@@ -1579,7 +1624,7 @@ function EditTaskDialog({
       {/* The notice draws its control from `write.canRetry` and the hook
           refuses the request on the same fact, so the retry only has to carry
           what *finishing* this intent means. */}
-      <WriteNotice write={write} label="update" onRetry={() => write.retry().then(complete)} />
+      <WriteNotice write={write} label="update" onRetry={() => write.retry().then(complete)} identity={String(task.id)} />
     </Dialog>
   );
 }
@@ -1668,7 +1713,7 @@ function ScopeDialog({
           onChange={(event) => setReason(event.target.value)}
         />
       </div>
-      <WriteNotice write={write} label="scope" onRetry={() => write.retry().then(complete)} />
+      <WriteNotice write={write} label="scope" onRetry={() => write.retry().then(complete)} identity={String(task.id)} />
     </Dialog>
   );
 }

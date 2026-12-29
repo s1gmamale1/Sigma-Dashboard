@@ -239,10 +239,16 @@ export function AddMemberForm({ projectId, action, projectName }: AddMemberFormP
         </button>
       </div>
 
+      {/* The candidate is part of this write's identity, so it is part of this
+          notice's too: the hook drops its own `error` when the picker moves,
+          but the held message-and-callback pair is this component's state and
+          a Try again in flight on candidate X otherwise stayed on screen,
+          naming X, while the form showed Y. */}
       <WriteNotice
         error={add.error}
         onRetry={add.canRetry ? add.retry : undefined}
         pending={add.pending}
+        identity={`${projectId}:candidate:${userId === "" ? "none" : userId}`}
       />
     </div>
   );

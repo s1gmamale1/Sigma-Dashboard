@@ -184,10 +184,17 @@ export function ProjectEditDialog({ open, project, version, refresh, onClose }: 
           pending={patch.pending}
           readOnly={readOnly}
         />
+        {/* The notice's own half of the identity change. The hook drops its
+            `error` when the workspace re-renders this unkeyed dialog on a cached
+            sibling, but the held message-and-callback pair is this component's
+            state and no caller can reach it — so a Try again *in flight* on
+            project 41 carried 41's sentence, and a button that re-sends 41's
+            `PATCH` under 41's key, into 42's editor. */}
         <WriteNotice
           error={patch.error}
           onRetry={patch.canRetry ? patch.retry : undefined}
           pending={patch.pending}
+          identity={`project:${project.id}`}
         />
       </form>
     </Dialog>

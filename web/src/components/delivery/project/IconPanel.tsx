@@ -18,7 +18,7 @@ import { useEffect, useRef, useState } from "react";
 import { ApiError, isPasswordChangeRequired } from "../../../lib/api";
 import { deliveryApi, guardKeys, projectReadKeys, useDeliveryRefusal, useDeliveryWrite } from "../../../lib/deliveryApi";
 import type { DeletedOut, IconDetail, IconUploaded } from "../../../lib/deliveryApi";
-import { ActionButton, isActionLive } from "../shared";
+import { ActionButton, isActionLive, useWriteSubject } from "../shared";
 import { WriteNotice } from "./parts";
 
 /** The client-side hint. The server's own cap is what actually decides. */
@@ -143,8 +143,12 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
    * `undefined`, which deleted the button the keyboard was on and dropped focus
    * to `<body>` mid-upload. With an icon present it was worse than a lost
    * focus: the upload's Try again became the icon's delete.
+   *
+   * Shared with every other panel that serves more than one write — see
+   * `useWriteSubject` — so the message and the retry are read from the same
+   * answer rather than from two different expressions.
    */
-  const [subject, setSubject] = useState<"upload" | "remove" | null>(null);
+  const notice = useWriteSubject<"upload" | "remove">();
 
   const onPick = (file: File | null) => {
     setHint(null);
@@ -157,12 +161,11 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
       if (inputRef.current) inputRef.current.value = "";
       return;
     }
-    setSubject("upload");
+    notice.start("upload");
     void upload.submit(file);
   };
 
   const label = icon ? "Replace the project icon" : "Add a project icon";
-  const error = upload.error ?? remove.error;
   /* An `<img>` whose bytes 404, decode-fail or are refused draws the browser's
      broken-image glyph, which is worse than no icon at all. `onError` puts the
      initials back, keyed on the URL that failed so a replacement gets a fresh
@@ -242,7 +245,7 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
                      deletes nothing. */
                   onClick={() => {
                     if (!canRemove || readOnly) return;
-                    setSubject("remove");
+                    notice.start("remove");
                     void remove.submit(undefined);
                   }}
                 >
@@ -250,19 +253,14 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
                 </ActionButton>
               ) : null}
               {hint ? <p className="support" role="status">{hint}</p> : null}
-              {/* The retry follows the write that was *started*, and that
-                  write's own live authority — not whichever one happens to be
-                  holding an error, which is the thing pressing Try again
-                  clears. */}
+              {/* Both the message and the retry follow the write that was
+                  *started* — not whichever one happens to be holding an error,
+                  which is the thing pressing Try again clears. The message was
+                  still the `??` expression's: a failed upload followed by a
+                  failed delete showed the upload's sentence over the delete's
+                  Try again. */}
               <WriteNotice
-                error={error instanceof ApiError ? error : null}
-                onRetry={
-                  subject === "upload"
-                    ? upload.canRetry ? upload.retry : undefined
-                    : subject === "remove"
-                      ? remove.canRetry ? remove.retry : undefined
-                      : undefined
-                }
+                {...notice.notice({ upload, remove }, projectId)}
                 pending={upload.pending || remove.pending}
                 readOnly={readOnly}
               />

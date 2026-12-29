@@ -18,7 +18,7 @@
  * delivery read, a 403/404 buries the projects area, a pending password change
  * routes away, and a session change clears the cache exactly as it does for W3.
  */
-import { useCallback, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { QueryClient } from "@tanstack/react-query";
 
@@ -1359,7 +1359,33 @@ export interface WriteFailure {
   /** The server's answer left the outcome unknown; `retry()` reuses the key. */
   unknown: boolean;
 }
-export type WriteResult<T> = WriteSuccess<T> | WriteFailure;
+/**
+ * The request settled, and the surface that sent it is no longer looking at the
+ * record it was sent for.
+ *
+ * Not a failure — it may well have landed, and the version floor, the refetch
+ * and the refusal handling it set off all stand, because every one of those is a
+ * fact about the object the request *named*. What has no meaning any more is the
+ * **continuation**: `ok` is what every caller reads to decide whether to close
+ * its dialog, empty its fields or navigate, and each of those is about the
+ * record the press was made on. A decision reopened on task 301, superseded by a
+ * walk to 302 and then answered `200 OK` closed *302's* dialog, mid-decision,
+ * with no decision taken on 302 at all.
+ *
+ * So `ok` is false here for the same reason the hook suppresses `onSuccess`,
+ * `data` and the `success` status for such a result: there is nothing on this
+ * screen that this answer may finish. `superseded` says which of the two
+ * `ok: false` cases it is, for a caller that wants to tell "nothing to finish"
+ * from "refused".
+ */
+export interface WriteSuperseded {
+  ok: false;
+  superseded: true;
+  /** Nothing was refused, so there is no refusal to report. */
+  error: null;
+  unknown: false;
+}
+export type WriteResult<T> = WriteSuccess<T> | WriteFailure | WriteSuperseded;
 
 /**
  * The record a write surface is writing to **right now**.
@@ -1601,6 +1627,28 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
   const [data, setData] = useState<T | null>(null);
   const pendingRef = useRef(false);
   /**
+   * Is the surface that owns this hook still on screen?
+   *
+   * The generation answers "has this screen moved to another record"; it cannot
+   * answer "has this screen gone". A panel unmounted while its retry is in
+   * flight — a disclosure closed, a tab left, a list row that stopped matching a
+   * filter — has the *same* generation, so a refusal arriving afterwards passed
+   * the guard and was published with `setError` into a tree React had already
+   * thrown away: no notice anywhere, no report, a write that failed in silence.
+   *
+   * So an unmounted owner counts as superseded, which routes the failure to the
+   * `OutlivedWrite` notice the shell renders instead. Set in an effect rather
+   * than assumed, because React may mount, unmount and mount again (StrictMode
+   * does exactly that) and the second mount is a live screen.
+   */
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  /**
    * The intent in flight or last settled — see `WriteIntent`. The function it
    * holds matters as much as the key: a screen closes over the version it was
    * holding when the person pressed, so re-running the *current* one would send
@@ -1765,7 +1813,8 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
       // starts in: that is the whole point — by the time it settles,
       // `generationRef` may belong to the record that replaced this one, and a
       // retry of a request minted before the move is still about the old one.
-      const superseded = () => generation !== generationRef.current;
+      // An owner that has gone altogether counts the same way: see `mountedRef`.
+      const superseded = () => generation !== generationRef.current || !mountedRef.current;
       setStatus("pending");
       setError(null);
       try {
@@ -1792,10 +1841,18 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
          * and `onSuccess` — which closes a dialog, clears a form or navigates,
          * each about the record this request was pressed on and none of them
          * about the one on screen.
+         *
+         * The **returned** result is the other half of that, and suppressing
+         * `onSuccess` alone left it open: the decision dialogs do not take a
+         * success callback at all, they `await` the press and close on `.ok`.
+         * A reopen pressed on task 301, superseded by a walk to 302 and then
+         * answered 200, closed 302's dialog with no decision taken on 302. So
+         * the answer a superseded caller gets says there is nothing here to
+         * finish — see `WriteSuperseded`.
          */
         if (superseded()) {
           refetch(affected?.(vars, response.data) ?? []);
-          return result;
+          return { ok: false, superseded: true, error: null, unknown: false };
         }
         setData(response.data);
         setStatus("success");
@@ -1832,14 +1889,6 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
         // `conceals` is the one exception: a refusal an area decides before it
         // looks the object up is not about the object, and burying the records
         // takes the sentence explaining it off the screen with them.
-        if (concealsRef.current?.(apiError) !== false && refusalRef.current(apiError, project, { aggregates: true })) {
-          // Nothing is published for a refusal that was *handled*: a 401 ends
-          // the session and a 403/404 replaces the refused records with their
-          // own state, so the person is already being told — on this screen, by
-          // the screen. A second notice naming a record they may not see would
-          // be the one claim this module has no standing to make.
-          return { ok: false, error: apiError, unknown: false };
-        }
         /**
          * The screen this failure belongs to is gone, so nobody has been told.
          *
@@ -1848,6 +1897,14 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
          * silence. One non-blocking notice on whatever screen the person is on
          * now, naming the record it was for, with nothing to press — the press
          * it could offer re-sends another record's request.
+         *
+         * Published **before** the refusal below, and for a refusal as much as
+         * for anything else. "The screen answers a 403/404 itself" is only true
+         * of the screen the refusal belongs to: burying project 41's records
+         * tells somebody reading project 41, and this person is reading 42,
+         * where nothing changed and nothing was said. Their press on 41 simply
+         * disappeared. The burial still happens, the session is still
+         * reconciled — this is the one sentence saying the change did not land.
          */
         if (outlivedScreen) {
           publishOutlived(outlived, {
@@ -1856,6 +1913,15 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
             describe: describeRef.current,
             scope: scopeOfWrites,
           });
+        }
+        if (concealsRef.current?.(apiError) !== false && refusalRef.current(apiError, project, { aggregates: true })) {
+          // Nothing more is published *on this screen* for a refusal that was
+          // handled: a 401 ends the session and a 403/404 replaces the refused
+          // records with their own state, so the person is already being told —
+          // on this screen, by the screen. A second notice naming a record they
+          // may not see would be the one claim this module has no standing to
+          // make.
+          return { ok: false, error: apiError, unknown: false };
         }
         // 412/428 mean the record moved on: refetch so the screen stops showing
         // the version the write was refused for. A refusal the server answered

@@ -34,6 +34,17 @@ export interface DecisionDialogProps {
    * intent with a new key, which the server has no receipt for.
    */
   onRetry?: () => Promise<boolean> | void;
+  /**
+   * The row this dialog is a decision **on**.
+   *
+   * These dialogs are mounted for the life of their screen — `Dialog` returns
+   * `null` when closed, so only its contents come and go — and both screens that
+   * render them are one mounted component per route pattern. The caller's write
+   * hook drops its own error when the row changes, but the message held through
+   * a retry below is this component's state and no caller can reach it: a Try
+   * again in flight on task 301 carried 301's sentence into 302's dialog.
+   */
+  identity?: string;
 }
 
 /**
@@ -55,9 +66,12 @@ function WriteProblem({
   error,
   onRetry,
   inlineField,
+  identity,
 }: {
   error: unknown;
   onRetry?: () => Promise<void>;
+  /** The row this message is about — see `DecisionDialogProps.identity`. */
+  identity?: string;
   /**
    * The one body field this dialog renders a control for (`note` / `reason`).
    *
@@ -90,14 +104,31 @@ function WriteProblem({
    * request keeps running the callback it was started with.
    */
   const held = useRef<{ detail: DeliveryMessage; retry?: () => Promise<void> } | null>(null);
+  /* Which retry `retrying` is about: raised per press, lowered only by the press
+     that raised it, so a retry started on the row before this one cannot clear
+     a flag that is not its own. */
+  const run = useRef(0);
+  /* The pair is dropped during the render that first sees a new row — React's
+     documented "adjust state while rendering", never an effect. The request
+     already out still settles; it simply has nowhere left to report. */
+  const [shownFor, setShownFor] = useState(identity);
+  if (shownFor !== identity) {
+    setShownFor(identity);
+    held.current = null;
+    run.current += 1;
+    setRetrying(false);
+  }
   if (detail) held.current = { detail, retry: onRetry };
   const shown = detail ?? (retrying ? held.current?.detail ?? null : null);
   const retry = detail ? onRetry : retrying ? held.current?.retry : undefined;
 
   const again = () => {
     if (retrying || !retry) return;
+    const mine = (run.current += 1);
     setRetrying(true);
-    void retry().finally(() => setRetrying(false));
+    void retry().finally(() => {
+      if (run.current === mine) setRetrying(false);
+    });
   };
 
   // Always mounted, contents conditional: a `role="alert"` that appears with its
@@ -138,7 +169,7 @@ function WriteProblem({
  * Accept. The note is optional (`NoteBody.note` defaults to `""`), so the
  * dialog never blocks on it.
  */
-export function AcceptDialog({ open, taskTitle, onClose, onConfirm, pending, error, onRetry }: DecisionDialogProps) {
+export function AcceptDialog({ open, taskTitle, onClose, onConfirm, pending, error, onRetry, identity }: DecisionDialogProps) {
   const [note, setNote] = useState("");
   const noteId = useId();
   const capId = useId();
@@ -198,7 +229,7 @@ export function AcceptDialog({ open, taskTitle, onClose, onConfirm, pending, err
         {note.length} of {ACCEPT_NOTE_MAX} characters.
       </p>
       {noteError ? <p className="d-field__error" id={errorId}>{noteError}</p> : null}
-      <WriteProblem error={error} onRetry={retryThenClose(onRetry, onClose)} inlineField="note" />
+      <WriteProblem error={error} onRetry={retryThenClose(onRetry, onClose)} inlineField="note" identity={identity} />
     </Dialog>
   );
 }
@@ -207,7 +238,7 @@ export function AcceptDialog({ open, taskTitle, onClose, onConfirm, pending, err
  * Reopen. The reason is required (`ReasonBody.reason`) and capped at 2,000
  * characters; the count is shown rather than the field silently truncating.
  */
-export function ReopenDialog({ open, taskTitle, onClose, onConfirm, pending, error, onRetry }: DecisionDialogProps) {
+export function ReopenDialog({ open, taskTitle, onClose, onConfirm, pending, error, onRetry, identity }: DecisionDialogProps) {
   const [reason, setReason] = useState("");
   const reasonId = useId();
   const countId = useId();
@@ -267,7 +298,7 @@ export function ReopenDialog({ open, taskTitle, onClose, onConfirm, pending, err
           : `${reason.length} of ${REOPEN_REASON_MAX} characters.`}
       </p>
       {reasonError ? <p className="d-field__error" id={errorId}>{reasonError}</p> : null}
-      <WriteProblem error={error} onRetry={retryThenClose(onRetry, onClose)} inlineField="reason" />
+      <WriteProblem error={error} onRetry={retryThenClose(onRetry, onClose)} inlineField="reason" identity={identity} />
     </Dialog>
   );
 }

@@ -431,8 +431,9 @@ describe("a write that outlived its screen is reported on the screen that replac
         </>
       );
     }
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const view = render(
-      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <QueryClientProvider client={client}>
         <AuthProvider>
           <MemoryRouter initialEntries={["/projects/41"]}>
             <Harness />
@@ -440,7 +441,7 @@ describe("a write that outlived its screen is reported on the screen that replac
         </AuthProvider>
       </QueryClientProvider>,
     );
-    return { ...view, inFlight };
+    return { ...view, inFlight, client };
   }
 
   it("names the record it was for, with nothing to press", async () => {
@@ -504,25 +505,47 @@ describe("a write that outlived its screen is reported on the screen that replac
     expect(screen.getByRole("status", { name: "Changes that could not be saved" })).toHaveAttribute("data-empty", "true");
   });
 
-  it("says nothing for a refusal the screen itself answers", async () => {
+  it("reports an outlived refusal too, because no screen here answers it", async () => {
     const user = userEvent.setup();
     const view = mountWithNotices("Academy Platform");
+    const client = view.client;
     await screen.findByRole("button", { name: "Save 41" });
     await user.click(screen.getByRole("button", { name: "Save 41" }));
     await user.click(screen.getByRole("button", { name: "go to 42" }));
 
     /* A 404 is "you may not see project 41": the records are buried and the
-       screen that owns them renders its own not-found state. A second notice
-       naming a record the person may not see is the one claim this has no
-       standing to make. */
+       screen that owns them renders its own not-found state. Which told this
+       person nothing at all — they are reading project 42, where nothing
+       changed, and their press on 41 simply disappeared. This case used to
+       assert that silence; review1's finding 4 is that it is not silence a
+       screen is answering, it is a screen that is gone. */
     await act(async () => {
       view.inFlight[0].fail(new ApiError("Gone", { status: 404, code: "NOT_FOUND" }));
       await Promise.resolve();
     });
 
-    expect(screen.getByRole("status", { name: "Changes that could not be saved" })).toHaveAttribute("data-empty", "true");
+    const notice = await screen.findByRole("status", { name: "Changes that could not be saved" });
+    expect(notice).toHaveTextContent("Academy Platform");
+    // Nothing to press: the press it could offer re-sends 41's request.
+    expect(within(notice).queryByRole("button", { name: "Try again" })).toBeNull();
+    // And the burial the refusal is *for* still happened: 41's reads are gone.
+    expect(
+      client
+        .getQueryCache()
+        .getAll()
+        .filter((query) => JSON.stringify(query.queryKey).includes('"project",41'))
+        .every((query) => query.state.data === undefined || isConcealed(query.state.data)),
+    ).toBe(true);
   });
 });
+
+/**
+ * The sentinel a refused read is replaced with — read structurally rather than
+ * imported, so this file does not depend on the burial's internals.
+ */
+function isConcealed(data: unknown): boolean {
+  return typeof data === "object" && data !== null && "concealed" in data;
+}
 
 /* ========================================================================== */
 /* 4 — the audit's gap groups, each through its own screen                     */

@@ -411,6 +411,9 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
       <AcceptDialog
         open={accepting !== null}
         taskTitle={accepting?.task.title ?? ""}
+        /* The row this decision is on; the queue serves many through one
+           mounted dialog, and the held message is the dialog's own state. */
+        identity={`${accepting?.project.id ?? "none"}:${accepting?.task.id ?? "none"}`}
         onClose={() => setAcceptingTaskId(null)}
         pending={accept.pending}
         error={accept.error}
@@ -423,6 +426,7 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
       <ReopenDialog
         open={reopening !== null}
         taskTitle={reopening?.task.title ?? ""}
+        identity={`${reopening?.project.id ?? "none"}:${reopening?.task.id ?? "none"}`}
         onClose={() => setReopeningTaskId(null)}
         pending={reopen.pending}
         error={reopen.error}
