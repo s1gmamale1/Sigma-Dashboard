@@ -109,6 +109,13 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
   useEffect(() => {
     if (!offered) setCreating(false);
   }, [offered]);
+  /**
+   * Is the create dialog actually on screen? The same expression it is drawn
+   * with, named once so the panel notice below is excluded on exactly that and
+   * not on `creating` — the selection, which the effect above clears a render
+   * after the dialog has already gone.
+   */
+  const createOpen = creating && !readOnly && offered;
 
   /**
    * The row this screen last wrote to, and whether the list has caught up.
@@ -443,10 +450,10 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
         />
         {/* A refusal can withdraw the action it refused, which closes the dialog
             that was carrying its explanation. The sentence stays, on the panel
-            the dialog was opened from — and only while no dialog is open, or it
-            would be said twice. */}
+            the dialog was opened from — and only while the dialog is not
+            actually on screen (`createOpen`), or it would be said twice. */}
         <WriteNotice
-          error={creating ? null : create.error}
+          error={createOpen ? null : create.error}
           onRetry={create.canRetry ? create.retry : undefined}
           pending={create.pending}
           readOnly={readOnly}
@@ -463,7 +470,7 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
       </Panel>
 
       <UploadDialog
-        open={creating && !readOnly && offered}
+        open={createOpen}
         mode="create"
         limits={limits}
         pending={create.pending}

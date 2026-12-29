@@ -559,6 +559,12 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
   const reopenOpen = reopening !== null && !readOnly;
   /** The new-task dialog is a write control too, under the project's own action. */
   const canCreate = isActionLive(project.data?.allowed_actions?.["task.create"]);
+  /**
+   * Is the new-task dialog actually on screen? The same expression it is drawn
+   * with, named once — not `creating`, which is the *selection* and outlives
+   * the dialog when a refetch withdraws `task.create` out from under it.
+   */
+  const createOpen = creating && !readOnly && canCreate;
   const closeDialogs = useCallback(() => {
     setCreating(false);
     setAcceptingId(null);
@@ -613,10 +619,17 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
    *
    * Only while the dialog that owns it is shut: while it is open the sentence
    * belongs in it, and rendering both would say it twice.
+   *
+   * The create is the same case one dialog over: `CreateTaskDialog` drew its
+   * only notice, and that dialog closes on the compact breakpoint and on a
+   * refetch that withdraws `task.create` — the fact a failed create's own
+   * refetch is the most likely to bring back. Each gate is the expression its
+   * dialog is *drawn* with, never the selection behind it.
    */
   const outcomes = [
     ...writes.patch.outstanding,
     ...writes.submit.outstanding,
+    ...(createOpen ? [] : writes.create.outstanding),
     ...(acceptOpen ? [] : writes.accept.outstanding),
     ...(reopenOpen ? [] : writes.reopen.outstanding),
   ].sort((a, b) => a.at - b.at);
@@ -652,12 +665,16 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
           The board is one mounted component for every project; the entries go
           when the project does, because the hook's own identity closes them.
 
-          The two decisions join it whenever their own dialog is shut — see
-          `outcomes` above. */}
+          The create and the two decisions join it whenever their own dialog is
+          shut — see `outcomes` above. */}
       <WriteNoticeList
         outcomes={outcomes}
         pending={
-          writes.patch.pending || writes.submit.pending || writes.accept.pending || writes.reopen.pending
+          writes.patch.pending ||
+          writes.submit.pending ||
+          writes.create.pending ||
+          writes.accept.pending ||
+          writes.reopen.pending
         }
         readOnly={readOnly}
         skin={WORK_NOTICE_SKIN}
@@ -720,7 +737,7 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
         )}
       />
       <CreateTaskDialog
-        open={creating && !readOnly && canCreate}
+        open={createOpen}
         projectId={projectId}
         authorized={canCreate}
         onClose={() => setCreating(false)}

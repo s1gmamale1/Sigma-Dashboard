@@ -22,7 +22,7 @@ import {
   useProjectMilestones,
   useVersionFloor,
 } from "../../../lib/deliveryApi";
-import type { ActionState, DeletedOut, MilestoneList, MilestoneOut, MilestonePatch, WriteTarget } from "../../../lib/deliveryApi";
+import type { ActionState, DeletedOut, DeliveryWrite, MilestoneList, MilestoneOut, MilestonePatch } from "../../../lib/deliveryApi";
 import { formatDate } from "../../w3/primitives";
 import {
   ActionButton,
@@ -46,6 +46,14 @@ interface MilestoneDraft {
   title: string;
   description: string;
   dueDate: string;
+}
+
+/** The body `POST /projects/{id}/milestones` takes. */
+interface MilestoneCreateBody {
+  title: string;
+  description: string;
+  due_date: string | null;
+  sort_order: number;
 }
 
 export interface ProjectScreenProps {
@@ -84,6 +92,26 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
   const editing: Milestone | "new" | null =
     editingId === "new" ? (canCreate ? "new" : null) : canEdit ? row : null;
   useCloseWhenReadOnly(readOnly, () => setEditingId(null));
+  /**
+   * What the one dialog is actually open on — the same expression it is drawn
+   * with (`target` below), named once so nothing else can drift from it.
+   *
+   * Not `editingId`. That is the **selection**, and it outlives the dialog: a
+   * refetch that withdraws `milestone.update` on the edited row closes the
+   * editor through `canEdit` above while `editingId` is still that row, and a
+   * create whose action the server stopped offering closes the same way with
+   * `editingId` still `"new"`. The compact shell is the one closure that also
+   * clears the selection; the other two leave it behind. A panel notice that
+   * excluded the dialog's outcomes on `editingId === null` was therefore
+   * excluding them for a dialog nobody could see — fail milestone 51's save,
+   * press Try again, let that 503's refetch withdraw the edit, and the second
+   * failure was filed and drawn nowhere.
+   */
+  const dialogTarget: Milestone | "new" | null = readOnly ? null : editing;
+  /** Is the editor on screen? Its patch reports in it while it is. */
+  const editOpen = dialogTarget !== null && dialogTarget !== "new";
+  /** Is the create form on screen? Its create reports in it while it is. */
+  const createOpen = dialogTarget === "new";
 
   /**
    * The milestone row as the **latest** read holds it, by id.
@@ -138,9 +166,14 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
    */
   const editedIdentity = {
     key: [...guardKeys.project(projectId), "milestone", editingId],
+    /* The project *and* the row, like every other entry on the panel notice
+       this write reports to once its dialog has closed — `toggle` and `remove`
+       below name theirs through `rowLabel` too, and a bare milestone title on
+       a list where every neighbour reads `project — row` has nothing to place
+       it against. The shell's outlived notice reads the same name. */
     label:
       typeof editingId === "number"
-        ? rows?.find((item) => item.id === editingId)?.title ?? `Milestone ${editingId}`
+        ? rowLabel(identity.label, rows?.find((item) => item.id === editingId)?.title ?? `Milestone ${editingId}`)
         : identity.label,
   };
 
@@ -220,26 +253,96 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
   });
 
   /**
-   * Every outcome the panel's two direct actions are still waiting on — one per
-   * milestone and operation.
+   * Which selection the one dialog is open on — the create's target as much as
+   * the project is.
    *
-   * Both hooks sit above every card and each holds a single `error`, so a notice
-   * about one write could only ever report the press made last: a failed Close
-   * on milestone 51 went the moment 52's Close was pressed, and a delete of 52
-   * that succeeded left nothing on screen for 51 at all. See `OutstandingWrite`.
-   * The dialog's own patch is in here too, but only once the dialog has gone:
-   * it reports in the editor while the editor is open — saying it twice would be
-   * the duplicate the documents panel avoids the same way — and the editor is
-   * closed by things that are not the person reading the sentence. The compact
-   * breakpoint closes it through `useCloseWhenReadOnly`, and a refusal can
-   * withdraw the very action it refused. Before this the explanation went with
-   * the dialog and the save was never reported anywhere, which is what the
-   * comment on `editedIdentity` has always claimed does not happen.
+   * A create names the collection it creates into, and that is still true; what
+   * it left out is that its completion acts on *this dialog*, which serves the
+   * edit of every milestone as well. The audit's repro: press Create milestone,
+   * leave the response hanging, let the compact breakpoint close the editor,
+   * widen the window again, open milestone 51 and start typing. The create was
+   * still in the generation it was pressed in, because the project never
+   * changed — so its `onSuccess`, which closes the dialog, closed 51's editor
+   * over the person's own draft, exactly as the symmetrical case closed the
+   * create dialog before `editedIdentity` named the edited row.
+   *
+   * `null` — no dialog at all — is read as *unchanged*, like every other absent
+   * selection: the breakpoint closure is not the person navigating, and a
+   * refusal that withdrew the action it refused closed this dialog itself.
+   * Pressing New milestone again is `"new"` once more, which is the same
+   * generation deliberately: the dialog it reopens is busy for as long as the
+   * first create is out (`pending` holds the fields read-only and refuses
+   * Save), so there is no second draft of a person's for a late answer to close.
+   */
+  const selection: number | "new" | null =
+    dialogTarget === null ? null : dialogTarget === "new" ? "new" : dialogTarget.id;
+
+  /**
+   * The create — the second write behind the one dialog, owned here beside the
+   * patch rather than inside `MilestoneDialog`.
+   *
+   * It used to live in the dialog, which drew its only notice. The dialog stays
+   * mounted when it closes (it takes `open`, it is not unmounted), so a create
+   * whose dialog closed on its own — the server stopped offering
+   * `milestone.create`, or the shell went compact — kept its failure in a hook
+   * nothing rendered: `WriteNoticeList` below is where that failure is read
+   * now, exactly as the patch's is, and only the screen can hand it there.
+   *
+   * The label stays the project's — a create has no row of its own to be named
+   * by, and this is what a notice on a screen it outlives calls it.
+   */
+  const create = useDeliveryWrite<MilestoneCreateBody, MilestoneOut>({
+    run: (body, ctx) => deliveryApi.createMilestone(projectId, body, { idempotencyKey: ctx.idempotencyKey }),
+    invalidate: () => projectReadKeys(projectId),
+    projectId,
+    /* The collection it creates into *and* the dialog it was pressed in — see
+       `selection`. This dialog is mounted for as long as the screen is, so a
+       draft typed under project 41 must not post against 42 or carry 41's
+       refusal onto it, and a create still out when the editor moves to a
+       milestone must not close that editor when it lands. */
+    identity: { key: [...identity.key, "milestone", selection], label: identity.label },
+    // `createAction` is the project record's own `milestone.create` as the last
+    // read left it, re-read on every render — so a withdrawal refuses the
+    // create *and* its retry here, not only the button above.
+    authority: () => createAction,
+    // A create guards nothing: there is no row yet for an `If-Match` to name.
+    guards: () => null,
+    blocked: readOnly,
+    onSuccess: () => setEditingId(null),
+  });
+
+  /* What holds the cards' controls: the three writes that act on a row. The
+     create is deliberately not in here — it never was, when it lived in the
+     dialog — so a create left hanging does not stop a person opening another
+     milestone's editor (review-3 pins that sequence). */
+  const pending = patch.pending || toggle.pending || remove.pending;
+
+  /**
+   * Every outcome this panel is still waiting on — one per milestone and
+   * operation.
+   *
+   * Both direct-action hooks sit above every card and each holds a single
+   * `error`, so a notice about one write could only ever report the press made
+   * last: a failed Close on milestone 51 went the moment 52's Close was pressed,
+   * and a delete of 52 that succeeded left nothing on screen for 51 at all. See
+   * `OutstandingWrite`.
+   *
+   * The dialog's two writes are in here too, each only while the dialog is
+   * **not actually showing it**: the patch reports in the editor while the
+   * editor is open and the create in the create form while that is open —
+   * saying it twice would be the duplicate the documents panel avoids the same
+   * way — and the dialog is closed by things that are not the person reading
+   * the sentence. The compact breakpoint closes it through
+   * `useCloseWhenReadOnly`, and a refusal can withdraw the very action it
+   * refused. The gate is `editOpen`/`createOpen` — what is *drawn* — and not
+   * the selection, because the withdrawal leaves the selection behind: see
+   * `dialogTarget`.
    */
   const outcomes = [
     ...toggle.outstanding,
     ...remove.outstanding,
-    ...(editingId === null ? patch.outstanding : []),
+    ...(editOpen ? [] : patch.outstanding),
+    ...(createOpen ? [] : create.outstanding),
   ].sort((a, b) => a.at - b.at);
 
   return (
@@ -270,7 +373,7 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
                     <MilestoneCard
                       milestone={milestone}
                       readOnly={readOnly}
-                      pending={patch.pending || toggle.pending || remove.pending}
+                      pending={pending}
                       onEdit={() => setEditingId(milestone.id)}
                       onToggle={() => void toggle.submit(milestone)}
                       onDelete={() => void remove.submit(milestone)}
@@ -283,22 +386,27 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
         />
         {/* A retry is a write: the compact shell takes its control, and so does
             a refetch that withdraws the action behind the row it would re-send.
-            One entry per milestone and operation, each naming its own card — the
-            dialog's own patch reports in the dialog, not here. */}
+            One entry per milestone and operation, each naming its own card —
+            the dialog's own writes report in the dialog while it is on screen,
+            and here once it is not. See `outcomes`. */}
         <WriteNoticeList
           outcomes={outcomes}
-          pending={patch.pending || toggle.pending || remove.pending}
+          /* Every write this list serves, the create included: a request is
+             out on this surface, so no Try again may start a second one. */
+          pending={pending || create.pending}
           readOnly={readOnly}
         />
       </Panel>
 
       {/* Gated on the shell, not only on the launch button: a dialog opened at
-          a desktop width keeps its Save control through a rotation otherwise. */}
+          a desktop width keeps its Save control through a rotation otherwise.
+          `dialogTarget` is that gate, named once above so the panel notice is
+          excluded on exactly what is drawn here. */}
       <MilestoneDialog
         projectId={projectId}
-        identity={identity}
-        target={readOnly ? null : editing}
+        target={dialogTarget}
         createAction={createAction}
+        create={create}
         readOnly={readOnly}
         // The list is where the edited row comes from, so the list's own read
         // answers both "is there still a refetch to wait for?" and "did it ever
@@ -367,12 +475,9 @@ function MilestoneCard({
 
 /** One dialog for both create and edit: the same fields, two different writes. */
 function MilestoneDialog({
-  projectId, identity, target, createAction, readOnly, refresh, onClose, onPatch, patchPending, patchError, onPatchRetry,
+  projectId, target, createAction, create, readOnly, refresh, onClose, onPatch, patchPending, patchError, onPatchRetry,
 }: {
   projectId: number;
-  /** The project a create creates into — the screen's own, passed down so the
-      two writes behind this one dialog answer for the same record. */
-  identity: WriteTarget;
   target: Milestone | "new" | null;
   /** `milestone.create`, as the latest read left it — the `ActionState` itself
       rather than a boolean, because the write hook re-asks it as each request
@@ -380,6 +485,9 @@ function MilestoneDialog({
       it; the create and its retry are refused on the same fact, so a press that
       raced the refetch sends nothing. */
   createAction: ActionState | undefined;
+  /** The create, owned by the screen so its outcome can be read on the panel
+      once this dialog has closed on its own — see `ProjectMilestones`. */
+  create: DeliveryWrite<MilestoneCreateBody, MilestoneOut>;
   /** The compact shell renders no write control, and a retry is a write. */
   readOnly: boolean;
   /** The milestone list read, as `draftRefresh()` — what bounds this wait. */
@@ -394,40 +502,6 @@ function MilestoneDialog({
 }) {
   const creating = target === "new";
   const existing = target !== null && target !== "new" ? target : null;
-
-  /**
-   * Which selection this one dialog is open on — the create's target as much as
-   * the project is.
-   *
-   * A create names the collection it creates into, and that is still true; what
-   * it left out is that its completion acts on *this dialog*, which serves the
-   * edit of every milestone as well. The audit's repro: press Create milestone,
-   * leave the response hanging, let the compact breakpoint close the editor,
-   * widen the window again, open milestone 51 and start typing. The create was
-   * still in the generation it was pressed in, because the project never
-   * changed — so its `onSuccess`, which is `onClose()`, closed 51's editor over
-   * the person's own draft, exactly as the symmetrical case closed the create
-   * dialog before `editedIdentity` named the edited row.
-   *
-   * `null` — no dialog at all — is read as *unchanged*, like every other absent
-   * selection: the breakpoint closure is not the person navigating, and a
-   * refusal that withdrew the action it refused closed this dialog itself.
-   * Pressing New milestone again is `"new"` once more, which is the same
-   * generation deliberately: the dialog it reopens is busy for as long as the
-   * first create is out (`pending` below holds the fields read-only and refuses
-   * Save), so there is no second draft of a person's for a late answer to close.
-   */
-  const selection: number | "new" | null = target === null ? null : creating ? "new" : existing?.id ?? null;
-  /**
-   * The create's own target: the project, and the dialog it belongs to.
-   *
-   * The label stays the project's — a create has no row of its own to be named
-   * by, and this is what a notice on a screen it outlives calls it.
-   */
-  const createIdentity: WriteTarget = {
-    key: [...identity.key, "milestone", selection],
-    label: identity.label,
-  };
 
   /**
    * The draft, seeded from the row being edited and pinned to the version that
@@ -460,26 +534,6 @@ function MilestoneDialog({
   });
   const { title, description, dueDate } = draft.fields;
   const set = (patch: Partial<MilestoneDraft>) => draft.setFields((prev) => ({ ...prev, ...patch }));
-
-  const create = useDeliveryWrite<{ title: string; description: string; due_date: string | null; sort_order: number }, MilestoneOut>({
-    run: (body, ctx) => deliveryApi.createMilestone(projectId, body, { idempotencyKey: ctx.idempotencyKey }),
-    invalidate: () => projectReadKeys(projectId),
-    projectId,
-    /* The collection it creates into *and* the dialog it was pressed in — see
-       `createIdentity`. This dialog is mounted for as long as the screen is, so
-       a draft typed under project 41 must not post against 42 or carry 41's
-       refusal onto it, and a create still out when the editor moves to a
-       milestone must not close that editor when it lands. */
-    identity: createIdentity,
-    // `createAction` is the project record's own `milestone.create` as the last
-    // read left it — the caller re-reads it on every render, so a withdrawal
-    // refuses the create *and* its retry here, not only the button above.
-    authority: () => createAction,
-    // A create guards nothing: there is no row yet for an `If-Match` to name.
-    guards: () => null,
-    blocked: readOnly,
-    onSuccess: () => onClose(),
-  });
 
   const canCreate = isActionLive(createAction) && !readOnly;
   const pending = creating ? create.pending : patchPending;

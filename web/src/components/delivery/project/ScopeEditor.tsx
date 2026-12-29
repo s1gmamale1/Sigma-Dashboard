@@ -297,7 +297,9 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
       )}
 
       <Dialog
-        open={intentLive && !readOnly}
+        /* `dialogOpen`, the one expression the panel notice above is excluded
+           on — passed rather than restated, so the two cannot drift apart. */
+        open={dialogOpen}
         title={
           intent?.kind === "baseline"
             ? "Set the scope baseline"

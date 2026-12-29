@@ -181,6 +181,15 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
   };
   const accepting = decidable(acceptingTaskId, "task.accept");
   const reopening = decidable(reopeningTaskId, "task.reopen");
+  /**
+   * Is each decision dialog actually on screen? The same expression it is drawn
+   * with, named once so the panel notice below cannot drift from it — and not
+   * the selection (`acceptingTaskId`), which outlives the dialog when a refetch
+   * withdraws the decision. No read-only gate here: this screen is usable on a
+   * phone (see the header), so the dialog is drawn wherever the row is live.
+   */
+  const acceptOpen = accepting !== null;
+  const reopenOpen = reopening !== null;
 
   /**
    * The decision surface's identity: which decision, on which row, named by the
@@ -266,8 +275,8 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
    * aimed at whichever row is selected now.
    */
   const outcomes = [
-    ...(accepting === null ? accept.outstanding : []),
-    ...(reopening === null ? reopen.outstanding : []),
+    ...(acceptOpen ? [] : accept.outstanding),
+    ...(reopenOpen ? [] : reopen.outstanding),
   ].sort((a, b) => a.at - b.at);
 
   /**
@@ -448,7 +457,7 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
           run — a retry is the same request once more, so it is refused on the
           same fact the confirm is. */}
       <AcceptDialog
-        open={accepting !== null}
+        open={acceptOpen}
         taskTitle={accepting?.task.title ?? ""}
         /* The row this decision is on; the queue serves many through one
            mounted dialog, and the held message is the dialog's own state. */
@@ -463,7 +472,7 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
         }}
       />
       <ReopenDialog
-        open={reopening !== null}
+        open={reopenOpen}
         taskTitle={reopening?.task.title ?? ""}
         identity={`${reopening?.project.id ?? "none"}:${reopening?.task.id ?? "none"}`}
         onClose={() => setReopeningTaskId(null)}

@@ -171,6 +171,21 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
   useEffect(() => {
     if (!offered) setDialog(null);
   }, [offered]);
+  /**
+   * Is each dialog actually on screen? The same expression each is drawn with,
+   * named once so the panel notices are excluded on exactly that.
+   *
+   * Not `dialog !== null`: that is the *selection*, and there are two windows
+   * in which it is set while nothing is drawn — the render between a withdrawal
+   * and the effect above clearing it, and the whole of `wait.waiting`, where a
+   * landed write of this screen's own (an archive pressed beside an open
+   * decision) holds every dialog shut until the record catches up. A notice
+   * excluded on the selection was silent for both, and the second one lasts as
+   * long as the refetch does.
+   */
+  const uploadOpen = dialog?.kind === "revision" && !held && offered;
+  const decisionOpen = dialog?.kind === "decision" && !held && offered;
+  const restoreOpen = dialog?.kind === "restore" && !held && offered;
 
   /**
    * The record every write on this screen is about, named as the header names
@@ -508,10 +523,13 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
 
             One notice per write path, each with its own held retry (a retry is
             the same request once more, so the callback cannot be another
-            write's), and each shown only while *no* dialog is open: while one is,
-            the message belongs in it, and rendering both would say it twice. */}
+            write's), and each shown only while the dialog that shows that same
+            write is not actually on screen: while it is, the message belongs in
+            it, and rendering both would say it twice. The gate is what is
+            *drawn* (`uploadOpen` and its siblings), not the selection — see
+            there for the two windows in which the two differ. */}
         <WriteNotice
-          error={dialog === null ? upload.error : null}
+          error={uploadOpen ? null : upload.error}
           onRetry={upload.canRetry ? upload.retry : undefined}
           pending={upload.pending}
           readOnly={readOnly}
@@ -519,7 +537,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
           describe={documentMessage}
         />
         <WriteNotice
-          error={dialog === null ? decide.error : null}
+          error={decisionOpen ? null : decide.error}
           onRetry={decide.canRetry ? decide.retry : undefined}
           pending={decide.pending}
           readOnly={readOnly}
@@ -527,7 +545,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
           describe={documentMessage}
         />
         <WriteNotice
-          error={dialog === null ? restore.error : null}
+          error={restoreOpen ? null : restore.error}
           onRetry={restore.canRetry ? restore.retry : undefined}
           pending={restore.pending}
           readOnly={readOnly}
@@ -580,7 +598,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
       </Panel>
 
       <UploadDialog
-        open={dialog?.kind === "revision" && !held && offered}
+        open={uploadOpen}
         mode="revision"
         documentTitle={record?.title}
         limits={limits}
@@ -597,7 +615,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
       />
 
       <DecisionDialog
-        open={dialog?.kind === "decision" && !held && offered}
+        open={decisionOpen}
         decision={dialog?.kind === "decision" ? dialog.decision : "approved"}
         revisionNo={dialog?.kind === "decision" ? dialog.revision.revision_no : 0}
         maxNoteBytes={limits?.max_note_bytes ?? null}
@@ -617,7 +635,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
       />
 
       <RestoreDialog
-        open={dialog?.kind === "restore" && !held && offered}
+        open={restoreOpen}
         revisionNo={dialog?.kind === "restore" ? dialog.revision.revision_no : 0}
         nextRevisionNo={(record?.latest_revision_no ?? 0) + 1}
         maxNoteBytes={limits?.max_note_bytes ?? null}

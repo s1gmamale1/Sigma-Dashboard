@@ -15,7 +15,7 @@ import { deliveryApi, guardKeys, projectReadKeys, useDeliveryWrite, useVersionFl
 import type { ProjectDetail, ProjectOut, ProjectPatch } from "../../../lib/deliveryApi";
 import { Dialog, DraftConflict, DraftWaiting, isActionLive, useMobileReadOnly, usePinnedDraft } from "../shared";
 import type { DraftRefresh } from "../shared";
-import { WriteNotice } from "./parts";
+import { WriteNotice, WriteNoticeList } from "./parts";
 
 /** What this dialog holds: the two fields `PATCH /projects/{id}` takes here. */
 interface ProjectDraft {
@@ -115,6 +115,7 @@ export function ProjectEditDialog({ open, project, version, refresh, onClose }: 
   const blocked = patch.pending || !authorized || draft.waiting;
 
   return (
+    <>
     <Dialog
       open={open}
       title="Edit project"
@@ -198,5 +199,20 @@ export function ProjectEditDialog({ open, project, version, refresh, onClose }: 
         />
       </form>
     </Dialog>
+    {/* Where the patch's outcome lives once this dialog has closed on its own.
+        The workspace keeps this component mounted and drives `open`, closing
+        it on the compact breakpoint and on a refetch that withdraws
+        `project.update` — the one a failed save's own refetch is most likely
+        to bring back. Closing leaves the hook's identity unchanged (same
+        project), so the failure is not routed to the shell's outlived notice
+        either; it was filed and drawn nowhere. The shared panel list, always
+        mounted and out of flow while empty, carries it while the dialog is
+        not actually on screen. */}
+    <WriteNoticeList
+      outcomes={open ? [] : patch.outstanding}
+      pending={patch.pending}
+      readOnly={readOnly}
+    />
+    </>
   );
 }

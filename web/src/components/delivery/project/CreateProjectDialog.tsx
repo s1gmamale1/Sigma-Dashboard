@@ -14,7 +14,7 @@ import { useNavigate } from "react-router-dom";
 import { deliveryApi, deliveryKeys, useDeliveryWrite } from "../../../lib/deliveryApi";
 import type { ActionState, ProjectCreate, ProjectOut } from "../../../lib/deliveryApi";
 import { Dialog, isActionLive, useMobileReadOnly } from "../shared";
-import { WriteNotice } from "./parts";
+import { WriteNotice, WriteNoticeList } from "./parts";
 
 export interface CreateProjectDialogProps {
   open: boolean;
@@ -75,6 +75,7 @@ export function CreateProjectDialog({ open, action, onClose }: CreateProjectDial
   };
 
   return (
+    <>
     <Dialog
       open={open}
       title="New project"
@@ -128,5 +129,20 @@ export function CreateProjectDialog({ open, action, onClose }: CreateProjectDial
         />
       </form>
     </Dialog>
+    {/* Where the create's outcome lives once this dialog has closed on its
+        own. The portfolio keeps this component mounted and drives `open`, and
+        it closes the dialog on things that are not the person reading the
+        sentence — the compact breakpoint, and a refetch that withdraws
+        `project.create`, which a failed create's own refetch is the one most
+        likely to bring back. The hook is this component's, so only this
+        component can hand the failure to a notice that is still drawn: the
+        shared panel list, always mounted and out of flow while empty, with
+        the outcomes only while the dialog is not actually on screen. */}
+    <WriteNoticeList
+      outcomes={open ? [] : create.outstanding}
+      pending={create.pending}
+      readOnly={readOnly}
+    />
+    </>
   );
 }

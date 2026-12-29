@@ -192,6 +192,10 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
      carry a reason the way `ActionButton` does, so it fails closed instead. */
   const canUpload = isActionLive(uploadAction);
   const canRemove = icon !== null && isActionLive(icon.allowed_actions?.["icon.delete"]);
+  /** Are the icon's write controls offered at all on this shell, by this read? */
+  const controlsOffered = !readOnly && (canUpload || canRemove);
+  /** Is the disclosure actually showing them? The expression it is drawn with. */
+  const controlsOpen = open && controlsOffered;
 
   return (
     <div className="delivery-icon">
@@ -213,18 +217,29 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
           </span>
         )}
       </div>
-      {readOnly || !(canUpload || canRemove) ? null : (
-        <>
-          <button
-            type="button"
-            className="action action--quiet delivery-icon__toggle"
-            aria-expanded={open}
-            onClick={() => setOpen((was) => !was)}
-          >
-            Project icon
-          </button>
-          {open ? (
-            <div className="delivery-icon__controls">
+      {controlsOffered ? (
+        <button
+          type="button"
+          className="action action--quiet delivery-icon__toggle"
+          aria-expanded={open}
+          onClick={() => setOpen((was) => !was)}
+        >
+          Project icon
+        </button>
+      ) : null}
+      {/* The disclosure's row — and, whenever a press is still waiting on an
+          answer, the row that answer is read in. The notice used to live only
+          inside the open disclosure, which is hidden by things that are not the
+          person reading it: the compact shell, and a refetch that withdraws
+          both icon actions — the fact a failed upload's own refetch is the one
+          most likely to bring back. Fail an upload, press Try again, let the
+          503's refetch take `icon.upload`, and the second failure was filed and
+          drawn nowhere. The row stays for as long as an outcome does; the
+          controls inside it still follow the disclosure. */}
+      {controlsOpen || outcomes.length > 0 ? (
+        <div className="delivery-icon__controls">
+          {controlsOpen ? (
+            <>
               {canUpload ? (
                 <>
                   {/* The file input itself stays — it is the accessible control
@@ -262,20 +277,22 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
                 </ActionButton>
               ) : null}
               {hint ? <p className="support" role="status">{hint}</p> : null}
-              {/* Each outcome keeps its own sentence and its own retry. The
-                  message used to come from `upload.error ?? remove.error` while
-                  the retry came from the write that was started, so the two
-                  disagreed: a failed upload followed by a failed delete showed
-                  the upload's sentence over the delete's Try again. */}
-              <WriteNoticeList
-                outcomes={outcomes}
-                pending={upload.pending || remove.pending}
-                readOnly={readOnly}
-              />
-            </div>
+            </>
           ) : null}
-        </>
-      )}
+          {/* Each outcome keeps its own sentence and its own retry. The
+              message used to come from `upload.error ?? remove.error` while
+              the retry came from the write that was started, so the two
+              disagreed: a failed upload followed by a failed delete showed
+              the upload's sentence over the delete's Try again. A retry is a
+              write: `readOnly` keeps the sentence and drops the control, and
+              each entry's own live authority does the same. */}
+          <WriteNoticeList
+            outcomes={outcomes}
+            pending={upload.pending || remove.pending}
+            readOnly={readOnly}
+          />
+        </div>
+      ) : null}
     </div>
   );
 }
