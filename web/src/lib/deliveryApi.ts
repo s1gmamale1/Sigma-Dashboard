@@ -1353,7 +1353,14 @@ export interface DeliveryWrite<V, T> {
  * - `Idempotency-Key` is minted per **intent**. A retry after a timeout, a
  *   dropped connection or a 5xx re-sends the same key, so a write that did land
  *   replays its stored receipt instead of writing twice; a new `submit()` is a
- *   new intent and mints a new key.
+ *   new intent and mints a new key. The key is bound to the object it was
+ *   minted against, because both live in the same `WriteIntent` and only ever
+ *   travel together: the call that carries a key is the one captured with it,
+ *   closed over the record the press was drawn on. So a key minted for document
+ *   41 cannot go out on 42 even when the screen has moved there — the retry
+ *   re-sends 41's request, keyed and `If-Match`ed for 41, and 42's own first
+ *   press is a new intent under a new key. Were the two ever recombined the
+ *   server would answer 42's archive out of 41's stored receipt.
  * - `If-Match` comes from the caller, because only the screen knows which object
  *   the route guards — 412 and 428 are reported, never worked around, and both
  *   refetch the affected reads so the person sees the row as it now is.
@@ -1383,6 +1390,27 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
    * is the same request once more, about the same row of the same project.
    */
   const intentRef = useRef<WriteIntent<V, T> | null>(null);
+  /**
+   * Which episode of this hook's life the state on screen belongs to.
+   *
+   * Nothing aborts a write — `call` chains only React Query's own signal, and a
+   * POST that has left the browser is a request the server may still be acting
+   * on, so cancelling it would be a lie about what happened. One component
+   * serves every `/projects/:projectId/documents/:documentId`, so moving
+   * between two records is a prop change, not a remount: the screen resets its
+   * writes during the render that first sees the new id, and the request
+   * pressed on the old one is still in flight. Published afterwards it put that
+   * record's refusal — and, with it, a "Try again" for an intent minted against
+   * document 41's version under 41's `Idempotency-Key` — on top of document 42.
+   *
+   * `reset()` opens a new generation; a request carries the one it started in
+   * and may only publish into that one. Deliberately the *display* alone: the
+   * refusal handling, the version floor and the invalidation all describe the
+   * object the request named, which is still a fact however far the screen has
+   * since navigated — the same rule the documents binary read's generation
+   * keeps.
+   */
+  const generationRef = useRef(0);
   // Read through refs so `submit` stays stable across renders: a control that
   // holds focus while pending must not be re-created mid-press.
   const runRef = useRef(run);
@@ -1463,6 +1491,11 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
       }
       pendingRef.current = true;
       intentRef.current = intent;
+      // Captured as the request goes out, not read back at the end: that is the
+      // whole point — by the time it settles, `generationRef` may belong to the
+      // record that replaced this one.
+      const generation = generationRef.current;
+      const superseded = () => generation !== generationRef.current;
       setStatus("pending");
       setError(null);
       try {
@@ -1482,6 +1515,18 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
         if (guarded) {
           raiseVersionFloor(floors, scope, guarded, response.version ?? bodyVersion(response.data));
         }
+        /**
+         * A write that landed after its screen moved on still moved the row, so
+         * the floor above and the invalidation below stand. What does not is
+         * anything the replacing record would wear: `data`, a `success` status,
+         * and `onSuccess` — which closes a dialog, clears a form or navigates,
+         * each about the record this request was pressed on and none of them
+         * about the one on screen.
+         */
+        if (superseded()) {
+          refetch(affected?.(vars, response.data) ?? []);
+          return result;
+        }
         setData(response.data);
         setStatus("success");
         refetch(affected?.(vars, response.data) ?? []);
@@ -1492,8 +1537,15 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
           cause instanceof ApiError
             ? cause
             : new ApiError("The write could not be completed.", { status: 0, code: "network_error" });
-        setError(apiError);
-        setStatus("error");
+        // Only into the generation that asked. A refusal of the write pressed on
+        // document 41 is not a sentence about document 42, and a Try again drawn
+        // from it offers 42's reader a re-send of 41's request — 41's version,
+        // under 41's key — which is not a press 42's screen may invite.
+        // Everything below still runs: see `generationRef`.
+        if (!superseded()) {
+          setError(apiError);
+          setStatus("error");
+        }
         // A refusal is not an ordinary error: a 401 ends the session every
         // cached record was read under, the password-change 403 is about the
         // account, and a 403/404 refuses the object this write named. Each one
@@ -1565,6 +1617,9 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
   }, [perform]);
 
   const reset = useCallback(() => {
+    // Whatever is already in flight belongs to the state being cleared, so it
+    // loses its right to publish here — see `generationRef`.
+    generationRef.current += 1;
     intentRef.current = null;
     setStatus("idle");
     setError(null);

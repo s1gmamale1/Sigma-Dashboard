@@ -250,10 +250,27 @@ export function WriteNotice({ error, onRetry, pending = false, readOnly = false,
    * settles — it is the request it always was — it simply has nowhere to
    * report, which is the same rule the binary read's generation keeps.
    */
+  /**
+   * Which retry `retrying` is about.
+   *
+   * Clearing the flag was only half of dropping the pair: the *completion* of
+   * the retry started on the old record was still live, and it clears whatever
+   * `retrying` it finds. Start A's retry, move to B, start B's retry, then let
+   * A settle, and B's own message and Try again vanish under it — with the
+   * keyboard on that button, focus parked on an empty notice, until B's own
+   * answer brought them back.
+   *
+   * So the flag is raised per retry and lowered only by the retry that raised
+   * it. Bumped on an identity change for the same reason the pair is dropped
+   * there: the request already out is the request it always was, it simply has
+   * nowhere to report any more.
+   */
+  const run = useRef(0);
   const [shownFor, setShownFor] = useState(identity);
   if (shownFor !== identity) {
     setShownFor(identity);
     held.current = null;
+    run.current += 1;
     setRetrying(false);
   }
   if (detail) held.current = { detail, retry: onRetry };
@@ -262,8 +279,11 @@ export function WriteNotice({ error, onRetry, pending = false, readOnly = false,
 
   const again = () => {
     if (retrying || pending || readOnly || !retry) return;
+    const mine = (run.current += 1);
     setRetrying(true);
-    void Promise.resolve(retry()).finally(() => setRetrying(false));
+    void Promise.resolve(retry()).finally(() => {
+      if (run.current === mine) setRetrying(false);
+    });
   };
 
   /**
