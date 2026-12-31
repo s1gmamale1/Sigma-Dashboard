@@ -23,114 +23,111 @@
  *    or hides the disclosure, or removes the row's control. The refetch a failed
  *    write performs is the most likely place for this to arrive, so it is the
  *    *common* case rather than the exotic one.
- *  - **a component unmount / early return** — the host is not rendered at all:
- *    `editing && live.update ? <EditTaskDialog/> : null` on the task record,
- *    `record ? <ProjectEditDialog/> : null` on the workspace shell,
- *    `if (!authorized) return null` in `AddMemberForm`.
+ *  - **a component unmount / early return** — the host is not rendered at all.
+ *    Three unmounts a *render* performs (`editing && live.update ?
+ *    <EditTaskDialog/> : null` on the task record, `record ?
+ *    <ProjectEditDialog/> : null` on the workspace shell, `if (!authorized)
+ *    return null` in `AddMemberForm`) and, on **every** screen in the area, the
+ *    one a navigation performs: leaving the tab, the record, the queue or the
+ *    portfolio takes its hooks off the tree. That last one is a removal route in
+ *    its own right even where walking to a *sibling record* is only a prop
+ *    change — "one mounted component serves every `:projectId`" answers where
+ *    the person goes *sideways*, and says nothing about where they go *out*. An
+ *    unmount is also the one removal a generation cannot see, which is why
+ *    `superseded()` folds a `mountedRef` in beside it.
  *  - **a route change** — one mounted component serves every `:projectId` and
  *    every `:taskId`, so walking to a sibling is a prop change; the write that
  *    is still out belongs to the record it named, not to the one on screen.
  *    Its answer goes to the shell's `OutlivedWriteNotices`.
  *
- * ## The matrix: every write operation × every removal route it has
+ * ## The matrix: every write hook × every removal route it has
  *
- * One row per *write operation*, not per screen — a surface's operations do not
- * share a removal route (the milestone dialog's patch closes on a withdrawn
- * `milestone.update`; the card's Close/Reopen beside it has no dialog at all).
+ * One row per **write hook** — per `useDeliveryWrite` call — not per screen and
+ * not per permission. The hook is what carries an identity, a generation, a
+ * `mountedRef`, a held subject and a name resolved as the request goes out, and
+ * those are the things a removal is about; two writes on one surface share none
+ * of them. Where one hook serves two *opposite* actions (`task.commit` /
+ * `task.uncommit`, `document.archive` / `document.unarchive`,
+ * `revision.approve` / `revision.reject`) the removal columns need one case for
+ * the pair and the **withdrawal** column needs one each, because the intent is
+ * what picks the action `authority` reads — `×2` marks those. The milestone
+ * card's Close and Reopen are not such a pair: both directions are
+ * `milestone.update`, one permission, so one withdrawal case covers them.
+ *
  * `—` is an inapplicable cell and the reason is stated; every applicable cell
- * below has a case.
+ * below has a case that presses it.
  *
- * | operation (surface)            | close | withdrawal | unmount | route | retry |
- * | ------------------------------ | ----- | ---------- | ------- | ----- | ----- |
- * | milestone.update, dialog       | ✓     | ✓          | —¹      | ✓     | ✓     |
- * | milestone.create               | ✓     | ✓          | —¹      | ✓     | —⁸    |
- * | milestone.update, card toggle  | —²    | ✓          | —¹      | —³    | —⁸    |
- * | milestone.delete, card         | —²    | ✓          | —¹      | —³    | —⁸    |
- * | task.accept, board             | ✓     | ✓          | —¹      | —³    | ✓     |
- * | task.reopen, board             | ✓⁴    | ✓          | —¹      | —³    | —⁸    |
- * | task.create, board             | ✓ ×2⁵ | ✓          | —¹      | ✓     | —⁸    |
- * | task.update (status), card     | —²    | ✓          | —¹      | —³    | —⁸    |
- * | task.submit, card              | —²    | ✓          | —¹      | —³    | —⁸    |
- * | task.accept, record            | ✓     | ✓          | —¹      | ✓     | —⁸    |
- * | task.reopen, record            | ✓⁴    | ✓          | —¹      | —³    | —⁸    |
- * | task.submit, record            | —²    | ✓          | —¹      | —³    | —⁸    |
- * | task.update, record editor     | ✓     | ✓ = unmount⁶       | —³    | —⁸    |
- * | task.uncommit, record          | ✓⁴    | ✓          | —¹      | —³    | —⁸    |
- * | task.accept, reviews queue     | ✓     | ✓          | ✓⁷      | —⁷    | —⁸    |
- * | task.reopen, reviews queue     | ✓⁴    | ✓          | —⁷      | —⁷    | —⁸    |
- * | task.commit, scope editor      | ✓     | ✓          | —¹      | ✓     | ✓     |
- * | scope.baseline_set             | ✓     | ✓          | —¹      | —³    | —⁸    |
- * | member.update, row             | —²    | ✓          | —¹      | ✓     | —⁸    |
- * | member.delete, row             | —²    | ✓          | —¹      | —³    | —⁸    |
- * | member.add (G4)                | —²    | **fails**  | **fails** | —³ | —⁸    |
- * | icon.delete                    | ✓     | ✓          | —¹      | ✓     | —⁸    |
- * | icon.upload                    | ✓⁴    | ✓          | —¹      | —³    | —⁸    |
- * | project.update                 | ✓ ×2  | ✓          | ✓       | ✓⁹    | —⁸    |
- * | project.create                 | ✓     | ✓          | ✓¹⁰     | —¹⁰   | —⁸    |
- * | document.create                | ✓     | ✓          | —¹      | ✓     | ✓     |
- * | document.archive, row          | —²    | ✓          | —¹      | —³    | —⁸    |
- * | document.archive, record       | —²    | ✓          | —¹      | ✓     | —⁸    |
- * | document.unarchive, record     | —²    | ✓          | —¹      | —³    | —⁸    |
- * | document.upload_revision       | ✓     | ✓⁴        | —¹      | —³    | —⁸    |
- * | revision.approve               | ✓     | ✓          | —¹      | —³    | —⁸    |
- * | revision.restore               | ✓     | ✓⁴        | —¹      | —³    | —⁸    |
+ * | write hook (surface)                  | close | withdrawal | unmount | route | retry |
+ * | ------------------------------------- | ----- | ---------- | ------- | ----- | ----- |
+ * | milestone.update — editor save        | ✓     | ✓          | ✓       | ✓     | ✓     |
+ * | milestone.create                      | ✓     | ✓          | ✓       | ✓     | —⁵    |
+ * | milestone.update — card Close/Reopen   | —¹    | ✓          | ✓       | ✓     | —⁵    |
+ * | milestone.delete — card               | —¹    | ✓          | ✓       | ✓     | —⁵    |
+ * | task.accept — board                   | ✓     | ✓          | ✓       | ✓     | ✓     |
+ * | task.reopen — board                   | ✓     | ✓          | ✓       | ✓     | —⁵    |
+ * | task.create — board                   | ✓ ×2³ | ✓          | ✓       | ✓     | —⁵    |
+ * | task.update — board card status       | —¹    | ✓          | ✓       | ✓     | —⁵    |
+ * | task.submit — board card              | —¹    | ✓          | ✓       | ✓     | —⁵    |
+ * | task.accept — task record             | ✓     | ✓          | ✓       | ✓     | —⁵    |
+ * | task.reopen — task record             | ✓     | ✓          | ✓       | ✓     | —⁵    |
+ * | task.submit — task record             | —¹    | ✓          | ✓       | ✓     | —⁵    |
+ * | task.update — record editor           | ✓     | ✓⁴         | ✓       | ✓     | —⁵    |
+ * | task.commit/uncommit — record         | ✓     | ✓ ×2²      | ✓       | ✓     | —⁵    |
+ * | task.accept — reviews queue           | ✓     | ✓          | ✓       | —⁶    | —⁵    |
+ * | task.reopen — reviews queue           | ✓     | ✓          | ✓       | —⁶    | —⁵    |
+ * | task.commit/uncommit — scope editor   | ✓     | ✓ ×2²      | ✓       | ✓     | ✓     |
+ * | scope.baseline_set — scope editor     | ✓     | ✓          | ✓       | ✓     | —⁵    |
+ * | member.update — row                   | —¹    | ✓          | ✓       | ✓     | —⁵    |
+ * | member.delete — row                   | —¹    | ✓          | ✓       | ✓     | —⁵    |
+ * | member.add (G4)                       | —¹    | **fails**  | **fails**⁷ | —⁷ | —⁵    |
+ * | icon.delete                           | ✓     | ✓          | ✓       | ✓     | —⁵    |
+ * | icon.upload                           | ✓     | ✓          | ✓       | ✓     | —⁵    |
+ * | project.update                        | ✓ ×2  | ✓          | ✓       | ✓     | —⁵    |
+ * | project.create                        | ✓     | ✓          | ✓       | —⁸    | —⁵    |
+ * | document.create                       | ✓     | ✓          | ✓       | ✓     | ✓     |
+ * | document.archive/unarchive — list row | —¹    | ✓ ×2²      | ✓       | ✓     | —⁵    |
+ * | document.upload_revision — record     | ✓     | ✓          | ✓       | ✓     | —⁵    |
+ * | revision.approve/reject — record      | ✓ ×2² | ✓ ×2²      | ✓ ×2²   | ✓ ×2² | —⁵    |
+ * | revision.restore — record             | ✓     | ✓          | ✓       | ✓     | —⁵    |
+ * | document.archive/unarchive — record   | —¹    | ✓ ×2²      | ✓       | ✓     | —⁵    |
  *
- * ¹ The host is a `Dialog` the screen keeps **mounted** and drives with `open`,
- *   or a panel that is the screen itself. Nothing unmounts it short of leaving
- *   the route — and where leaving the route is a *prop* change on one mounted
- *   component (every `:projectId` and `:taskId` screen) that is the route-change
- *   column, not this one. The three unmounts a *render* performs are the task
- *   record's editor (`editing && live.update ? … : null`), the workspace's
- *   `record ? <ProjectEditDialog/> : null` and `AddMemberForm`'s
- *   `if (!authorized) return null`; the two screens with no record in their route
- *   at all — the reviews queue and the portfolio — are unmounted by the
- *   navigation itself, and those are the ⁷ and ¹⁰ cells. All five have a case.
- * ² There is no dialog and so nothing to close: the press **is** the selection,
- *   made straight from the row. Its notice is a sibling of the table.
- * ³ A route change is a *prop* change on one mounted component, so it is the
- *   same mechanism for every write on that component: the identity moves and the
- *   answer goes to the shell's outlived notice. It is exercised once per
- *   component rather than once per operation — and every component in this area
- *   that a route change reaches now has its case: milestones ×2, the board, the
- *   task record, the scope editor, the members panel, the icon panel, the
- *   documents list, the document record and the project editor.
- * ⁴ The cell's mechanism is **shared** with the sibling operation above it: the
- *   three documents dialogs close through one `setDialog(null)` and are
- *   withdrawn through one `offered` predicate; a board's or a record's Accept and
- *   Reopen clear one selection each and nothing else (`setAcceptingId(null)`
- *   beside `setReopeningId(null)` — neither touches its write), and both are
- *   withdrawn on the same `isActionLive` shape; the icon panel has one disclosure
- *   for both of its writes. The cell is driven **anyway** now rather than read off
- *   the sibling's case: sharing an expression today is not a property the next
- *   round preserves, each of these writes is its own hook with its own held
- *   subject and name, and `offered` resolves a *different* action per dialog —
- *   so a cell nobody presses is a cell that can stop being true quietly. The
- *   footnote records why the pair is one mechanism, not why one half is untested.
- * ⁵ Two closures, because the create's `open` expression has two causes and only
- *   one of them is a permission: the compact-shell narrowing (the route this
- *   create was first reported on) and the person's own Cancel. The withdrawal
- *   beside them is now the permission itself — `task.create` is read off the
- *   **project** record, so the refetch that withdraws it is the project's, not
- *   the board's, which is why standing on the breakpoint was not the same claim.
- * ⁶ The record editor's withdrawal *is* its unmount — one cell, one case.
- * ⁷ The reviews queue is cross-project and has no record in its route, so there
- *   is no sibling to walk to and no identity that can move while the screen
- *   stays mounted — that is the empty *route* cell, and it is not the whole
- *   question. **Leaving** the queue takes the screen off the tree, and an unmount
- *   is the one removal a generation cannot see (`superseded()` folds in a
- *   `mountedRef` for it), so the queue's removal route is the unmount cell: one
- *   case on the Accept, shared with the Reopen beside it for the reason in ⁴.
- * ⁸ A retry re-enters the same publish path as the press (`perform`), so the
+ * ¹ There is no dialog and so nothing to close: the press **is** the selection,
+ *   made straight from the row or the action strip. Its notice is a sibling of
+ *   the table.
+ * ² `×2`: one hook, two opposite actions — see above. The decision hook is `×2`
+ *   in all four columns rather than two, because which decision it is sits in
+ *   its identity key (approve r3 → reject r3 is a *move*, which is what stops
+ *   Reject inheriting Approve's sentence under a Try again that would re-send
+ *   `{decision: "approved"}`), so each decision is its own episode and neither
+ *   column may be read off the other.
+ * ³ Two closures on `task.create`, because its `open` expression has two causes
+ *   and only one of them is a permission: the compact-shell narrowing (the route
+ *   this create was first reported on) and the person's own Cancel. The
+ *   withdrawal beside them is the permission itself — `task.create` is read off
+ *   the **project** record, so the refetch that withdraws it is the project's,
+ *   not the board's.
+ * ⁴ The record's editor is the one dialog a *render* unmounts (`editing &&
+ *   live.update ? … : null`), so its withdrawal and that unmount are the same
+ *   event. The unmount column here is the other one: leaving the record.
+ * ⁵ A retry re-enters the same publish path as the press (`perform`), so the
  *   second failure is lost exactly where the first would be. It is exercised on
- *   four operations rather than all thirty — see below — and those four cover
- *   each of the three notice hosts the area has.
- * ⁹ Its unmount case is the route change: the workspace renders this dialog
- *   `record ? … : null`, so a walk whose read has not answered unmounts it.
- * ¹⁰ `CreateProjectDialog` writes into the one collection this app has: there is
- *   no second portfolio for its identity to move to, which is why that hook's
- *   identity never changes and the *route* cell is empty. Leaving the portfolio
- *   with a create still out is a different removal — the screen unmounts, which
- *   is the ⁷ mechanism — and it has its own case in the unmount cell.
+ *   four operations rather than all thirty-one — see below — and those four
+ *   cover each of the three notice hosts the area has.
+ * ⁶ The reviews queue is cross-project and has **no record in its route**, so
+ *   there is no sibling to walk to and no identity that can move while the
+ *   screen stays mounted. That is the empty *route* cell, and it is not the
+ *   whole question: leaving the queue takes the screen off the tree, and both of
+ *   its hooks press that cell.
+ * ⁷ `AddMemberForm` early-returns `null` the moment `member.add` is withdrawn
+ *   and its `WriteNotice` is *inside* that return, so for this one hook the
+ *   withdrawal and the unmount are the same event — and every other removal
+ *   erases the sentence by the same mechanism. That is G4, below: one marker for
+ *   the class rather than four copies of one failure. Its route cell is empty for
+ *   the same reason the failure is: there is nothing left to publish from.
+ * ⁸ `CreateProjectDialog` writes into the one collection this app has, so there
+ *   is no second portfolio for its identity to move to and the *route* cell is
+ *   empty. Leaving the portfolio with a create still out is a different removal,
+ *   and it has its own case in the unmount cell.
  *
  * ## Retries are presses too
  *
@@ -190,14 +187,14 @@
  *    and not the unmount one: a person who presses Accept on the reviews queue
  *    and then opens a project, or starts a project create and then leaves the
  *    portfolio, takes the hook off the tree. Both screens have their unmount case
- *    now (footnotes ⁷ and ¹⁰).
+ *    now — the reviews queue's and the portfolio's unmount cells.
  *  - **A shared mechanism is still two cells.** Seven cells read their result off
  *    the sibling operation above them — the board's and the record's Reopen, the
  *    record's scope change, the queue's Reopen, the icon upload, and the
  *    documents upload and restore withdrawals. The reasoning was right about
  *    today's code; it is not a property the next round preserves, and `offered`
  *    resolves a different action for each of the three documents dialogs. Each is
- *    a press now (footnote ⁴).
+ *    a press now, and in this round's table each is a row of its own.
  *  - **A surface was missing outright.** The record's own **Submit for review**
  *    is a sixth write on that screen, pressed from its action row with no dialog
  *    — `task.submit` was in the table only as the *board card's* press, which is
@@ -206,19 +203,77 @@
  * All ten pass against the sources as this round found them (`24e3703`): forward
  * guards again, which is what a completed matrix is mostly made of.
  *
- * ## What "named" means here, and the two assertions
+ * ## And the round that finished the counting
+ *
+ * The reading above was still applied one `—` at a time. Three rules replace it,
+ * and between them they turned 71 cases into 123:
+ *
+ *  - **A row is a hook, not an operation.** Where two writes on one surface were
+ *    "the same mechanism", they were two `useDeliveryWrite` calls with two
+ *    identities, two held subjects and two resolved names — the baseline beside
+ *    the scope editor's commit, the icon upload beside its removal, each of the
+ *    document record's four writes beside its archive, both milestone card
+ *    presses, both members-panel presses, four of the board's five writes and
+ *    four of the record's five. Every one of them now presses its own route and
+ *    unmount cell.
+ *  - **Leaving is an unmount, everywhere.** The old table's `—¹` ("a dialog it keeps
+ *    mounted; nothing unmounts it short of leaving the route, and leaving the
+ *    route is a prop change") was true of a walk *sideways* and silent about a
+ *    walk *out*. Going from Milestones to Work, or off a task record, or out of
+ *    the Documents tab, takes the hooks off the tree — the one removal a
+ *    generation cannot see. Every hook in the table now has that case.
+ *  - **A direction is a permission.** One hook serving two opposite actions picks
+ *    which one `authority` reads from the intent, so the withdrawal column owes
+ *    each direction a case even though the removal columns do not. Three were
+ *    missing and are now pressed: `task.commit` on the record, `task.uncommit` on
+ *    the scope editor, and `document.unarchive` on a list row. `revision.reject`
+ *    was absent from the table altogether.
+ *
+ * These pass against the sources as this round found them (`7a47751`) — forward
+ * guards, like the last two rounds' cells. What they guard is proved by
+ * disabling the two halves of `superseded()` one at a time, in a throwaway
+ * working copy restored and sha-compared afterwards:
+ *
+ *  - drop the **generation** term (`generation !== generationRef.current`) and
+ *    exactly the 28 route cases go red, each reporting "shell notices: (none)";
+ *  - drop the **`mountedRef`** term and exactly the 31 unmount cases go red.
+ *
+ * Nothing else moves in either run, which is also how the two columns are told
+ * apart. Under the older assertion the first of those breaks left three route
+ * cases *passing* — the member-update, the icon removal and the documents
+ * create — because the failure was filed into the panel notice of the screen
+ * that had replaced the one it was pressed on, and "named somewhere on screen"
+ * accepted it. That is review 4's second finding, and it is why
+ * `outlivedInShell` exists.
+ *
+ * ## What "named" means here, and the three assertions
  *
  * Where a surface files **per-target** outcomes — every `WriteNoticeList`, and
  * the shell's outlived notice — the record's own name is drawn in the notice,
  * so `namedInNotice` asserts the sentence and the name are in the *same* host.
- * That is the strict form and most cases use it.
+ * That is the form for a removal the screen **survives**: a closed dialog, a
+ * withdrawn control. The panel notice beside them is the right answer, and so is
+ * the shell's if a surface chose to publish there, so any of the three naming
+ * hosts satisfies it.
  *
  * Where the notice is a single `WriteNotice` drawn **in place** on a screen that
- * is about one record (the task record's submit/update/scope lines), it renders
- * no name of its own, by design: the region it sits in is the record. Those
- * cases use `namedInRegion`, which asserts the sentence is inside that region
- * and the region names the record. Saying so is part of the finding: it is a
- * weaker claim, and it is the honest one for that shape.
+ * is about one record (the task record's submit/update/scope lines, the document
+ * record's archive), it renders no name of its own, by design: the region it
+ * sits in is the record. Those cases use `namedInRegion`, which asserts the
+ * sentence is inside that region and the region names the record. Saying so is
+ * part of the finding: it is a weaker claim, and it is the honest one for that
+ * shape.
+ *
+ * Where the removal takes the **host itself** away — every route change and
+ * every unmount — neither of those will do, and `outlivedInShell` is the only
+ * assertion used. "Somewhere on screen" is exactly what a broken build can still
+ * satisfy: with the hook's generation comparison disabled, a failure pressed on
+ * project 41 was simply filed into the panel notice of the screen now showing
+ * project 42, and the route cases found their sentence there and passed. So the
+ * strict form names the host (`.outlived__item`) and then asserts the two things
+ * the new screen may **not** have — the sentence, which would be a stale local
+ * outcome about a record this screen is not of, and a Try again, which would
+ * re-send the other record's request under the other record's `If-Match`.
  *
  * ## The one case that is expected to fail
  *
@@ -559,6 +614,42 @@ function namedInRegion(role: string, regionName: string, sentence: RegExp, name:
   return region;
 }
 
+/**
+ * The third form, and the only one a **removal of the whole host** may use: the
+ * failure is in the shell's own notice, under the record it was pressed on, and
+ * the screen the person is looking at now says nothing about it.
+ *
+ * `namedInNotice` accepts any of the three naming hosts, which is right where
+ * the screen survives the removal (a closed dialog, a withdrawn control — the
+ * panel notice beside them is the answer) and wrong where it does not. With the
+ * hook's generation comparison disabled, a failure pressed on project 41 was
+ * simply filed into the panel notice of the screen now showing project 42 —
+ * every route case still found its sentence *somewhere*, and three of them
+ * passed with no shell notice at all. So this asserts `.outlived__item`
+ * specifically, and then the two things the new screen may not have: the
+ * sentence (a stale local outcome about a record it is not of) and a Try again
+ * (a re-send of the other record's request, under the other record's `If-Match`
+ * — which is why the shell's notice deliberately offers none).
+ */
+function outlivedInShell(sentence: RegExp, name: string): HTMLElement {
+  const items = Array.from(document.body.querySelectorAll<HTMLElement>(".outlived__item"));
+  const holding = items.filter(
+    (item) => within(item).queryAllByText(sentence).length > 0 && within(item).queryAllByText(name).length > 0,
+  );
+  if (holding.length === 0) {
+    throw new Error(
+      `no .outlived__item says ${sentence} about "${name}" — shell notices: ${
+        items.map((item) => JSON.stringify(item.textContent)).join(", ") || "(none)"
+      }`,
+    );
+  }
+  for (const node of screen.queryAllByText(sentence)) {
+    expect(node.closest(".outlived__item")).not.toBeNull();
+  }
+  expect(screen.queryAllByRole("button", { name: "Try again" })).toHaveLength(0);
+  return holding[0];
+}
+
 /* -------------------------------------------------------------------------- */
 /* A retry, pressed and *answered*                                              */
 /* -------------------------------------------------------------------------- */
@@ -607,6 +698,64 @@ async function failARetry(
      carries no write — is answered the same way. */
   answerWrite = answer;
 }
+
+/* -------------------------------------------------------------------------- */
+/* A removal that takes the host itself away                                    */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Press a write, hold it open, **remove** the screen it was pressed on, and only
+ * then answer the request.
+ *
+ * `host` is a function of whatever changes, so one helper expresses both
+ * removals a delivery screen has:
+ *
+ *  - a **route change** — the host hands the same mounted component a different
+ *    `:projectId` / `:taskId` / `:documentId`. A prop change, which the hook's
+ *    `identity` sees, and which closes its generation.
+ *  - an **unmount** — the host renders `null`: leaving the tab, the queue or the
+ *    portfolio. That is the one removal a generation cannot see, which is why
+ *    `superseded()` folds a `mountedRef` in beside it.
+ *
+ * Either way the answer belongs to the record the request named rather than to
+ * whatever is on screen now, so the shell's `OutlivedWriteNotices` is the only
+ * place it may be said — see `outlivedInShell`.
+ */
+async function afterRemoval<P>(
+  host: (props: P) => React.ReactNode,
+  entry: string,
+  from: P,
+  to: P,
+  press: () => Promise<void>,
+  answer: () => Response = busy,
+) {
+  const queryClient = client();
+  const wrap = (props: P) => (
+    <QueryClientProvider client={queryClient}>
+      <AuthProvider>
+        <MemoryRouter initialEntries={[entry]}>
+          <OutlivedWriteNotices />
+          {host(props)}
+        </MemoryRouter>
+      </AuthProvider>
+    </QueryClientProvider>
+  );
+  const { rerender } = render(wrap(from));
+
+  const held = deferred<Response>();
+  answerWrite = () => held.promise;
+  await press();
+  await waitFor(() => expect(writesSent()).toHaveLength(1));
+
+  rerender(wrap(to));
+  await act(async () => {
+    held.settle(answer());
+    await Promise.resolve();
+  });
+}
+
+/** `afterRemoval`'s unmount shape: the screen is there, and then it is not. */
+const gone = (node: () => React.ReactNode) => (mounted: boolean) => (mounted ? node() : null);
 
 /* ========================================================================== */
 /* 1 — Milestones: the dialog's patch                                          */
@@ -688,7 +837,36 @@ describe("Milestones — a save's failure outlives its editor", () => {
       await Promise.resolve();
     });
 
-    namedInNotice(UNCONFIRMED, MILESTONE_LABEL);
+    outlivedInShell(UNCONFIRMED, MILESTONE_LABEL);
+  });
+
+  /**
+   * And the other removal this screen has: **leaving the tab**.
+   *
+   * The matrix read the unmount cell off the route one — "nothing unmounts this
+   * dialog short of leaving the route, and leaving the route is a prop change" —
+   * which is only true of a walk to a *sibling project*. Going to Work, or to
+   * the overview, or to the reviews queue takes `ProjectMilestones` off the tree
+   * altogether, and that is the removal a generation cannot see.
+   */
+  it("reports it to the shell when the person leaves the milestones tab", async () => {
+    const user = userEvent.setup();
+    await afterRemoval(
+      gone(() => <ProjectMilestones projectId={PROJECT} />),
+      `/projects/${PROJECT}/milestones`,
+      true,
+      false,
+      async () => {
+        await screen.findByText(MILESTONE_TITLE);
+        const card = screen.getByRole("article", { name: MILESTONE_TITLE });
+        await user.click(within(card).getByRole("button", { name: "Edit" }));
+        await user.click(
+          within(await screen.findByRole("dialog")).getByRole("button", { name: "Save milestone" }),
+        );
+      },
+    );
+
+    outlivedInShell(UNCONFIRMED, MILESTONE_LABEL);
   });
 
   /**
@@ -800,7 +978,27 @@ describe("Milestones — a create's failure outlives the same dialog", () => {
       await Promise.resolve();
     });
 
-    namedInNotice(UNCONFIRMED, PROJECT_NAME);
+    outlivedInShell(UNCONFIRMED, PROJECT_NAME);
+  });
+
+  /** The create's own unmount: the tab left with the create still out. */
+  it("reports it to the shell when the person leaves the milestones tab", async () => {
+    const user = userEvent.setup();
+    await afterRemoval(
+      gone(() => <ProjectMilestones projectId={PROJECT} />),
+      `/projects/${PROJECT}/milestones`,
+      true,
+      false,
+      async () => {
+        await screen.findByText(MILESTONE_TITLE);
+        await user.click(screen.getByRole("button", { name: "New milestone" }));
+        const dialog = await screen.findByRole("dialog", { name: "New milestone" });
+        await user.type(within(dialog).getByLabelText("Title"), "Chase column");
+        await user.click(within(dialog).getByRole("button", { name: "Create milestone" }));
+      },
+    );
+
+    outlivedInShell(UNCONFIRMED, PROJECT_NAME);
   });
 });
 
@@ -872,6 +1070,84 @@ describe("Milestones — a card press's failure outlives the card's control", ()
     );
 
     namedInNotice(UNCONFIRMED, `${PROJECT_NAME} — ${DELETABLE_TITLE}`);
+  });
+
+  /**
+   * The two card presses are **two hooks of their own**, each with its own held
+   * subject and its own resolved name, so each owes a removal case rather than
+   * reading one off the dialog's patch above. The matrix had both route cells as
+   * `—³` ("a route change is one mechanism per component"): true of the code as
+   * it stands, and not a property the next round preserves.
+   */
+  /* 52's row, whose delete the fixture offers — 51's is `ineligible`. */
+  const DELETABLE_ROW = "Parent notifications";
+
+  it("reports a Close to the shell when the screen walks to another project", async () => {
+    const user = userEvent.setup();
+    await afterRemoval(
+      (projectId: number) => <ProjectMilestones projectId={projectId} />,
+      `/projects/${PROJECT}/milestones`,
+      PROJECT,
+      SIBLING,
+      async () => {
+        await screen.findByText(MILESTONE_TITLE);
+        const card = screen.getByRole("article", { name: MILESTONE_TITLE });
+        await user.click(within(card).getByRole("button", { name: "Close" }));
+      },
+    );
+
+    outlivedInShell(UNCONFIRMED, MILESTONE_LABEL);
+  });
+
+  it("reports a Close to the shell when the person leaves the milestones tab", async () => {
+    const user = userEvent.setup();
+    await afterRemoval(
+      gone(() => <ProjectMilestones projectId={PROJECT} />),
+      `/projects/${PROJECT}/milestones`,
+      true,
+      false,
+      async () => {
+        await screen.findByText(MILESTONE_TITLE);
+        const card = screen.getByRole("article", { name: MILESTONE_TITLE });
+        await user.click(within(card).getByRole("button", { name: "Close" }));
+      },
+    );
+
+    outlivedInShell(UNCONFIRMED, MILESTONE_LABEL);
+  });
+
+  it("reports a Delete to the shell when the screen walks to another project", async () => {
+    const user = userEvent.setup();
+    await afterRemoval(
+      (projectId: number) => <ProjectMilestones projectId={projectId} />,
+      `/projects/${PROJECT}/milestones`,
+      PROJECT,
+      SIBLING,
+      async () => {
+        await screen.findByText(DELETABLE_ROW);
+        const card = screen.getByRole("article", { name: DELETABLE_ROW });
+        await user.click(within(card).getByRole("button", { name: "Delete" }));
+      },
+    );
+
+    outlivedInShell(UNCONFIRMED, `${PROJECT_NAME} — ${DELETABLE_ROW}`);
+  });
+
+  it("reports a Delete to the shell when the person leaves the milestones tab", async () => {
+    const user = userEvent.setup();
+    await afterRemoval(
+      gone(() => <ProjectMilestones projectId={PROJECT} />),
+      `/projects/${PROJECT}/milestones`,
+      true,
+      false,
+      async () => {
+        await screen.findByText(DELETABLE_ROW);
+        const card = screen.getByRole("article", { name: DELETABLE_ROW });
+        await user.click(within(card).getByRole("button", { name: "Delete" }));
+      },
+    );
+
+    outlivedInShell(UNCONFIRMED, `${PROJECT_NAME} — ${DELETABLE_ROW}`);
   });
 });
 
@@ -1063,39 +1339,6 @@ describe("The work board — a decision's failure outlives its confirmation", ()
     namedInNotice(UNCONFIRMED, PROJECT_NAME);
   });
 
-  it("reports a create to the shell when the board walks to another project", async () => {
-    const user = userEvent.setup();
-    const queryClient = client();
-    const wrap = (projectId: number) => (
-      <QueryClientProvider client={queryClient}>
-        <AuthProvider>
-          <MemoryRouter initialEntries={[`/projects/${projectId}/work`]}>
-            <OutlivedWriteNotices />
-            <WorkBoard projectId={projectId} />
-          </MemoryRouter>
-        </AuthProvider>
-      </QueryClientProvider>
-    );
-    const { rerender } = render(wrap(PROJECT));
-    await screen.findByText(CARD_TITLE);
-
-    const held = deferred<Response>();
-    answerWrite = () => held.promise;
-    await user.click(screen.getByRole("button", { name: "Add a task" }));
-    const dialog = await screen.findByRole("dialog", { name: "New task" });
-    await user.type(within(dialog).getByLabelText("Title"), "Chase column");
-    await user.click(within(dialog).getByRole("button", { name: "Create task" }));
-    await waitFor(() => expect(writesSent()).toHaveLength(1));
-
-    rerender(wrap(SIBLING));
-    await act(async () => {
-      held.settle(busy());
-      await Promise.resolve();
-    });
-
-    namedInNotice(UNCONFIRMED, PROJECT_NAME);
-  });
-
   it("keeps a status move's failure when the refetch withdraws task.update", async () => {
     const user = userEvent.setup();
     const { client: queryClient } = mount(<WorkBoard projectId={PROJECT} />, `/projects/${PROJECT}/work`);
@@ -1149,6 +1392,104 @@ describe("The work board — a decision's failure outlives its confirmation", ()
 
     namedInNotice(UNCONFIRMED, `${PROJECT_NAME} — ${TASK_TITLE}`);
   });
+
+  /* ------------------------------------------------------------------------ */
+  /* The two removals that take the host away, once per **write**               */
+  /* ------------------------------------------------------------------------ */
+
+  /**
+   * Five writes, each its own `useDeliveryWrite` with its own held subject and
+   * its own resolved name — so each owes its own route and unmount case.
+   *
+   * The matrix had one route cell for the whole component (`—³` on the other
+   * four) and no unmount cell at all (`—¹`: "a dialog this screen keeps mounted,
+   * and leaving the route is the route column"). Both readings were about the
+   * *mechanism* rather than the cell: a walk to a sibling project is a prop
+   * change this component survives, and leaving the Work tab is not — the hooks
+   * go with it, which is the one removal a generation cannot see.
+   */
+  const presses: { what: string; label: () => string; press: (user: ReturnType<typeof userEvent.setup>) => Promise<void> }[] = [
+    {
+      what: "decision",
+      label: () => CARD_LABEL,
+      press: async (user) => {
+        await screen.findByText(CARD_TITLE);
+        const row = screen.getByText(CARD_TITLE).closest("li") as HTMLElement;
+        await user.click(within(row).getByRole("button", { name: "Accept" }));
+        const dialog = await screen.findByRole("dialog", { name: /Accept/ });
+        await user.click(within(dialog).getByRole("button", { name: "Accept" }));
+      },
+    },
+    {
+      what: "reopen",
+      label: () => `${PROJECT_NAME} — ${ACCEPTED_TITLE}`,
+      press: async (user) => {
+        await screen.findByText(ACCEPTED_TITLE);
+        const row = screen.getByText(ACCEPTED_TITLE).closest("li") as HTMLElement;
+        await user.click(within(row).getByRole("button", { name: "Reopen" }));
+        const dialog = await screen.findByRole("dialog", { name: /Reopen/ });
+        await user.type(within(dialog).getByLabelText(/reason/i), "Chase column is missing.");
+        await user.click(within(dialog).getByRole("button", { name: "Reopen" }));
+      },
+    },
+    {
+      what: "create",
+      label: () => PROJECT_NAME,
+      press: async (user) => {
+        await screen.findByText(CARD_TITLE);
+        await user.click(screen.getByRole("button", { name: "Add a task" }));
+        const dialog = await screen.findByRole("dialog", { name: "New task" });
+        await user.type(within(dialog).getByLabelText("Title"), "Chase column");
+        await user.click(within(dialog).getByRole("button", { name: "Create task" }));
+      },
+    },
+    {
+      what: "status move",
+      label: () => `${PROJECT_NAME} — ${TASK_TITLE}`,
+      press: async (user) => {
+        await screen.findByText(TASK_TITLE);
+        const row = screen.getByText(TASK_TITLE).closest("li") as HTMLElement;
+        await user.click(within(row).getByRole("button", { name: /^Move to/ }));
+      },
+    },
+    {
+      what: "submit",
+      label: () => `${PROJECT_NAME} — ${TASK_TITLE}`,
+      press: async (user) => {
+        await screen.findByText(TASK_TITLE);
+        const row = screen.getByText(TASK_TITLE).closest("li") as HTMLElement;
+        await user.click(within(row).getByRole("button", { name: "Submit for review" }));
+      },
+    },
+  ];
+
+  for (const { what, label, press } of presses) {
+    it(`reports a ${what} to the shell when the board walks to another project`, async () => {
+      const user = userEvent.setup();
+      await afterRemoval(
+        (projectId: number) => <WorkBoard projectId={projectId} />,
+        `/projects/${PROJECT}/work`,
+        PROJECT,
+        SIBLING,
+        () => press(user),
+      );
+
+      outlivedInShell(UNCONFIRMED, label());
+    });
+
+    it(`reports a ${what} to the shell when the person leaves the board`, async () => {
+      const user = userEvent.setup();
+      await afterRemoval(
+        gone(() => <WorkBoard projectId={PROJECT} />),
+        `/projects/${PROJECT}/work`,
+        true,
+        false,
+        () => press(user),
+      );
+
+      outlivedInShell(UNCONFIRMED, label());
+    });
+  }
 });
 
 /* ========================================================================== */
@@ -1208,38 +1549,6 @@ describe("The task record — a failure outlives the dialog and the record", () 
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
     namedInRegion("article", "Task record", UNCONFIRMED, TASK_TITLE);
-  });
-
-  it("reports a decision to the shell when the route walks to another task", async () => {
-    const user = userEvent.setup();
-    const queryClient = client();
-    const wrap = (taskId: number) => (
-      <QueryClientProvider client={queryClient}>
-        <AuthProvider>
-          <MemoryRouter initialEntries={[`/projects/${PROJECT}/work/${taskId}`]}>
-            <OutlivedWriteNotices />
-            <TaskRecord projectId={PROJECT} taskId={taskId} />
-          </MemoryRouter>
-        </AuthProvider>
-      </QueryClientProvider>
-    );
-    const { rerender } = render(wrap(TASK));
-    await screen.findByRole("heading", { name: new RegExp(TASK_TITLE) });
-
-    const held = deferred<Response>();
-    answerWrite = () => held.promise;
-    await user.click(screen.getByRole("button", { name: "Accept" }));
-    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Accept" }));
-    await waitFor(() => expect(writesSent()).toHaveLength(1));
-
-    rerender(wrap(302));
-    await screen.findByRole("heading", { name: /Chase state transitions/ });
-    await act(async () => {
-      held.settle(busy());
-      await Promise.resolve();
-    });
-
-    namedInNotice(UNCONFIRMED, TASK_TITLE);
   });
 
   it("keeps a decision's failure when the person presses Cancel", async () => {
@@ -1389,6 +1698,40 @@ describe("The task record — a failure outlives the dialog and the record", () 
    * screen and its notice is the in-place one rather than the decisions' list —
    * two reasons the cell is driven rather than read off a sibling's.
    */
+  /**
+   * The **other direction** of the same hook, and so the other branch of its
+   * `authority`: an uncommitted task offers *Commit to scope*, authorized by
+   * `task.commit`, which the matrix did not have a row for at all — it listed
+   * only `task.uncommit`, which is what this screen's fixture happens to offer.
+   *
+   * One hook means one removal cell for the pair (the identity, the label and
+   * the notice host are the same object); it does not mean one *withdrawal*
+   * cell, because the action the request is gated on is picked by the intent.
+   */
+  it("keeps a commit's failure when a refetch withdraws task.commit", async () => {
+    const user = userEvent.setup();
+    const uncommitted = (over = {}) =>
+      taskDetail({ id: TASK, title: TASK_TITLE, committed: false, allowed_actions: taskActions(over) });
+    taskRecords[TASK] = uncommitted();
+    const { client: queryClient } = mount(
+      <TaskRecord projectId={PROJECT} taskId={TASK} />,
+      `/projects/${PROJECT}/work/${TASK}`,
+    );
+    await screen.findByRole("heading", { name: new RegExp(TASK_TITLE) });
+
+    await user.click(screen.getByRole("button", { name: "Commit to scope" }));
+    const dialog = await screen.findByRole("dialog", { name: "Commit to scope" });
+    await user.type(within(dialog).getByLabelText("Reason"), "Agreed at the December scope review.");
+    await user.click(within(dialog).getByRole("button", { name: "Commit to scope" }));
+    await within(dialog).findByText(UNCONFIRMED);
+
+    taskRecords[TASK] = uncommitted({ "task.commit": unauthorized() });
+    await refetch(queryClient);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    namedInRegion("article", "Task record", UNCONFIRMED, TASK_TITLE);
+  });
+
   it("keeps a scope change's failure when the person presses Cancel", async () => {
     const user = userEvent.setup();
     mount(<TaskRecord projectId={PROJECT} taskId={TASK} />, `/projects/${PROJECT}/work/${TASK}`);
@@ -1399,6 +1742,94 @@ describe("The task record — a failure outlives the dialog and the record", () 
 
     namedInRegion("article", "Task record", UNCONFIRMED, TASK_TITLE);
   });
+
+  /* ------------------------------------------------------------------------ */
+  /* The two removals that take the host away, once per **write**               */
+  /* ------------------------------------------------------------------------ */
+
+  /**
+   * This screen owns five writes through `useTaskWrites`, each its own hook —
+   * and the matrix had one route cell for the lot (`—³`) and no unmount cell at
+   * all. Walking to a sibling task is a prop change (`:taskId` is a prop on one
+   * mounted component), which the identity sees; leaving the record for the
+   * board, the queue or another tab is the unmount, which only `mountedRef`
+   * sees. Both are driven here for every one of the five.
+   */
+  const presses: { what: string; press: (user: ReturnType<typeof userEvent.setup>) => Promise<void> }[] = [
+    {
+      what: "decision",
+      press: async (user) => {
+        await screen.findByRole("heading", { name: new RegExp(TASK_TITLE) });
+        await user.click(screen.getByRole("button", { name: "Accept" }));
+        const dialog = await screen.findByRole("dialog", { name: /Accept/ });
+        await user.click(within(dialog).getByRole("button", { name: "Accept" }));
+      },
+    },
+    {
+      what: "reopen",
+      press: async (user) => {
+        await screen.findByRole("heading", { name: new RegExp(TASK_TITLE) });
+        await user.click(screen.getByRole("button", { name: "Reopen" }));
+        const dialog = await screen.findByRole("dialog", { name: /Reopen/ });
+        await user.type(within(dialog).getByLabelText(/reason/i), "Chase column is missing.");
+        await user.click(within(dialog).getByRole("button", { name: "Reopen" }));
+      },
+    },
+    {
+      what: "submit",
+      press: async (user) => {
+        await screen.findByRole("heading", { name: new RegExp(TASK_TITLE) });
+        await user.click(screen.getByRole("button", { name: "Submit for review" }));
+      },
+    },
+    {
+      what: "save",
+      press: async (user) => {
+        await screen.findByRole("heading", { name: new RegExp(TASK_TITLE) });
+        await user.click(screen.getByRole("button", { name: "Edit task" }));
+        const editor = await screen.findByRole("dialog", { name: "Edit task" });
+        await user.click(within(editor).getByRole("button", { name: "Save changes" }));
+      },
+    },
+    {
+      what: "scope change",
+      press: async (user) => {
+        await screen.findByRole("heading", { name: new RegExp(TASK_TITLE) });
+        await user.click(screen.getByRole("button", { name: "Take out of scope" }));
+        const dialog = await screen.findByRole("dialog", { name: "Take out of scope" });
+        await user.type(within(dialog).getByLabelText("Reason"), "Moved to the next phase.");
+        await user.click(within(dialog).getByRole("button", { name: "Take out of scope" }));
+      },
+    },
+  ];
+
+  for (const { what, press } of presses) {
+    it(`reports a ${what} to the shell when the route walks to another task`, async () => {
+      const user = userEvent.setup();
+      await afterRemoval(
+        (taskId: number) => <TaskRecord projectId={PROJECT} taskId={taskId} />,
+        `/projects/${PROJECT}/work/${TASK}`,
+        TASK,
+        302,
+        () => press(user),
+      );
+
+      outlivedInShell(UNCONFIRMED, TASK_TITLE);
+    });
+
+    it(`reports a ${what} to the shell when the person leaves the record`, async () => {
+      const user = userEvent.setup();
+      await afterRemoval(
+        gone(() => <TaskRecord projectId={PROJECT} taskId={TASK} />),
+        `/projects/${PROJECT}/work/${TASK}`,
+        true,
+        false,
+        () => press(user),
+      );
+
+      outlivedInShell(UNCONFIRMED, TASK_TITLE);
+    });
+  }
 });
 
 /* ========================================================================== */
@@ -1586,7 +2017,52 @@ describe("The reviews queue — a decision's failure outlives the row", () => {
       await Promise.resolve();
     });
 
-    namedInNotice(UNCONFIRMED, CARD_TITLE);
+    outlivedInShell(UNCONFIRMED, CARD_TITLE);
+  });
+
+  /**
+   * The **reopen's** own unmount, pressed rather than read off the Accept's.
+   *
+   * The matrix had this cell as `—⁷` ("shared with the Accept beside it"), which
+   * is true of the two `setXingTaskId(null)` handlers and not of the hooks: they
+   * are two `useDeliveryWrite`s with two identities and two resolved names, and
+   * a cell nobody presses is one that can stop being true quietly.
+   */
+  it("reports a reopen to the shell when the person leaves the queue", async () => {
+    const { reviewList, taskActions: actions, taskRefs } = await import("./deliveryFixtures");
+    const { ReviewsQueue } = await import("../components/delivery/reviews");
+    installQueueFetch(() =>
+      reviewList({
+        items: [
+          {
+            project: { id: PROJECT, slug: "academy-platform", name: PROJECT_NAME },
+            task: taskRefs({
+              id: CARD,
+              title: CARD_TITLE,
+              allowed_actions: actions({ "task.accept": unauthorized(), "task.reopen": allowed() }),
+            }),
+            waiting_since: "2026-12-22T09:30:00Z",
+          },
+        ],
+      }),
+    );
+    const user = userEvent.setup();
+
+    await afterRemoval(
+      gone(() => <ReviewsQueue />),
+      "/reviews",
+      true,
+      false,
+      async () => {
+        await screen.findByRole("button", { name: /^Reopen$/ });
+        await user.click(screen.getByRole("button", { name: /^Reopen$/ }));
+        const dialog = await screen.findByRole("dialog", { name: /Reopen/ });
+        await user.type(within(dialog).getByLabelText(/reason/i), "Chase column is missing.");
+        await user.click(within(dialog).getByRole("button", { name: "Reopen" }));
+      },
+    );
+
+    outlivedInShell(UNCONFIRMED, CARD_TITLE);
   });
 });
 
@@ -1658,37 +2134,37 @@ describe("The scope editor — a scope change's failure outlives its reason dial
     namedInNotice(UNCONFIRMED, `${PROJECT_NAME} — ${TASK_TITLE}`);
   });
 
-  it("reports it to the shell when the editor walks to another project", async () => {
+  /**
+   * The **other direction** of the same hook: a committed row offers *Take out
+   * of scope*, gated on `task.uncommit`. The matrix listed only
+   * `task.commit, scope editor`, which is the direction row 301 happens to be
+   * in. One hook, one removal cell; two actions, two withdrawal cells.
+   */
+  it("keeps an uncommit's failure when a refetch withdraws task.uncommit", async () => {
     const user = userEvent.setup();
-    const queryClient = client();
-    const progress = progressOut();
-    const wrap = (projectId: number) => (
-      <QueryClientProvider client={queryClient}>
-        <AuthProvider>
-          <MemoryRouter initialEntries={[`/projects/${projectId}`]}>
-            <OutlivedWriteNotices />
-            <ScopeEditor projectId={projectId} progress={progress} />
-          </MemoryRouter>
-        </AuthProvider>
-      </QueryClientProvider>
-    );
-    const { rerender } = render(wrap(PROJECT));
-    await screen.findByText(TASK_TITLE);
+    /* 302 is a committed row in the fixture, so the uncommit is what it offers. */
+    const COMMITTED = 302;
+    const COMMITTED_TITLE = "Chase state transitions";
+    const { client: queryClient } = mount(<ScopeEditor projectId={PROJECT} progress={progressOut()} />);
+    await screen.findByText(COMMITTED_TITLE);
 
-    const held = deferred<Response>();
-    answerWrite = () => held.promise;
-    const row = screen.getByText(TASK_TITLE).closest("li") as HTMLElement;
-    await user.click(within(row).getByRole("button", { name: "Commit to scope" }));
-    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Save change" }));
-    await waitFor(() => expect(writesSent()).toHaveLength(1));
+    const row = screen.getByText(COMMITTED_TITLE).closest("li") as HTMLElement;
+    await user.click(within(row).getByRole("button", { name: "Take out of scope" }));
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "Save change" }));
+    await within(dialog).findByText(UNCONFIRMED);
 
-    rerender(wrap(SIBLING));
-    await act(async () => {
-      held.settle(busy());
-      await Promise.resolve();
+    taskRows = taskList({
+      items: taskList().items.map((task) =>
+        task.id === COMMITTED
+          ? { ...task, allowed_actions: { ...task.allowed_actions, "task.uncommit": unauthorized() } }
+          : task,
+      ),
     });
+    await refetch(queryClient);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
-    namedInNotice(UNCONFIRMED, `${PROJECT_NAME} — ${TASK_TITLE}`);
+    namedInNotice(UNCONFIRMED, `${PROJECT_NAME} — ${COMMITTED_TITLE}`);
   });
 
   /* The baseline is the second write behind the same reason dialog, and a
@@ -1729,6 +2205,70 @@ describe("The scope editor — a scope change's failure outlives its reason dial
 
     namedInNotice(UNCONFIRMED, PROJECT_NAME);
   });
+
+  /* ------------------------------------------------------------------------ */
+  /* The two removals that take the host away, once per **write**               */
+  /* ------------------------------------------------------------------------ */
+
+  /**
+   * The baseline and a task's scope change are two hooks behind one reason
+   * dialog, with two identities (the project, and the project plus the task the
+   * `intent` names) and two resolved labels — so the route cell the matrix gave
+   * the commit alone is owed by the baseline too. And leaving the overview is
+   * the unmount neither of them had.
+   */
+  const presses: { what: string; label: () => string; press: (user: ReturnType<typeof userEvent.setup>) => Promise<void> }[] = [
+    {
+      what: "scope change",
+      label: () => `${PROJECT_NAME} — ${TASK_TITLE}`,
+      press: async (user) => {
+        await screen.findByText(TASK_TITLE);
+        const row = screen.getByText(TASK_TITLE).closest("li") as HTMLElement;
+        await user.click(within(row).getByRole("button", { name: "Commit to scope" }));
+        await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Save change" }));
+      },
+    },
+    {
+      what: "baseline",
+      label: () => PROJECT_NAME,
+      press: async (user) => {
+        await screen.findByText(TASK_TITLE);
+        await user.click(screen.getByRole("button", { name: "Set baseline" }));
+        const dialog = await screen.findByRole("dialog", { name: "Set the scope baseline" });
+        await user.click(within(dialog).getByRole("button", { name: "Save baseline" }));
+      },
+    },
+  ];
+
+  for (const { what, label, press } of presses) {
+    it(`reports a ${what} to the shell when the editor walks to another project`, async () => {
+      const user = userEvent.setup();
+      const progress = progressOut();
+      await afterRemoval(
+        (projectId: number) => <ScopeEditor projectId={projectId} progress={progress} />,
+        `/projects/${PROJECT}`,
+        PROJECT,
+        SIBLING,
+        () => press(user),
+      );
+
+      outlivedInShell(UNCONFIRMED, label());
+    });
+
+    it(`reports a ${what} to the shell when the person leaves the overview`, async () => {
+      const user = userEvent.setup();
+      const progress = progressOut();
+      await afterRemoval(
+        gone(() => <ScopeEditor projectId={PROJECT} progress={progress} />),
+        `/projects/${PROJECT}`,
+        true,
+        false,
+        () => press(user),
+      );
+
+      outlivedInShell(UNCONFIRMED, label());
+    });
+  }
 });
 
 /* ========================================================================== */
@@ -1803,35 +2343,60 @@ describe("The members panel — a row's failure outlives the row's control", () 
    * project it named, not to the one now on screen. Exercised once for the
    * component, as every other route cell is.
    */
-  it("reports a role change to the shell when the panel walks to another project", async () => {
-    const user = userEvent.setup();
-    const queryClient = client();
-    const wrap = (projectId: number, projectName: string) => (
-      <QueryClientProvider client={queryClient}>
-        <AuthProvider>
-          <MemoryRouter initialEntries={[`/projects/${projectId}`]}>
-            <OutlivedWriteNotices />
-            <MembersPanel projectId={projectId} projectName={projectName} addAction={allowed()} />
-          </MemoryRouter>
-        </AuthProvider>
-      </QueryClientProvider>
-    );
-    const { rerender } = render(wrap(PROJECT, PROJECT_NAME));
-    const row = await screen.findByRole("row", { name: /Anna Karimova/ });
+  const MEMBER_LABEL = `${PROJECT_NAME} — Anna Karimova`;
 
-    const held = deferred<Response>();
-    answerWrite = () => held.promise;
-    await user.click(within(row).getByRole("button", { name: /Make (member|manager)/ }));
-    await waitFor(() => expect(writesSent()).toHaveLength(1));
+  /**
+   * The role change and the removal are two hooks, each naming the row as its
+   * request goes out — so the route cell the matrix gave the role change alone
+   * is owed by the removal too, and both owe the unmount cell the overview's
+   * panels never had.
+   */
+  const presses: { what: string; press: (user: ReturnType<typeof userEvent.setup>) => Promise<void> }[] = [
+    {
+      what: "role change",
+      press: async (user) => {
+        const row = await screen.findByRole("row", { name: /Anna Karimova/ });
+        await user.click(within(row).getByRole("button", { name: /Make (member|manager)/ }));
+      },
+    },
+    {
+      what: "removal",
+      press: async (user) => {
+        const row = await screen.findByRole("row", { name: /Anna Karimova/ });
+        await user.click(within(row).getByRole("button", { name: /Remove/ }));
+      },
+    },
+  ];
 
-    rerender(wrap(SIBLING, "Parent Portal"));
-    await act(async () => {
-      held.settle(busy());
-      await Promise.resolve();
+  for (const { what, press } of presses) {
+    it(`reports a ${what} to the shell when the panel walks to another project`, async () => {
+      const user = userEvent.setup();
+      await afterRemoval(
+        ({ id, name }: { id: number; name: string }) => (
+          <MembersPanel projectId={id} projectName={name} addAction={allowed()} />
+        ),
+        `/projects/${PROJECT}`,
+        { id: PROJECT, name: PROJECT_NAME },
+        { id: SIBLING, name: "Parent Portal" },
+        () => press(user),
+      );
+
+      outlivedInShell(UNCONFIRMED, MEMBER_LABEL);
     });
 
-    namedInNotice(UNCONFIRMED, `${PROJECT_NAME} — Anna Karimova`);
-  });
+    it(`reports a ${what} to the shell when the person leaves the overview`, async () => {
+      const user = userEvent.setup();
+      await afterRemoval(
+        gone(() => <MembersPanel projectId={PROJECT} projectName={PROJECT_NAME} addAction={allowed()} />),
+        `/projects/${PROJECT}`,
+        true,
+        false,
+        () => press(user),
+      );
+
+      outlivedInShell(UNCONFIRMED, MEMBER_LABEL);
+    });
+  }
 });
 
 describe("The add-member form — G4, the known gap", () => {
@@ -2031,42 +2596,73 @@ describe("The icon panel — an upload's failure outlives the disclosure", () =>
    * mounted component — and the icon that was being replaced belongs to the
    * project the request named.
    */
-  it("reports a removal to the shell when the panel walks to another project", async () => {
-    const user = userEvent.setup();
-    const queryClient = client();
-    const wrap = (projectId: number, projectName: string) => (
-      <QueryClientProvider client={queryClient}>
-        <AuthProvider>
-          <MemoryRouter initialEntries={[`/projects/${projectId}`]}>
-            <OutlivedWriteNotices />
-            <IconPanel
-              projectId={projectId}
-              projectName={projectName}
-              icon={iconDetail()}
-              projectVersion={3}
-              uploadAction={allowed()}
-              readOnly={false}
-            />
-          </MemoryRouter>
-        </AuthProvider>
-      </QueryClientProvider>
-    );
-    const { rerender } = render(wrap(PROJECT, PROJECT_NAME));
-    await user.click(await screen.findByRole("button", { name: "Project icon" }));
+  const ICON_LABEL = `${PROJECT_NAME} — project icon`;
 
-    const held = deferred<Response>();
-    answerWrite = () => held.promise;
-    await user.click(screen.getByRole("button", { name: "Remove icon" }));
-    await waitFor(() => expect(writesSent()).toHaveLength(1));
+  /**
+   * One disclosure, **two hooks**: the upload and the removal are merged into
+   * one notice list but hold their own subjects and open their own generations,
+   * so the route cell the matrix gave the removal alone is owed by the upload
+   * too — and the panel, which lives inside the workspace header, is unmounted
+   * outright when the person leaves the overview.
+   */
+  const presses: { what: string; press: (user: ReturnType<typeof userEvent.setup>) => Promise<void> }[] = [
+    {
+      what: "removal",
+      press: async (user) => {
+        await user.click(await screen.findByRole("button", { name: "Project icon" }));
+        await user.click(screen.getByRole("button", { name: "Remove icon" }));
+      },
+    },
+    {
+      what: "upload",
+      press: async (user) => {
+        await user.click(await screen.findByRole("button", { name: "Project icon" }));
+        await user.upload(
+          screen.getByLabelText("Replace the project icon"),
+          new File([new Uint8Array([1, 2, 3])], "icon.png", { type: "image/png" }),
+        );
+      },
+    },
+  ];
 
-    rerender(wrap(SIBLING, "Parent Portal"));
-    await act(async () => {
-      held.settle(busy());
-      await Promise.resolve();
+  const panel = (id: number, name: string) => (
+    <IconPanel
+      projectId={id}
+      projectName={name}
+      icon={iconDetail()}
+      projectVersion={3}
+      uploadAction={allowed()}
+      readOnly={false}
+    />
+  );
+
+  for (const { what, press } of presses) {
+    it(`reports an icon ${what} to the shell when the panel walks to another project`, async () => {
+      const user = userEvent.setup();
+      await afterRemoval(
+        ({ id, name }: { id: number; name: string }) => panel(id, name),
+        `/projects/${PROJECT}`,
+        { id: PROJECT, name: PROJECT_NAME },
+        { id: SIBLING, name: "Parent Portal" },
+        () => press(user),
+      );
+
+      outlivedInShell(UNCONFIRMED, ICON_LABEL);
     });
 
-    namedInNotice(UNCONFIRMED, `${PROJECT_NAME} — project icon`);
-  });
+    it(`reports an icon ${what} to the shell when the person leaves the overview`, async () => {
+      const user = userEvent.setup();
+      await afterRemoval(
+        gone(() => panel(PROJECT, PROJECT_NAME)),
+        `/projects/${PROJECT}`,
+        true,
+        false,
+        () => press(user),
+      );
+
+      outlivedInShell(UNCONFIRMED, ICON_LABEL);
+    });
+  }
 });
 
 /* ========================================================================== */
@@ -2197,7 +2793,33 @@ describe("The project editor — a save's failure outlives the dialog", () => {
       await Promise.resolve();
     });
 
-    namedInNotice(UNCONFIRMED, PROJECT_NAME);
+    outlivedInShell(UNCONFIRMED, PROJECT_NAME);
+  });
+
+  /**
+   * And the route change, which the matrix folded into the unmount above (⁹).
+   *
+   * They are two different removals: a walk whose read has **not** answered
+   * unmounts the dialog (`record ? … : null`), and a walk whose record is
+   * already cached hands this same mounted dialog project 42's record — a prop
+   * change, which the identity sees and the `mountedRef` does not. Both end in
+   * the shell's notice, and only a press proves each one does.
+   */
+  it("reports it to the shell when the dialog is handed another project", async () => {
+    const user = userEvent.setup();
+    await afterRemoval(
+      (record: ReturnType<typeof detail>) => (
+        <ProjectEditDialog open project={record} version={3} refresh={SETTLED} onClose={() => {}} />
+      ),
+      `/projects/${PROJECT}`,
+      detail(),
+      projectDetail({ id: SIBLING, name: "Parent Portal" }),
+      async () => {
+        await user.click(await screen.findByRole("button", { name: "Save changes" }));
+      },
+    );
+
+    outlivedInShell(UNCONFIRMED, PROJECT_NAME);
   });
 });
 
@@ -2284,7 +2906,7 @@ describe("The portfolio — a create's failure outlives its dialog", () => {
       await Promise.resolve();
     });
 
-    namedInNotice(UNCONFIRMED, "New project");
+    outlivedInShell(UNCONFIRMED, "New project");
   });
 });
 
@@ -2367,43 +2989,6 @@ describe("The documents tab — a failure outlives its dialog", () => {
     namedInNotice(DOCUMENT_TIMEOUT, COLLECTION);
   });
 
-  it("reports a create to the shell when the tab walks to another project", async () => {
-    const user = userEvent.setup();
-    const queryClient = client();
-    const wrap = (projectId: number) => (
-      <QueryClientProvider client={queryClient}>
-        <AuthProvider>
-          <MemoryRouter initialEntries={[`/projects/${projectId}/documents`]}>
-            <OutlivedWriteNotices />
-            <ProjectDocuments projectId={projectId} />
-          </MemoryRouter>
-        </AuthProvider>
-      </QueryClientProvider>
-    );
-    const { rerender } = render(wrap(PROJECT));
-    await screen.findByText("Statement of work");
-
-    const held = deferred<Response>();
-    answerWrite = () => held.promise;
-    await user.click(screen.getByRole("button", { name: "New document" }));
-    const dialog = await screen.findByRole("dialog");
-    await user.upload(
-      within(dialog).getByLabelText(/file/i),
-      new File([new Uint8Array([1, 2, 3])], "sow.pdf", { type: "application/pdf" }),
-    );
-    await user.type(within(dialog).getByLabelText("Title"), "Scope note");
-    await user.click(within(dialog).getByRole("button", { name: /Create|Upload/ }));
-    await waitFor(() => expect(writesSent()).toHaveLength(1));
-
-    rerender(wrap(SIBLING));
-    await act(async () => {
-      held.settle(busy());
-      await Promise.resolve();
-    });
-
-    namedInNotice(DOCUMENT_BUSY, COLLECTION);
-  });
-
   it("keeps an archive's failure when the refetch withdraws document.archive", async () => {
     const user = userEvent.setup();
     const { client: queryClient } = mount(
@@ -2428,6 +3013,112 @@ describe("The documents tab — a failure outlives its dialog", () => {
 
     namedInNotice(DOCUMENT_BUSY, `${COLLECTION} — Statement of work`);
   });
+
+  /**
+   * The row's **other direction**, and so the other branch of the same hook's
+   * `authority`: an archived row offers Unarchive, gated on
+   * `document.unarchive`. One hook means one removal cell for the pair, since
+   * the identity, the resolved label and the notice host are the same object; it
+   * does not mean one *withdrawal* cell, because the intent picks the action.
+   */
+  it("keeps an unarchive's failure when the refetch withdraws document.unarchive", async () => {
+    const user = userEvent.setup();
+    const archived = (over = {}) => [
+      documentRead({
+        archived_at: "2026-12-22T10:00:00+00:00",
+        allowed_actions: documentActions({
+          "document.archive": ineligibleDoc("DOCUMENT_ARCHIVED"),
+          "document.unarchive": allowedDoc(),
+          ...over,
+        }),
+      }),
+    ];
+    documents = documentList({ items: archived() });
+    const { client: queryClient } = mount(
+      <ProjectDocuments projectId={PROJECT} />,
+      `/projects/${PROJECT}/documents`,
+    );
+    await screen.findByText("Statement of work");
+
+    const row = screen.getByRole("row", { name: /Statement of work/ });
+    await user.click(within(row).getByRole("button", { name: "Unarchive" }));
+    await screen.findByText(DOCUMENT_BUSY);
+
+    documents = documentList({ items: archived({ "document.unarchive": unauthorizedDoc() }) });
+    await refetch(queryClient);
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("row", { name: /Statement of work/ })).queryByRole("button", { name: "Unarchive" }),
+      ).toBeNull(),
+    );
+
+    namedInNotice(DOCUMENT_BUSY, `${COLLECTION} — Statement of work`);
+  });
+
+  /* ------------------------------------------------------------------------ */
+  /* The two removals that take the host away, once per **write**               */
+  /* ------------------------------------------------------------------------ */
+
+  /**
+   * The create and a row's archive are two hooks — the create named by the
+   * collection, the archive by the row it resolves as the request goes out — so
+   * the route cell the matrix gave the create alone is owed by the archive too,
+   * and leaving the Documents tab is the unmount neither of them had.
+   */
+  const presses: { what: string; label: () => string; press: (user: ReturnType<typeof userEvent.setup>) => Promise<void> }[] = [
+    {
+      what: "create",
+      label: () => COLLECTION,
+      press: async (user) => {
+        await screen.findByText("Statement of work");
+        await user.click(screen.getByRole("button", { name: "New document" }));
+        const dialog = await screen.findByRole("dialog");
+        await user.upload(
+          within(dialog).getByLabelText(/file/i),
+          new File([new Uint8Array([1, 2, 3])], "sow.pdf", { type: "application/pdf" }),
+        );
+        await user.type(within(dialog).getByLabelText("Title"), "Scope note");
+        await user.click(within(dialog).getByRole("button", { name: /Create|Upload/ }));
+      },
+    },
+    {
+      what: "row archive",
+      label: () => `${COLLECTION} — Statement of work`,
+      press: async (user) => {
+        await screen.findByText("Statement of work");
+        const row = screen.getByRole("row", { name: /Statement of work/ });
+        await user.click(within(row).getByRole("button", { name: "Archive" }));
+      },
+    },
+  ];
+
+  for (const { what, label, press } of presses) {
+    it(`reports a ${what} to the shell when the tab walks to another project`, async () => {
+      const user = userEvent.setup();
+      await afterRemoval(
+        (projectId: number) => <ProjectDocuments projectId={projectId} />,
+        `/projects/${PROJECT}/documents`,
+        PROJECT,
+        SIBLING,
+        () => press(user),
+      );
+
+      outlivedInShell(DOCUMENT_BUSY, label());
+    });
+
+    it(`reports a ${what} to the shell when the person leaves the documents tab`, async () => {
+      const user = userEvent.setup();
+      await afterRemoval(
+        gone(() => <ProjectDocuments projectId={PROJECT} />),
+        `/projects/${PROJECT}/documents`,
+        true,
+        false,
+        () => press(user),
+      );
+
+      outlivedInShell(DOCUMENT_BUSY, label());
+    });
+  }
 });
 
 describe("The document record — a failure outlives its dialog", () => {
@@ -2479,6 +3170,65 @@ describe("The document record — a failure outlives its dialog", () => {
 
     await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    namedInNotice(DOCUMENT_BUSY, REVISION);
+  });
+
+  /**
+   * Reject r3 and fail *that* decision inside its dialog.
+   *
+   * `revision.reject` was absent from the matrix altogether, read as a detail of
+   * the approval beside it. It is the same hook, and that is exactly the reason
+   * it needs its own cases: approve and reject are two opposite requests through
+   * one `decide`, told apart only by the `decision` member of its identity key
+   * and by which action its `authority` resolves — so "the approval's cases
+   * cover it" is a claim about one branch of a conditional, tested on the other
+   * branch. A rejection also has to carry a note, which the approval does not.
+   */
+  async function failARejection(user: ReturnType<typeof userEvent.setup>) {
+    await screen.findByRole("button", { name: "Reject" });
+    await user.click(screen.getByRole("button", { name: "Reject" }));
+    const dialog = await screen.findByRole("dialog", { name: /Reject r3/ });
+    await user.type(within(dialog).getByLabelText(/note/i), "Payment terms are still wrong.");
+    await user.click(within(dialog).getByRole("button", { name: "Record rejection" }));
+    await within(dialog).findByText(DOCUMENT_BUSY);
+    return dialog;
+  }
+
+  it("keeps a rejection's failure when the person presses Cancel", async () => {
+    const user = userEvent.setup();
+    mount(
+      <DocumentRecord projectId={PROJECT} documentId={DOCUMENT} />,
+      `/projects/${PROJECT}/documents/${DOCUMENT}`,
+    );
+    const dialog = await failARejection(user);
+
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    namedInNotice(DOCUMENT_BUSY, REVISION);
+  });
+
+  it("keeps a rejection's failure when a refetch withdraws revision.reject", async () => {
+    const user = userEvent.setup();
+    const { client: queryClient } = mount(
+      <DocumentRecord projectId={PROJECT} documentId={DOCUMENT} />,
+      `/projects/${PROJECT}/documents/${DOCUMENT}`,
+    );
+    await failARejection(user);
+
+    /* Only the reject: the approve beside it stays live, which is what makes
+       this the *other* branch of `authority` rather than the approval's case
+       again. */
+    revisions = revisionList({
+      items: revisionList().items.map((item, index) =>
+        index === 0
+          ? { ...item, allowed_actions: { ...item.allowed_actions, "revision.reject": unauthorizedDoc() } }
+          : item,
+      ),
+    });
+    await refetch(queryClient);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Record rejection" })).toBeNull());
 
     namedInNotice(DOCUMENT_BUSY, REVISION);
   });
@@ -2589,6 +3339,90 @@ describe("The document record — a failure outlives its dialog", () => {
 
     namedInNotice(DOCUMENT_BUSY, "Statement of work revision 2");
   });
+
+  /* ------------------------------------------------------------------------ */
+  /* The two removals that take the host away, once per **write**               */
+  /* ------------------------------------------------------------------------ */
+
+  /**
+   * Four presses through three hooks, each resolving its own name — and the
+   * matrix gave the whole screen one route cell, on the archive in the describe
+   * below. A walk to a sibling document is a prop change (`:documentId` is a
+   * prop on one mounted component) and leaving the record is an unmount; neither
+   * had been pressed on an upload, a decision or a restore.
+   */
+  const presses: { what: string; label: string; press: (user: ReturnType<typeof userEvent.setup>) => Promise<void> }[] = [
+    {
+      what: "a revision upload",
+      label: DOCUMENT_TITLE,
+      press: async (user) => {
+        await user.click(await screen.findByRole("button", { name: "Upload new revision" }));
+        const dialog = await screen.findByRole("dialog", { name: "Upload new revision" });
+        await user.upload(
+          within(dialog).getByLabelText(/file/i),
+          new File([new Uint8Array([1, 2, 3])], "sow-v4.pdf", { type: "application/pdf" }),
+        );
+        await user.click(within(dialog).getByRole("button", { name: "Upload revision" }));
+      },
+    },
+    {
+      what: "an approval",
+      label: REVISION,
+      press: async (user) => {
+        await user.click(await screen.findByRole("button", { name: "Approve" }));
+        const dialog = await screen.findByRole("dialog", { name: /Approve r3/ });
+        await user.click(within(dialog).getByRole("button", { name: "Record approval" }));
+      },
+    },
+    {
+      what: "a rejection",
+      label: REVISION,
+      press: async (user) => {
+        await user.click(await screen.findByRole("button", { name: "Reject" }));
+        const dialog = await screen.findByRole("dialog", { name: /Reject r3/ });
+        await user.type(within(dialog).getByLabelText(/note/i), "Payment terms are still wrong.");
+        await user.click(within(dialog).getByRole("button", { name: "Record rejection" }));
+      },
+    },
+    {
+      what: "a restore",
+      label: "Statement of work revision 2",
+      press: async (user) => {
+        const row = (await screen.findByText("r2")).closest("li") as HTMLElement;
+        await user.click(within(row).getByRole("button", { name: "Restore this revision" }));
+        const dialog = await screen.findByRole("dialog", { name: /Restore r2/ });
+        await user.click(within(dialog).getByRole("button", { name: /^Restore as/ }));
+      },
+    },
+  ];
+
+  for (const { what, label, press } of presses) {
+    it(`reports ${what} to the shell when the screen walks to another document`, async () => {
+      const user = userEvent.setup();
+      await afterRemoval(
+        (documentId: number) => <DocumentRecord projectId={PROJECT} documentId={documentId} />,
+        `/projects/${PROJECT}/documents/${DOCUMENT}`,
+        DOCUMENT,
+        SIBLING_DOCUMENT,
+        () => press(user),
+      );
+
+      outlivedInShell(DOCUMENT_BUSY, label);
+    });
+
+    it(`reports ${what} to the shell when the person leaves the record`, async () => {
+      const user = userEvent.setup();
+      await afterRemoval(
+        gone(() => <DocumentRecord projectId={PROJECT} documentId={DOCUMENT} />),
+        `/projects/${PROJECT}/documents/${DOCUMENT}`,
+        true,
+        false,
+        () => press(user),
+      );
+
+      outlivedInShell(DOCUMENT_BUSY, label);
+    });
+  }
 });
 
 describe("The document record — an archive's failure outlives its control", () => {
@@ -2660,34 +3494,41 @@ describe("The document record — an archive's failure outlives its control", ()
    * `:documentId`, so a walk to another document is a prop change and the
    * archive still out belongs to the record it named.
    */
+  const pressArchive = (user: ReturnType<typeof userEvent.setup>) => async () => {
+    await user.click(await screen.findByRole("button", { name: "Archive" }));
+  };
+
   it("reports it to the shell when the screen walks to another document", async () => {
     const user = userEvent.setup();
-    const queryClient = client();
-    const wrap = (documentId: number) => (
-      <QueryClientProvider client={queryClient}>
-        <AuthProvider>
-          <MemoryRouter initialEntries={[`/projects/${PROJECT}/documents/${documentId}`]}>
-            <OutlivedWriteNotices />
-            <DocumentRecord projectId={PROJECT} documentId={documentId} />
-          </MemoryRouter>
-        </AuthProvider>
-      </QueryClientProvider>
+    await afterRemoval(
+      (documentId: number) => <DocumentRecord projectId={PROJECT} documentId={documentId} />,
+      `/projects/${PROJECT}/documents/${DOCUMENT}`,
+      DOCUMENT,
+      SIBLING_DOCUMENT,
+      pressArchive(user),
     );
-    const { rerender } = render(wrap(DOCUMENT));
-
-    const held = deferred<Response>();
-    answerWrite = () => held.promise;
-    await user.click(await screen.findByRole("button", { name: "Archive" }));
-    await waitFor(() => expect(writesSent()).toHaveLength(1));
-
-    rerender(wrap(SIBLING_DOCUMENT));
-    await act(async () => {
-      held.settle(busy());
-      await Promise.resolve();
-    });
 
     // The shell's notice, which does name its subject: the record pressed on.
-    namedInNotice(DOCUMENT_BUSY, DOCUMENT_TITLE);
+    outlivedInShell(DOCUMENT_BUSY, DOCUMENT_TITLE);
+  });
+
+  /**
+   * And leaving the record with the archive still out — the unmount the matrix
+   * had as `—¹` on the strength of "a panel that is the screen itself". That is
+   * what makes the *withdrawal* cases above survivable; it is also exactly why
+   * going back to the Documents tab takes the notice with it.
+   */
+  it("reports it to the shell when the person leaves the record", async () => {
+    const user = userEvent.setup();
+    await afterRemoval(
+      gone(() => <DocumentRecord projectId={PROJECT} documentId={DOCUMENT} />),
+      `/projects/${PROJECT}/documents/${DOCUMENT}`,
+      true,
+      false,
+      pressArchive(user),
+    );
+
+    outlivedInShell(DOCUMENT_BUSY, DOCUMENT_TITLE);
   });
 });
 
