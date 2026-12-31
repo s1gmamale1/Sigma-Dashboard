@@ -48,7 +48,7 @@
  * | milestone.delete, card         | —²    | ✓          | —¹      | —³    | —⁸    |
  * | task.accept, board             | ✓     | ✓          | —¹      | —³    | ✓     |
  * | task.reopen, board             | —⁴    | ✓          | —¹      | —³    | —⁸    |
- * | task.create, board             | ✓     | ✓⁵        | —¹      | ✓     | —⁸    |
+ * | task.create, board             | ✓ ×2⁵ | ✓          | —¹      | ✓     | —⁸    |
  * | task.update (status), card     | —²    | ✓          | —¹      | —³    | —⁸    |
  * | task.submit, card              | —²    | ✓          | —¹      | —³    | —⁸    |
  * | task.accept, record            | ✓     | ✓          | —¹      | ✓     | —⁸    |
@@ -59,15 +59,17 @@
  * | task.reopen, reviews queue     | —⁴    | ✓          | —¹      | —⁷    | —⁸    |
  * | task.commit, scope editor      | ✓     | ✓          | —¹      | ✓     | ✓     |
  * | scope.baseline_set             | ✓     | ✓          | —¹      | —³    | —⁸    |
- * | member.update, row             | —²    | ✓          | —¹      | —³    | —⁸    |
+ * | member.update, row             | —²    | ✓          | —¹      | ✓     | —⁸    |
  * | member.delete, row             | —²    | ✓          | —¹      | —³    | —⁸    |
  * | member.add (G4)                | —²    | **fails**  | **fails** | —³ | —⁸    |
- * | icon.delete                    | ✓     | ✓          | —¹      | —³    | —⁸    |
+ * | icon.delete                    | ✓     | ✓          | —¹      | ✓     | —⁸    |
  * | icon.upload                    | —⁴    | ✓          | —¹      | —³    | —⁸    |
  * | project.update                 | ✓ ×2  | ✓          | ✓       | ✓⁹    | —⁸    |
  * | project.create                 | ✓     | ✓          | —¹      | —¹⁰   | —⁸    |
  * | document.create                | ✓     | ✓          | —¹      | ✓     | ✓     |
  * | document.archive, row          | —²    | ✓          | —¹      | —³    | —⁸    |
+ * | document.archive, record       | —²    | ✓          | —¹      | ✓     | —⁸    |
+ * | document.unarchive, record     | —²    | ✓          | —¹      | —³    | —⁸    |
  * | document.upload_revision       | ✓     | ✓⁴        | —¹      | —³    | —⁸    |
  * | revision.approve               | ✓     | ✓          | —¹      | —³    | —⁸    |
  * | revision.restore               | ✓     | ✓⁴        | —¹      | —³    | —⁸    |
@@ -83,8 +85,10 @@
  * ³ A route change is a *prop* change on one mounted component, so it is the
  *   same mechanism for every write on that component: the identity moves and the
  *   answer goes to the shell's outlived notice. It is exercised once per
- *   component (milestones ×2, the board, the task record, the scope editor, the
- *   documents list, the project editor) rather than once per operation.
+ *   component rather than once per operation — and every component in this area
+ *   that a route change reaches now has its case: milestones ×2, the board, the
+ *   task record, the scope editor, the members panel, the icon panel, the
+ *   documents list, the document record and the project editor.
  * ⁴ The cell's mechanism is **shared** with the sibling operation above it, which
  *   has the case: the three documents dialogs close through one `setDialog(null)`
  *   and are withdrawn through one `offered` predicate; a board's or a record's
@@ -93,8 +97,12 @@
  *   write), and both are withdrawn on the same `isActionLive` shape; the icon
  *   panel has one disclosure for both of its writes. What is under test is that
  *   expression, not a second press of it.
- * ⁵ Shown through the compact-shell closure, which is the same `open` expression
- *   a withdrawal closes, and the route the create was first reported on.
+ * ⁵ Two closures, because the create's `open` expression has two causes and only
+ *   one of them is a permission: the compact-shell narrowing (the route this
+ *   create was first reported on) and the person's own Cancel. The withdrawal
+ *   beside them is now the permission itself — `task.create` is read off the
+ *   **project** record, so the refetch that withdraws it is the project's, not
+ *   the board's, which is why standing on the breakpoint was not the same claim.
  * ⁶ The record editor's withdrawal *is* its unmount — one cell, one case.
  * ⁷ The reviews queue is cross-project and has no record in its route: there is
  *   no sibling to walk to.
@@ -116,6 +124,18 @@
  * host away — the milestone dialog and the documents list through a withdrawal,
  * the board's Accept and the scope editor through Escape.
  *
+ * "Let that fail too" is the part that has to be *made true* rather than assumed.
+ * A notice holds its previous words for as long as its own retry is in flight —
+ * that is what keeps the focused button mounted — so counting requests and then
+ * finding the sentence already on screen cannot tell a second failure from a
+ * re-send that never answered, and all four of these cases passed with the
+ * second request left hanging. They go through `failARetry` now: the re-send is
+ * held open by the test, its own control is checked to be refusing a repeat
+ * while it is out, and it is settled as a **different** failure (a 408, which is
+ * also an unknown outcome and so also stays outstanding, but says "the server
+ * did not answer in time"). What each case then asserts survives the removal is
+ * the *retry's* sentence, which the first attempt could not have produced.
+ *
  * ## What the widened sweep found
  *
  * The **close** column, which the first sweep simulated rather than pressed, was
@@ -132,6 +152,18 @@
  * had nothing to do with, and a failed decision did not say which revision. Those
  * four panel notices are `WriteNoticeList`s now, drawn from `outstanding`, so they
  * carry the name their hook already resolved as the request went out.
+ *
+ * ## What the *completed* sweep found: nothing, and that is the claim
+ *
+ * Six cells were reasoned about rather than executed — the document record's
+ * archive and unarchive (its fifth write, and the only one on that screen with no
+ * dialog), the route change on the members panel, the icon panel and the document
+ * record, and `task.create`'s withdrawal, which stood on the compact breakpoint.
+ * They are cases now, and all six **pass against the surfaces as they were before
+ * this unit** (`85cf420`, where 14 of the other cases are red). They are forward
+ * guards, not red-then-green proof, and saying which is which is the point: the
+ * value of a sweep is that the next surface cannot be the next round's finding,
+ * which needs the cell to exist whether or not it was ever broken.
  *
  * ## What "named" means here, and the two assertions
  *
@@ -196,11 +228,13 @@ import {
   unauthorized,
 } from "./deliveryFixtures";
 import {
+  allowedDoc,
   collectionActions,
   documentActions,
   documentList,
   documentMeta,
   documentRead,
+  ineligibleDoc,
   revisionList,
   unauthorizedDoc,
 } from "./documentFixtures";
@@ -229,6 +263,9 @@ const CARD_LABEL = `${PROJECT_NAME} — ${CARD_TITLE}`;
 const TASK = 301;
 const TASK_TITLE = "Daily attendance marks";
 const DOCUMENT = 41;
+const DOCUMENT_TITLE = "Statement of work";
+/** The document a walk out of 41's record lands on — `:documentId` is a prop. */
+const SIBLING_DOCUMENT = 42;
 
 function json(status: number, body: unknown, headers: Record<string, string> = {}) {
   return new Response(JSON.stringify(body), {
@@ -242,6 +279,19 @@ const notFound = () => json(404, { data: null, meta: {}, error: { code: "HTTP_ER
 /** A 5xx: not a refusal, so nothing is buried and the outcome stands. */
 const busy = () => json(503, { data: null, meta: {}, error: { code: "WRITE_CONFLICT_RETRY", message: "Busy" } });
 
+/* A 408, which is also an *unknown* outcome and so also stays outstanding — but
+   under its own sentence. The retry cases below answer the second request with
+   one of these, so the sentence left on screen at the end can only have come
+   from the re-send: with both failures answered alike, a notice that had simply
+   kept the first attempt's words would read exactly the same. */
+const timedOut = () => json(408, { data: null, meta: {}, error: { code: "HTTP_ERROR", message: "Timed out" } });
+const uploadTimedOut = () =>
+  json(408, {
+    data: null,
+    meta: {},
+    error: { code: "DOCUMENT_UPLOAD_TIMEOUT", message: "Upload timed out" },
+  });
+
 /** A write this test settles by hand, which is what "still out" means here. */
 function deferred<T>() {
   let settle!: (value: T) => void;
@@ -253,8 +303,12 @@ function deferred<T>() {
 
 /** The sentence `deliveryMessage` gives a 5xx. */
 const UNCONFIRMED = /could not be confirmed/;
+/** And the one it gives a 408 — the second failure in the retry cases. */
+const TIMED_OUT = /did not answer in time/;
 /** The documents vocabulary's row for the same answer (§11). */
 const DOCUMENT_BUSY = /document was busy/;
+/** Its row 10, the 408 a create's re-send is answered with below. */
+const DOCUMENT_TIMEOUT = /did not finish uploading in time/;
 
 interface Call {
   path: string;
@@ -272,6 +326,10 @@ let taskRecords: Record<number, ReturnType<typeof taskDetail>> = {};
 let members = memberList() as MemberList;
 let projects = projectList();
 let documents = documentList();
+/* The record `DocumentRecord` reads, by id — one component serves every
+   `:documentId`, so a walk needs a second record to land on, and an archive the
+   server withdraws needs this read to be the one that answers again. */
+let documentRecords: Record<number, ReturnType<typeof documentRead>> = {};
 let revisions = revisionList();
 
 const candidates = (): MemberCandidateList => ({
@@ -288,8 +346,11 @@ const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => 
   if (path.endsWith("/auth/session")) return json(200, envelope(ADMIN));
   if (method !== "GET") return answerWrite();
   if (/\/projects\/\d+\/documents\/\d+\/revisions$/.test(path)) return json(200, envelope(revisions));
-  if (/\/projects\/\d+\/documents\/\d+$/.test(path)) {
-    return json(200, envelope(documentRead(), documentMeta()), { ETag: '"4"' });
+  const documentDetail = /\/projects\/\d+\/documents\/(\d+)$/.exec(path);
+  if (documentDetail) {
+    const record = documentRecords[Number(documentDetail[1])];
+    if (!record) return notFound();
+    return json(200, envelope(record, documentMeta()), { ETag: `"${record.version}"` });
   }
   if (/\/projects\/\d+\/documents$/.test(path)) return json(200, envelope(documents, documentMeta()));
   const detail = /\/projects\/\d+\/tasks\/(\d+)$/.exec(path);
@@ -368,6 +429,10 @@ beforeEach(() => {
   members = livingMembers();
   projects = projectList();
   documents = documentList();
+  documentRecords = {
+    [DOCUMENT]: documentRead({ id: DOCUMENT, title: DOCUMENT_TITLE }),
+    [SIBLING_DOCUMENT]: documentRead({ id: SIBLING_DOCUMENT, title: "Parent portal brief" }),
+  };
   revisions = revisionList();
   answerWrite = busy;
   fetchMock.mockClear();
@@ -451,6 +516,55 @@ function namedInRegion(role: string, regionName: string, sentence: RegExp, name:
   const region = holding[0];
   expect(within(region).getAllByText(new RegExp(name)).length).toBeGreaterThan(0);
   return region;
+}
+
+/* -------------------------------------------------------------------------- */
+/* A retry, pressed and *answered*                                              */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Press Try again inside `host`, hold the re-send open, then settle it as a
+ * **different** failure.
+ *
+ * Counting requests and then finding the sentence already on screen does not
+ * establish a second failure: the notice holds its previous words for exactly as
+ * long as its own retry is in flight, by design (that is what keeps the focused
+ * button mounted), so a re-send that never answers reads the same as one that
+ * failed. Both of the retry cases this file first shipped passed with the second
+ * request left hanging.
+ *
+ * So the re-send is proved three ways: its own control refuses a second press
+ * while it is out, the answer is handed over by this test rather than by the
+ * mock's standing reply, and the sentence that follows is one the *first*
+ * attempt could not have produced. Only then is the host taken away.
+ */
+async function failARetry(
+  user: ReturnType<typeof userEvent.setup>,
+  host: HTMLElement,
+  answer: () => Response,
+  settled: RegExp,
+) {
+  const before = writesSent().length;
+  const held = deferred<Response>();
+  answerWrite = () => held.promise;
+  const button = () => within(host).getByRole("button", { name: "Try again" });
+
+  await user.click(button());
+  await waitFor(() => expect(writesSent()).toHaveLength(before + 1));
+  // The re-send is really out: its own button refuses a repeat while it is.
+  expect(button()).toHaveAttribute("aria-disabled", "true");
+
+  await act(async () => {
+    held.settle(answer());
+    await Promise.resolve();
+  });
+
+  // And it really answered, in words only the second failure has.
+  await within(host).findByText(settled);
+  await waitFor(() => expect(button()).not.toHaveAttribute("aria-disabled"));
+  /* Whatever this surface asks next — the refetch an unknown outcome sets off
+     carries no write — is answered the same way. */
+  answerWrite = answer;
 }
 
 /* ========================================================================== */
@@ -550,9 +664,7 @@ describe("Milestones — a save's failure outlives its editor", () => {
     const { client: queryClient } = milestones();
     const editor = await failASave(user);
 
-    await user.click(within(editor).getByRole("button", { name: "Try again" }));
-    await waitFor(() => expect(writesSent()).toHaveLength(2));
-    await within(editor).findByText(UNCONFIRMED);
+    await failARetry(user, editor, timedOut, TIMED_OUT);
 
     milestoneRows = milestoneList({
       items: milestoneList().items.map((row) =>
@@ -564,7 +676,9 @@ describe("Milestones — a save's failure outlives its editor", () => {
     await refetch(queryClient);
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
-    namedInNotice(UNCONFIRMED, MILESTONE_LABEL);
+    /* The retry's own sentence, not the first attempt's: what outlives the
+       editor is the answer to the last request the person actually made. */
+    namedInNotice(TIMED_OUT, MILESTONE_LABEL);
   });
 });
 
@@ -795,15 +909,13 @@ describe("The work board — a decision's failure outlives its confirmation", ()
     mount(<WorkBoard projectId={PROJECT} />, `/projects/${PROJECT}/work`);
     const dialog = await failAnAccept(user);
 
-    await user.click(within(dialog).getByRole("button", { name: "Try again" }));
-    await waitFor(() => expect(writesSent()).toHaveLength(2));
-    await within(dialog).findByText(UNCONFIRMED);
+    await failARetry(user, dialog, timedOut, TIMED_OUT);
 
     // Escape and the backdrop reach the same handler Cancel does.
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
-    namedInNotice(UNCONFIRMED, CARD_LABEL);
+    namedInNotice(TIMED_OUT, CARD_LABEL);
   });
 
   it("keeps a reopen's failure when a refetch withdraws the reopen", async () => {
@@ -847,6 +959,39 @@ describe("The work board — a decision's failure outlives its confirmation", ()
 
     await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    namedInNotice(UNCONFIRMED, PROJECT_NAME);
+  });
+
+  /**
+   * The create's withdrawal, through the trigger it actually has.
+   *
+   * `task.create` is read off the **project** record rather than off the board's
+   * task list, so the refetch that withdraws it is the project's own. The first
+   * sweep reached this cell through the compact breakpoint instead — the same
+   * `open` expression, a different cause — and a breakpoint is not a permission:
+   * what is under test here is the permission.
+   */
+  it("keeps a create's failure when a refetch withdraws task.create", async () => {
+    const user = userEvent.setup();
+    const { client: queryClient } = mount(<WorkBoard projectId={PROJECT} />, `/projects/${PROJECT}/work`);
+    await screen.findByText(CARD_TITLE);
+
+    await user.click(screen.getByRole("button", { name: "Add a task" }));
+    const dialog = await screen.findByRole("dialog", { name: "New task" });
+    await user.type(within(dialog).getByLabelText("Title"), "Chase column");
+    await user.click(within(dialog).getByRole("button", { name: "Create task" }));
+    await within(dialog).findByText(UNCONFIRMED);
+
+    projectRecords[PROJECT] = projectDetail({
+      id: PROJECT,
+      name: PROJECT_NAME,
+      allowed_actions: projectActions({ "task.create": unauthorized() }),
+    });
+    await refetch(queryClient);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    // The control went with the permission — the other half of a withdrawal.
+    expect(screen.queryByRole("button", { name: "Add a task" })).toBeNull();
 
     namedInNotice(UNCONFIRMED, PROJECT_NAME);
   });
@@ -1257,14 +1402,12 @@ describe("The scope editor — a scope change's failure outlives its reason dial
     mount(<ScopeEditor projectId={PROJECT} progress={progressOut()} />);
     const dialog = await failACommit(user);
 
-    await user.click(within(dialog).getByRole("button", { name: "Try again" }));
-    await waitFor(() => expect(writesSent()).toHaveLength(2));
-    await within(dialog).findByText(UNCONFIRMED);
+    await failARetry(user, dialog, timedOut, TIMED_OUT);
 
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
-    namedInNotice(UNCONFIRMED, `${PROJECT_NAME} — ${TASK_TITLE}`);
+    namedInNotice(TIMED_OUT, `${PROJECT_NAME} — ${TASK_TITLE}`);
   });
 
   it("keeps it when a refetch withdraws the change", async () => {
@@ -1426,6 +1569,45 @@ describe("The members panel — a row's failure outlives the row's control", () 
 
     namedInNotice(UNCONFIRMED, `${PROJECT_NAME} — Anna Karimova`);
   });
+
+  /**
+   * The route change, on the component that holds both of these writes.
+   *
+   * The overview renders this panel inside its own read, one mounted component
+   * per `:projectId`, so walking to a sibling is a prop change: the hook's
+   * identity moves and the answer to the request still out belongs to the
+   * project it named, not to the one now on screen. Exercised once for the
+   * component, as every other route cell is.
+   */
+  it("reports a role change to the shell when the panel walks to another project", async () => {
+    const user = userEvent.setup();
+    const queryClient = client();
+    const wrap = (projectId: number, projectName: string) => (
+      <QueryClientProvider client={queryClient}>
+        <AuthProvider>
+          <MemoryRouter initialEntries={[`/projects/${projectId}`]}>
+            <OutlivedWriteNotices />
+            <MembersPanel projectId={projectId} projectName={projectName} addAction={allowed()} />
+          </MemoryRouter>
+        </AuthProvider>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(wrap(PROJECT, PROJECT_NAME));
+    const row = await screen.findByRole("row", { name: /Anna Karimova/ });
+
+    const held = deferred<Response>();
+    answerWrite = () => held.promise;
+    await user.click(within(row).getByRole("button", { name: /Make (member|manager)/ }));
+    await waitFor(() => expect(writesSent()).toHaveLength(1));
+
+    rerender(wrap(SIBLING, "Parent Portal"));
+    await act(async () => {
+      held.settle(busy());
+      await Promise.resolve();
+    });
+
+    namedInNotice(UNCONFIRMED, `${PROJECT_NAME} — Anna Karimova`);
+  });
 });
 
 describe("The add-member form — G4, the known gap", () => {
@@ -1581,6 +1763,49 @@ describe("The icon panel — an upload's failure outlives the disclosure", () =>
       </QueryClientProvider>,
     );
     await waitFor(() => expect(screen.queryByRole("button", { name: "Project icon" })).toBeNull());
+
+    namedInNotice(UNCONFIRMED, `${PROJECT_NAME} — project icon`);
+  });
+
+  /**
+   * The route change for this panel: the workspace header draws it from the
+   * project record it is reading, so a walk to a sibling is a prop change on one
+   * mounted component — and the icon that was being replaced belongs to the
+   * project the request named.
+   */
+  it("reports a removal to the shell when the panel walks to another project", async () => {
+    const user = userEvent.setup();
+    const queryClient = client();
+    const wrap = (projectId: number, projectName: string) => (
+      <QueryClientProvider client={queryClient}>
+        <AuthProvider>
+          <MemoryRouter initialEntries={[`/projects/${projectId}`]}>
+            <OutlivedWriteNotices />
+            <IconPanel
+              projectId={projectId}
+              projectName={projectName}
+              icon={iconDetail()}
+              projectVersion={3}
+              uploadAction={allowed()}
+              readOnly={false}
+            />
+          </MemoryRouter>
+        </AuthProvider>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(wrap(PROJECT, PROJECT_NAME));
+    await user.click(await screen.findByRole("button", { name: "Project icon" }));
+
+    const held = deferred<Response>();
+    answerWrite = () => held.promise;
+    await user.click(screen.getByRole("button", { name: "Remove icon" }));
+    await waitFor(() => expect(writesSent()).toHaveLength(1));
+
+    rerender(wrap(SIBLING, "Parent Portal"));
+    await act(async () => {
+      held.settle(busy());
+      await Promise.resolve();
+    });
 
     namedInNotice(UNCONFIRMED, `${PROJECT_NAME} — project icon`);
   });
@@ -1829,15 +2054,15 @@ describe("The documents tab — a failure outlives its dialog", () => {
     );
     const dialog = await failACreate(user);
 
-    await user.click(within(dialog).getByRole("button", { name: "Try again" }));
-    await waitFor(() => expect(writesSent()).toHaveLength(2));
-    await within(dialog).findByText(DOCUMENT_BUSY);
+    /* §11 row 10 for the re-send — a create carries the bytes, so "it did not
+       finish uploading in time" is this vocabulary's own 408. */
+    await failARetry(user, dialog, uploadTimedOut, DOCUMENT_TIMEOUT);
 
     documents = documentList({ allowed_actions: collectionActions({ "document.create": unauthorizedDoc() }) });
     await refetch(queryClient);
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
-    namedInNotice(DOCUMENT_BUSY, COLLECTION);
+    namedInNotice(DOCUMENT_TIMEOUT, COLLECTION);
   });
 
   it("reports a create to the shell when the tab walks to another project", async () => {
@@ -1997,6 +2222,106 @@ describe("The document record — a failure outlives its dialog", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
     namedInNotice(DOCUMENT_BUSY, "Statement of work revision 2");
+  });
+});
+
+describe("The document record — an archive's failure outlives its control", () => {
+  const record = (entry = `/projects/${PROJECT}/documents/${DOCUMENT}`) =>
+    mount(<DocumentRecord projectId={PROJECT} documentId={DOCUMENT} />, entry);
+
+  /**
+   * The record's fifth write, and the only one on this screen with no dialog:
+   * Archive and Unarchive are one hook pressed straight from the header, so what
+   * goes when the server withdraws the action is the **control**, and the notice
+   * is a sibling of it inside the panel.
+   *
+   * The two presses are two different permissions (`document.archive` and
+   * `document.unarchive`, §5.2) and the server offers exactly one of them at a
+   * time, so each gets its own case rather than being read off the other's.
+   *
+   * `namedInRegion`, not `namedInNotice`: this is a single `WriteNotice` drawn in
+   * place on a screen that is about one record, like the task record's own three,
+   * and by design it renders no subject line — the region it sits in is the
+   * record. That is the weaker claim of the two, and it is the honest one for
+   * this shape.
+   */
+  it("keeps an archive's failure when a refetch withdraws document.archive", async () => {
+    const user = userEvent.setup();
+    const { client: queryClient } = record();
+    await user.click(await screen.findByRole("button", { name: "Archive" }));
+    await screen.findByText(DOCUMENT_BUSY);
+
+    documentRecords[DOCUMENT] = documentRead({
+      id: DOCUMENT,
+      title: DOCUMENT_TITLE,
+      allowed_actions: documentActions({ "document.archive": unauthorizedDoc() }),
+    });
+    await refetch(queryClient);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Archive" })).toBeNull());
+
+    namedInRegion("region", "Document record", DOCUMENT_BUSY, DOCUMENT_TITLE);
+  });
+
+  it("keeps an unarchive's failure when a refetch withdraws document.unarchive", async () => {
+    const user = userEvent.setup();
+    /** An archived record: Unarchive is the one of the pair being offered. */
+    const archived = (over = {}) =>
+      documentRead({
+        id: DOCUMENT,
+        title: DOCUMENT_TITLE,
+        archived_at: "2026-12-22T10:00:00+00:00",
+        allowed_actions: documentActions({
+          "document.archive": ineligibleDoc("DOCUMENT_ARCHIVED"),
+          "document.unarchive": allowedDoc(),
+          ...over,
+        }),
+      });
+    documentRecords[DOCUMENT] = archived();
+    const { client: queryClient } = record();
+
+    await user.click(await screen.findByRole("button", { name: "Unarchive" }));
+    await screen.findByText(DOCUMENT_BUSY);
+
+    documentRecords[DOCUMENT] = archived({ "document.unarchive": unauthorizedDoc() });
+    await refetch(queryClient);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Unarchive" })).toBeNull());
+
+    namedInRegion("region", "Document record", DOCUMENT_BUSY, DOCUMENT_TITLE);
+  });
+
+  /**
+   * The route change for this component — one mounted screen serves every
+   * `:documentId`, so a walk to another document is a prop change and the
+   * archive still out belongs to the record it named.
+   */
+  it("reports it to the shell when the screen walks to another document", async () => {
+    const user = userEvent.setup();
+    const queryClient = client();
+    const wrap = (documentId: number) => (
+      <QueryClientProvider client={queryClient}>
+        <AuthProvider>
+          <MemoryRouter initialEntries={[`/projects/${PROJECT}/documents/${documentId}`]}>
+            <OutlivedWriteNotices />
+            <DocumentRecord projectId={PROJECT} documentId={documentId} />
+          </MemoryRouter>
+        </AuthProvider>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(wrap(DOCUMENT));
+
+    const held = deferred<Response>();
+    answerWrite = () => held.promise;
+    await user.click(await screen.findByRole("button", { name: "Archive" }));
+    await waitFor(() => expect(writesSent()).toHaveLength(1));
+
+    rerender(wrap(SIBLING_DOCUMENT));
+    await act(async () => {
+      held.settle(busy());
+      await Promise.resolve();
+    });
+
+    // The shell's notice, which does name its subject: the record pressed on.
+    namedInNotice(DOCUMENT_BUSY, DOCUMENT_TITLE);
   });
 });
 
