@@ -689,6 +689,16 @@ export function currentVersionOf(error: unknown): number | null {
  *   key; kept as a fallback rather than removed.
  * - a flat `details` map of field -> message, which a delivery refusal raises
  *   for the fields it names itself.
+ *
+ * Every value is a **sentence**, and a value that is not one is dropped. The
+ * flat map is also where the W6 document refusals publish their machine reason —
+ * `details.reason = "IMAGE_DECODE_FAILED"` beside the 422 — and `WriteNotice`
+ * renders each field as `<field>: <text>`, so a screen that had just said "That
+ * image could not be read, so nothing was stored." printed
+ * `reason: IMAGE_DECODE_FAILED` underneath it. The code is already the headline
+ * sentence's own source (`reasonText`); as a line of its own it is the raw name
+ * §12.3 exists to keep off the screen, and it marks no field a person can go and
+ * fix. See `isMachineCode`.
  */
 export function fieldErrors(error: unknown): Record<string, string> {
   if (!(error instanceof ApiError) || error.status !== 422) return {};
@@ -702,14 +712,29 @@ export function fieldErrors(error: unknown): Record<string, string> {
       const row = entry as { loc?: unknown; msg?: unknown };
       const loc = Array.isArray(row.loc) ? row.loc.filter((part) => typeof part === "string") : [];
       const field = loc.length > 0 ? String(loc[loc.length - 1]) : "";
-      if (field && typeof row.msg === "string") out[field] = row.msg;
+      if (field && typeof row.msg === "string" && !isMachineCode(row.msg)) out[field] = row.msg;
     }
     return out;
   }
   for (const [key, value] of Object.entries(details)) {
-    if (typeof value === "string") out[key] = value;
+    if (typeof value === "string" && !isMachineCode(value)) out[key] = value;
   }
   return out;
+}
+
+/**
+ * A machine name rather than something written for a person: no lowercase
+ * letter and no space in it, which is every code in the contract's enums
+ * (`IMAGE_DECODE_FAILED`, `PDF_MALFORMED`, `TYPE_MISMATCH`, `EMPTY_FILE`) and
+ * nothing the API's own validation messages look like — pydantic answers
+ * "Field required", "Input should be greater than 0".
+ *
+ * Deliberately a shape test and not a lookup in the code tables: the tables
+ * cover the codes this build knows, and a code a later contract adds is exactly
+ * the one that would otherwise reach a person as its own raw name.
+ */
+function isMachineCode(text: string): boolean {
+  return text.length > 0 && !/[a-z\s]/.test(text);
 }
 
 /**
@@ -971,10 +996,97 @@ function withinProject(projectId: number, aggregates = false) {
   };
 }
 
+/* -------------------------------------------------------------------------- */
+/* Primary record reads, and the auxiliary reads around them                   */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The record read a screen **is** — the one whose refusal is the screen's own
+ * answer.
+ *
+ * Only these three may decide not-found, and only these three bury the project
+ * around them: the project for every project page, the document for a document
+ * record, the task for a task record. They are exactly the reads the screens
+ * gate `<NotFoundPage />` on (`delivery/project/index.tsx`,
+ * `delivery/documents/DocumentRecord.tsx`, `delivery/work/index.tsx`), and a
+ * refusal of one of them really is "this record is not here, or not yours",
+ * which is indistinguishable from a missing one by contract.
+ *
+ * **Every other delivery read is auxiliary**: a panel, an option list, a
+ * counter, a history, a page of a list. The server refuses several of them
+ * *narrower* than it refuses the record — `GET /projects/{id}/member-candidates`
+ * answers the generic 404 wherever `member.add` is refused, while
+ * `GET /projects/{id}` beside it answers 200 — so an auxiliary refusal says
+ * nothing whatever about whether the screen may be read. Burying the project
+ * over one took the whole screen down with the picker: Raphael measured
+ * `/projects/1` and its members tab ending at "Page not found" after a demotion,
+ * with the project read answering 200 on every frame.
+ *
+ * So an auxiliary refusal buries **only its own read**, which hides or disables
+ * that one part of the UI (`ScreenState` draws its empty sentence over a
+ * concealed read) and leaves the screen standing. Classified here, once, rather
+ * than opted out of per screen — `IconPanel` had to do exactly that by hand for
+ * the icon bytes, and a read that forgot to is the one that buries a screen.
+ */
+const PRIMARY_RECORD_READS = new Set(["project", "document", "task"]);
+
+/**
+ * The part of a read's key that names its object: every leading scalar member,
+ * stopping at the params object a list read ends with.
+ *
+ * `["member-candidates", 12, {q, limit, offset}]` → `["member-candidates", 12]`,
+ * so a refusal buries the picker's other pages and search terms too — they are
+ * the same read of the same object, and all of them are now refused. It stops at
+ * the params so a refused page 1 does not leave page 2 holding records from
+ * before the refusal.
+ */
+function readIdentity(key: readonly unknown[]): readonly unknown[] {
+  const identity: unknown[] = [];
+  for (const part of key) {
+    if (typeof part !== "string" && typeof part !== "number") break;
+    identity.push(part);
+  }
+  return identity;
+}
+
+/** "Bury only this one read of this one object" — the auxiliary rule above. */
+function withinRead(identity: readonly unknown[]) {
+  return (relativeKey: readonly unknown[]) => identity.every((part, index) => relativeKey[index] === part);
+}
+
+/**
+ * How wide a refused *read* of this key buries — the project for the record
+ * reads a screen is, the read alone for everything else.
+ */
+function burialOf(key: readonly unknown[], projectId: number) {
+  return typeof key[0] === "string" && PRIMARY_RECORD_READS.has(key[0])
+    ? withinProject(projectId)
+    : withinRead(readIdentity(key));
+}
+
 /** How wide a refusal reaches inside the area it was answered for. */
 export interface RefusalScope {
   /** Also bury the cross-project queue showing the named project's records. */
   aggregates?: boolean;
+  /**
+   * Bury the records the refusal named at all. `false` keeps the session
+   * branches — a 401, the password-change 403 — and drops the project burial,
+   * for a refusal whose record is **no longer on screen**.
+   *
+   * There is one caller: a write that outlived the screen it was pressed on.
+   * The burial exists so the records the server has just refused do not sit
+   * behind an error banner, and that is a sentence about the screen showing
+   * them. A person who has walked from project 1's reviews queue to project 1's
+   * own record, or from one of its documents to another, is not reading the
+   * refused record — they are reading a sibling the server has refused nothing
+   * about, and burying "project 1" took *their* screen down instead, with the
+   * generic not-found over records that had answered 200 on every frame
+   * (measured: G10 → `/projects/1`, G11 → `/projects/1/documents/7`; a walk to a
+   * different project was unaffected, which is the burial's own scope showing
+   * through). The notice naming the failure is published either way and is the
+   * honest thing to say to someone standing somewhere else.
+   */
+  records?: boolean;
 }
 
 /**
@@ -986,7 +1098,11 @@ export interface RefusalScope {
 export function useDeliveryRefusal() {
   const handle = useRefusalHandler(DELIVERY_NAMESPACE, "projects");
   return (error: unknown, projectId?: number | null, scope: RefusalScope = {}): boolean =>
-    handle(error, typeof projectId === "number" ? withinProject(projectId, scope.aggregates) : undefined);
+    handle(
+      error,
+      typeof projectId === "number" ? withinProject(projectId, scope.aggregates) : undefined,
+      { records: scope.records },
+    );
 }
 
 /**
@@ -994,10 +1110,11 @@ export function useDeliveryRefusal() {
  *
  * Exported so the W6 documents module keys its reads through the *same*
  * concealment, project-scoping and burial machinery rather than opening a
- * second read family beside it: a 401 buries the `"w5"` namespace, a 403/404
- * buries only the refused project, and the tab-return revalidation already
- * knows that namespace. A documents read registered any other way would be the
- * one nobody re-asks.
+ * second read family beside it: a 401 buries the `"w5"` namespace, a 403/404 on
+ * a screen's own record read buries only the refused project, a 403/404 on any
+ * auxiliary read buries only that read (`burialOf`), and the tab-return
+ * revalidation already knows that namespace. A documents read registered any
+ * other way would be the one nobody re-asks.
  */
 export function useDeliveryQuery<T>(
   key: readonly unknown[],
@@ -1011,7 +1128,7 @@ export function useDeliveryQuery<T>(
     key,
     async (signal) => fetcher(signal),
     enabled,
-    projectId === null ? undefined : withinProject(projectId),
+    projectId === null ? undefined : burialOf(key, projectId),
   );
   return {
     ...query,
@@ -2542,8 +2659,13 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
          * of the screen the refusal belongs to: burying project 41's records
          * tells somebody reading project 41, and this person is reading 42,
          * where nothing changed and nothing was said. Their press on 41 simply
-         * disappeared. The burial still happens, and a 401 still reconciles the
-         * session — this is the one sentence saying the change did not land.
+         * disappeared. This is the one sentence saying the change did not land.
+         *
+         * And it is now the *whole* of what a 403/404 does once its screen is
+         * gone: the burial below is waived for it, because "project 41" is also
+         * what project 41's other records are keyed under and the person is
+         * usually reading one of them. A 401 still buries and reconciles — that
+         * one is about the session, not the record. See `RefusalScope.records`.
          */
         if (outlivedScreen) {
           publishOutlived(outlived, {
@@ -2645,7 +2767,24 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
           }
           return { ok: false, error: apiError, unknown: false };
         }
-        if (concealsRef.current?.(apiError) !== false && refusalRef.current(apiError, project, { aggregates: true })) {
+        /**
+         * `records`: the burial is about the screen showing the refused
+         * records, so it reaches only as far as the person who was shown them.
+         *
+         * `outlivedScreen` is exactly "they are not on that record any more",
+         * and the one thing they *are* on is a sibling of it — one component
+         * serves every `:projectId` and every `:documentId`, so the walk that
+         * outlived this write is usually a walk inside the project the burial is
+         * keyed on. Burying it replaced their screen with the generic not-found
+         * over records nothing had refused, while the refusal's own notice sat
+         * above it saying they had left the record. The session branches are not
+         * waived: a 401 and the password-change 403 are about every record read
+         * under that session, wherever the person now stands. See `RefusalScope`.
+         */
+        if (
+          concealsRef.current?.(apiError) !== false
+          && refusalRef.current(apiError, project, { aggregates: true, records: !outlivedScreen })
+        ) {
           // Nothing more is published *on this screen* for a refusal that was
           // handled: a 401 ends the session and a 403/404 replaces the refused
           // records with their own state, so the person is already being told —

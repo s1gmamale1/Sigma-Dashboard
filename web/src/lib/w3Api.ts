@@ -544,6 +544,14 @@ export function useScopedQuery<T>(
  *
  * Returns true when the error was a refusal this handled, so the caller can
  * tell "the screen is now concealed" from "report this to the person".
+ *
+ * `records: false` keeps the two session branches and drops the third. It is
+ * for a caller whose refusal is about an object that is **no longer on
+ * screen** — see `useDeliveryWrite`'s outlived branch: a 403/404 buries the
+ * records the refusal named, and burying records nobody is reading only takes
+ * down whatever the person has since walked to. The session branches are not
+ * optional there, because a dead session and an account owing a password change
+ * are about every record ever read under them, wherever the person now stands.
  */
 export function useRefusalHandler(namespace: ReadNamespace, area: AreaKey) {
   const { user, isMocked, refreshSession, requirePasswordChange } = useAuth();
@@ -551,7 +559,11 @@ export function useRefusalHandler(namespace: ReadNamespace, area: AreaKey) {
   const preview = isMocked || user?.isMocked === true;
   const scope = readScope(namespace, user, preview, area);
   const sessionScope = sessionScopeFor(namespace);
-  return (error: unknown, within?: (relativeKey: readonly unknown[]) => boolean): boolean => {
+  return (
+    error: unknown,
+    within?: (relativeKey: readonly unknown[]) => boolean,
+    { records = true }: { records?: boolean } = {},
+  ): boolean => {
     if (isPasswordChangeRequired(error)) {
       conceal(client, sessionScope, SESSION_CONCEALED);
       requirePasswordChange();
@@ -565,7 +577,7 @@ export function useRefusalHandler(namespace: ReadNamespace, area: AreaKey) {
       return true;
     }
     if (isDenial(error)) {
-      conceal(client, scope, CONCEALED, within);
+      if (records) conceal(client, scope, CONCEALED, within);
       return true;
     }
     return false;
