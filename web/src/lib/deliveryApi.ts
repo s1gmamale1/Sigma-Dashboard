@@ -786,9 +786,14 @@ const HUMAN_SESSION_REFUSAL = "APPROVAL_REQUIRES_HUMAN_SESSION";
  * the identical answer, which is the point of raising it ahead of the lookup.
  * The other one is `"Account is disabled"` (§11 row 5, `auth.py`), which is not
  * about this write at all: it is about the account every cached record was read
- * under, and it is left to the session layer that already answers the auth 403s
- * rather than duplicated here. It carries the generic `HTTP_ERROR`, so the code
- * is what separates the two.
+ * under. It is left where it already went rather than duplicated here — which,
+ * stated as it actually behaves, is `useRefusalHandler`'s `isDenial` branch:
+ * the records are buried and the screen answers with the generic not-found,
+ * the same as for any other "you may not see this". Nothing on this path signs
+ * such a session out (only a 401 reconciles; the login form has the one
+ * disabled-account sign-out), and whether a disabled account should be signed
+ * out mid-session is a session-layer decision, not this hook's to take. It
+ * carries the generic `HTTP_ERROR`, so the code is what separates the two.
  *
  * Which is why neither may be handled like a refused *read*. A read's 404 is
  * the screen's own answer — the records are buried and the page becomes the
@@ -1340,11 +1345,20 @@ export interface OutlivedWrite {
    * when neither was true yet, over a screen still drawing the control the
    * person had just been refused.
    *
-   * So it is published as `"pending"` and the hook raises it to `"done"` when
-   * the invalidation settles. The notice says what is true at each point and
-   * never reaches for the next one.
+   * So it is published as `"pending"` and the hook moves it on when the
+   * invalidation settles. The notice says what is true at each point and never
+   * reaches for the next one — including at the end, because settling is not
+   * answering:
+   *
+   * - `"done"`: every read that was asked came back. The controls on screen are
+   *   the server's current answer, which is the sentence this state earns.
+   * - `"failed"`: at least one of them did not — a 503, a dropped connection, a
+   *   fetch paused offline, or no affected read to ask. The screen is still
+   *   drawing the `allowed_actions` the refused press was made under, so the
+   *   notice says the controls may still offer what was just refused rather
+   *   than claiming they are current. See `refetch`.
    */
-  reread?: "pending" | "done";
+  reread?: "pending" | "done" | "failed";
   /**
    * The area's own words for this refusal — `deliveryMessage` by default (the
    * notice applies it), `documentMessage` where the surface passes one.
@@ -1397,15 +1411,23 @@ function publishOutlived(store: OutlivedWrites, entry: Omit<OutlivedWrite, "id">
 }
 
 /**
- * The re-read this notice was published alongside has answered.
+ * The re-read this notice was published alongside has settled.
+ *
+ * `answered` is the difference between the two endings, and it is the whole
+ * reason this takes an argument: a notice that moved to `"done"` on every
+ * settle told the person the controls were current after reads that came back
+ * 503, over a screen still drawing the control the server had just refused —
+ * which is the early claim this state exists to stop, one step later. See
+ * `OutlivedWrite.reread`.
  *
  * A fresh array, because `useOutlivedWrites` compares the snapshot by identity.
  * A notice already dismissed is simply gone, and this is a no-op — the person
  * closing a notice is not a thing a late read may undo.
  */
-function rereadSettled(store: OutlivedWrites, id: number) {
+function rereadSettled(store: OutlivedWrites, id: number, answered: boolean) {
   if (!store.held.some((entry) => entry.id === id && entry.reread === "pending")) return;
-  store.held = store.held.map((entry) => (entry.id === id ? { ...entry, reread: "done" as const } : entry));
+  const next = answered ? ("done" as const) : ("failed" as const);
+  store.held = store.held.map((entry) => (entry.id === id ? { ...entry, reread: next } : entry));
   announceOutlived(store);
 }
 
@@ -2213,19 +2235,53 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
   const scopeOfWrites = scopeKey(scope);
 
   /**
-   * Re-ask the reads a write affected.
+   * Re-ask the reads a write affected, and say whether they came back.
    *
-   * Returns when every one of them has answered — which only the refusal branch
+   * Returns when every one of them has settled — which only the refusal branch
    * waits for, because only it says something about the re-read in front of the
    * person. Every other caller is firing and forgetting, as it always was, and
-   * says so with `void`. Never rejects: a read that fails has still answered,
+   * says so with `void`. Never rejects: a read that failed has still settled,
    * and a notice may not be left claiming a re-read is in flight because one of
    * the keys came back 503.
+   *
+   * `true` means *every* read that was asked answered with records — which is
+   * the only thing that entitles the refusal notice to say the controls beside
+   * it are current. Settling is not answering, so three things make it `false`,
+   * and each one leaves the screen drawing the `allowed_actions` the refused
+   * press was made under:
+   *
+   * - a read that failed. `throwOnError` is what surfaces that at all:
+   *   `refetchQueries` swallows every individual failure by default
+   *   (`promise.catch(noop)`), so the aggregate promise resolved identically
+   *   whether the record came back or every key answered 503 — which is exactly
+   *   the claim this function was asked for and could not make.
+   * - a read the browser **paused**, offline. query-core returns
+   *   `Promise.resolve()` for a fetch that was paused at the start
+   *   (`isPaused ? Promise.resolve() : promise`), so an offline re-read resolves
+   *   without a request having left at all. Read after the settle, because
+   *   `fetchStatus` is still `"paused"` until the connection returns.
+   * - no keys. A write that names no reads sets off no re-read, and "the record
+   *   has been re-read" is a claim about a request that was never made.
+   *
+   * Failing closed in all three is deliberate: the notice's other sentence only
+   * says the controls *may* still change, which stays true however the re-read
+   * ended.
    */
   const refetch = useCallback(
-    (keys: readonly (readonly unknown[])[]): Promise<void> => {
-      const asked = keys.map((key) => client.invalidateQueries({ queryKey: [...scope, ...key] }));
-      return Promise.allSettled(asked).then(() => undefined);
+    (keys: readonly (readonly unknown[])[]): Promise<boolean> => {
+      const asked = keys.map((key) => {
+        const queryKey = [...scope, ...key];
+        return client
+          .invalidateQueries({ queryKey }, { throwOnError: true })
+          .then(() =>
+            client
+              .getQueryCache()
+              .findAll({ queryKey, type: "active" })
+              .every((query) => query.state.fetchStatus !== "paused"),
+          )
+          .catch(() => false);
+      });
+      return Promise.all(asked).then((answers) => answers.length > 0 && answers.every(Boolean));
     },
     // The scope members are the visitor identity; spreading them keeps the
     // callback honest when a session change rewrites the scope.
@@ -2378,14 +2434,29 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
              second used to take the press made first's only voice. */
           fileOutcome({ id: target, label, error: apiError, intent });
         }
-        // A refusal is not an ordinary error: a 401 ends the session every
-        // cached record was read under, the password-change 403 is about the
-        // account, and the remaining 403 — `"Account is disabled"`, §11 row 5 —
-        // is about the account too. Each one buries what it refuses and
-        // reconciles, exactly as a refused read does: otherwise the records the
-        // server just refused stay on screen behind the error, and nobody asks
-        // who is still signed in. Nothing is invalidated afterwards: a refetch
-        // would re-ask for what was refused.
+        // A refusal is not an ordinary error: it is answered exactly as a
+        // refused *read* is answered, by `useRefusalHandler`, because it says
+        // exactly what a refused read says. Each of its three branches buries
+        // what was refused — otherwise the records the server has just refused
+        // stay on screen behind the error — and what else it does differs by
+        // status, which is worth stating precisely because this comment used to
+        // claim all three reconciled the session:
+        //   - 401: the session every cached record was read under is gone, so
+        //     the burial is session-wide and `refreshSession()` asks who, if
+        //     anyone, is still signed in. The only branch that reconciles.
+        //   - the password-change 403: `requirePasswordChange()`, which puts the
+        //     account on the change-password screen.
+        //   - any other 403/404, which includes `"Account is disabled"` (§11
+        //     row 5, a generic `HTTP_ERROR`): `isDenial`, which **conceals and
+        //     nothing more**. The disabled account is told apart from an
+        //     authority refusal only by a message, so the screen answers it the
+        //     way it answers every "you may not see this" — with the generic
+        //     not-found over the buried records. Signing such a session out is
+        //     the session layer's to do and it does not do it on this path (the
+        //     login form has the only disabled-account sign-out); nothing is
+        //     duplicated here, and the gap is Michelangelo's to route.
+        // Nothing is invalidated afterwards: a refetch would re-ask for what was
+        // refused.
         // What no longer reaches here is a refusal of the *write*: the branch
         // above answers the generic 404 and §11 row 8 before this, because
         // neither says the records may not be read. See `isWriteRefusal`.
@@ -2408,8 +2479,8 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
          * of the screen the refusal belongs to: burying project 41's records
          * tells somebody reading project 41, and this person is reading 42,
          * where nothing changed and nothing was said. Their press on 41 simply
-         * disappeared. The burial still happens, the session is still
-         * reconciled — this is the one sentence saying the change did not land.
+         * disappeared. The burial still happens, and a 401 still reconciles the
+         * session — this is the one sentence saying the change did not land.
          */
         if (outlivedScreen) {
           publishOutlived(outlived, {
@@ -2501,10 +2572,13 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
           const reread = refetch(affected?.(vars, undefined as unknown as T) ?? []);
           /* Not awaited: the press is answered now. The notice is what waits —
              and it waits on `rereadSettled` rather than on this function, so an
-             unmount between the two cannot leave the sentence half-said. */
+             unmount between the two cannot leave the sentence half-said.
+             `answered` is carried through because step 3 is only step 3 if the
+             reads came back: a 503 leaves the refused control on screen, which
+             is a different sentence rather than the same one said later. */
           if (notice !== null) {
             const published = notice;
-            void reread.then(() => rereadSettled(outlived, published));
+            void reread.then((answered) => rereadSettled(outlived, published, answered));
           }
           return { ok: false, error: apiError, unknown: false };
         }

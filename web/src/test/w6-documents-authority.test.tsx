@@ -19,7 +19,9 @@
  *    sentence §12.3 lists for that row with it. Leonardo's write-403 ruling then
  *    moved where that sentence is *said* — to the shell notice, which outlives
  *    the dialog the re-read's withdrawal closes — and the other write 403,
- *    `"Account is disabled"`, stays with the session layer and its burial.
+ *    `"Account is disabled"`, keeps the burial it always had: the generic code
+ *    is read as an ordinary denial and concealed, with no sign-out on that path
+ *    (only a 401 reconciles the session).
  *    `w6-write-403.test.tsx` owns the rule; this file keeps the tab's half.
  * 4. **"The history has been reloaded" is a claim.** The copy table marks the
  *    states that leave this screen's reads stale (§11); before this the write
@@ -459,7 +461,7 @@ describe("the human-session 403 (§11 row 8, §5.5)", () => {
     expect(item).toHaveTextContent(/has been re-read/);
   });
 
-  it("leaves the other write 403 — a disabled account — to the session layer, which conceals", async () => {
+  it("leaves the other write 403 — a disabled account — to the ordinary denial handling, which conceals", async () => {
     recordRoutes(DOCUMENT);
     route(
       `/api/v1/platform/projects/${PROJECT}/documents/${DOCUMENT}/revisions/301/decision`,

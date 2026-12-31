@@ -127,8 +127,11 @@ export function documentReadsStale(error: unknown): boolean {
  *
  * Everything else keeps the burial, including the other 403 a write can get —
  * `"Account is disabled"` (§11 row 5), which is about the account rather than
- * the record and is left to the session layer that already answers the auth
- * 403s rather than answered a second time here.
+ * the record and is not answered a second time here. "Keeps the burial" is the
+ * whole of what happens to it: it carries the generic `HTTP_ERROR`, so
+ * `useRefusalHandler` reads it as an ordinary denial and conceals. Nothing signs
+ * that session out on this path — only a 401 reconciles — and whether it should
+ * be is the session layer's call, not this tab's.
  *
  * **Redundant on a write since Leonardo's ruling, and kept deliberately.** The
  * write hook answers row 8 centrally now (`isWriteRefusal`), ahead of

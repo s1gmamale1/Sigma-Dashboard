@@ -461,8 +461,12 @@ describe("only a read may say not-found", () => {
    * readable as it ever was — and `w6-write-403.test.tsx` is where that is
    * pinned, on the surface the row belongs to. `"Account is disabled"` (§11 row
    * 5, the generic `HTTP_ERROR`) does not: it is about the account every cached
-   * record was read under, so it is left to the session layer that already
-   * answers the auth 403s and its burial stands.
+   * record was read under, so nothing here answers it and its burial stands.
+   * That burial is the whole of what happens to it — `useRefusalHandler` reads
+   * the generic code as an ordinary denial and conceals; no sign-out happens on
+   * this path, only a 401 reconciles — and whether a disabled account should be
+   * signed out mid-session is the session layer's decision, raised upward rather
+   * than taken here.
    *
    * This case is the second half, driven here because the milestone editor is
    * the plainest surface in the file and has no area copy of its own: the

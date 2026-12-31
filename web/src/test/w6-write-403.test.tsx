@@ -17,19 +17,27 @@
  *   through `conceals` — and the half it was missing is the half that matters:
  *   the sentence lived inside the dialog that the re-read's withdrawal closes.
  * - **`"Account is disabled"`** (§11 row 5, the generic `HTTP_ERROR`) is about
- *   the *account* every cached record was read under, not about this write. It
- *   is left to the session layer that already answers the auth 403s, so nothing
- *   here duplicates it and its burial stands.
+ *   the *account* every cached record was read under, not about this write, so
+ *   nothing here answers it a second time. What that leaves it with, stated as
+ *   it behaves rather than as the brief described it: `useRefusalHandler` reads
+ *   the generic code as an ordinary denial and **conceals**, so the burial
+ *   stands and the screen answers with the generic not-found. No sign-out
+ *   happens on this path — only a 401 reconciles the session — and whether a
+ *   disabled account should be signed out mid-session is a session-layer
+ *   decision, raised upward rather than taken here.
  *
  * A **read's** 403 is untouched by either — `w6-documents-states.test.tsx` rows
  * 5, 6 and 8 keep it.
  *
- * The third section is the claim: the refusal notice ends by telling the person
- * the controls beside it are current, which is only true once the re-read the
- * refusal set off has answered. It used to be said the instant the refusal
- * arrived, over a screen still drawing the control that had just been refused.
- * It is pinned for **both** statuses, because the sentence belongs to the rule
- * rather than to either one.
+ * The third and fourth sections are the claim: the refusal notice ends by
+ * telling the person the controls beside it are current, which is only true once
+ * the re-read the refusal set off has *answered*. Section 3 is the wait — it used
+ * to be said the instant the refusal arrived, over a screen still drawing the
+ * control that had just been refused. Section 4 is the other half: settling is
+ * not answering, so a read that came back 503, or one the browser paused
+ * offline, leaves that same screen drawing that same control and gets its own
+ * sentence. Both are pinned for **both** statuses, because the sentence belongs
+ * to the rule rather than to either one.
  *
  * Implemented centrally in `isWriteRefusal` and the one refusal branch of
  * `useDeliveryWrite`, so these surfaces are the proof rather than the fix.
@@ -37,7 +45,7 @@
  * jsdom caveat: these renders check the DOM and the requests, not a laid-out
  * window. No spacing, overflow, touch target or contrast is measured here.
  */
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
@@ -113,6 +121,20 @@ let historyAnswer = revisionList();
  * read has answered, or the screen would never render at all.
  */
 let heldRead: { gate: Promise<void>; release: () => void } | null = null;
+/**
+ * How the record read answers once a case has rewritten it.
+ *
+ * The read a refusal sets off is a read like any other, so it may fail like
+ * one — and the notice's closing sentence is a claim about the controls that
+ * read was supposed to refresh. Rewritten after the first read has answered, for
+ * the same reason `heldRead` is: the screen has to render before it can be the
+ * screen a notice is said over.
+ */
+let recordAnswer: (() => Response) | null = null;
+
+/** The 503 a re-read can come back with — settled, and no answer. */
+const readUnavailable = () =>
+  json(503, { data: null, meta: {}, error: { code: "HTTP_ERROR", message: "Service unavailable" } });
 
 function holdTheRead() {
   let release = () => {};
@@ -131,6 +153,7 @@ const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => 
   if (/\/projects\/\d+\/documents\/\d+\/revisions$/.test(path)) return json(200, envelope(historyAnswer));
   if (/\/projects\/\d+\/documents\/\d+$/.test(path)) {
     if (heldRead) await heldRead.gate;
+    if (recordAnswer) return recordAnswer();
     const record = documentRead();
     return json(200, envelope(record, documentMeta()), { ETag: `"${record.version}"` });
   }
@@ -165,6 +188,7 @@ function installMedia() {
 beforeEach(() => {
   calls = [];
   heldRead = null;
+  recordAnswer = null;
   historyAnswer = revisionList();
   writeAnswer = () => json(503, { data: null, meta: {}, error: { code: "WRITE_CONFLICT_RETRY", message: "Busy" } });
   fetchMock.mockClear();
@@ -177,6 +201,10 @@ afterEach(async () => {
   // Never leave a gated fetch holding a promise nobody will settle.
   heldRead?.release();
   heldRead = null;
+  recordAnswer = null;
+  /* A module singleton: a case that goes offline and dies before restoring it
+     would take every later file with it. */
+  onlineManager.setOnline(true);
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -395,5 +423,120 @@ describe("the refusal notice waits for the re-read before claiming it", () => {
     expect(item).not.toHaveTextContent(/being re-read/);
     // And the refusal itself is still the sentence it always was.
     expect(item).toHaveTextContent(sentence);
+  });
+});
+
+/* ========================================================================== */
+/* 4 — a re-read that did not answer is not a re-read                          */
+/* ========================================================================== */
+
+describe("the refusal notice does not claim a re-read that failed", () => {
+  /**
+   * Waiting for the read was only half of the claim. `refetchQueries` swallows
+   * every individual failure by default (`promise.catch(noop)`), so the
+   * aggregate promise the notice waited on resolved identically whether the
+   * record came back or every key answered 503 — and the notice then said the
+   * controls were current over a screen still drawing the refused control, which
+   * is the early claim one step later rather than a fixed one.
+   *
+   * The refreshed `allowed_actions` are the only thing that takes a refused
+   * action off the screen, so a re-read that did not answer leaves the person
+   * looking at the authority their refused press was made under — which the
+   * `Approve` assertion below is: the revision history still offers the decision
+   * the server has just refused.
+   *
+   * Pinned for **both** statuses, like the wait itself, because the sentence
+   * belongs to the rule rather than to either one.
+   */
+  it.each([
+    ["the generic 404", () => notByYou(), REFUSED],
+    ["§11 row 8's 403", humanSession, "A decision on a revision has to come from a signed-in browser session."],
+  ])("says so when the re-read comes back 503, for %s", async (_label, answer, sentence) => {
+    const user = userEvent.setup();
+    mount(
+      <DocumentRecord projectId={PROJECT} documentId={DOCUMENT} />,
+      `/projects/${PROJECT}/documents/${DOCUMENT}`,
+    );
+    const dialog = await openApproval(user);
+    const before = countOf(/\/documents\/41$/);
+
+    // Held so the in-flight sentence can be read first, and failing when it is
+    // let go: the read is asked, and answers with nothing.
+    holdTheRead();
+    recordAnswer = readUnavailable;
+    writeAnswer = answer;
+    await user.click(within(dialog).getByRole("button", { name: "Record approval" }));
+
+    const item = await shellItem(REVISION_LABEL);
+    expect(item).toHaveTextContent(/being re-read/);
+
+    const held = heldRead;
+    heldRead = null;
+    await act(async () => {
+      held?.release();
+    });
+
+    // The read was made — this is a failure, not an absence.
+    await waitFor(() => expect(countOf(/\/documents\/41$/)).toBeGreaterThan(before));
+    await waitFor(() => expect(item).toHaveTextContent(/could not be re-read/));
+    expect(item).not.toHaveTextContent(/has been re-read/);
+    expect(item).not.toHaveTextContent(/being re-read/);
+    // The refusal's own sentence is untouched, and there is still nothing to
+    // press: a 503 on the read says nothing about how the write would answer.
+    expect(item).toHaveTextContent(sentence);
+    expect(item).toHaveTextContent(/nothing to try again here/);
+    expect(within(item).queryByRole("button", { name: "Try again" })).toBeNull();
+    // And the reason the sentence is worded the way it is: the control the
+    // server refused is still on screen, drawn from the authority the press was
+    // made under.
+    expect(screen.getByRole("button", { name: "Approve" })).toBeInTheDocument();
+  });
+
+  /**
+   * The other way a settled re-read is not an answered one.
+   *
+   * query-core returns `Promise.resolve()` for a fetch that was *paused* at the
+   * start (`isPaused ? Promise.resolve() : promise`), so with the browser
+   * offline the invalidation resolves without a request having left at all —
+   * indistinguishable, through the promise alone, from a record that came back.
+   * `fetchStatus` is still `"paused"` after the settle, which is what the hook
+   * reads.
+   *
+   * Only one status here: the paused branch is in `refetch`, below the point
+   * where the two refusals have already become one rule — the pair above is
+   * what pins that they share it.
+   */
+  it("says so when the browser is offline and the re-read never leaves", async () => {
+    const user = userEvent.setup();
+    mount(
+      <DocumentRecord projectId={PROJECT} documentId={DOCUMENT} />,
+      `/projects/${PROJECT}/documents/${DOCUMENT}`,
+    );
+    const dialog = await openApproval(user);
+    const before = countOf(/\/documents\/41$/);
+
+    // The write itself is a plain `fetch` and still goes out; only the reads
+    // React Query owns are paused.
+    onlineManager.setOnline(false);
+    writeAnswer = humanSession;
+    await user.click(within(dialog).getByRole("button", { name: "Record approval" }));
+
+    const item = await shellItem(REVISION_LABEL);
+    await waitFor(() => expect(item).toHaveTextContent(/could not be re-read/));
+    expect(item).not.toHaveTextContent(/has been re-read/);
+    expect(item).not.toHaveTextContent(/being re-read/);
+    expect(item).toHaveTextContent(HUMAN_SESSION);
+    // Nothing was asked, which is the whole difference from the 503 above.
+    expect(countOf(/\/documents\/41$/)).toBe(before);
+
+    /* Restored inside `act`, because coming back online resumes the paused
+       reads. The notice keeps the sentence it settled on — `rereadSettled` only
+       moves a notice that is still pending — and the sentence stays true, since
+       it claims only that the controls *may* still offer the refused change. */
+    await act(async () => {
+      onlineManager.setOnline(true);
+    });
+    await waitFor(() => expect(countOf(/\/documents\/41$/)).toBeGreaterThan(before));
+    expect(item).toHaveTextContent(/could not be re-read/);
   });
 });

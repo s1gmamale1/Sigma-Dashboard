@@ -21,6 +21,7 @@
  * shell does not pull the delivery stylesheets in behind it.
  */
 import { deliveryMessage } from "../components/delivery/shared/errors";
+import type { OutlivedWrite } from "../lib/deliveryApi";
 import { useDismissOutlivedWrite, useOutlivedWrites } from "../lib/deliveryApi";
 
 import "./outlived.css";
@@ -34,6 +35,26 @@ import "./outlived.css";
  * rendered an empty sentence would be the silent failure this exists to stop.
  */
 const UNNAMED = "That change could not be saved.";
+
+/**
+ * Where the re-read a refusal set off has got to — one sentence each, and never
+ * the next one's.
+ *
+ * The refreshed `allowed_actions` are what take a refused action off the screen,
+ * so only `"done"` may speak of the controls as current. `"failed"` is a read
+ * that did not come back (503, a dropped connection, a fetch paused offline, or
+ * no affected read to ask): the screen is still drawing the authority the
+ * refused press was made under, so the honest thing is to say the control may
+ * still be there — not to claim the opposite, and not to leave the notice
+ * waiting on a read that has stopped coming. There is nothing to press in any
+ * of the three: the server's answer to *this* change will not change, which is
+ * the sentence above these.
+ */
+const REREAD: Record<NonNullable<OutlivedWrite["reread"]>, string> = {
+  pending: "The record is being re-read, so the controls may still change.",
+  done: "This record has been re-read, so the controls now show what you may still do.",
+  failed: "The record could not be re-read, so the controls beside it may still offer the change that was refused.",
+};
 
 export function OutlivedWriteNotices() {
   const notices = useOutlivedWrites();
@@ -72,11 +93,15 @@ export function OutlivedWriteNotices() {
 
                 The second sentence of the refused case is a claim about the
                 controls beside it, so it waits for the read that makes it true:
-                `reread` is published as "pending" and raised when the
+                `reread` is published as "pending" and moved on when the
                 invalidation settles. Said too early it was the wrong half of
                 this region's whole purpose — a notice claiming the controls were
                 current, over a screen still drawing the control that had just
-                been refused. */}
+                been refused. Settling is not answering, though, so the end of
+                the wait has two sentences: a re-read that failed (503, a
+                dropped connection, a fetch paused offline) leaves that same
+                screen drawing that same control, and saying it had been
+                re-read would be the early claim again, one step later. */}
             {notice.why === "refused" ? (
               <p className="outlived__hint">
                 {/* The area's own hint, where its table has one. §11 row 8's is
@@ -87,9 +112,10 @@ export function OutlivedWriteNotices() {
                     invite. */}
                 {detail?.hint ? `${detail.hint} ` : null}
                 There is nothing to try again here — the server will answer the same way.{" "}
-                {notice.reread === "done"
-                  ? "This record has been re-read, so the controls now show what you may still do."
-                  : "The record is being re-read, so the controls may still change."}
+                {/* `pending` by default: a refused notice is published with it
+                    set, and an absent value could only mean the re-read has not
+                    reported, which is what pending says. */}
+                {REREAD[notice.reread ?? "pending"]}
               </p>
             ) : (
               <p className="outlived__hint">
