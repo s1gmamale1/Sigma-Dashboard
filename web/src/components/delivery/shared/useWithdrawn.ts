@@ -43,6 +43,33 @@
  * whose answer never comes leaves the selection where it is, which costs
  * nothing: the dialog is not drawn in that window either.
  *
+ * ## "Answered" is not `data !== undefined`
+ *
+ * That middle term was written as `query.data === undefined`, and an absent
+ * `data` is **two** facts rather than one. A read the server *refused* —
+ * 403/404 over the object, or a session-wide 401 — buries every cached record in
+ * its scope and withholds `data` from the page exactly as a read in flight does
+ * (`useScopedQuery`). So the loading term was also catching the refusal, and a
+ * refusal is the strongest withdrawal there is: the records are off the screen,
+ * replaced by the generic not-found or the area's own refusal sentence. The
+ * selection behind them stayed, so the next read to answer authorized — the
+ * retry the unavailable state offers, a tab return, the refetch a failed write
+ * sets off — put the dialog back on screen, seeded, over records the visitor had
+ * been told they may not see. That is the same defect as the withdrawal this
+ * file is about, arriving by the other door.
+ *
+ * `readAnswered` is that middle term, named once so no surface states it as the
+ * loading check alone. It reads `concealed` rather than `denied` on purpose:
+ * `denied` is "the refusal is the server's *latest* word", which a following 503
+ * or dropped connection takes away, while `concealed` is the burial itself and
+ * outlives it. The records stay buried either way, so the withdrawal stands.
+ *
+ * What it still does not catch is an ordinary failure — a 5xx, a timeout, a
+ * dead socket. Nothing was refused there and nothing was buried: the screen says
+ * "unavailable right now" beside a Retry, the server has withdrawn nothing, and
+ * the read that answers next is the same read answering late. A selection held
+ * across that is the person's own, so it stays.
+ *
  * ## Why this does not lose the failure
  *
  * A write hook reads an absent `identity.key` member as *unchanged*
@@ -55,6 +82,23 @@
  * of the selection and not a `reset()`.
  */
 import { useEffect, useRef } from "react";
+
+/**
+ * Has the read behind a selection *answered* — with records, or with a refusal?
+ *
+ * The middle term of every `offered` predicate below. See "Answered is not
+ * `data !== undefined`" above: a concealed read withholds `data` like a read in
+ * flight, and treating the two alike is what let a refused project put a seeded
+ * dialog back on screen the moment the next read answered authorized.
+ *
+ * Takes the query object rather than its `data`, because `concealed` is the half
+ * a destructured `data` leaves behind.
+ *
+ * @param read Any delivery or W3 read — `useDeliveryQuery`, `useScopedQuery`.
+ */
+export function readAnswered(read: { data: unknown; concealed?: boolean }): boolean {
+  return read.data !== undefined || read.concealed === true;
+}
 
 /**
  * @param offered Nothing is selected, the read behind the selection has not

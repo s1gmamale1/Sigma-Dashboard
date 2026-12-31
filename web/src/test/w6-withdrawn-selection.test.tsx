@@ -27,12 +27,23 @@
  * (`DocumentsList`, `DocumentRecord`); their cases are here as forward guards
  * so the sweep is one table rather than two, and they pass on the baseline.
  *
+ * ## The second section: a refused read is an answer too
+ *
+ * The predicate's middle term — "the read behind the selection has not answered"
+ * — was written as `query.data === undefined`, and that is two facts rather than
+ * one: a read in flight, and a read the server **refused**. A 403/404 buries the
+ * records and withholds `data` exactly as a pending read does, so the loading
+ * term was swallowing the refusal and the dialog came back by that door instead.
+ * Those cases are at the end of this file, with the two boundary cases that say
+ * what is deliberately *not* a withdrawal (a read still out, and a read that
+ * answered 5xx). See `readAnswered`.
+ *
  * What none of this is: a rendered window. jsdom lays nothing out, so no
  * spacing, contrast, overflow or touch target is checked here, and `matchMedia`
  * is the hook's answer rather than a measured viewport.
  */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -128,6 +139,28 @@ let documents = documentList();
 let documentRecord = documentRead();
 let revisions = revisionList();
 
+/**
+ * The reads the server is **refusing** right now, for the concealment section at
+ * the end of this file.
+ *
+ * A 404, which is what a 403 looks like to this app by contract — a refused
+ * object and a missing one are indistinguishable — and what buries every cached
+ * record in the refusal's scope (`conceal`, `w3Api`). The screen a burial leaves
+ * is the generic not-found or the area's own refusal sentence; what those cases
+ * are about is whether the *selection* behind the closed dialog survived it.
+ */
+let refusing: RegExp | null = null;
+/** The same read answered as a 5xx: settled, but nothing refused, nothing buried. */
+let failing: RegExp | null = null;
+/**
+ * A read held open by the test — what "has not answered yet" means here.
+ *
+ * Only a read whose **key** changes can be without `data` while it is in flight
+ * (a refetch keeps the previous answer on screen), so the case that uses this
+ * moves a filter and holds the new key's request.
+ */
+let holding: { match: RegExp; gate: Promise<void> } | null = null;
+
 const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
   const path = new URL(String(input), "http://localhost").pathname;
   const method = (init?.method ?? "GET").toUpperCase();
@@ -136,6 +169,11 @@ const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => 
   // No case here presses a write: this file is about what a *read* does to an
   // open dialog. A write that did go out would be a defect of its own.
   if (method !== "GET") return json(503, { data: null, meta: {}, error: { code: "WRITE_CONFLICT_RETRY", message: "Busy" } });
+  if (holding !== null && holding.match.test(path)) await holding.gate;
+  if (refusing !== null && refusing.test(path)) return notFound();
+  if (failing !== null && failing.test(path)) {
+    return json(503, { data: null, meta: {}, error: { code: "HTTP_ERROR", message: "Unavailable" } });
+  }
   if (path.endsWith("/reviews")) return json(200, envelope(reviews));
   if (/\/projects\/\d+\/documents\/\d+\/revisions$/.test(path)) return json(200, envelope(revisions));
   if (/\/projects\/\d+\/documents\/\d+$/.test(path)) {
@@ -180,6 +218,9 @@ beforeEach(() => {
   documents = documentList();
   documentRecord = documentRead();
   revisions = revisionList();
+  refusing = null;
+  failing = null;
+  holding = null;
   fetchMock.mockClear();
   vi.stubGlobal("fetch", fetchMock);
   installMedia();
@@ -684,5 +725,336 @@ describe("The documents tab (forward guards — shipped in W6's own rounds)", ()
     await refetch(client);
     await waitFor(() => expect(screen.queryByRole("button", { name: "Approve" })).not.toBeNull());
     expect(screen.queryByRole("button", { name: "Record approval" })).toBeNull();
+  });
+});
+
+/* ========================================================================== */
+/* A refused read is an answer — the other door the dialog came back through    */
+/* ========================================================================== */
+
+/**
+ * The same defect, arriving as a **concealment** rather than as a narrower
+ * `allowed_actions`.
+ *
+ * Every predicate above is "nothing is selected, **or** the read has not
+ * answered, **or** the action is live", and the middle term was written as
+ * `query.data === undefined`. An absent `data` is two facts: a read in flight,
+ * and a read the server *refused*. A 403/404 over the object (or a session-wide
+ * 401) buries every cached record in its scope and withholds `data` from the
+ * page exactly as a pending read does — so the loading term was swallowing the
+ * refusal, which is the strongest withdrawal there is. The screen is the generic
+ * not-found, the records are gone, and the selection stayed: the next read to
+ * answer authorized — the retry the unavailable state offers, a tab return, the
+ * refetch a failed write sets off — put the dialog back, seeded, over records
+ * the visitor had just been told they may not see.
+ *
+ * Each case is the same four steps, through the surface's own route:
+ *
+ *   1. open the dialog on a live action,
+ *   2. let the read behind it be **refused** — the dialog closes with the
+ *      records,
+ *   3. let the next read answer authorized,
+ *   4. assert the dialog is still closed while the control that opens it is
+ *      back, so the person can reopen it deliberately.
+ *
+ * `readAnswered` is that middle term named once. It reads `concealed` rather
+ * than `denied`, because `denied` is only "the refusal is the server's *latest*
+ * word" — a 503 arriving after it takes `denied` away while the records stay
+ * buried.
+ *
+ * The two boundary cases at the end are the other half of the claim, and they
+ * are forward guards rather than red-then-green: a read that genuinely has not
+ * answered, and one that answered with a 5xx, must both leave the selection
+ * alone. The first is what two pinned route-change contracts are about
+ * (`w6-identity-review1` finding 2, G7); the second is a deliberate line —
+ * nothing was refused and nothing was buried there, so there is no withdrawal
+ * to honour, and the person's own Retry is what asks again.
+ */
+describe("A read the server refused is an answer, not a wait", () => {
+  /** What the project's own reads are, as one pattern: the burial's scope. */
+  const PROJECT_MILESTONES = /\/projects\/\d+\/milestones$/;
+  const PROJECT_TASKS = /\/projects\/\d+\/tasks$/;
+  const PROJECT_RECORD = /\/projects\/\d+$/;
+  const TASK_RECORD = /\/projects\/\d+\/tasks\/\d+$/;
+
+  it("does not reopen the milestone editor after the list is refused and then allowed", async () => {
+    const user = userEvent.setup();
+    const { client } = mount(<ProjectMilestones projectId={PROJECT} />, `/projects/${PROJECT}/milestones`);
+    await screen.findByText(MILESTONE_TITLE);
+
+    const card = () => screen.getByRole("article", { name: MILESTONE_TITLE });
+    await user.click(within(card()).getByRole("button", { name: "Edit" }));
+    await screen.findByRole("dialog", { name: "Edit milestone" });
+
+    // Refused: the rows are buried and the row behind the dialog is gone.
+    refusing = PROJECT_MILESTONES;
+    await refetch(client);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // And allowed again — the Edit button comes back; the dialog must not.
+    refusing = null;
+    await refetch(client);
+    await waitFor(() => expect(within(card()).queryByRole("button", { name: "Edit" })).not.toBeNull());
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    await user.click(within(card()).getByRole("button", { name: "Edit" }));
+    expect(await screen.findByRole("dialog", { name: "Edit milestone" })).toBeInTheDocument();
+  });
+
+  it("does not reopen the milestone create form after the project record is refused", async () => {
+    const user = userEvent.setup();
+    const { client } = mount(<ProjectMilestones projectId={PROJECT} />, `/projects/${PROJECT}/milestones`);
+    await screen.findByText(MILESTONE_TITLE);
+
+    await user.click(screen.getByRole("button", { name: "New milestone" }));
+    await screen.findByRole("dialog", { name: "New milestone" });
+
+    /* `milestone.create` is read off the **project** record, so that is the read
+       whose refusal withdraws it — a different branch of `selectionOffered`. */
+    refusing = PROJECT_RECORD;
+    await refetch(client);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    refusing = null;
+    await refetch(client);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "New milestone" })).not.toBeNull());
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("does not reopen the board's Accept confirmation after the board is refused", async () => {
+    const user = userEvent.setup();
+    const { client } = mount(<WorkBoard projectId={PROJECT} />, `/projects/${PROJECT}/work`);
+    await screen.findByText(CARD_TITLE);
+
+    await user.click(within(cardRow(CARD_TITLE)).getByRole("button", { name: "Accept" }));
+    await screen.findByRole("dialog", { name: /Accept/ });
+
+    refusing = PROJECT_TASKS;
+    await refetch(client);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    refusing = null;
+    await refetch(client);
+    await waitFor(() => expect(within(cardRow(CARD_TITLE)).queryByRole("button", { name: "Accept" })).not.toBeNull());
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("does not reopen the new-task dialog after the project record is refused", async () => {
+    const user = userEvent.setup();
+    const { client } = mount(<WorkBoard projectId={PROJECT} />, `/projects/${PROJECT}/work`);
+    await screen.findByText(CARD_TITLE);
+
+    await user.click(screen.getByRole("button", { name: "Add a task" }));
+    await screen.findByRole("dialog", { name: "New task" });
+
+    // `task.create` is the project's action, so `projectAnswered` is the term.
+    refusing = PROJECT_RECORD;
+    await refetch(client);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    refusing = null;
+    await refetch(client);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Add a task" })).not.toBeNull());
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("does not reopen the task record's Accept confirmation after the record is refused", async () => {
+    const user = userEvent.setup();
+    const { client } = mount(<TaskRecord projectId={PROJECT} taskId={TASK} />, `/projects/${PROJECT}/work/${TASK}`);
+    await screen.findByRole("heading", { name: new RegExp(TASK_TITLE) });
+
+    await user.click(screen.getByRole("button", { name: "Accept" }));
+    await screen.findByRole("dialog", { name: /Accept/ });
+
+    refusing = TASK_RECORD;
+    await refetch(client);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    refusing = null;
+    await refetch(client);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Accept" })).not.toBeNull());
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("does not reopen the queue's Accept confirmation after the queue is refused", async () => {
+    const user = userEvent.setup();
+    const { client } = mount(<ReviewsQueue />, "/reviews");
+    await screen.findByRole("button", { name: /^Accept$/ });
+
+    await user.click(screen.getByRole("button", { name: /^Accept$/ }));
+    await screen.findByRole("dialog", { name: /Accept/ });
+
+    refusing = /\/reviews$/;
+    await refetch(client);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    refusing = null;
+    await refetch(client);
+    await waitFor(() => expect(screen.queryByRole("button", { name: /^Accept$/ })).not.toBeNull());
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("does not reopen the scope editor's reason dialog after the task list is refused", async () => {
+    const user = userEvent.setup();
+    const { client } = mount(<ScopeEditor projectId={PROJECT} progress={progressOut()} />, `/projects/${PROJECT}`);
+    await screen.findByText(SCOPE_TASK_TITLE);
+
+    await user.click(within(cardRow(SCOPE_TASK_TITLE)).getByRole("button", { name: "Commit to scope" }));
+    await screen.findByRole("dialog");
+
+    refusing = PROJECT_TASKS;
+    await refetch(client);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    refusing = null;
+    await refetch(client);
+    await waitFor(() =>
+      expect(within(cardRow(SCOPE_TASK_TITLE)).queryByRole("button", { name: "Commit to scope" })).not.toBeNull(),
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("does not reopen the baseline dialog after the project record is refused", async () => {
+    const user = userEvent.setup();
+    const { client } = mount(<ScopeEditor projectId={PROJECT} progress={progressOut()} />, `/projects/${PROJECT}`);
+    await screen.findByText(SCOPE_TASK_TITLE);
+
+    await user.click(screen.getByRole("button", { name: "Set baseline" }));
+    await screen.findByRole("dialog");
+
+    refusing = PROJECT_RECORD;
+    await refetch(client);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    refusing = null;
+    await refetch(client);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Set baseline" })).not.toBeNull());
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("does not reopen the portfolio's create dialog after the list is refused", async () => {
+    const user = userEvent.setup();
+    const { client } = mount(<ProjectPortfolio />, "/projects");
+    await screen.findByText(PROJECT_NAME);
+
+    await user.click(screen.getByRole("button", { name: "New project" }));
+    await screen.findByRole("dialog", { name: "New project" });
+
+    /* The portfolio is the one read with no project to scope a burial to: a
+       refused `GET /projects` buries the whole delivery namespace. */
+    refusing = /\/projects$/;
+    await refetch(client);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    refusing = null;
+    await refetch(client);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "New project" })).not.toBeNull());
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  /**
+   * The workspace shell answers a refused project with the generic not-found —
+   * decided before anything else renders — so here the person is looking at
+   * "page not found" with `editing` still `true` behind it.
+   */
+  it("does not reopen the project editor after the project record is refused", async () => {
+    const user = userEvent.setup();
+    const { client } = mount(
+      <Routes>
+        <Route path="/projects/:projectId" element={<ProjectWorkspace />}>
+          <Route index element={null} />
+        </Route>
+      </Routes>,
+      `/projects/${PROJECT}`,
+    );
+    await screen.findByRole("heading", { name: PROJECT_NAME });
+
+    await user.click(screen.getByRole("button", { name: "Edit project" }));
+    await screen.findByRole("dialog", { name: "Edit project" });
+
+    refusing = PROJECT_RECORD;
+    await refetch(client);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    refusing = null;
+    await refetch(client);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Edit project" })).not.toBeNull());
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  /* ------------------------------------------------------------------------ */
+  /* The boundary: what is *not* a withdrawal                                   */
+  /* ------------------------------------------------------------------------ */
+
+  /**
+   * A read that genuinely has not answered leaves the selection where it is.
+   *
+   * This is the term the fix had to keep: a refetch holds its previous answer,
+   * so the only way to be without `data` while a request is out is for the
+   * **key** to change — a filter here, a `:projectId` on the screens one
+   * component serves. Clearing there is what closed the dialogs two contracts
+   * pin open across a route change.
+   *
+   * The dialog is not *drawn* while the new key is in flight — there is no
+   * `project.create` to be live, which is the render half this file's other
+   * cases rely on — so what the selection surviving looks like is the dialog
+   * coming back when the held read answers, with nothing pressed in between.
+   */
+  it("brings the create dialog back when a held filter read answers", async () => {
+    const user = userEvent.setup();
+    mount(<ProjectPortfolio />, "/projects");
+    await screen.findByText(PROJECT_NAME);
+
+    await user.click(screen.getByRole("button", { name: "New project" }));
+    await screen.findByRole("dialog", { name: "New project" });
+
+    // A new query key, and its request held open: `data` is undefined, and no
+    // `allowed_actions` with it.
+    let release!: () => void;
+    holding = {
+      match: /\/projects$/,
+      gate: new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+    };
+    fireEvent.change(screen.getByLabelText("Status"), { target: { value: "active" } });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    holding = null;
+    await act(async () => {
+      release();
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByRole("dialog", { name: "New project" })).toBeInTheDocument();
+  });
+
+  /**
+   * And a read that answered with a 5xx is not a withdrawal either: nothing was
+   * refused and nothing was buried, the server has taken no authority back, and
+   * the screen offers a Retry the person presses themselves. So the selection
+   * stands, and the dialog returns when the read recovers.
+   *
+   * This is the deliberate line rather than a proof of a defect — `readAnswered`
+   * asks `concealed`, not "did this read error" — and it is the one open
+   * question in this round: a settled-but-unavailable read is neither a refusal
+   * nor a wait, and treating it as a withdrawal would also be defensible.
+   */
+  it("brings the create dialog back when a failed filter read recovers", async () => {
+    const user = userEvent.setup();
+    const { client } = mount(<ProjectPortfolio />, "/projects");
+    await screen.findByText(PROJECT_NAME);
+
+    await user.click(screen.getByRole("button", { name: "New project" }));
+    await screen.findByRole("dialog", { name: "New project" });
+
+    failing = /\/projects$/;
+    fireEvent.change(screen.getByLabelText("Status"), { target: { value: "active" } });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    failing = null;
+    await refetch(client);
+
+    expect(await screen.findByRole("dialog", { name: "New project" })).toBeInTheDocument();
   });
 });

@@ -19,6 +19,7 @@ import {
   countLabel,
   isActionLive,
   Pagination,
+  readAnswered,
   useClearWhenWithdrawn,
   useCloseWhenReadOnly,
   useLastValidPage,
@@ -64,10 +65,13 @@ export function ProjectPortfolio() {
    *
    * A list read that has not answered is **not** a withdrawal: there is no
    * `allowed_actions` on it to be live while it is in flight, and a filter
-   * change puts it back in flight under an open dialog.
+   * change puts it back in flight under an open dialog. A list the server
+   * **refused** has answered, though, and burying it is the widest withdrawal
+   * this screen has — `readAnswered` is what tells a concealed read from a
+   * pending one, which an absent `data` alone does not.
    */
   useClearWhenWithdrawn(
-    !creating || projects.data === undefined || isActionLive(createAction),
+    !creating || !readAnswered(projects) || isActionLive(createAction),
     () => setCreating(false),
   );
   /* The same drain the Reviews queue has: a filter's last page can empty while

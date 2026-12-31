@@ -31,6 +31,7 @@ import {
   DraftWaiting,
   draftRefresh,
   isActionLive,
+  readAnswered,
   rowLabel,
   useClearWhenWithdrawn,
   useCloseWhenReadOnly,
@@ -110,13 +111,18 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
    * flight, and one component serves every project — so a walk to a sibling's
    * milestones with the create dialog open would otherwise close it for good,
    * which is the opposite of what G7 pins.
+   *
+   * A read the server **refused** has answered, though: its records are buried
+   * and the screen says so, and `editingId` outliving that put the editor back
+   * the moment a later read answered authorized. `readAnswered` is the term that
+   * tells the two apart — an absent `data` alone does not.
    */
   const selectionOffered =
     editingId === null
       ? true
       : editingId === "new"
-        ? project.data === undefined || canCreate
-        : rows === undefined || canEdit;
+        ? !readAnswered(project) || canCreate
+        : !readAnswered(milestones) || canEdit;
   useClearWhenWithdrawn(selectionOffered, () => setEditingId(null));
   /**
    * What the one dialog is actually open on — the same expression it is drawn

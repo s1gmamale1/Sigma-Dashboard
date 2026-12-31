@@ -48,6 +48,7 @@ import {
   isActionLive,
   Pagination,
   ReopenDialog,
+  readAnswered,
   useClearWhenWithdrawn,
   useCompactShell,
   useLastValidPage,
@@ -206,9 +207,12 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
    *
    * A queue read that has not answered is **not** a withdrawal — `items` is
    * empty before the first reply and between two filters, and an empty queue
-   * has no row's `allowed_actions` to be live.
+   * has no row's `allowed_actions` to be live. A queue the server **refused**
+   * has answered: the rows are buried, the screen says so, and a later
+   * authorized read would otherwise put the confirmation back over them. See
+   * `readAnswered`, which is that distinction named.
    */
-  const queueAnswered = data !== undefined;
+  const queueAnswered = readAnswered(reviews);
   useClearWhenWithdrawn(
     acceptingTaskId === null || !queueAnswered || accepting !== null,
     () => setAcceptingTaskId(null),

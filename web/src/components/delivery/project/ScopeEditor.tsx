@@ -28,6 +28,7 @@ import {
   ActionButton,
   Dialog,
   isActionLive,
+  readAnswered,
   rowLabel,
   useClearWhenWithdrawn,
   useCloseWhenReadOnly,
@@ -200,14 +201,17 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
    * `useClearWhenWithdrawn`.
    *
    * A read that has not answered is **not** a withdrawal: `intentLive` is false
-   * while either read is in flight, and one editor serves every project.
+   * while either read is in flight, and one editor serves every project. A read
+   * the server **refused** has answered — `readAnswered` is that distinction
+   * named, and without it the dialog came back over buried records as soon as a
+   * later read answered authorized.
    */
   const intentOffered =
     intent === null
       ? true
       : intent.kind === "baseline"
-        ? project.data === undefined || intentLive
-        : tasks.data === undefined || intentLive;
+        ? !readAnswered(project) || intentLive
+        : !readAnswered(tasks) || intentLive;
   useClearWhenWithdrawn(intentOffered, closeDialog);
 
   const pending = baseline.pending || scopeTask.pending;

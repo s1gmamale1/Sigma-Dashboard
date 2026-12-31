@@ -47,25 +47,26 @@
  * | milestone.update, card toggle  | —²    | ✓          | —¹      | —³    | —⁸    |
  * | milestone.delete, card         | —²    | ✓          | —¹      | —³    | —⁸    |
  * | task.accept, board             | ✓     | ✓          | —¹      | —³    | ✓     |
- * | task.reopen, board             | —⁴    | ✓          | —¹      | —³    | —⁸    |
+ * | task.reopen, board             | ✓⁴    | ✓          | —¹      | —³    | —⁸    |
  * | task.create, board             | ✓ ×2⁵ | ✓          | —¹      | ✓     | —⁸    |
  * | task.update (status), card     | —²    | ✓          | —¹      | —³    | —⁸    |
  * | task.submit, card              | —²    | ✓          | —¹      | —³    | —⁸    |
  * | task.accept, record            | ✓     | ✓          | —¹      | ✓     | —⁸    |
- * | task.reopen, record            | —⁴    | ✓          | —¹      | —³    | —⁸    |
+ * | task.reopen, record            | ✓⁴    | ✓          | —¹      | —³    | —⁸    |
+ * | task.submit, record            | —²    | ✓          | —¹      | —³    | —⁸    |
  * | task.update, record editor     | ✓     | ✓ = unmount⁶       | —³    | —⁸    |
- * | task.uncommit, record          | —⁴    | ✓          | —¹      | —³    | —⁸    |
- * | task.accept, reviews queue     | ✓     | ✓          | —¹      | —⁷    | —⁸    |
- * | task.reopen, reviews queue     | —⁴    | ✓          | —¹      | —⁷    | —⁸    |
+ * | task.uncommit, record          | ✓⁴    | ✓          | —¹      | —³    | —⁸    |
+ * | task.accept, reviews queue     | ✓     | ✓          | ✓⁷      | —⁷    | —⁸    |
+ * | task.reopen, reviews queue     | ✓⁴    | ✓          | —⁷      | —⁷    | —⁸    |
  * | task.commit, scope editor      | ✓     | ✓          | —¹      | ✓     | ✓     |
  * | scope.baseline_set             | ✓     | ✓          | —¹      | —³    | —⁸    |
  * | member.update, row             | —²    | ✓          | —¹      | ✓     | —⁸    |
  * | member.delete, row             | —²    | ✓          | —¹      | —³    | —⁸    |
  * | member.add (G4)                | —²    | **fails**  | **fails** | —³ | —⁸    |
  * | icon.delete                    | ✓     | ✓          | —¹      | ✓     | —⁸    |
- * | icon.upload                    | —⁴    | ✓          | —¹      | —³    | —⁸    |
+ * | icon.upload                    | ✓⁴    | ✓          | —¹      | —³    | —⁸    |
  * | project.update                 | ✓ ×2  | ✓          | ✓       | ✓⁹    | —⁸    |
- * | project.create                 | ✓     | ✓          | —¹      | —¹⁰   | —⁸    |
+ * | project.create                 | ✓     | ✓          | ✓¹⁰     | —¹⁰   | —⁸    |
  * | document.create                | ✓     | ✓          | —¹      | ✓     | ✓     |
  * | document.archive, row          | —²    | ✓          | —¹      | —³    | —⁸    |
  * | document.archive, record       | —²    | ✓          | —¹      | ✓     | —⁸    |
@@ -76,10 +77,14 @@
  *
  * ¹ The host is a `Dialog` the screen keeps **mounted** and drives with `open`,
  *   or a panel that is the screen itself. Nothing unmounts it short of leaving
- *   the route, which is the route-change column. The three real unmounts in the
- *   area are the task record's editor (`editing && live.update ? … : null`), the
- *   workspace's `record ? <ProjectEditDialog/> : null`, and `AddMemberForm`'s
- *   `if (!authorized) return null` — all three have their own case.
+ *   the route — and where leaving the route is a *prop* change on one mounted
+ *   component (every `:projectId` and `:taskId` screen) that is the route-change
+ *   column, not this one. The three unmounts a *render* performs are the task
+ *   record's editor (`editing && live.update ? … : null`), the workspace's
+ *   `record ? <ProjectEditDialog/> : null` and `AddMemberForm`'s
+ *   `if (!authorized) return null`; the two screens with no record in their route
+ *   at all — the reviews queue and the portfolio — are unmounted by the
+ *   navigation itself, and those are the ⁷ and ¹⁰ cells. All five have a case.
  * ² There is no dialog and so nothing to close: the press **is** the selection,
  *   made straight from the row. Its notice is a sibling of the table.
  * ³ A route change is a *prop* change on one mounted component, so it is the
@@ -89,14 +94,18 @@
  *   that a route change reaches now has its case: milestones ×2, the board, the
  *   task record, the scope editor, the members panel, the icon panel, the
  *   documents list, the document record and the project editor.
- * ⁴ The cell's mechanism is **shared** with the sibling operation above it, which
- *   has the case: the three documents dialogs close through one `setDialog(null)`
- *   and are withdrawn through one `offered` predicate; a board's or a record's
- *   Accept and Reopen clear one selection each and nothing else
- *   (`setAcceptingId(null)` beside `setReopeningId(null)` — neither touches its
- *   write), and both are withdrawn on the same `isActionLive` shape; the icon
- *   panel has one disclosure for both of its writes. What is under test is that
- *   expression, not a second press of it.
+ * ⁴ The cell's mechanism is **shared** with the sibling operation above it: the
+ *   three documents dialogs close through one `setDialog(null)` and are
+ *   withdrawn through one `offered` predicate; a board's or a record's Accept and
+ *   Reopen clear one selection each and nothing else (`setAcceptingId(null)`
+ *   beside `setReopeningId(null)` — neither touches its write), and both are
+ *   withdrawn on the same `isActionLive` shape; the icon panel has one disclosure
+ *   for both of its writes. The cell is driven **anyway** now rather than read off
+ *   the sibling's case: sharing an expression today is not a property the next
+ *   round preserves, each of these writes is its own hook with its own held
+ *   subject and name, and `offered` resolves a *different* action per dialog —
+ *   so a cell nobody presses is a cell that can stop being true quietly. The
+ *   footnote records why the pair is one mechanism, not why one half is untested.
  * ⁵ Two closures, because the create's `open` expression has two causes and only
  *   one of them is a permission: the compact-shell narrowing (the route this
  *   create was first reported on) and the person's own Cancel. The withdrawal
@@ -104,17 +113,24 @@
  *   **project** record, so the refetch that withdraws it is the project's, not
  *   the board's, which is why standing on the breakpoint was not the same claim.
  * ⁶ The record editor's withdrawal *is* its unmount — one cell, one case.
- * ⁷ The reviews queue is cross-project and has no record in its route: there is
- *   no sibling to walk to.
+ * ⁷ The reviews queue is cross-project and has no record in its route, so there
+ *   is no sibling to walk to and no identity that can move while the screen
+ *   stays mounted — that is the empty *route* cell, and it is not the whole
+ *   question. **Leaving** the queue takes the screen off the tree, and an unmount
+ *   is the one removal a generation cannot see (`superseded()` folds in a
+ *   `mountedRef` for it), so the queue's removal route is the unmount cell: one
+ *   case on the Accept, shared with the Reopen beside it for the reason in ⁴.
  * ⁸ A retry re-enters the same publish path as the press (`perform`), so the
  *   second failure is lost exactly where the first would be. It is exercised on
  *   four operations rather than all thirty — see below — and those four cover
  *   each of the three notice hosts the area has.
  * ⁹ Its unmount case is the route change: the workspace renders this dialog
  *   `record ? … : null`, so a walk whose read has not answered unmounts it.
- * ¹⁰ `CreateProjectDialog` writes into the one collection this app has. There is
+ * ¹⁰ `CreateProjectDialog` writes into the one collection this app has: there is
  *   no second portfolio for its identity to move to, which is why that hook's
- *   identity never changes.
+ *   identity never changes and the *route* cell is empty. Leaving the portfolio
+ *   with a create still out is a different removal — the screen unmounts, which
+ *   is the ⁷ mechanism — and it has its own case in the unmount cell.
  *
  * ## Retries are presses too
  *
@@ -164,6 +180,31 @@
  * guards, not red-then-green proof, and saying which is which is the point: the
  * value of a sweep is that the next surface cannot be the next round's finding,
  * which needs the cell to exist whether or not it was ever broken.
+ *
+ * ## And the ten cells the round after that completed
+ *
+ * The same reading, applied to the `—`s this table still carried. Three kinds:
+ *
+ *  - **Leaving a screen is a removal route too.** "No sibling record in the
+ *    route" was taken as "no route cell", which answers the prop-change question
+ *    and not the unmount one: a person who presses Accept on the reviews queue
+ *    and then opens a project, or starts a project create and then leaves the
+ *    portfolio, takes the hook off the tree. Both screens have their unmount case
+ *    now (footnotes ⁷ and ¹⁰).
+ *  - **A shared mechanism is still two cells.** Seven cells read their result off
+ *    the sibling operation above them — the board's and the record's Reopen, the
+ *    record's scope change, the queue's Reopen, the icon upload, and the
+ *    documents upload and restore withdrawals. The reasoning was right about
+ *    today's code; it is not a property the next round preserves, and `offered`
+ *    resolves a different action for each of the three documents dialogs. Each is
+ *    a press now (footnote ⁴).
+ *  - **A surface was missing outright.** The record's own **Submit for review**
+ *    is a sixth write on that screen, pressed from its action row with no dialog
+ *    — `task.submit` was in the table only as the *board card's* press, which is
+ *    a different surface with a different notice host.
+ *
+ * All ten pass against the sources as this round found them (`24e3703`): forward
+ * guards again, which is what a completed matrix is mostly made of.
  *
  * ## What "named" means here, and the two assertions
  *
@@ -918,20 +959,26 @@ describe("The work board — a decision's failure outlives its confirmation", ()
     namedInNotice(TIMED_OUT, CARD_LABEL);
   });
 
-  it("keeps a reopen's failure when a refetch withdraws the reopen", async () => {
-    const user = userEvent.setup();
-    /* 304 is the accepted card, so Reopen is the decision offered on it. */
-    const ACCEPTED = 304;
-    const ACCEPTED_TITLE = "Student roster import";
-    const { client: queryClient } = mount(<WorkBoard projectId={PROJECT} />, `/projects/${PROJECT}/work`);
-    await screen.findByText(ACCEPTED_TITLE);
+  /* 304 is the accepted card, so Reopen is the decision offered on it. */
+  const ACCEPTED = 304;
+  const ACCEPTED_TITLE = "Student roster import";
 
+  /** Open 304's Reopen confirmation and fail the decision in it. */
+  async function failAReopen(user: ReturnType<typeof userEvent.setup>) {
+    await screen.findByText(ACCEPTED_TITLE);
     const row = screen.getByText(ACCEPTED_TITLE).closest("li") as HTMLElement;
     await user.click(within(row).getByRole("button", { name: "Reopen" }));
     const dialog = await screen.findByRole("dialog", { name: /Reopen/ });
     await user.type(within(dialog).getByLabelText(/reason/i), "Chase column is missing.");
     await user.click(within(dialog).getByRole("button", { name: "Reopen" }));
     await within(dialog).findByText(UNCONFIRMED);
+    return dialog;
+  }
+
+  it("keeps a reopen's failure when a refetch withdraws the reopen", async () => {
+    const user = userEvent.setup();
+    const { client: queryClient } = mount(<WorkBoard projectId={PROJECT} />, `/projects/${PROJECT}/work`);
+    await failAReopen(user);
 
     taskRows = taskList({
       items: taskList().items.map((task) =>
@@ -941,6 +988,26 @@ describe("The work board — a decision's failure outlives its confirmation", ()
       ),
     });
     await refetch(queryClient);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    namedInNotice(UNCONFIRMED, `${PROJECT_NAME} — ${ACCEPTED_TITLE}`);
+  });
+
+  /**
+   * The reopen's own **close**, pressed rather than reasoned about.
+   *
+   * The matrix called this cell shared with the Accept above it — both clear one
+   * selection and neither touches its write, so the expression under test is the
+   * same one. That is true of the code as it stands, and a cell nobody drives is
+   * a cell that can stop being true quietly, which is the whole reason this file
+   * exists. So it is a press now, like the Accept's.
+   */
+  it("keeps a reopen's failure when the person presses Cancel", async () => {
+    const user = userEvent.setup();
+    mount(<WorkBoard projectId={PROJECT} />, `/projects/${PROJECT}/work`);
+    const dialog = await failAReopen(user);
+
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
     namedInNotice(UNCONFIRMED, `${PROJECT_NAME} — ${ACCEPTED_TITLE}`);
@@ -1191,19 +1258,24 @@ describe("The task record — a failure outlives the dialog and the record", () 
     namedInNotice(UNCONFIRMED, TASK_TITLE);
   });
 
+  /** Open the record's Reopen confirmation and fail the decision in it. */
+  async function failAReopen(user: ReturnType<typeof userEvent.setup>) {
+    await screen.findByRole("heading", { name: new RegExp(TASK_TITLE) });
+    await user.click(screen.getByRole("button", { name: "Reopen" }));
+    const dialog = await screen.findByRole("dialog", { name: /Reopen/ });
+    await user.type(within(dialog).getByLabelText(/reason/i), "Chase column is missing.");
+    await user.click(within(dialog).getByRole("button", { name: "Reopen" }));
+    await within(dialog).findByText(UNCONFIRMED);
+    return dialog;
+  }
+
   it("keeps a reopen's failure when a refetch withdraws it", async () => {
     const user = userEvent.setup();
     const { client: queryClient } = mount(
       <TaskRecord projectId={PROJECT} taskId={TASK} />,
       `/projects/${PROJECT}/work/${TASK}`,
     );
-    await screen.findByRole("heading", { name: new RegExp(TASK_TITLE) });
-
-    await user.click(screen.getByRole("button", { name: "Reopen" }));
-    const dialog = await screen.findByRole("dialog", { name: /Reopen/ });
-    await user.type(within(dialog).getByLabelText(/reason/i), "Chase column is missing.");
-    await user.click(within(dialog).getByRole("button", { name: "Reopen" }));
-    await within(dialog).findByText(UNCONFIRMED);
+    await failAReopen(user);
 
     taskRecords[TASK] = taskDetail({
       id: TASK,
@@ -1214,6 +1286,49 @@ describe("The task record — a failure outlives the dialog and the record", () 
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
     namedInNotice(UNCONFIRMED, TASK_TITLE);
+  });
+
+  /** The reopen's own close, pressed rather than read off the Accept's. */
+  it("keeps a reopen's failure when the person presses Cancel", async () => {
+    const user = userEvent.setup();
+    mount(<TaskRecord projectId={PROJECT} taskId={TASK} />, `/projects/${PROJECT}/work/${TASK}`);
+    const dialog = await failAReopen(user);
+
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    namedInNotice(UNCONFIRMED, TASK_TITLE);
+  });
+
+  /**
+   * The record's **Submit for review** — a sixth write on this screen, pressed
+   * straight from the action row with no dialog of its own, and absent from the
+   * first matrix altogether: `task.submit` appeared there only as the *board
+   * card's* press, which is a different surface with a different notice host.
+   *
+   * Here the host is the record's in-place `WriteNotice`, so the claim is
+   * `namedInRegion`'s weaker one — the region is the record, and it names it.
+   */
+  it("keeps a submit's failure when a refetch withdraws task.submit", async () => {
+    const user = userEvent.setup();
+    const { client: queryClient } = mount(
+      <TaskRecord projectId={PROJECT} taskId={TASK} />,
+      `/projects/${PROJECT}/work/${TASK}`,
+    );
+    await screen.findByRole("heading", { name: new RegExp(TASK_TITLE) });
+
+    await user.click(screen.getByRole("button", { name: "Submit for review" }));
+    await screen.findByText(UNCONFIRMED);
+
+    taskRecords[TASK] = taskDetail({
+      id: TASK,
+      title: TASK_TITLE,
+      allowed_actions: taskActions({ "task.submit": unauthorized() }),
+    });
+    await refetch(queryClient);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Submit for review" })).toBeNull());
+
+    namedInRegion("article", "Task record", UNCONFIRMED, TASK_TITLE);
   });
 
   /**
@@ -1237,20 +1352,25 @@ describe("The task record — a failure outlives the dialog and the record", () 
     namedInRegion("article", "Task record", UNCONFIRMED, TASK_TITLE);
   });
 
-  it("keeps a scope change's failure when a refetch withdraws task.uncommit", async () => {
-    const user = userEvent.setup();
-    const { client: queryClient } = mount(
-      <TaskRecord projectId={PROJECT} taskId={TASK} />,
-      `/projects/${PROJECT}/work/${TASK}`,
-    );
+  /** Open the scope dialog and fail the change in it. */
+  async function failAScopeChange(user: ReturnType<typeof userEvent.setup>) {
     await screen.findByRole("heading", { name: new RegExp(TASK_TITLE) });
-
     /* The fixture's record is committed, so the offered change is the uncommit. */
     await user.click(screen.getByRole("button", { name: "Take out of scope" }));
     const dialog = await screen.findByRole("dialog", { name: "Take out of scope" });
     await user.type(within(dialog).getByLabelText("Reason"), "Moved to the next phase.");
     await user.click(within(dialog).getByRole("button", { name: "Take out of scope" }));
     await within(dialog).findByText(UNCONFIRMED);
+    return dialog;
+  }
+
+  it("keeps a scope change's failure when a refetch withdraws task.uncommit", async () => {
+    const user = userEvent.setup();
+    const { client: queryClient } = mount(
+      <TaskRecord projectId={PROJECT} taskId={TASK} />,
+      `/projects/${PROJECT}/work/${TASK}`,
+    );
+    await failAScopeChange(user);
 
     taskRecords[TASK] = taskDetail({
       id: TASK,
@@ -1258,6 +1378,23 @@ describe("The task record — a failure outlives the dialog and the record", () 
       allowed_actions: taskActions({ "task.uncommit": unauthorized() }),
     });
     await refetch(queryClient);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    namedInRegion("article", "Task record", UNCONFIRMED, TASK_TITLE);
+  });
+
+  /**
+   * And the scope dialog's own close. Its selection (`scoping`) is cleared by
+   * the same handler shape the decisions use, but it is a *third* flag on this
+   * screen and its notice is the in-place one rather than the decisions' list —
+   * two reasons the cell is driven rather than read off a sibling's.
+   */
+  it("keeps a scope change's failure when the person presses Cancel", async () => {
+    const user = userEvent.setup();
+    mount(<TaskRecord projectId={PROJECT} taskId={TASK} />, `/projects/${PROJECT}/work/${TASK}`);
+    const dialog = await failAScopeChange(user);
+
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
     namedInRegion("article", "Task record", UNCONFIRMED, TASK_TITLE);
@@ -1270,13 +1407,14 @@ describe("The task record — a failure outlives the dialog and the record", () 
 
 describe("The reviews queue — a decision's failure outlives the row", () => {
   /**
-   * The queue is the one screen in the area with no record in its route — it is
-   * cross-project, so there is no sibling to walk to and no route-change cell to
-   * fill. Its own closure is the refetch: every write re-reads the queue, and the
+   * The queue is the one screen in the area with no record in its route: it is
+   * cross-project, so there is no *sibling* to walk to. Leaving it is still a
+   * removal route, and it is the one below — the hooks unmount, which a
+   * generation cannot see, so the answer goes to the shell's outlived notice.
+   * Its other closure is the refetch: every write re-reads the queue, and the
    * decided, refused or handed-over row is exactly the row that leaves it.
    */
-  async function queueScreen(seed: () => unknown) {
-    const { ReviewsQueue } = await import("../components/delivery/reviews");
+  function installQueueFetch(seed: () => unknown) {
     const state = { queue: seed() };
     const queueFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = new URL(String(input), "http://localhost").pathname;
@@ -1289,6 +1427,12 @@ describe("The reviews queue — a decision's failure outlives the row", () => {
       return notFound();
     });
     vi.stubGlobal("fetch", queueFetch);
+    return state;
+  }
+
+  async function queueScreen(seed: () => unknown) {
+    const { ReviewsQueue } = await import("../components/delivery/reviews");
+    const state = installQueueFetch(seed);
     return { state, ...mount(<ReviewsQueue />, "/reviews") };
   }
 
@@ -1361,6 +1505,86 @@ describe("The reviews queue — a decision's failure outlives the row", () => {
     state.queue = reviewList({ items: [row(unauthorized())] });
     await refetch(queryClient);
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    namedInNotice(UNCONFIRMED, CARD_TITLE);
+  });
+
+  /** The reopen's own close, pressed rather than read off the Accept's. */
+  it("keeps a reopen's failure when the person presses Cancel", async () => {
+    const { reviewList, taskActions: actions, taskRefs } = await import("./deliveryFixtures");
+    await queueScreen(() =>
+      reviewList({
+        items: [
+          {
+            project: { id: PROJECT, slug: "academy-platform", name: PROJECT_NAME },
+            task: taskRefs({
+              id: CARD,
+              title: CARD_TITLE,
+              allowed_actions: actions({ "task.accept": unauthorized(), "task.reopen": allowed() }),
+            }),
+            waiting_since: "2026-12-22T09:30:00Z",
+          },
+        ],
+      }),
+    );
+
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /^Reopen$/ });
+
+    await user.click(screen.getByRole("button", { name: /^Reopen$/ }));
+    const dialog = await screen.findByRole("dialog", { name: /Reopen/ });
+    await user.type(within(dialog).getByLabelText(/reason/i), "Chase column is missing.");
+    await user.click(within(dialog).getByRole("button", { name: "Reopen" }));
+    await within(dialog).findByText(UNCONFIRMED);
+
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    namedInNotice(UNCONFIRMED, CARD_TITLE);
+  });
+
+  /**
+   * Leaving the queue — the removal route the matrix had as `—`.
+   *
+   * "No sibling record to walk to" answers the *prop-change* question and not
+   * this one: a person who presses Accept and then goes to a project takes the
+   * whole screen off the tree, and an unmount is the one removal a generation
+   * cannot see (`superseded()` folds in a `mountedRef` for exactly this). What
+   * the decision's answer has to reach from there is the shell's own notice,
+   * which outlives every route.
+   */
+  it("reports a decision to the shell when the person leaves the queue", async () => {
+    const { reviewList } = await import("./deliveryFixtures");
+    const { ReviewsQueue } = await import("../components/delivery/reviews");
+    installQueueFetch(() => reviewList());
+    const queryClient = client();
+    const wrap = (mounted: boolean) => (
+      <QueryClientProvider client={queryClient}>
+        <AuthProvider>
+          <MemoryRouter initialEntries={["/reviews"]}>
+            <OutlivedWriteNotices />
+            {mounted ? <ReviewsQueue /> : null}
+          </MemoryRouter>
+        </AuthProvider>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(wrap(true));
+
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /^Accept$/ });
+
+    const held = deferred<Response>();
+    answerWrite = () => held.promise;
+    await user.click(screen.getByRole("button", { name: /^Accept$/ }));
+    const dialog = await screen.findByRole("dialog", { name: /Accept/ });
+    await user.click(within(dialog).getByRole("button", { name: "Accept" }));
+    await waitFor(() => expect(writesSent()).toHaveLength(1));
+
+    rerender(wrap(false));
+    await act(async () => {
+      held.settle(busy());
+      await Promise.resolve();
+    });
 
     namedInNotice(UNCONFIRMED, CARD_TITLE);
   });
@@ -1768,6 +1992,40 @@ describe("The icon panel — an upload's failure outlives the disclosure", () =>
   });
 
   /**
+   * The upload's own **close**: the disclosure pressed shut over a failed
+   * upload, rather than read off the delete's case above.
+   *
+   * One trigger serves both writes, so the mechanism really is shared — but the
+   * two writes are two hooks merged into one list, and a cell nobody presses is
+   * a cell that can stop being true quietly.
+   */
+  it("keeps an upload's failure when the person presses the disclosure shut", async () => {
+    const user = userEvent.setup();
+    mount(
+      <IconPanel
+        projectId={PROJECT}
+        projectName={PROJECT_NAME}
+        icon={iconDetail()}
+        projectVersion={3}
+        uploadAction={allowed()}
+        readOnly={false}
+      />,
+    );
+    const trigger = await screen.findByRole("button", { name: "Project icon" });
+    await user.click(trigger);
+    await user.upload(
+      screen.getByLabelText("Replace the project icon"),
+      new File([new Uint8Array([1, 2, 3])], "icon.png", { type: "image/png" }),
+    );
+    await screen.findByText(UNCONFIRMED);
+
+    await user.click(trigger);
+    await waitFor(() => expect(screen.queryByLabelText("Replace the project icon")).toBeNull());
+
+    namedInNotice(UNCONFIRMED, `${PROJECT_NAME} — project icon`);
+  });
+
+  /**
    * The route change for this panel: the workspace header draws it from the
    * project record it is reading, so a walk to a sibling is a prop change on one
    * mounted component — and the icon that was being replaced belongs to the
@@ -1947,8 +2205,10 @@ describe("The portfolio — a create's failure outlives its dialog", () => {
   /**
    * Open New project and fail the create.
    *
-   * There is no route-change cell here: `CreateProjectDialog` writes into the
-   * one collection this app has, so its identity has nowhere to move to.
+   * There is no *sibling* for this write's identity to move to —
+   * `CreateProjectDialog` writes into the one collection this app has — but
+   * leaving the portfolio is still a removal route, and it has its own case
+   * below.
    */
   async function failACreate(user: ReturnType<typeof userEvent.setup>) {
     await screen.findByText(PROJECT_NAME);
@@ -1981,6 +2241,48 @@ describe("The portfolio — a create's failure outlives its dialog", () => {
 
     await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    namedInNotice(UNCONFIRMED, "New project");
+  });
+
+  /**
+   * And leaving the portfolio with the create still out.
+   *
+   * The identity cannot move, but the *hook* can go: opening a project while a
+   * create is in flight unmounts the screen that owns it, and an unmount is the
+   * removal `superseded()`'s `mountedRef` exists for. The create's answer then
+   * belongs to the shell's notice, as every outlived write's does.
+   */
+  it("reports it to the shell when the person leaves the portfolio", async () => {
+    const user = userEvent.setup();
+    const queryClient = client();
+    const wrap = (mounted: boolean) => (
+      <QueryClientProvider client={queryClient}>
+        <AuthProvider>
+          <MemoryRouter initialEntries={["/projects"]}>
+            <OutlivedWriteNotices />
+            {mounted ? <ProjectPortfolio /> : null}
+          </MemoryRouter>
+        </AuthProvider>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(wrap(true));
+    await screen.findByText(PROJECT_NAME);
+
+    const held = deferred<Response>();
+    answerWrite = () => held.promise;
+    await user.click(screen.getByRole("button", { name: "New project" }));
+    const dialog = await screen.findByRole("dialog", { name: "New project" });
+    await user.type(within(dialog).getByLabelText("Name"), "Exam board");
+    await user.type(within(dialog).getByLabelText("Short name"), "exam-board");
+    await user.click(within(dialog).getByRole("button", { name: "Create project" }));
+    await waitFor(() => expect(writesSent()).toHaveLength(1));
+
+    rerender(wrap(false));
+    await act(async () => {
+      held.settle(busy());
+      await Promise.resolve();
+    });
 
     namedInNotice(UNCONFIRMED, "New project");
   });
@@ -2181,12 +2483,8 @@ describe("The document record — a failure outlives its dialog", () => {
     namedInNotice(DOCUMENT_BUSY, REVISION);
   });
 
-  it("keeps a revision upload's failure when the person presses Cancel", async () => {
-    const user = userEvent.setup();
-    mount(
-      <DocumentRecord projectId={PROJECT} documentId={DOCUMENT} />,
-      `/projects/${PROJECT}/documents/${DOCUMENT}`,
-    );
+  /** Open "Upload new revision", attach a file and fail the upload. */
+  async function failARevisionUpload(user: ReturnType<typeof userEvent.setup>) {
     await user.click(await screen.findByRole("button", { name: "Upload new revision" }));
     const dialog = await screen.findByRole("dialog", { name: "Upload new revision" });
     await user.upload(
@@ -2195,6 +2493,16 @@ describe("The document record — a failure outlives its dialog", () => {
     );
     await user.click(within(dialog).getByRole("button", { name: "Upload revision" }));
     await within(dialog).findByText(DOCUMENT_BUSY);
+    return dialog;
+  }
+
+  it("keeps a revision upload's failure when the person presses Cancel", async () => {
+    const user = userEvent.setup();
+    mount(
+      <DocumentRecord projectId={PROJECT} documentId={DOCUMENT} />,
+      `/projects/${PROJECT}/documents/${DOCUMENT}`,
+    );
+    const dialog = await failARevisionUpload(user);
 
     await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -2204,12 +2512,36 @@ describe("The document record — a failure outlives its dialog", () => {
     namedInNotice(DOCUMENT_BUSY, "Statement of work");
   });
 
-  it("keeps a restore's failure when the person presses Cancel", async () => {
+  /**
+   * And the upload's **withdrawal**, which the matrix read off the decision's.
+   *
+   * One `offered` predicate closes all three of this screen's dialogs, so the
+   * expression is shared — but each dialog reads a *different* action through
+   * it (`document.upload_revision` off the record, the decision and the restore
+   * off a revision row), and only a press proves this branch picks the right
+   * one.
+   */
+  it("keeps a revision upload's failure when a refetch withdraws document.upload_revision", async () => {
     const user = userEvent.setup();
-    mount(
+    const { client: queryClient } = mount(
       <DocumentRecord projectId={PROJECT} documentId={DOCUMENT} />,
       `/projects/${PROJECT}/documents/${DOCUMENT}`,
     );
+    await failARevisionUpload(user);
+
+    documentRecords[DOCUMENT] = documentRead({
+      id: DOCUMENT,
+      title: DOCUMENT_TITLE,
+      allowed_actions: documentActions({ "document.upload_revision": unauthorizedDoc() }),
+    });
+    await refetch(queryClient);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    namedInNotice(DOCUMENT_BUSY, "Statement of work");
+  });
+
+  /** Open r2's restore confirmation and fail it. */
+  async function failARestore(user: ReturnType<typeof userEvent.setup>) {
     /* r2's own row: several revisions offer a restore, and the one this case is
        about is the one whose dialog names r2. */
     const row = (await screen.findByText("r2")).closest("li") as HTMLElement;
@@ -2217,8 +2549,42 @@ describe("The document record — a failure outlives its dialog", () => {
     const dialog = await screen.findByRole("dialog", { name: /Restore r2/ });
     await user.click(within(dialog).getByRole("button", { name: /^Restore as/ }));
     await within(dialog).findByText(DOCUMENT_BUSY);
+    return dialog;
+  }
+
+  it("keeps a restore's failure when the person presses Cancel", async () => {
+    const user = userEvent.setup();
+    mount(
+      <DocumentRecord projectId={PROJECT} documentId={DOCUMENT} />,
+      `/projects/${PROJECT}/documents/${DOCUMENT}`,
+    );
+    const dialog = await failARestore(user);
 
     await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    namedInNotice(DOCUMENT_BUSY, "Statement of work revision 2");
+  });
+
+  /** And the restore's withdrawal — the third action that `offered` resolves. */
+  it("keeps a restore's failure when a refetch withdraws revision.restore", async () => {
+    const user = userEvent.setup();
+    const { client: queryClient } = mount(
+      <DocumentRecord projectId={PROJECT} documentId={DOCUMENT} />,
+      `/projects/${PROJECT}/documents/${DOCUMENT}`,
+    );
+    await failARestore(user);
+
+    /* r2 is the revision the dialog is open on, so its own row is where the
+       withdrawal has to arrive — r3's restore is a different press. */
+    revisions = revisionList({
+      items: revisionList().items.map((item) =>
+        item.revision_no === 2
+          ? { ...item, allowed_actions: { ...item.allowed_actions, "revision.restore": unauthorizedDoc() } }
+          : item,
+      ),
+    });
+    await refetch(queryClient);
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
     namedInNotice(DOCUMENT_BUSY, "Statement of work revision 2");

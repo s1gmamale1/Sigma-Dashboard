@@ -23,6 +23,7 @@ import {
   countLabel,
   draftRefresh,
   isActionLive,
+  readAnswered,
   useClearWhenWithdrawn,
   useCloseWhenReadOnly,
   useMobileReadOnly,
@@ -96,9 +97,16 @@ export function ProjectWorkspace() {
    * one component for every `/projects/:projectId`, so a walk to a sibling is a
    * param change with the next read in flight, and there is no `project.update`
    * on it to be live until it answers.
+   *
+   * A record the server **refused** is a different answer, not a missing one.
+   * The page below is the generic not-found — a refused project is
+   * indistinguishable from a missing one by contract — and `editing` outlived
+   * it, so a later authorized read (this screen's own retry, a tab return) put
+   * the editor back over a project the visitor had just been told was not
+   * there. `readAnswered` reads the burial `project.data === undefined` hides.
    */
   useClearWhenWithdrawn(
-    !editing || project.data === undefined || isActionLive(project.data.allowed_actions?.["project.update"]),
+    !editing || !readAnswered(project) || isActionLive(project.data?.allowed_actions?.["project.update"]),
     () => setEditing(false),
   );
   // The trail says "Academy Platform", not "12". Published while this shell is

@@ -68,6 +68,7 @@ import {
   deliveryMessage,
   draftRefresh,
   isActionLive,
+  readAnswered,
   rowLabel,
   useClearWhenWithdrawn,
   useCloseWhenReadOnly,
@@ -588,10 +589,13 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
    *
    * A read that has not answered is **not** a withdrawal: with the board or the
    * project record in flight there is no `allowed_actions` to be live, and this
-   * one component serves every project.
+   * one component serves every project. A read the server **refused** has
+   * answered — see `readAnswered`: the cards are buried behind the not-found,
+   * and a selection held across that put the confirmation back on screen the
+   * moment a later read answered authorized.
    */
-  const boardAnswered = loaded !== undefined;
-  const projectAnswered = project.data !== undefined;
+  const boardAnswered = readAnswered(tasks);
+  const projectAnswered = readAnswered(project);
   useClearWhenWithdrawn(acceptingId === null || !boardAnswered || accepting !== null, () => setAcceptingId(null));
   useClearWhenWithdrawn(reopeningId === null || !boardAnswered || reopening !== null, () => setReopeningId(null));
   useClearWhenWithdrawn(!creating || !projectAnswered || canCreate, () => setCreating(false));
@@ -1271,13 +1275,16 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
    * `/projects/:p/work/:t`, so a walk from 301 to 302 is a prop change with
    * 302's read in flight, and clearing there closed the dialog review-1's
    * finding 2 pins open across exactly that step. `answered` is what tells the
-   * two apart; while it is false nothing is drawn either way.
+   * two apart; while it is false nothing is drawn either way. A record the
+   * server **refused** is not in that window: `readAnswered` counts the burial
+   * as the answer it is (the screen below is the generic not-found), so a later
+   * authorized read cannot put the dialog back over it.
    *
    * Each decision's outcome survives the clear (an absent key member is read as
    * *unchanged*; this screen's identity is the task either way), so the panel's
    * `WriteNoticeList` keeps the sentence. See `useClearWhenWithdrawn`.
    */
-  const answered = task.data !== undefined;
+  const answered = readAnswered(task);
   const liveTaskActions = task.data?.allowed_actions;
   const liveScopeAction = task.data?.committed === true ? "task.uncommit" : "task.commit";
   const stillOffered = (held: boolean, action: ActionState | undefined) =>
