@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ApiError, parseETagVersion } from "../lib/api";
 import {
+  DELIVERY_CODE_TABLE,
   DELIVERY_TIMEOUT_MS,
   currentVersionOf,
   deliveryApi,
@@ -285,6 +286,46 @@ describe("error classification", () => {
     expect(deliveryErrorCode(error(409, "LAST_MANAGER"))).toBe("LAST_MANAGER");
     expect(deliveryErrorCode(error(409, "NOT_A_CODE"))).toBeNull();
     expect(deliveryErrorCode(new Error("plain"))).toBeNull();
+  });
+
+  /**
+   * The W6 half of the same union.
+   *
+   * This table was a hand-written `new Set<string>([…])` the compiler could not
+   * check against `DeliveryErrorCode`, so commit `80aade6` widening the union
+   * with the eighteen document codes left it eighteen codes behind in silence —
+   * `deliveryErrorCode()` answered `null` for every one of them, which in
+   * `deliveryMessage` is the difference between the shared sentence for a code
+   * and the server's raw `message`. Nothing failed, because the documents tab
+   * happens to resolve through its own `documentErrorCode`.
+   */
+  it("round-trips a W6 document code, not just the W5 ones", () => {
+    expect(deliveryErrorCode(error(409, "DOCUMENT_ARCHIVED"))).toBe("DOCUMENT_ARCHIVED");
+    expect(deliveryErrorCode(error(409, "DOCUMENT_REVISION_LIMIT_REACHED"))).toBe(
+      "DOCUMENT_REVISION_LIMIT_REACHED",
+    );
+    expect(deliveryErrorCode(error(403, "APPROVAL_REQUIRES_HUMAN_SESSION"))).toBe(
+      "APPROVAL_REQUIRES_HUMAN_SESSION",
+    );
+    expect(deliveryErrorCode(error(413, "REQUEST_TOO_LARGE"))).toBe("REQUEST_TOO_LARGE");
+  });
+
+  /**
+   * Exhaustive by annotation, and the whole union by value.
+   *
+   * `DELIVERY_CODE_TABLE` is typed `Record<DeliveryErrorCode, true>`, so a code
+   * the contract adds is a missing key (TS2741) and one it removes is an excess
+   * property (TS2353) — the typecheck is the real guard. This walks the keys it
+   * forces into existence and checks each one actually answers, which is the
+   * part a type cannot say: the Set is built from this object, and a classifier
+   * reading a *different* list would pass the typecheck and fail here.
+   */
+  it("answers for every member of the contract union", () => {
+    const codes = Object.keys(DELIVERY_CODE_TABLE);
+    expect(codes.length).toBeGreaterThan(50);
+    for (const code of codes) {
+      expect(deliveryErrorCode(error(409, code))).toBe(code);
+    }
   });
 
   it("tells 412, 428 and 409 apart", () => {

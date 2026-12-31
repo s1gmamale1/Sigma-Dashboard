@@ -25,6 +25,7 @@ import { describe, expect, it } from "vitest";
 import { REASONS, reasonText } from "../components/delivery/shared/errors";
 import { documentReasonText } from "../components/delivery/documents/errors";
 import { W6_DELIVERY_CODES } from "../components/delivery/documents/copy";
+import { DELIVERY_CODE_TABLE } from "../lib/deliveryApi";
 import type { DeliveryErrorCode } from "../lib/deliveryApi";
 
 describe("delivery reason copy", () => {
@@ -34,7 +35,16 @@ describe("delivery reason copy", () => {
     // The annotation is the assertion: a code the contract adds without an entry
     // here stops this assignment compiling, which is how the gate fails again.
     const covered: Record<DeliveryErrorCode, string> = REASONS;
-    expect(Object.keys(covered)).toHaveLength(codes.length);
+    /* Against the *other* exhaustive table, not against itself.
+       `Object.keys(covered)).toHaveLength(codes.length)` was the same array
+       measured twice — true of an empty table and of a table missing half the
+       union alike. `DELIVERY_CODE_TABLE` (`lib/deliveryApi`) is annotated
+       `Record<DeliveryErrorCode, true>` in a different module, maintained by
+       hand beside the classifier that reads it, so the two key sets agreeing is
+       a fact about the contract rather than a restatement. Either table falling
+       behind a contract bump already fails the typecheck; this is what catches
+       a `satisfies`/cast that smuggles one past it. */
+    expect(Object.keys(covered).sort()).toEqual(Object.keys(DELIVERY_CODE_TABLE).sort());
     // The W6 codes commit 80aade6 added are in it, by name.
     for (const code of W6_DELIVERY_CODES) expect(codes).toContain(code);
   });

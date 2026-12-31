@@ -554,17 +554,96 @@ export interface WriteHeaders {
 /* Error classification                                                        */
 /* -------------------------------------------------------------------------- */
 
-const DELIVERY_CODES = new Set<string>([
-  "IF_MATCH_REQUIRED", "IF_MATCH_INVALID", "IDEMPOTENCY_KEY_REQUIRED", "IDEMPOTENCY_KEY_INVALID",
-  "IDEMPOTENCY_KEY_REUSED", "IDEMPOTENCY_IN_PROGRESS", "VERSION_CONFLICT", "SLUG_TAKEN",
-  "INVALID_TRANSITION", "ALREADY_MEMBER", "MEMBER_ROLE_NOT_ELIGIBLE", "LAST_MANAGER",
-  "MEMBER_HAS_TASKS", "MILESTONE_TITLE_TAKEN", "MILESTONE_NOT_EMPTY", "ASSIGNEE_NOT_MEMBER",
-  "FIELD_NOT_PERMITTED", "WEIGHT_INVALID", "WEIGHT_IMMUTABLE", "SCOPE_UNCHANGED",
-  "CANNOT_UNCOMMIT_ACCEPTED", "BASELINE_UNCHANGED", "SELF_ACCEPTANCE_FORBIDDEN",
-  "TASK_NOT_IN_REVIEW", "PROJECT_ALREADY_LINKED", "REPO_ALREADY_LINKED", "ICON_EMPTY",
-  "ICON_TOO_LARGE", "ICON_UNSUPPORTED_FORMAT", "ICON_INVALID_IMAGE", "ICON_DIMENSIONS_EXCEEDED",
-  "ICON_ANIMATED", "ICON_UPLOAD_TIMEOUT", "USER_HAS_DELIVERY_HISTORY", "WRITE_CONFLICT_RETRY",
-]);
+/**
+ * Every member of the contract's `DeliveryErrorCode`, as a value.
+ *
+ * It has to be a value because the question `deliveryErrorCode` answers is a
+ * runtime one — "is the string this response carried one of the contract's
+ * codes?" — and a type cannot be asked that. The previous form of this table was
+ * a hand-written `new Set<string>([…])`, which the compiler could not check
+ * against the union at all: when commit `80aade6` widened the generated union
+ * with the eighteen W6 document codes, the Set silently stayed eighteen codes
+ * behind and `deliveryErrorCode()` answered `null` for every one of them.
+ *
+ * Typed `Record<DeliveryErrorCode, true>` instead, so the compiler holds both
+ * ends:
+ *
+ * - a code the contract **adds** is a missing key, and `npm run typecheck` fails
+ *   with TS2741 naming it;
+ * - a code the contract **removes or renames** is an excess property, and the
+ *   same typecheck fails with TS2353 — TS2561 where the leftover name is close
+ *   enough to a real one for the compiler to suggest the replacement.
+ *
+ * Exported for the test that walks it: because the `Record` forces every union
+ * member to be a key, this object's runtime keys *are* the union, which is the
+ * only way a test can read a type. It is the second such table in the app —
+ * `REASONS` in `delivery/shared/errors` is the first — and the two being kept
+ * apart is deliberate: each is exhaustive by its own annotation, so comparing
+ * them at runtime is a real cross-check rather than a tautology.
+ */
+export const DELIVERY_CODE_TABLE: Record<DeliveryErrorCode, true> = {
+  /* Preconditions and request keys. */
+  IF_MATCH_REQUIRED: true,
+  IF_MATCH_INVALID: true,
+  IDEMPOTENCY_KEY_REQUIRED: true,
+  IDEMPOTENCY_KEY_INVALID: true,
+  IDEMPOTENCY_KEY_REUSED: true,
+  IDEMPOTENCY_IN_PROGRESS: true,
+  VERSION_CONFLICT: true,
+  /* Projects, members, milestones, tasks and scope (W5). */
+  SLUG_TAKEN: true,
+  INVALID_TRANSITION: true,
+  ALREADY_MEMBER: true,
+  MEMBER_ROLE_NOT_ELIGIBLE: true,
+  LAST_MANAGER: true,
+  MEMBER_HAS_TASKS: true,
+  MILESTONE_TITLE_TAKEN: true,
+  MILESTONE_NOT_EMPTY: true,
+  ASSIGNEE_NOT_MEMBER: true,
+  FIELD_NOT_PERMITTED: true,
+  WEIGHT_INVALID: true,
+  WEIGHT_IMMUTABLE: true,
+  SCOPE_UNCHANGED: true,
+  CANNOT_UNCOMMIT_ACCEPTED: true,
+  BASELINE_UNCHANGED: true,
+  SELF_ACCEPTANCE_FORBIDDEN: true,
+  TASK_NOT_IN_REVIEW: true,
+  PROJECT_ALREADY_LINKED: true,
+  REPO_ALREADY_LINKED: true,
+  /* Project icons (W5). */
+  ICON_EMPTY: true,
+  ICON_TOO_LARGE: true,
+  ICON_UNSUPPORTED_FORMAT: true,
+  ICON_INVALID_IMAGE: true,
+  ICON_DIMENSIONS_EXCEEDED: true,
+  ICON_ANIMATED: true,
+  ICON_UPLOAD_TIMEOUT: true,
+  /* Documents and revisions (W6, commit 80aade6). */
+  APPROVAL_REQUIRES_HUMAN_SESSION: true,
+  DOCUMENT_UPLOAD_TIMEOUT: true,
+  DOCUMENT_ARCHIVED: true,
+  DOCUMENT_NOT_ARCHIVED: true,
+  DOCUMENT_REVISION_LIMIT_REACHED: true,
+  REVISION_NOT_LATEST: true,
+  REVISION_ALREADY_DECIDED: true,
+  REVISION_ALREADY_LATEST: true,
+  SELF_APPROVAL_FORBIDDEN: true,
+  REVISION_SEQUENCE_CONFLICT: true,
+  EXPORT_EMPTY: true,
+  DOCUMENT_TOO_LARGE: true,
+  REQUEST_TOO_LARGE: true,
+  DOCUMENT_REENCODE_TOO_LARGE: true,
+  EXPORT_TOO_LARGE: true,
+  DOCUMENT_TYPE_UNSUPPORTED: true,
+  DOCUMENT_REJECTED: true,
+  MULTIPART_INVALID: true,
+  /* Platform-wide delivery refusals. */
+  USER_HAS_DELIVERY_HISTORY: true,
+  WRITE_CONFLICT_RETRY: true,
+};
+
+/** The same table as the membership test `deliveryErrorCode` performs. */
+const DELIVERY_CODES: ReadonlySet<string> = new Set(Object.keys(DELIVERY_CODE_TABLE));
 
 /** The stable `error.code` a delivery refusal carries, or null for anything else. */
 export function deliveryErrorCode(error: unknown): DeliveryErrorCode | null {
