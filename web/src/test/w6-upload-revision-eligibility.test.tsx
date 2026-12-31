@@ -226,6 +226,72 @@ describe("document.upload_revision — the server decides, and only the server",
     await expectUploadNotOffered("DOCUMENT_REVISION_LIMIT_REACHED");
   });
 
+  /**
+   * Which of the two "not offered" branches the revision ceiling lands in — and
+   * here it is a copy decision with an answer, not a free choice.
+   *
+   * `expectUploadNotOffered` above accepts either branch because the rule it
+   * states is "no upload can be started". This case is narrower: the control has
+   * to be **drawn, disabled, with the §11 sentence**. Raphael's live check found
+   * it simply absent, which leaves a visitor looking at a document that has
+   * reached its ceiling with no Upload control and no reason for its absence
+   * anywhere on the screen — nothing on this record counts revisions against a
+   * limit, so there is no cue beside the control to read it off. The §11
+   * sentence names what they can do ("Start a new document instead"), which is
+   * `shared/actions.tsx`'s own rule for its explained set.
+   *
+   * The reason copy is read from `reasonText` rather than written again: a test
+   * that restated the sentence would pass while the two drifted apart.
+   */
+  it("draws the upload disabled, with the limit sentence, at the revision ceiling", async () => {
+    recordRoutes(recordWithUpload(ineligibleDoc("DOCUMENT_REVISION_LIMIT_REACHED")));
+    mountRecord();
+
+    // The row is rendered from a loaded record — see `expectUploadNotOffered`.
+    await screen.findByRole("button", { name: "Export document (ZIP)" });
+    const button = screen.getByRole("button", { name: /Upload new revision/ });
+    // `aria-disabled`, never `disabled`: disabling the focused element blurs it.
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    expect(button).not.toHaveAttribute("disabled");
+    expect(button).toHaveAttribute("data-reason", "DOCUMENT_REVISION_LIMIT_REACHED");
+    expect(button).toHaveTextContent(reasonText("DOCUMENT_REVISION_LIMIT_REACHED"));
+    // Which is §11's own sentence, in reason form.
+    expect(button).toHaveTextContent("This document has as many revisions as it can hold.");
+    // And it is still refused: a disabled control is not a live one.
+    await userEvent.click(button);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(countOf(UPLOAD_PATH, "PUT")).toBe(0);
+  });
+
+  /**
+   * The deliberate line beside it: `DOCUMENT_ARCHIVED` stays **omitted**.
+   *
+   * The record wears an Archived chip beside its title and an Unarchive control
+   * under it, so a disabled Upload restating the same fact would be the noise
+   * `EXPLAINED_REASONS` exists to avoid. Asserted so that widening the set again
+   * is a decision somebody makes rather than one that drifts in.
+   */
+  it("leaves the archived refusal unexplained — the chip beside the title says it", async () => {
+    recordRoutes(
+      recordWithUpload(ineligibleDoc("DOCUMENT_ARCHIVED"), {
+        archived_at: "2026-12-28T11:00:00+00:00",
+        allowed_actions: documentActions({
+          "document.upload_revision": ineligibleDoc("DOCUMENT_ARCHIVED"),
+          "document.archive": ineligibleDoc("DOCUMENT_ARCHIVED"),
+          "document.unarchive": allowedDoc(),
+        }),
+      }),
+    );
+    mountRecord();
+
+    await screen.findByRole("button", { name: "Export document (ZIP)" });
+    expect(screen.queryByRole("button", { name: /Upload new revision/ })).toBeNull();
+    // The cue that makes omitting it honest: the chip beside the title, and the
+    // control that answers it.
+    expect(screen.getByText(/^Archived /)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Unarchive" })).toBeInTheDocument();
+  });
+
   it("offers it when eligible is null — the bytes are the answer, not the read", async () => {
     recordRoutes(recordWithUpload(allowedDoc(null)));
     mountRecord();

@@ -63,9 +63,22 @@ export function OutlivedWriteNotices() {
               <span className="outlived__record">{notice.label}</span>
               <span>{detail?.message ?? UNNAMED}</span>
             </p>
-            <p className="outlived__hint">
-              You have since left that record, so there is nothing to try again here. Open it to try the change once more.
-            </p>
+            {/* Why there is nothing to press, which is a different fact in each
+                of the two cases this region serves — see `OutlivedWrite.why`.
+                A write refused for want of authority is reported here *while the
+                person is still on the record*, because the re-read it sets off
+                is about to take the control away and, with it, any notice drawn
+                inside a dialog. Telling them they had left would be false. */}
+            {notice.why === "refused" ? (
+              <p className="outlived__hint">
+                There is nothing to try again here — the server will answer the same way. This record has been
+                re-read, so the controls now show what you may still do.
+              </p>
+            ) : (
+              <p className="outlived__hint">
+                You have since left that record, so there is nothing to try again here. Open it to try the change once more.
+              </p>
+            )}
             <button
               type="button"
               className="action action--quiet action--small"

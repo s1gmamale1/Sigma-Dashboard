@@ -21,6 +21,7 @@ export type {
   WaitState,
 } from "./draft";
 export { MOBILE_QUERY, useCloseWhenReadOnly, useCompactShell, useMobileReadOnly } from "./useMobileReadOnly";
+export { useReseedWhenRecordChanges } from "./useRecordChange";
 export { readAnswered, useClearWhenWithdrawn } from "./useWithdrawn";
 export { useRetryControl } from "./useRetryControl";
 export type { RetryControl } from "./useRetryControl";

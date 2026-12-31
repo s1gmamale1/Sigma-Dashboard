@@ -74,6 +74,7 @@ import {
   useCloseWhenReadOnly,
   useMobileReadOnly,
   usePinnedDraft,
+  useReseedWhenRecordChanges,
 } from "../shared";
 import type { DraftRefresh } from "../shared";
 /* The board's own notices are a list of per-card outcomes, and that list is one
@@ -479,6 +480,31 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
    */
   const [acceptingId, setAcceptingId] = useState<number | null>(null);
   const [reopeningId, setReopeningId] = useState<number | null>(null);
+  /**
+   * Everything this board holds that is about *one* project.
+   *
+   * One board serves every `/projects/:projectId/work`, so a walk to an
+   * already-cached sibling is a prop change: the two filters name milestones and
+   * members of the project that has left (filtering 13's board by 12's
+   * milestone 7 asks the server about a row that is not 13's), and the window is
+   * a page of the old board.
+   *
+   * The two decision ids need no clearing — a task id is unique across projects,
+   * so `byId` finds nothing in the new board and `useClearWhenWithdrawn` below
+   * drops them — but `creating` does: `createOpen` reads the **new** project's
+   * own `task.create`, so for anyone who manages both, the New task dialog
+   * stayed on screen holding the title typed for the project they left, one
+   * press away from creating that task here. The dialog stays open and
+   * `CreateTaskDialog` re-seeds its fields on the same fact, which is what G7
+   * pins for the milestone create one tab over — see
+   * `useReseedWhenRecordChanges` for why this is a re-seed and not a close.
+   */
+  useReseedWhenRecordChanges(projectId, () => {
+    setPages(1);
+    setMilestoneId(null);
+    setAssigneeId(null);
+    setCommitted(null);
+  });
 
   const params = useMemo<Omit<TaskListParams, "limit" | "offset">>(
     () => ({
@@ -1058,6 +1084,26 @@ function CreateTaskDialog({
   const [weight, setWeight] = useState("1");
   const [milestoneId, setMilestoneId] = useState("");
   const [assigneeId, setAssigneeId] = useState("");
+  /**
+   * The draft belongs to the collection it creates into.
+   *
+   * This dialog is mounted for as long as the board is (`Dialog` returns `null`
+   * when closed, so only its contents come and go), and one board serves every
+   * project — so a title typed for project 12, with the dialog left open across
+   * a walk to 13, was still in the fields while `write.submit` posts to 13. The
+   * milestone create next door had the same defect and Raphael's live check
+   * drove it end to end there. The chosen milestone and assignee are worse than
+   * stale: they are rows of the project that has left, which is what
+   * `ASSIGNEE_NOT_MEMBER` exists to refuse. Re-seeded, like every other draft
+   * whose record changed — see `useReseedWhenRecordChanges`.
+   */
+  useReseedWhenRecordChanges(projectId, () => {
+    setTitle("");
+    setDescription("");
+    setWeight("1");
+    setMilestoneId("");
+    setAssigneeId("");
+  });
   const detail = deliveryMessage(write.error);
   const fields = detail?.fields ?? {};
   const weightNumber = Number(weight);
@@ -1213,6 +1259,18 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
    * screen hides.
    */
   const [historyOffset, setHistoryOffset] = useState(0);
+  /**
+   * The window is a page of *this* task's history.
+   *
+   * One component serves every `/projects/:p/work/:taskId`, so a walk to a
+   * sibling record is a prop change: page 3 of 301's changes is not page 3 of
+   * 302's, and asking for it is a read of a window the new record may not have.
+   * The four dialog flags are deliberately **not** cleared — `w6-identity-review1`
+   * finding 2 pins that a decision dialog stays open across exactly this step —
+   * so what re-seeds is the text inside them, keyed on the record by each
+   * dialog's own `identity`.
+   */
+  useReseedWhenRecordChanges(`${projectId}/${taskId}`, () => setHistoryOffset(0));
   const historyParams = useMemo(
     () => ({ limit: HISTORY_PAGE, offset: historyOffset }),
     [historyOffset],
@@ -1854,6 +1912,17 @@ function ScopeDialog({
   task: TaskDetail;
 }) {
   const [reason, setReason] = useState("");
+  /**
+   * The reason is about the task it is being recorded against.
+   *
+   * This dialog is mounted for as long as the record screen is, and one screen
+   * serves every `/projects/:p/work/:taskId` — and `scoping` is deliberately
+   * kept across that walk (`w6-identity-review1` finding 2), so without this the
+   * reason written about 301 was still in the textarea when the commit went out
+   * for 302, into 302's scope history. Re-seeded instead of closed, for the
+   * reason `useReseedWhenRecordChanges` states.
+   */
+  useReseedWhenRecordChanges(`${task.project_id}/${task.id}`, () => setReason(""));
   const label = committed ? "Take out of scope" : "Commit to scope";
   const empty = reason.trim().length === 0;
 

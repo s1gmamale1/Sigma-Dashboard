@@ -33,7 +33,7 @@ import {
   useProjectMemberCandidates,
 } from "../../../lib/deliveryApi";
 import type { ActionState, MemberCandidateList, MemberOut } from "../../../lib/deliveryApi";
-import { isActionLive, rowLabel, useMobileReadOnly } from "../shared";
+import { isActionLive, rowLabel, useMobileReadOnly, useReseedWhenRecordChanges } from "../shared";
 import { ScreenState, WriteNotice } from "./parts";
 
 /** One page of the picker. The route allows 1–100; a picker wants a short list. */
@@ -62,6 +62,25 @@ export function AddMemberForm({ projectId, action, projectName }: AddMemberFormP
   const [offset, setOffset] = useState(0);
   const [userId, setUserId] = useState("");
   const [kind, setKind] = useState<"manager" | "member">("member");
+  /**
+   * The chosen candidate belongs to the project they were chosen *for*.
+   *
+   * One Members panel serves every `/projects/:projectId/members`, so a walk to
+   * an already-cached sibling is a prop change and this form is re-rendered, not
+   * remounted: the picked account, the search and the page all stayed, and `Add`
+   * posts to the **current** `projectId`. The candidate lists differ by project
+   * by construction — `member.candidates` excludes accounts that already hold a
+   * membership row — so a pick carried across is an account chosen because they
+   * were *not* a member of the project that has left. Re-seeded like every other
+   * draft whose record changed; see `useReseedWhenRecordChanges`.
+   */
+  useReseedWhenRecordChanges(projectId, () => {
+    setDraft("");
+    setQ("");
+    setOffset(0);
+    setUserId("");
+    setKind("member");
+  });
 
   const params = useMemo(
     () => ({ limit: PAGE, offset, ...(q === "" ? {} : { q }) }),

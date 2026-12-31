@@ -24,9 +24,29 @@ import type { ApiError } from "../../../lib/api";
 import { isDeclaredMediaType, noteByteLength, normalizeMediaType } from "../../../lib/documentsApi";
 import { DECLARED_MEDIA_TYPES } from "../../../lib/documentTypes";
 import type { DocumentDecision, DocumentLimits } from "../../../lib/documentTypes";
-import { Dialog } from "../shared";
+import { Dialog, useReseedWhenRecordChanges } from "../shared";
 import { WriteNotice } from "../project/parts";
 import { documentMessage } from "./errors";
+
+/* -------------------------------------------------------------------------- */
+/* Which record a dialog is for                                                 */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The record this dialog's contents are about — `` `${projectId}` `` for the
+ * collection's create, `` `${projectId}/${documentId}` `` for a record's.
+ *
+ * Both documents screens already drop their open dialog during the render that
+ * first sees a new id, so `open` goes false and the effects below clear the
+ * fields. This is the same fact said where the fields live, so a dialog that one
+ * day stays open across the walk — which is what every other create dialog in
+ * the area now does, and what G7 pins for the milestone one — cannot carry a
+ * title, a note or a chosen file onto another project's record. See
+ * `useReseedWhenRecordChanges`.
+ */
+export interface DialogRecordProps {
+  identity: string;
+}
 
 /* -------------------------------------------------------------------------- */
 /* Shared field plumbing                                                       */
@@ -89,7 +109,7 @@ function NoteField({
 /* Upload — a new document, or a new revision of one                           */
 /* -------------------------------------------------------------------------- */
 
-export interface UploadDialogProps {
+export interface UploadDialogProps extends DialogRecordProps {
   open: boolean;
   /** A create takes a `title`; a new revision takes the multipart minus it. */
   mode: "create" | "revision";
@@ -110,6 +130,7 @@ export interface UploadDialogProps {
 
 export function UploadDialog({
   open,
+  identity,
   mode,
   documentTitle,
   limits,
@@ -136,6 +157,15 @@ export function UploadDialog({
     setNote("");
     if (input.current) input.current.value = "";
   }, [open]);
+  /* And when the record under the dialog changes, which `open` does not see —
+     a render-phase re-seed, so no press can land between the new record and the
+     old record's file. The input element's own value is a DOM write and cannot
+     be made here; the submit is gated on `file`, which this clears. */
+  useReseedWhenRecordChanges(identity, () => {
+    setFile(null);
+    setTitle("");
+    setNote("");
+  });
 
   const declared = file === null ? null : normalizeMediaType(file.type);
   /**
@@ -297,7 +327,7 @@ export function UploadDialog({
 /* Decision — approve or reject one revision                                   */
 /* -------------------------------------------------------------------------- */
 
-export interface DecisionDialogProps {
+export interface DecisionDialogProps extends DialogRecordProps {
   open: boolean;
   decision: DocumentDecision;
   revisionNo: number;
@@ -322,6 +352,7 @@ export interface DecisionDialogProps {
  */
 export function DecisionDialog({
   open,
+  identity,
   decision,
   revisionNo,
   maxNoteBytes,
@@ -337,6 +368,8 @@ export function DecisionDialog({
   useEffect(() => {
     if (open) setNote("");
   }, [open, decision, revisionNo]);
+  /* And when the document under the dialog changes — see `DialogRecordProps`. */
+  useReseedWhenRecordChanges(identity, () => setNote(""));
 
   const over = maxNoteBytes !== null && noteByteLength(note) > maxNoteBytes;
   const missing = decision === "rejected" && note.trim() === "";
@@ -411,7 +444,7 @@ export function DecisionDialog({
 /* Restore — copy an earlier revision forward                                  */
 /* -------------------------------------------------------------------------- */
 
-export interface RestoreDialogProps {
+export interface RestoreDialogProps extends DialogRecordProps {
   open: boolean;
   revisionNo: number;
   nextRevisionNo: number;
@@ -432,6 +465,7 @@ export interface RestoreDialogProps {
  */
 export function RestoreDialog({
   open,
+  identity,
   revisionNo,
   nextRevisionNo,
   maxNoteBytes,
@@ -447,6 +481,8 @@ export function RestoreDialog({
   useEffect(() => {
     if (open) setNote("");
   }, [open, revisionNo]);
+  /* And when the document under the dialog changes — see `DialogRecordProps`. */
+  useReseedWhenRecordChanges(identity, () => setNote(""));
 
   const over = maxNoteBytes !== null && noteByteLength(note) > maxNoteBytes;
   const blocked = pending || waiting || readOnly || over;

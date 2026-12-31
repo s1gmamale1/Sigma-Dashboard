@@ -33,6 +33,7 @@ import {
   useClearWhenWithdrawn,
   useCloseWhenReadOnly,
   useMobileReadOnly,
+  useReseedWhenRecordChanges,
 } from "../shared";
 import { Panel, WriteNotice, WriteNoticeList } from "./parts";
 
@@ -60,6 +61,25 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
   const readOnly = useMobileReadOnly();
   const [intent, setIntent] = useState<Intent | null>(null);
   const [reason, setReason] = useState("");
+  /**
+   * The reason belongs to the project it is being written about.
+   *
+   * One editor serves every `/projects/:projectId/scope`, so a walk to an
+   * already-cached sibling is a prop change: the baseline dialog's `open` is
+   * `intentLive`, which reads the *new* project's own `scope.baseline_set` — so
+   * where the visitor manages both, the dialog stayed on screen holding the
+   * reason they typed about the first project, and Save baseline recorded it
+   * against the second. Raphael's live check measured the carry-over on this
+   * surface beside the milestone draft.
+   *
+   * A *task* intent cannot survive the walk — `intentTask` resolves out of this
+   * project's own task list, so `intentLive` is false and
+   * `useClearWhenWithdrawn` drops it — and the baseline intent is kept on
+   * purpose: the new project has a baseline too, and the dialog the person
+   * opened stays open, re-seeded, exactly as `ProjectEditDialog` does. See
+   * `useReseedWhenRecordChanges`.
+   */
+  useReseedWhenRecordChanges(projectId, () => setReason(""));
 
   const taskParams = useMemo(() => ({ limit: 100, order: "id" as const }), []);
   const tasks = useProjectTasks(projectId, taskParams);

@@ -604,6 +604,10 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
 
       <UploadDialog
         open={uploadOpen}
+        /* The record this dialog's file and note are for — see
+           `DialogRecordProps`. The same value the writes take as their
+           `identity` and this screen re-seeds on. */
+        identity={openId}
         mode="revision"
         documentTitle={record?.title}
         limits={limits}
@@ -626,6 +630,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
 
       <DecisionDialog
         open={decisionOpen}
+        identity={openId}
         decision={dialog?.kind === "decision" ? dialog.decision : "approved"}
         revisionNo={dialog?.kind === "decision" ? dialog.revision.revision_no : 0}
         maxNoteBytes={limits?.max_note_bytes ?? null}
@@ -643,6 +648,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
 
       <RestoreDialog
         open={restoreOpen}
+        identity={openId}
         revisionNo={dialog?.kind === "restore" ? dialog.revision.revision_no : 0}
         nextRevisionNo={(record?.latest_revision_no ?? 0) + 1}
         maxNoteBytes={limits?.max_note_bytes ?? null}

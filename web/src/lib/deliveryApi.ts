@@ -755,6 +755,37 @@ export function outcomeUnknown(error: unknown): boolean {
   return error.status >= 500;
 }
 
+/**
+ * The server refused a **write** for want of authority.
+ *
+ * The contract is deliberate: a write the caller may not perform is answered
+ * with the *generic 404*, never a 403 — `docs/authz-matrix.md` spells it out
+ * route by route ("A denied area is the same generic 404, so a `viewer` hitting
+ * a write route never sees a 403"), and Leonardo confirmed it. So on a write
+ * this status does not mean "there is nothing here"; it means "not by you".
+ *
+ * Which is why it may not be handled like a refused *read*. A read's 404 is the
+ * screen's own answer — the records are buried and the page becomes the generic
+ * not-found, because a refused project really is indistinguishable from a
+ * missing one from here. Routing a *write's* 404 through the same handling
+ * replaced the screen the person was standing on with "Page not found — That
+ * address is not available." and said nothing at all about the press: measured
+ * live on project edit, the milestone patch, the board's accept and the
+ * documents decision, with a 40 ms DOM trace showing no notice on any frame.
+ * The record was still there, still readable, and still theirs to look at; only
+ * the change was refused.
+ *
+ * The write hook therefore keeps the screen, reports the named failure where it
+ * survives the control going away, and re-reads the record — which is what makes
+ * the refusal visible as the thing it is, because the refreshed
+ * `allowed_actions` take the control off the screen in front of them. If that
+ * read is itself refused, *its* 404 buries as it always did: only a read may say
+ * not-found.
+ */
+export function isWriteRefusal(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 404;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Idempotency keys                                                            */
 /* -------------------------------------------------------------------------- */
@@ -1245,6 +1276,21 @@ export interface OutlivedWrite {
   /** The record the request was for, as its own screen named it. */
   label: string;
   error: ApiError;
+  /**
+   * Why this notice has nothing to press — which is a different sentence for
+   * each of the two ways a write ends up reported here.
+   *
+   * - `"left"`: the person navigated away from the record. A Try again would
+   *   re-send that record's request, under that record's `If-Match` and key,
+   *   from a screen about another record — so the notice says to open the
+   *   record again.
+   * - `"refused"`: the server refused the write for want of authority, and the
+   *   person is **still on the record**. There is nothing to try again because
+   *   the answer will not change; what the notice says instead is that the
+   *   record has been re-read, which is what takes the control away in front of
+   *   them. See the write hook's 404 branch.
+   */
+  why: "left" | "refused";
   /**
    * The area's own words for this refusal — `deliveryMessage` by default (the
    * notice applies it), `documentMessage` where the surface passes one.
@@ -2150,7 +2196,7 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
            sentence about the record they left on top of the record they are on;
            dropping it would be the silence this notice exists to end. */
         if (superseded()) {
-          publishOutlived(outlived, { label, error: stop, describe: describeRef.current, scope: scopeOfWrites });
+          publishOutlived(outlived, { label, error: stop, describe: describeRef.current, scope: scopeOfWrites, why: "left" });
         } else {
           setError(stop);
           setStatus("error");
@@ -2276,7 +2322,76 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
             error: apiError,
             describe: describeRef.current,
             scope: scopeOfWrites,
+            why: "left",
           });
+        }
+        /**
+         * The server refused this write for want of authority — and said so with
+         * the generic 404, which is the contract (see `isWriteRefusal`).
+         *
+         * Handled **before** the refusal classification below, and deliberately
+         * not by it: that path buries every cached read of the project the
+         * request named, and a buried project renders as the generic
+         * not-found. So pressing Save on a record a demotion had just taken the
+         * authority for replaced the whole screen with "Page not found" and
+         * never mentioned the press at all — on project edit, the milestone
+         * patch, the board's accept and the documents decision alike. The record
+         * is still readable; it was the *change* that was refused.
+         *
+         * Three things happen instead, and the order is the point.
+         *
+         * 1. **The screen stays.** Nothing is concealed, so nothing navigates.
+         * 2. **The failure is named where it survives the control.** Not in the
+         *    surface's own notice: step 3 is about to withdraw the action, which
+         *    closes the dialog that notice lives in and, on a dialog-only
+         *    surface, takes the sentence with it. The shell's `OutlivedWrite`
+         *    region is mounted above every delivery screen and outlives all of
+         *    it, which is exactly the property wanted here — with `why:
+         *    "refused"`, because the person has *not* left the record and
+         *    "there is nothing to try again" needs the other reason. There is no
+         *    Try again either way: the server's answer will not change.
+         *    The per-target outcome and the error are dropped so the sentence is
+         *    said once rather than twice.
+         * 3. **The record is re-read.** If it answers 200 the refreshed
+         *    `allowed_actions` remove the control in front of them, which is the
+         *    only honest way to show "you may no longer do this". If that read
+         *    is refused in turn, its own 404 buries as a read's always has — and
+         *    *then* the screen is the not-found, answered by the read that
+         *    earned it.
+         */
+        if (isWriteRefusal(apiError)) {
+          if (!outlivedScreen) {
+            publishOutlived(outlived, {
+              label,
+              error: apiError,
+              /**
+               * The shared table, **not** the area's — the one place `describe`
+               * is deliberately left out.
+               *
+               * An area's copy is keyed on the status, and a status table can
+               * only state what the status means for a *read* of that area: the
+               * documents tab answers a 404 with "That document is not
+               * available." (§1.2 — one indistinguishable sentence for a denied
+               * area, a missing row and a cross-project id), which is right for
+               * a refused download and false here, where the document is on
+               * screen beside the notice saying it. A refused *write* is the
+               * one 404 that carries no §11 code, so there is nothing of the
+               * area's to lose, and the server's own sentence ("You may not do
+               * that.") is the accurate one — which is what the shared
+               * `deliveryMessage` falls through to.
+               */
+              scope: scopeOfWrites,
+              why: "refused",
+            });
+            clearOutcome(target);
+            /* The surface says nothing of its own: the sentence is on the shell
+               notice, and leaving `error` set would put a second copy of it
+               under a control step 3 is about to remove. */
+            setError(null);
+            setStatus("idle");
+          }
+          refetch(affected?.(vars, undefined as unknown as T) ?? []);
+          return { ok: false, error: apiError, unknown: false };
         }
         if (concealsRef.current?.(apiError) !== false && refusalRef.current(apiError, project, { aggregates: true })) {
           // Nothing more is published *on this screen* for a refusal that was

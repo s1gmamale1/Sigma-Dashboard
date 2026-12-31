@@ -18,7 +18,7 @@ import { useEffect, useRef, useState } from "react";
 import { ApiError, isPasswordChangeRequired } from "../../../lib/api";
 import { deliveryApi, guardKeys, projectReadKeys, useDeliveryRefusal, useDeliveryWrite } from "../../../lib/deliveryApi";
 import type { DeletedOut, IconDetail, IconUploaded } from "../../../lib/deliveryApi";
-import { ActionButton, isActionLive, rowLabel, useClearWhenWithdrawn } from "../shared";
+import { ActionButton, isActionLive, rowLabel, useClearWhenWithdrawn, useReseedWhenRecordChanges } from "../shared";
 import { WriteNoticeList } from "./parts";
 
 /** The client-side hint. The server's own cap is what actually decides. */
@@ -40,6 +40,20 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
   const [hint, setHint] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  /**
+   * The hint is about a file picked for *this* project's icon.
+   *
+   * One workspace shell serves every `/projects/:projectId`, so a walk to an
+   * already-cached sibling re-renders this panel rather than remounting it:
+   * "That image is over 2 MB" stayed under the new project's header, said about
+   * a file nobody offered it. There is no held draft to carry here — the upload
+   * goes out on the pick itself — so the hint is the whole of what this panel
+   * knows about a project it has left. The file input's own chosen-file name is
+   * a DOM value and cannot be cleared from a render-phase re-seed; it is
+   * rewritten by the next pick, and either refusal above already empties it.
+   * See `useReseedWhenRecordChanges`.
+   */
+  useReseedWhenRecordChanges(projectId, () => setHint(null));
 
   // The refusal handling every delivery call shares, through a ref so the read
   // effect below does not re-run on each render of this panel.

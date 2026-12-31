@@ -10,6 +10,7 @@ import { useEffect, useId, useRef, useState } from "react";
 
 import { Dialog } from "./Dialog";
 import { deliveryMessage, type DeliveryMessage } from "./errors";
+import { useReseedWhenRecordChanges } from "./useRecordChange";
 
 /** `delivery/tasks.py` caps the reopen reason at 2,000 characters. */
 export const REOPEN_REASON_MAX = 2000;
@@ -43,6 +44,14 @@ export interface DecisionDialogProps {
    * hook drops its own error when the row changes, but the message held through
    * a retry below is this component's state and no caller can reach it: a Try
    * again in flight on task 301 carried 301's sentence into 302's dialog.
+   *
+   * The **note being typed** is the same state at the other end of the dialog,
+   * and it was cleared only when `open` changed. On the task record `open` does
+   * not change across a walk from 301 to 302 — the flag behind it is kept there
+   * on purpose (`w6-identity-review1` finding 2) and the new record offers the
+   * same decision — so a reason written about 301 was still in the textarea when
+   * Reopen was pressed on 302, and it went into 302's history. See
+   * `useReseedWhenRecordChanges`.
    */
   identity?: string;
 }
@@ -175,6 +184,11 @@ export function AcceptDialog({ open, taskTitle, onClose, onConfirm, pending, err
   const capId = useId();
   const errorId = useId();
   useEffect(() => { if (open) setNote(""); }, [open]);
+  /* And when the row changes under an open dialog, which `open` does not see —
+     see `DecisionDialogProps.identity`. A render-phase re-seed rather than a
+     second effect: an effect would commit 301's note against 302 for a frame,
+     and a press in that frame is the defect. */
+  useReseedWhenRecordChanges(identity ?? "", () => setNote(""));
   /** The server's own message for this field, when a 422 named it. */
   const noteError = deliveryMessage(error)?.fields.note;
 
@@ -244,6 +258,8 @@ export function ReopenDialog({ open, taskTitle, onClose, onConfirm, pending, err
   const countId = useId();
   const errorId = useId();
   useEffect(() => { if (open) setReason(""); }, [open]);
+  /* And when the row changes under an open dialog — see `AcceptDialog`. */
+  useReseedWhenRecordChanges(identity ?? "", () => setReason(""));
   /** The server's own message for this field, when a 422 named it. */
   const reasonError = deliveryMessage(error)?.fields.reason;
 

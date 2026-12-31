@@ -546,7 +546,24 @@ function MilestoneDialog({
    * somebody else's change where a 412 was the correct answer.
    */
   const draft = usePinnedDraft<MilestoneDraft, Milestone>({
-    identity: creating ? "new" : existing?.id ?? null,
+    /**
+     * Which *collection* a create is for, not merely "a create".
+     *
+     * `"new"` alone was the same identity on every project, and this dialog is
+     * mounted for as long as the screen is while one screen serves every
+     * `/projects/:projectId/milestones` — so a title typed on project 12, with
+     * the dialog left open across a walk to 13, was still in the fields when
+     * Create milestone was pressed, and `create.submit` posts to the
+     * **current** `projectId`. Raphael's live check drove exactly that and read
+     * the milestone back off the other project. Keyed on the project, the walk
+     * re-seeds the draft empty, which is what `ProjectEditDialog` has always
+     * done with the record's own fields — see `useReseedWhenRecordChanges` for
+     * why this is a re-seed and not a close (G7 keeps the dialog open).
+     *
+     * An edit is keyed on the milestone row, which is unique across projects
+     * and resolved out of *this* project's list, so it needs no second half.
+     */
+    identity: creating ? `new:${projectId}` : existing?.id ?? null,
     record: existing,
     seed: (row) => ({
       title: row?.title ?? "",

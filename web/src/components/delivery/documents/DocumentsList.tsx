@@ -479,6 +479,8 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
 
       <UploadDialog
         open={createOpen}
+        /* The collection this create creates into — see `DialogRecordProps`. */
+        identity={String(projectId)}
         mode="create"
         limits={limits}
         pending={create.pending}

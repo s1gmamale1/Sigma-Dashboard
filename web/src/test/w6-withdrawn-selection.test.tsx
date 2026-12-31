@@ -160,15 +160,20 @@ let failing: RegExp | null = null;
  * moves a filter and holds the new key's request.
  */
 let holding: { match: RegExp; gate: Promise<void> } | null = null;
+/** What a write answers. See the `method !== "GET"` branch below. */
+let writeAnswer: () => Response;
 
 const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
   const path = new URL(String(input), "http://localhost").pathname;
   const method = (init?.method ?? "GET").toUpperCase();
   calls.push({ path, method });
   if (path.endsWith("/auth/session")) return json(200, envelope(ADMIN));
-  // No case here presses a write: this file is about what a *read* does to an
-  // open dialog. A write that did go out would be a defect of its own.
-  if (method !== "GET") return json(503, { data: null, meta: {}, error: { code: "WRITE_CONFLICT_RETRY", message: "Busy" } });
+  // Almost no case here presses a write: this file is about what a *read* does
+  // to an open dialog, so a write that went out would be a defect of its own
+  // and the default answer makes it visible. The reviews-selection pair at the
+  // end is the exception — "a decision of this person's own" is only
+  // expressible by one landing — and it sets `writeAnswer` for itself.
+  if (method !== "GET") return writeAnswer();
   if (holding !== null && holding.match.test(path)) await holding.gate;
   if (refusing !== null && refusing.test(path)) return notFound();
   if (failing !== null && failing.test(path)) {
@@ -221,6 +226,7 @@ beforeEach(() => {
   refusing = null;
   failing = null;
   holding = null;
+  writeAnswer = () => json(503, { data: null, meta: {}, error: { code: "WRITE_CONFLICT_RETRY", message: "Busy" } });
   fetchMock.mockClear();
   vi.stubGlobal("fetch", fetchMock);
   installMedia();
@@ -535,6 +541,87 @@ describe("The reviews queue", () => {
     await refetch(client);
     await waitFor(() => expect(screen.queryByRole("button", { name: /^Reopen$/ })).not.toBeNull());
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+});
+
+/* ========================================================================== */
+/* The reviews queue — `selectedTaskId`                                        */
+/* ========================================================================== */
+
+/**
+ * The selection *behind* the dialog, which this queue fills by itself.
+ *
+ * The detail panel is a column of the screen, so an empty one is a column of
+ * nothing: the oldest review is selected as soon as a page answers, and a
+ * selection the page no longer holds falls to the new first row. That is the
+ * queue-working flow — accept a review, the row leaves, the next one is already
+ * in front of you.
+ *
+ * It is the wrong answer for a **withdrawal**. `/reviews` returns only tasks in
+ * projects where the caller resolves to admin or manager
+ * (`docs/authz-matrix.md`), so a demotion takes every one of that project's rows
+ * out of the queue at once — and the panel walked the person onto a *different*
+ * project's review, with its own live Accept, as if they had chosen it.
+ * Raphael's live check watched exactly that (`E2E task — review the queue
+ * layout` → `E2E task — awaiting review A`).
+ *
+ * The two cases below are that pair: a row that *left* clears the panel and
+ * leaves it clear, while a row this person **decided** still hands them the next
+ * review. Which of the two it was is the only thing that tells them apart, so it
+ * is the only thing the queue records.
+ */
+describe("The reviews queue clears a withdrawn selection", () => {
+  const queue = () => mount(<ReviewsQueue />, "/reviews");
+  /** The panel's own region — always mounted; empty, it says what to do. */
+  const panel = () => screen.getByRole("region", { name: "Selected review" });
+  /** Is a review being shown in it? */
+  const showing = () => panel().querySelector("h2.d-card__title") !== null;
+  /** Project 18's row alone: what a demotion on project 12 leaves behind. */
+  const onlyOtherProject = () => reviewList({ items: [reviewList().items[1]] });
+
+  it("empties the panel when a demotion takes the selected row out of the queue", async () => {
+    const { client } = queue();
+    // The queue selects the oldest review for them; the panel is showing it.
+    await waitFor(() => expect(showing()).toBe(true));
+    expect(within(panel()).getByText(CARD_TITLE)).toBeInTheDocument();
+
+    // The demotion: project 12's rows are gone from the queue and project 18's
+    // stay. Nothing was refused — this is a 200 with a shorter list.
+    reviews = onlyOtherProject();
+    await refetch(client);
+
+    await waitFor(() => expect(showing()).toBe(false));
+    // And it stays empty: the next read is not an invitation to choose for them.
+    await refetch(client);
+    expect(showing()).toBe(false);
+    // Specifically not the other project's review, which is what it walked to —
+    // nothing of it is in the panel, and its Accept is not under the cursor.
+    expect(within(panel()).queryByText("Guardian login")).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Accept$/ })).toBeNull();
+    // The panel says what to do instead of standing blank.
+    expect(within(panel()).getByText(/Choose a review from the queue/)).toBeInTheDocument();
+    // The row is still listed — it was the *selection* that was withdrawn, not
+    // the queue — so they can choose it themselves, and that ends the hold.
+    await userEvent.setup().click(screen.getByRole("button", { name: /Guardian login/ }));
+    await waitFor(() => expect(showing()).toBe(true));
+  });
+
+  it("still hands them the next review when their own decision drained the row", async () => {
+    const user = userEvent.setup();
+    queue();
+    await waitFor(() => expect(showing()).toBe(true));
+    expect(within(panel()).getByText(CARD_TITLE)).toBeInTheDocument();
+
+    // Their own Accept lands, and the refetch it sets off answers with the row
+    // gone — the same shorter list as the case above, by a different cause.
+    writeAnswer = () => json(200, envelope(taskRows.items[0]), { ETag: '"7"' });
+    reviews = onlyOtherProject();
+    await user.click(within(panel()).getByRole("button", { name: "Accept" }));
+    const dialog = await screen.findByRole("dialog", { name: /Accept/ });
+    await user.click(within(dialog).getByRole("button", { name: "Accept" }));
+
+    // The panel moves on to the review that is now oldest, as it always has.
+    await waitFor(() => expect(within(panel()).queryByText("Guardian login")).not.toBeNull());
   });
 });
 
