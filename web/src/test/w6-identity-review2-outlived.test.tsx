@@ -296,9 +296,15 @@ describe("finding 4 — a members write names the member, not only the project",
 describe("finding 4 — an add-member write names the candidate", () => {
   /**
    * The reviewer's repro: retry adding candidate 4, select candidate 9, then let
-   * the retry fail. Picking another candidate closes generation 4's, so the
-   * failure is reported on the shell — and it named only "Academy Platform",
-   * omitting the one thing the person needs, which is **who** was not added.
+   * the retry fail. It named only "Academy Platform", omitting the one thing the
+   * person needs, which is **who** was not added.
+   *
+   * Where that name is *read* moved with Leo's G4 ruling. Picking another
+   * candidate used to close generation 4's, which sent the answer to the shell;
+   * the candidate is no longer part of this write's identity, so the picker
+   * moving on is not a removal at all and the form keeps the outcome — named,
+   * which is the finding, and re-sendable, which is the ruling. The shell's turn
+   * comes when the *project* walks, below.
    */
   it("names candidate 4 when its retry fails after candidate 9 is picked", async () => {
     const user = userEvent.setup();
@@ -317,6 +323,58 @@ describe("finding 4 — an add-member write names the candidate", () => {
     await waitFor(() => expect(writesSent()).toHaveLength(2));
 
     await user.selectOptions(screen.getByRole("combobox", { name: "Account" }), "9");
+    await act(async () => {
+      held.settle(busy());
+      await Promise.resolve();
+    });
+
+    // Said on the form, under the candidate it was sent for, while the picker
+    // stands on somebody else.
+    const notice = document.querySelector<HTMLElement>(".delivery-notice:not([data-empty])");
+    if (notice === null) throw new Error("the form says nothing about the add");
+    expect(within(notice).getByText("Academy Platform — Shirin Tosheva")).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Account" })).toHaveValue("9");
+    // Nothing has outlived anything: this screen is still the add's own.
+    expect(outlived()).toEqual([]);
+  });
+
+  /**
+   * And the removal this hook does have: the project.
+   *
+   * A create has no row, so the collection it creates into is what navigation
+   * changes — one mounted form serves every `/projects/:projectId/members`, so a
+   * walk to a cached sibling is a prop change. The answer belongs to the project
+   * the request named and the candidate it was for, which is the whole of the
+   * label this finding asked for.
+   */
+  it("names candidate 4 on the shell when the form walks to another project", async () => {
+    const user = userEvent.setup();
+    answerGet = projectReads;
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    const wrap = (projectId: number) => (
+      <QueryClientProvider client={client}>
+        <AuthProvider>
+          <MemoryRouter initialEntries={[`/projects/${projectId}`]}>
+            <OutlivedWriteNotices />
+            <AddMemberForm
+              projectId={projectId}
+              action={allowed()}
+              projectName={projectId === PROJECT ? "Academy Platform" : "Parent Portal"}
+            />
+          </MemoryRouter>
+        </AuthProvider>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(wrap(PROJECT));
+    await screen.findByRole("combobox", { name: "Account" });
+
+    const held = deferred<Response>();
+    answerWrite = () => held.promise;
+    await user.selectOptions(screen.getByRole("combobox", { name: "Account" }), "4");
+    await user.click(screen.getByRole("button", { name: "Add member" }));
+    await waitFor(() => expect(writesSent()).toHaveLength(1));
+
+    rerender(wrap(42));
     await act(async () => {
       held.settle(busy());
       await Promise.resolve();

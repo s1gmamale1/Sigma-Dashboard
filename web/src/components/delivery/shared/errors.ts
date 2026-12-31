@@ -16,8 +16,20 @@ import {
   wasNotSent,
   type DeliveryErrorCode,
 } from "../../../lib/deliveryApi";
+import { W6_REASONS } from "../documents/copy";
 
-const REASONS: Record<DeliveryErrorCode, string> = {
+/**
+ * One sentence per code in the contract's `DeliveryErrorCode` union.
+ *
+ * Exhaustive by type, deliberately: the union is generated from the backend's
+ * own enum, so a code a later contract adds is a missing key here and fails the
+ * typecheck rather than reaching a person as its own raw name.
+ *
+ * Exported for the test that reads every entry — because the compiler forces
+ * each union member to be a key, the object's own keys at runtime *are* the
+ * union, which is the only way a test can walk a type.
+ */
+export const REASONS: Record<DeliveryErrorCode, string> = {
   IF_MATCH_REQUIRED: "This change has to name the version it is replacing.",
   IF_MATCH_INVALID: "The version this change named could not be read.",
   IDEMPOTENCY_KEY_REQUIRED: "This change has to carry a request key.",
@@ -53,6 +65,13 @@ const REASONS: Record<DeliveryErrorCode, string> = {
   ICON_UPLOAD_TIMEOUT: "The upload took too long. Try again.",
   USER_HAS_DELIVERY_HISTORY: "This account has delivery history and cannot be removed.",
   WRITE_CONFLICT_RETRY: "The record was busy. Try again.",
+  /* The eighteen W6 document codes (commit 80aade6). Their sentences are the
+     documents tab's own §11 copy, in reason form, reused from the one table
+     that owns them (`../documents/copy`) rather than written a second time —
+     a shared control and the documents panel describing one code differently
+     is the drift this import exists to make impossible. `../documents/copy`
+     imports no value of its own, so there is no cycle back into this file. */
+  ...W6_REASONS,
 };
 
 /** The human form of one `ActionState.reason` / `error.code`. */

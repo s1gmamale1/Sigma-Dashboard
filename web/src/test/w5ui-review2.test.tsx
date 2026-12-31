@@ -10,6 +10,15 @@
  *    showing that same task — title, description and a live Accept — because
  *    the project-scoped burial deliberately skips `reviews`. The queue row
  *    embeds the refused record, so it is buried with it.
+ *
+ *    Overturned for the **404**, which is the only status a write refused for
+ *    want of authority is given (`docs/authz-matrix.md`, confirmed by
+ *    Leonardo): burying on it emptied the whole cross-project queue — every
+ *    other project's rows with it — and said nothing at all about the press,
+ *    which is what Raphael's live check measured. A write's 404 now keeps the
+ *    screen, names the failure in the shell's notice with nothing to press, and
+ *    re-reads the record; it is the *re-read* that takes the decision off the
+ *    row. A 401 and the password-change 403 still bury.
  * 3. An open decision dialog is gated on the row *existing*, never on the row
  *    still offering the decision: a refetch that withdrew `task.accept` left the
  *    dialog open and still submitting.
@@ -36,6 +45,7 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AuthProvider } from "../lib/auth";
+import { OutlivedWriteNotices } from "../app/OutlivedWrites";
 import { ReviewsQueue } from "../components/delivery/reviews";
 import { TaskRecord, WorkBoard } from "../components/delivery/work";
 import { useProject } from "../lib/deliveryApi";
@@ -222,10 +232,21 @@ async function openAcceptFromQueue(user: ReturnType<typeof userEvent.setup>) {
 }
 
 describe("a refused write against a queue row (Important 2)", () => {
-  it("buries the queue that is showing the refused record, and nothing else", async () => {
+  /**
+   * The rule that replaced the burial, end to end on the queue.
+   *
+   * The press is refused with the generic 404 and the re-read it sets off
+   * answers with the same row carrying no `task.accept` — which is exactly what
+   * the server does, since the refusal and the withdrawal are the same fact. So
+   * the queue is not emptied (nothing of any project is), the row is still
+   * readable, the decision is gone from it, and the failure is named once, in
+   * the shell, with nothing to press.
+   */
+  it("keeps every project's rows and lets the re-read take the decision away", async () => {
     const user = userEvent.setup();
     const { client } = mount(
       <>
+        <OutlivedWriteNotices />
         <ReviewsQueue />
         <OtherProject />
       </>,
@@ -233,21 +254,46 @@ describe("a refused write against a queue row (Important 2)", () => {
     await screen.findByText("18: Parent Portal");
     const dialog = await openAcceptFromQueue(user);
 
-    writeResponse = () => json(404, { detail: "Not found" });
+    writeResponse = () => json(404, { detail: "You may not do that." });
+    // The server refuses the write and, on the next read, no longer offers it.
+    reviewsResponse = () =>
+      json(
+        200,
+        envelope(
+          reviewList({
+            items: [
+              {
+                project: { id: 12, slug: "academy-platform", name: "Academy Platform" },
+                task: taskRefs({
+                  id: 303,
+                  title: "Weekly summary export",
+                  allowed_actions: taskActions({ "task.accept": unauthorized() }),
+                }),
+                waiting_since: "2026-12-22T09:30:00Z",
+              },
+            ],
+          }),
+        ),
+      );
     await user.click(within(dialog).getByRole("button", { name: "Accept" }));
 
-    // The record the server refused is gone from the screen — not left behind
-    // an error banner with its decision still offered.
-    await waitFor(() => expect(screen.queryAllByText("Weekly summary export")).toHaveLength(0));
-    expect(screen.queryByRole("dialog")).toBeNull();
-    // Asserted on the cache too: a concealed entry is stale, so a remount would
-    // simply re-ask and succeed, which hides the burial this is about.
+    // Named once, where it survives the control the re-read is about to remove.
+    const named = await screen.findByText("Weekly summary export", { selector: ".outlived__record" });
+    const item = named.closest(".outlived__item") as HTMLElement;
+    expect(item).toHaveTextContent("You may not do that.");
+    expect(within(item).queryByRole("button", { name: "Try again" })).toBeNull();
+
+    // The re-read answers, and *that* is what takes the decision away.
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await waitFor(() =>
-      expect(concealedKeys(client).some((key) => key.includes("reviews"))).toBe(true),
+      expect(screen.queryByRole("button", { name: "Accept" })).toBeNull(),
     );
-    // Another project's own reads were never refused.
-    expect(concealedKeys(client).filter((key) => key.includes(18))).toEqual([]);
+    // Nothing was buried — not this project's reads, not the cross-project
+    // queue, and not another project's record beside it.
+    expect(concealedKeys(client)).toEqual([]);
     expect(screen.getByText("18: Parent Portal")).toBeInTheDocument();
+    // The row the refusal was about is still on screen, read-only now.
+    expect(screen.getAllByText("Weekly summary export").length).toBeGreaterThan(0);
   });
 });
 

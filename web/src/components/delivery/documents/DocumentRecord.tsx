@@ -20,12 +20,13 @@
  * At ≤ 860 px: list, history, approval state and a single-revision download
  * only (§5.8, D10). No inline preview anywhere (§15, Spec-only).
  */
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 
 import NotFoundPage from "../../../routes/NotFoundPage";
 import { useCrumbTitle } from "../../../app/crumbTitles";
 import {
+  deliveryKeys,
   guardKeys,
   isActionLive,
   projectReadKeys,
@@ -54,12 +55,13 @@ import {
   Pagination,
   countLabel,
   draftRefresh,
+  useClearWhenWithdrawn,
   useCloseWhenReadOnly,
   useLastValidPage,
   useMobileReadOnly,
   useSupersededWait,
 } from "../shared";
-import { Panel, ScreenState, WriteNotice } from "../project/parts";
+import { Panel, ScreenState, WriteNotice, WriteNoticeList } from "../project/parts";
 import { DecisionDialog, RestoreDialog, UploadDialog } from "./dialogs";
 import {
   documentMessage,
@@ -168,9 +170,10 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
             ]
           : liveRevision(dialog.revision.id)?.allowed_actions?.["revision.restore"];
   const offered = dialog === null || isActionLive(dialogAction);
-  useEffect(() => {
-    if (!offered) setDialog(null);
-  }, [offered]);
+  /* The shared form of that rule — see `useClearWhenWithdrawn`, which is this
+     effect named so every other write surface in the area states it the same
+     way instead of each remembering its own. */
+  useClearWhenWithdrawn(offered, () => setDialog(null));
   /**
    * Is each dialog actually on screen? The same expression each is drawn with,
    * named once so the panel notices are excluded on exactly that.
@@ -367,6 +370,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
     if (subject === "export:document") {
       return {
         fetch: () => documentsApi.exportDocument(projectId, documentId),
+        readKey: deliveryKeys.documentExport(projectId, documentId),
         authority: () => document.data?.allowed_actions?.["document.export"],
         blocked: readOnly,
       };
@@ -377,6 +381,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
       if (!revision) return null;
       return {
         fetch: () => documentsApi.revisionContent(projectId, documentId, revision),
+        readKey: deliveryKeys.revisionContent(projectId, documentId, revision.id),
         authority: () => liveRevision(revision.id)?.allowed_actions?.["revision.download"],
       };
     }
@@ -527,29 +532,32 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
             write is not actually on screen: while it is, the message belongs in
             it, and rendering both would say it twice. The gate is what is
             *drawn* (`uploadOpen` and its siblings), not the selection — see
-            there for the two windows in which the two differ. */}
-        <WriteNotice
-          error={uploadOpen ? null : upload.error}
-          onRetry={upload.canRetry ? upload.retry : undefined}
+            there for the two windows in which the two differ.
+
+            Drawn from `outstanding` rather than from `error`, so each one
+            **names** what did not land. A bare `WriteNotice` renders no subject
+            line, and on this screen that was not harmless: a decision is about
+            one revision, and approving r3 and approving r1 are two different
+            presses through one hook. `revisionTarget` already resolves the name
+            as the request goes out — "Statement of work revision 3" — so the
+            sentence carries it rather than leaving the reader to guess from
+            whichever dialog they last had open. */}
+        <WriteNoticeList
+          outcomes={uploadOpen ? [] : upload.outstanding}
           pending={upload.pending}
           readOnly={readOnly}
-          identity={openId}
           describe={documentMessage}
         />
-        <WriteNotice
-          error={decisionOpen ? null : decide.error}
-          onRetry={decide.canRetry ? decide.retry : undefined}
+        <WriteNoticeList
+          outcomes={decisionOpen ? [] : decide.outstanding}
           pending={decide.pending}
           readOnly={readOnly}
-          identity={openId}
           describe={documentMessage}
         />
-        <WriteNotice
-          error={restoreOpen ? null : restore.error}
-          onRetry={restore.canRetry ? restore.retry : undefined}
+        <WriteNoticeList
+          outcomes={restoreOpen ? [] : restore.outstanding}
           pending={restore.pending}
           readOnly={readOnly}
-          identity={openId}
           describe={documentMessage}
         />
       </Panel>
@@ -599,6 +607,10 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
 
       <UploadDialog
         open={uploadOpen}
+        /* The record this dialog's file and note are for — see
+           `DialogRecordProps`. The same value the writes take as their
+           `identity` and this screen re-seeds on. */
+        identity={openId}
         mode="revision"
         documentTitle={record?.title}
         limits={limits}
@@ -607,15 +619,21 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
         onRetry={upload.canRetry ? upload.retry : undefined}
         readOnly={readOnly}
         waiting={wait.waiting}
-        onClose={() => {
-          upload.reset();
-          setDialog(null);
-        }}
+        /* Closing is not an answer to the write — the three handlers below used
+           to `reset()` theirs first, which dropped the outstanding outcome with
+           the error, so a failure that was then cancelled said nothing anywhere
+           while the same failure closed by a withdrawal reported on the panel
+           notices above. §11's "the document was busy" is an *unknown*
+           outcome. Clearing the dialog leaves the identity's revision member
+           `null`, read as unchanged, so the sentence keeps its name; opening
+           the next revision's dialog is what ends it (G11). */
+        onClose={() => setDialog(null)}
         onSubmit={({ file, note }) => void upload.submit({ file, note })}
       />
 
       <DecisionDialog
         open={decisionOpen}
+        identity={openId}
         decision={dialog?.kind === "decision" ? dialog.decision : "approved"}
         revisionNo={dialog?.kind === "decision" ? dialog.revision.revision_no : 0}
         maxNoteBytes={limits?.max_note_bytes ?? null}
@@ -624,10 +642,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
         onRetry={decide.canRetry ? decide.retry : undefined}
         readOnly={readOnly}
         waiting={wait.waiting}
-        onClose={() => {
-          decide.reset();
-          setDialog(null);
-        }}
+        onClose={() => setDialog(null)}
         onSubmit={(note) => {
           if (dialog?.kind !== "decision") return;
           void decide.submit({ revision: dialog.revision, decision: dialog.decision, note });
@@ -636,6 +651,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
 
       <RestoreDialog
         open={restoreOpen}
+        identity={openId}
         revisionNo={dialog?.kind === "restore" ? dialog.revision.revision_no : 0}
         nextRevisionNo={(record?.latest_revision_no ?? 0) + 1}
         maxNoteBytes={limits?.max_note_bytes ?? null}
@@ -644,10 +660,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
         onRetry={restore.canRetry ? restore.retry : undefined}
         readOnly={readOnly}
         waiting={wait.waiting}
-        onClose={() => {
-          restore.reset();
-          setDialog(null);
-        }}
+        onClose={() => setDialog(null)}
         onSubmit={(note) => {
           if (dialog?.kind !== "restore") return;
           void restore.submit({ revision: dialog.revision, note });

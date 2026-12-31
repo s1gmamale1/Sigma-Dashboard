@@ -6,8 +6,19 @@
  * defects span a hook and the screen that uses it:
  *
  * 1. A refused **write** has to conceal and reconcile exactly like a refused
- *    read: a 401 buries the delivery cache and asks `GET /session`, a pending
- *    password change routes away, a 403/404 buries the object it refused.
+ *    read: a 401 buries the delivery cache and asks `GET /session`, and a
+ *    pending password change routes away.
+ *
+ *    The **404** half of that finding has since been overturned by the contract
+ *    it was reasoning from. A write refused for want of authority is answered
+ *    with the generic 404 and never a 403 (`docs/authz-matrix.md`, confirmed by
+ *    Leonardo), so on a write that status means "not by you" rather than "there
+ *    is nothing here" — and burying the project's reads on it replaced the
+ *    screen the person was standing on with the generic not-found while saying
+ *    nothing at all about their press. Raphael's live check measured that on
+ *    four surfaces. The case below pins the rule that replaced it: a write's
+ *    404 keeps the screen, names the failure in the shell's notice with nothing
+ *    to press, and re-reads the record. See `isWriteRefusal`.
  * 3. A refusal on **one project** may not bury the others. The delivery reads
  *    are all in the `projects` area, so an area-wide burial on a 404 for
  *    project 999 took projects 12 and 18 with it.
@@ -17,11 +28,12 @@
  *    intervening update the first attempt never saw.
  */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AuthProvider } from "../lib/auth";
+import { OutlivedWriteNotices } from "../app/OutlivedWrites";
 import {
   deliveryApi,
   useDeliveryWrite,
@@ -197,19 +209,43 @@ describe("a refused write conceals and reconciles (Important 1)", () => {
     await waitFor(() => expect(screen.queryByText("Parent Portal")).toBeNull());
   });
 
-  it("buries the refused project on a 404 without touching the rest", async () => {
+  /**
+   * The replacement for the burial this finding originally asked for.
+   *
+   * The write is refused with the generic 404 the authz matrix specifies for
+   * "not by you", and the three things that have to follow are each asserted:
+   * nothing is buried, the record is still on screen, and the failure is named
+   * in the shell's notice with no Try again. The fourth — the record is
+   * re-read — is this harness's `invalidate`-less write, so it is pinned by the
+   * screen-level cases in `w6-write-404.test.tsx` instead.
+   */
+  it("keeps the record on screen when a 404 refuses the write, and names it in the shell", async () => {
     routePath("/projects/12", () => json(200, envelope(projectDetail())), "GET");
-    mount(<ListWriteAndRecord />);
+    const { client } = mount(
+      <>
+        <OutlivedWriteNotices />
+        <ListWriteAndRecord />
+      </>,
+    );
     await screen.findByText("record: Academy Platform");
 
-    routePath("/projects/12", () => json(404, { detail: "Not found" }), "PATCH");
+    routePath("/projects/12", () => json(404, { detail: "You may not do that." }), "PATCH");
     fireEvent.click(screen.getByText("Save"));
 
-    await screen.findByText("error 404");
-    // The record the write was refused for is concealed, not left on screen
-    // behind the error — before the fix a refused write concealed nothing.
-    await waitFor(() => expect(screen.getByText("record refused")).toBeInTheDocument());
-    // The portfolio list is not scoped to project 12, so it stays.
+    // The one place the refusal is said, naming the record the press was for.
+    const notice = await screen.findByText("Academy Platform", { selector: ".outlived__record" });
+    const item = notice.closest(".outlived__item") as HTMLElement;
+    expect(item).toHaveTextContent("You may not do that.");
+    expect(item).toHaveTextContent(/nothing to try again here/);
+    expect(within(item).queryByRole("button", { name: "Try again" })).toBeNull();
+
+    // And said *once*: the surface's own error slot is cleared, because the
+    // sentence above outlives the control the re-read is about to remove.
+    expect(screen.getByText("no error")).toBeInTheDocument();
+    // Nothing navigates: the record the write was refused for is still readable,
+    // and nothing in the delivery cache was concealed.
+    expect(screen.getByText("record: Academy Platform")).toBeInTheDocument();
+    expect(concealedKeys(client)).toEqual([]);
     expect(screen.getByText("Parent Portal")).toBeInTheDocument();
   });
 });

@@ -57,7 +57,7 @@ import type {
   SchemaTaskPatch,
   SchemaTaskRefs,
 } from "@contracts/api";
-import { AUTH_STATE_HEADER_NAME, ApiError, apiFetch, parseETagVersion } from "./api";
+import { AUTH_STATE_HEADER_NAME, ApiError, apiFetch, isPasswordChangeRequired, parseETagVersion } from "./api";
 import type { ApiMeta } from "./types";
 import type { ReadNamespace } from "./readNamespaces";
 import { readScope, useRefusalHandler, useScopedQuery } from "./w3Api";
@@ -554,17 +554,96 @@ export interface WriteHeaders {
 /* Error classification                                                        */
 /* -------------------------------------------------------------------------- */
 
-const DELIVERY_CODES = new Set<string>([
-  "IF_MATCH_REQUIRED", "IF_MATCH_INVALID", "IDEMPOTENCY_KEY_REQUIRED", "IDEMPOTENCY_KEY_INVALID",
-  "IDEMPOTENCY_KEY_REUSED", "IDEMPOTENCY_IN_PROGRESS", "VERSION_CONFLICT", "SLUG_TAKEN",
-  "INVALID_TRANSITION", "ALREADY_MEMBER", "MEMBER_ROLE_NOT_ELIGIBLE", "LAST_MANAGER",
-  "MEMBER_HAS_TASKS", "MILESTONE_TITLE_TAKEN", "MILESTONE_NOT_EMPTY", "ASSIGNEE_NOT_MEMBER",
-  "FIELD_NOT_PERMITTED", "WEIGHT_INVALID", "WEIGHT_IMMUTABLE", "SCOPE_UNCHANGED",
-  "CANNOT_UNCOMMIT_ACCEPTED", "BASELINE_UNCHANGED", "SELF_ACCEPTANCE_FORBIDDEN",
-  "TASK_NOT_IN_REVIEW", "PROJECT_ALREADY_LINKED", "REPO_ALREADY_LINKED", "ICON_EMPTY",
-  "ICON_TOO_LARGE", "ICON_UNSUPPORTED_FORMAT", "ICON_INVALID_IMAGE", "ICON_DIMENSIONS_EXCEEDED",
-  "ICON_ANIMATED", "ICON_UPLOAD_TIMEOUT", "USER_HAS_DELIVERY_HISTORY", "WRITE_CONFLICT_RETRY",
-]);
+/**
+ * Every member of the contract's `DeliveryErrorCode`, as a value.
+ *
+ * It has to be a value because the question `deliveryErrorCode` answers is a
+ * runtime one — "is the string this response carried one of the contract's
+ * codes?" — and a type cannot be asked that. The previous form of this table was
+ * a hand-written `new Set<string>([…])`, which the compiler could not check
+ * against the union at all: when commit `80aade6` widened the generated union
+ * with the eighteen W6 document codes, the Set silently stayed eighteen codes
+ * behind and `deliveryErrorCode()` answered `null` for every one of them.
+ *
+ * Typed `Record<DeliveryErrorCode, true>` instead, so the compiler holds both
+ * ends:
+ *
+ * - a code the contract **adds** is a missing key, and `npm run typecheck` fails
+ *   with TS2741 naming it;
+ * - a code the contract **removes or renames** is an excess property, and the
+ *   same typecheck fails with TS2353 — TS2561 where the leftover name is close
+ *   enough to a real one for the compiler to suggest the replacement.
+ *
+ * Exported for the test that walks it: because the `Record` forces every union
+ * member to be a key, this object's runtime keys *are* the union, which is the
+ * only way a test can read a type. It is the second such table in the app —
+ * `REASONS` in `delivery/shared/errors` is the first — and the two being kept
+ * apart is deliberate: each is exhaustive by its own annotation, so comparing
+ * them at runtime is a real cross-check rather than a tautology.
+ */
+export const DELIVERY_CODE_TABLE: Record<DeliveryErrorCode, true> = {
+  /* Preconditions and request keys. */
+  IF_MATCH_REQUIRED: true,
+  IF_MATCH_INVALID: true,
+  IDEMPOTENCY_KEY_REQUIRED: true,
+  IDEMPOTENCY_KEY_INVALID: true,
+  IDEMPOTENCY_KEY_REUSED: true,
+  IDEMPOTENCY_IN_PROGRESS: true,
+  VERSION_CONFLICT: true,
+  /* Projects, members, milestones, tasks and scope (W5). */
+  SLUG_TAKEN: true,
+  INVALID_TRANSITION: true,
+  ALREADY_MEMBER: true,
+  MEMBER_ROLE_NOT_ELIGIBLE: true,
+  LAST_MANAGER: true,
+  MEMBER_HAS_TASKS: true,
+  MILESTONE_TITLE_TAKEN: true,
+  MILESTONE_NOT_EMPTY: true,
+  ASSIGNEE_NOT_MEMBER: true,
+  FIELD_NOT_PERMITTED: true,
+  WEIGHT_INVALID: true,
+  WEIGHT_IMMUTABLE: true,
+  SCOPE_UNCHANGED: true,
+  CANNOT_UNCOMMIT_ACCEPTED: true,
+  BASELINE_UNCHANGED: true,
+  SELF_ACCEPTANCE_FORBIDDEN: true,
+  TASK_NOT_IN_REVIEW: true,
+  PROJECT_ALREADY_LINKED: true,
+  REPO_ALREADY_LINKED: true,
+  /* Project icons (W5). */
+  ICON_EMPTY: true,
+  ICON_TOO_LARGE: true,
+  ICON_UNSUPPORTED_FORMAT: true,
+  ICON_INVALID_IMAGE: true,
+  ICON_DIMENSIONS_EXCEEDED: true,
+  ICON_ANIMATED: true,
+  ICON_UPLOAD_TIMEOUT: true,
+  /* Documents and revisions (W6, commit 80aade6). */
+  APPROVAL_REQUIRES_HUMAN_SESSION: true,
+  DOCUMENT_UPLOAD_TIMEOUT: true,
+  DOCUMENT_ARCHIVED: true,
+  DOCUMENT_NOT_ARCHIVED: true,
+  DOCUMENT_REVISION_LIMIT_REACHED: true,
+  REVISION_NOT_LATEST: true,
+  REVISION_ALREADY_DECIDED: true,
+  REVISION_ALREADY_LATEST: true,
+  SELF_APPROVAL_FORBIDDEN: true,
+  REVISION_SEQUENCE_CONFLICT: true,
+  EXPORT_EMPTY: true,
+  DOCUMENT_TOO_LARGE: true,
+  REQUEST_TOO_LARGE: true,
+  DOCUMENT_REENCODE_TOO_LARGE: true,
+  EXPORT_TOO_LARGE: true,
+  DOCUMENT_TYPE_UNSUPPORTED: true,
+  DOCUMENT_REJECTED: true,
+  MULTIPART_INVALID: true,
+  /* Platform-wide delivery refusals. */
+  USER_HAS_DELIVERY_HISTORY: true,
+  WRITE_CONFLICT_RETRY: true,
+};
+
+/** The same table as the membership test `deliveryErrorCode` performs. */
+const DELIVERY_CODES: ReadonlySet<string> = new Set(Object.keys(DELIVERY_CODE_TABLE));
 
 /** The stable `error.code` a delivery refusal carries, or null for anything else. */
 export function deliveryErrorCode(error: unknown): DeliveryErrorCode | null {
@@ -610,6 +689,16 @@ export function currentVersionOf(error: unknown): number | null {
  *   key; kept as a fallback rather than removed.
  * - a flat `details` map of field -> message, which a delivery refusal raises
  *   for the fields it names itself.
+ *
+ * Every value is a **sentence**, and a value that is not one is dropped. The
+ * flat map is also where the W6 document refusals publish their machine reason —
+ * `details.reason = "IMAGE_DECODE_FAILED"` beside the 422 — and `WriteNotice`
+ * renders each field as `<field>: <text>`, so a screen that had just said "That
+ * image could not be read, so nothing was stored." printed
+ * `reason: IMAGE_DECODE_FAILED` underneath it. The code is already the headline
+ * sentence's own source (`reasonText`); as a line of its own it is the raw name
+ * §12.3 exists to keep off the screen, and it marks no field a person can go and
+ * fix. See `isMachineCode`.
  */
 export function fieldErrors(error: unknown): Record<string, string> {
   if (!(error instanceof ApiError) || error.status !== 422) return {};
@@ -623,14 +712,29 @@ export function fieldErrors(error: unknown): Record<string, string> {
       const row = entry as { loc?: unknown; msg?: unknown };
       const loc = Array.isArray(row.loc) ? row.loc.filter((part) => typeof part === "string") : [];
       const field = loc.length > 0 ? String(loc[loc.length - 1]) : "";
-      if (field && typeof row.msg === "string") out[field] = row.msg;
+      if (field && typeof row.msg === "string" && !isMachineCode(row.msg)) out[field] = row.msg;
     }
     return out;
   }
   for (const [key, value] of Object.entries(details)) {
-    if (typeof value === "string") out[key] = value;
+    if (typeof value === "string" && !isMachineCode(value)) out[key] = value;
   }
   return out;
+}
+
+/**
+ * A machine name rather than something written for a person: no lowercase
+ * letter and no space in it, which is every code in the contract's enums
+ * (`IMAGE_DECODE_FAILED`, `PDF_MALFORMED`, `TYPE_MISMATCH`, `EMPTY_FILE`) and
+ * nothing the API's own validation messages look like — pydantic answers
+ * "Field required", "Input should be greater than 0".
+ *
+ * Deliberately a shape test and not a lookup in the code tables: the tables
+ * cover the codes this build knows, and a code a later contract adds is exactly
+ * the one that would otherwise reach a person as its own raw name.
+ */
+function isMachineCode(text: string): boolean {
+  return text.length > 0 && !/[a-z\s]/.test(text);
 }
 
 /**
@@ -674,6 +778,88 @@ export function outcomeUnknown(error: unknown): boolean {
   if (wasNotSent(error)) return false;
   if (error.status === 408 || error.status === 0) return true;
   return error.status >= 500;
+}
+
+/**
+ * §11 row 8, and the **only** coded 403 in the contract: a decision route
+ * reached with anything but a cookie session (`docs/API.md`, "the only coded
+ * 403; the generic ones keep `HTTP_ERROR`").
+ *
+ * Named here rather than in the documents area because the rule it selects is
+ * the write hook's, not the tab's — see `isWriteRefusal`.
+ */
+const HUMAN_SESSION_REFUSAL = "APPROVAL_REQUIRES_HUMAN_SESSION";
+
+/**
+ * The server refused a **write** itself, leaving the record it named readable.
+ *
+ * Two statuses reach this, and Leonardo's ruling is that they take the same
+ * rule.
+ *
+ * **404.** The contract is deliberate: a write the caller may not perform is
+ * answered with the *generic 404*, never a 403 — `docs/authz-matrix.md` spells
+ * it out route by route ("A denied area is the same generic 404, so a `viewer`
+ * hitting a write route never sees a 403"), and Leonardo confirmed it. So on a
+ * write this status does not mean "there is nothing here"; it means "not by
+ * you".
+ *
+ * **403 `APPROVAL_REQUIRES_HUMAN_SESSION`.** The API sends exactly two 403s on
+ * a write, and this is the one that is the *write's*. `require_human_session`
+ * raises it on the decision route **before any object is looked up** (§5.5), so
+ * it refuses the credential *kind* and says nothing whatever about the
+ * document — a bearer-holding project manager and a bearer-holding stranger get
+ * the identical answer, which is the point of raising it ahead of the lookup.
+ * The other one is `"Account is disabled"` (§11 row 5, `auth.py`), which is not
+ * about this write at all: it is about the account every cached record was read
+ * under. It is left where it already went rather than duplicated here — which,
+ * stated as it actually behaves, is `useRefusalHandler`'s `isDenial` branch:
+ * the records are buried and the screen answers with the generic not-found,
+ * the same as for any other "you may not see this". Nothing on this path signs
+ * such a session out (only a 401 reconciles; the login form has the one
+ * disabled-account sign-out), and whether a disabled account should be signed
+ * out mid-session is a session-layer decision, not this hook's to take. Nor is
+ * it one this hook *could* take by handing the error to the session layer: a
+ * `GET /session` answering 403 is knowledge the auth provider records as
+ * **unknown**, which renders as the recovery screen rather than a sign-out, and
+ * a reconciliation that comes back 200 clears the query cache — lifting the very
+ * burial this branch just wrote. Both halves were measured (a probe adding
+ * `refreshSession()` to the denial branch took `w6-write-404`'s disabled-account
+ * case from one session read to two and left nothing concealed). A real
+ * sign-out is a change to how `auth.tsx` classifies that 403, raised upward.
+ * The error carries the generic `HTTP_ERROR`, so the code is what separates the
+ * two.
+ *
+ * Which is why neither may be handled like a refused *read*. A read's 404 is
+ * the screen's own answer — the records are buried and the page becomes the
+ * generic not-found, because a refused project really is indistinguishable from
+ * a missing one from here. Routing a *write's* 404 through the same handling
+ * replaced the screen the person was standing on with "Page not found — That
+ * address is not available." and said nothing at all about the press: measured
+ * live on project edit, the milestone patch, the board's accept and the
+ * documents decision, with a 40 ms DOM trace showing no notice on any frame.
+ * The record was still there, still readable, and still theirs to look at; only
+ * the change was refused. §11 row 8 had the same shape and its own patch — the
+ * documents tab opted out of the burial through `conceals` — which left the
+ * sentence inside a dialog the withdrawal was about to close. One rule, in one
+ * place, now answers both.
+ *
+ * The write hook therefore keeps the screen, reports the named failure where it
+ * survives the control going away, and re-reads the record — which is what makes
+ * the refusal visible as the thing it is, because the refreshed
+ * `allowed_actions` take the control off the screen in front of them. If that
+ * read is itself refused, *its* 404 buries as it always did: only a read may say
+ * not-found.
+ *
+ * The password-change 403 is excluded explicitly. It is recognised from the
+ * `X-Sigma-Auth-State` header rather than from a code, so today it cannot also
+ * carry one; the guard is here so that a future contract pairing the two could
+ * not route an account-wide obligation through a per-write notice.
+ */
+export function isWriteRefusal(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return false;
+  if (isPasswordChangeRequired(error)) return false;
+  if (error.status === 404) return true;
+  return error.status === 403 && deliveryErrorCode(error) === HUMAN_SESSION_REFUSAL;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -721,6 +907,25 @@ export const deliveryKeys = {
   document: (projectId: number, documentId: number) => ["document", projectId, documentId] as const,
   revisions: (projectId: number, documentId: number, params: Record<string, unknown> = {}) =>
     ["revisions", projectId, documentId, params] as const,
+  /* The binary reads: the project icon's bytes above, a revision's content
+     (§5.7) and the two ZIP exports (§8).
+   *
+   * Nothing is cached under these — the bytes go straight to the browser's save
+   * flow and are never held — so no sentinel can ever be written over them.
+   * They are here because a refusal is classified by its *key*: these are
+   * auxiliary reads, so `burialOf` narrows their burial to the read itself,
+   * which is the whole point. Before they had keys there was nothing to
+   * classify, so a refused download was handed the project burial a refused
+   * record read gets, and one revision's 404 replaced a document record the
+   * server was still serving with the generic not-found.
+   *
+   * Keyed `[family, projectId, …]` like every other project-scoped read so the
+   * project they name is readable from the key alone. */
+  projectExport: (projectId: number) => ["project-export", projectId] as const,
+  documentExport: (projectId: number, documentId: number) =>
+    ["document-export", projectId, documentId] as const,
+  revisionContent: (projectId: number, documentId: number, revisionId: number) =>
+    ["revision-content", projectId, documentId, revisionId] as const,
 };
 
 /** Everything under one project — what a project-scoped write invalidates. */
@@ -768,6 +973,11 @@ const PROJECT_SCOPED_READS = new Set([
   // W6 documents: every documents read is one project's, and a 404 on one of
   // them is the generic "no access or no such project" for *that* project.
   "documents", "document", "revisions",
+  // The binary reads. They hold no cache entry, so being here changes nothing
+  // a sentinel can reach; it keeps `projectOfKey` able to answer for them, so
+  // the one classification covers every delivery read and not only the cached
+  // ones.
+  "project-export", "document-export", "revision-content",
 ]);
 
 /** The project a cache key is about, or null when the key spans projects. */
@@ -810,22 +1020,153 @@ function withinProject(projectId: number, aggregates = false) {
   };
 }
 
+/* -------------------------------------------------------------------------- */
+/* Primary record reads, and the auxiliary reads around them                   */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The record read a screen **is** — the one whose refusal is the screen's own
+ * answer.
+ *
+ * Only these three may decide not-found, and only these three bury the project
+ * around them: the project for every project page, the document for a document
+ * record, the task for a task record. They are exactly the reads the screens
+ * gate `<NotFoundPage />` on (`delivery/project/index.tsx`,
+ * `delivery/documents/DocumentRecord.tsx`, `delivery/work/index.tsx`), and a
+ * refusal of one of them really is "this record is not here, or not yours",
+ * which is indistinguishable from a missing one by contract.
+ *
+ * **Every other delivery read is auxiliary**: a panel, an option list, a
+ * counter, a history, a page of a list. The server refuses several of them
+ * *narrower* than it refuses the record — `GET /projects/{id}/member-candidates`
+ * answers the generic 404 wherever `member.add` is refused, while
+ * `GET /projects/{id}` beside it answers 200 — so an auxiliary refusal says
+ * nothing whatever about whether the screen may be read. Burying the project
+ * over one took the whole screen down with the picker: Raphael measured
+ * `/projects/1` and its members tab ending at "Page not found" after a demotion,
+ * with the project read answering 200 on every frame.
+ *
+ * So an auxiliary refusal buries **only its own read**, which hides or disables
+ * that one part of the UI (`ScreenState` draws its empty sentence over a
+ * concealed read) and leaves the screen standing. Classified here, once, rather
+ * than opted out of per screen: `IconPanel` used to hand-roll exactly that
+ * exception for the icon bytes, and a read that forgot to is the one that
+ * buries a screen. That is what happened to the **binary** reads — a download
+ * and an export are not React Query reads, so they inherited nothing from this
+ * and were handed the project burial by hand, which took a document record down
+ * over one revision's 404. Every read now names its key (`RefusalScope.read`
+ * for the ones with no cache entry) and is classified here.
+ */
+const PRIMARY_RECORD_READS = new Set(["project", "document", "task"]);
+
+/**
+ * The part of a read's key that names its object: every leading scalar member,
+ * stopping at the params object a list read ends with.
+ *
+ * `["member-candidates", 12, {q, limit, offset}]` → `["member-candidates", 12]`,
+ * so a refusal buries the picker's other pages and search terms too — they are
+ * the same read of the same object, and all of them are now refused. It stops at
+ * the params so a refused page 1 does not leave page 2 holding records from
+ * before the refusal.
+ */
+function readIdentity(key: readonly unknown[]): readonly unknown[] {
+  const identity: unknown[] = [];
+  for (const part of key) {
+    if (typeof part !== "string" && typeof part !== "number") break;
+    identity.push(part);
+  }
+  return identity;
+}
+
+/** "Bury only this one read of this one object" — the auxiliary rule above. */
+function withinRead(identity: readonly unknown[]) {
+  return (relativeKey: readonly unknown[]) => identity.every((part, index) => relativeKey[index] === part);
+}
+
+/**
+ * How wide a refused *read* of this key buries — the project for the record
+ * reads a screen is, the read alone for everything else.
+ *
+ * Total in the key: it derives the project itself rather than being handed one,
+ * so there is no second answer for a read whose key names no project. Those
+ * are the two cross-project reads (`projects`, `reviews`) and they are
+ * auxiliary like all the rest, so they bury their own family. Leaving them to
+ * the area default instead was the other half of the same defect: Reviews reads
+ * `GET /projects` as its filter-options list, and a 404 for those options
+ * buried the queue beside them, which had answered 200.
+ */
+function burialOf(key: readonly unknown[]) {
+  const projectId = projectOfKey(key);
+  return typeof key[0] === "string" && PRIMARY_RECORD_READS.has(key[0]) && projectId !== null
+    ? withinProject(projectId)
+    : withinRead(readIdentity(key));
+}
+
 /** How wide a refusal reaches inside the area it was answered for. */
 export interface RefusalScope {
   /** Also bury the cross-project queue showing the named project's records. */
   aggregates?: boolean;
+  /**
+   * Bury the records the refusal named at all. `false` keeps the session
+   * branches — a 401, the password-change 403 — and drops the project burial,
+   * for a refusal whose record is **no longer on screen**.
+   *
+   * There is one caller: a write that outlived the screen it was pressed on.
+   * The burial exists so the records the server has just refused do not sit
+   * behind an error banner, and that is a sentence about the screen showing
+   * them. A person who has walked from project 1's reviews queue to project 1's
+   * own record, or from one of its documents to another, is not reading the
+   * refused record — they are reading a sibling the server has refused nothing
+   * about, and burying "project 1" took *their* screen down instead, with the
+   * generic not-found over records that had answered 200 on every frame
+   * (measured: G10 → `/projects/1`, G11 → `/projects/1/documents/7`; a walk to a
+   * different project was unaffected, which is the burial's own scope showing
+   * through). The notice naming the failure is published either way and is the
+   * honest thing to say to someone standing somewhere else.
+   */
+  records?: boolean;
+  /**
+   * The cache key of the **read** this refusal answers, for a read that is not
+   * a React Query one: the binary downloads and exports (§5.7, §8) and the
+   * project icon's bytes.
+   *
+   * Set it and the burial is `burialOf(read)` — the same classification every
+   * cached read gets, from the same table. A write leaves it unset: a write
+   * names an *object*, not a read of one, and its burial is the project it
+   * named (widened to the aggregates, waived when it outlived its screen).
+   *
+   * This is the member that keeps the rule central. A binary read inherits
+   * nothing from `useDeliveryQuery`, so before it had a key to be classified by
+   * it was handed `withinProject`, and a revision-content 404 buried the
+   * document record and its history while `GET /documents/{id}` beside it
+   * answered 200 — an auxiliary refusal taking a screen down, which is the
+   * defect `PRIMARY_RECORD_READS` exists to end.
+   */
+  read?: readonly unknown[];
 }
 
 /**
  * The refusal handling every delivery call shares: concealment scoped to the
  * project when the caller names one, the session reconciliation and the
- * password-change route-away. Used by the write hook and by the icon's binary
- * read, which is not a React Query read and so cannot inherit it from one.
+ * password-change route-away. Used by the write hook and by the binary reads —
+ * the downloads, the exports and the icon's bytes — which are not React Query
+ * reads and so cannot inherit it from one.
+ *
+ * A caller that is a **read** passes its key as `scope.read` and is classified
+ * exactly as a cached read is (`burialOf`); a caller that is a **write** names
+ * only the project. The session branches — a 401, the password-change 403 —
+ * are not scoped by either and run whatever is passed.
  */
 export function useDeliveryRefusal() {
   const handle = useRefusalHandler(DELIVERY_NAMESPACE, "projects");
-  return (error: unknown, projectId?: number | null, scope: RefusalScope = {}): boolean =>
-    handle(error, typeof projectId === "number" ? withinProject(projectId, scope.aggregates) : undefined);
+  return (error: unknown, projectId?: number | null, scope: RefusalScope = {}): boolean => {
+    const within = scope.read
+      ? burialOf(scope.read)
+      : typeof projectId === "number"
+        ? withinProject(projectId, scope.aggregates)
+        : undefined;
+    return handle(error, within, { records: scope.records });
+  };
 }
 
 /**
@@ -833,24 +1174,28 @@ export function useDeliveryRefusal() {
  *
  * Exported so the W6 documents module keys its reads through the *same*
  * concealment, project-scoping and burial machinery rather than opening a
- * second read family beside it: a 401 buries the `"w5"` namespace, a 403/404
- * buries only the refused project, and the tab-return revalidation already
- * knows that namespace. A documents read registered any other way would be the
- * one nobody re-asks.
+ * second read family beside it: a 401 buries the `"w5"` namespace, a 403/404 on
+ * a screen's own record read buries only the refused project, a 403/404 on any
+ * auxiliary read buries only that read (`burialOf`), and the tab-return
+ * revalidation already knows that namespace. A documents read registered any
+ * other way would be the one nobody re-asks.
  */
 export function useDeliveryQuery<T>(
   key: readonly unknown[],
   fetcher: (signal: AbortSignal) => Promise<DeliveryResponse<T>>,
   enabled = true,
 ) {
-  const projectId = projectOfKey(key);
   const query = useScopedQuery<DeliveryResponse<T>>(
     DELIVERY_NAMESPACE,
     "projects",
     key,
     async (signal) => fetcher(signal),
     enabled,
-    projectId === null ? undefined : withinProject(projectId),
+    // Always classified, including the two reads whose key names no project:
+    // `projects` and `reviews` are auxiliary like the rest, so each buries its
+    // own family. Falling through to the area default here is what let a
+    // refused filter-options list bury the queue rendering it.
+    burialOf(key),
   );
   return {
     ...query,
@@ -1167,14 +1512,64 @@ export interface OutlivedWrite {
   label: string;
   error: ApiError;
   /**
+   * Why this notice has nothing to press — which is a different sentence for
+   * each of the two ways a write ends up reported here.
+   *
+   * - `"left"`: the person navigated away from the record. A Try again would
+   *   re-send that record's request, under that record's `If-Match` and key,
+   *   from a screen about another record — so the notice says to open the
+   *   record again.
+   * - `"refused"`: the server refused the write itself, and the person is
+   *   **still on the record**. There is nothing to try again because the answer
+   *   will not change; what the notice says instead is where the re-read that
+   *   the refusal set off has got to — see `reread`. The write hook's refusal
+   *   branch.
+   */
+  why: "left" | "refused";
+  /**
+   * `why: "refused"` only — how far the re-read the refusal set off has got.
+   *
+   * The notice's reason for having nothing to press ends in a claim about the
+   * controls: the refreshed `allowed_actions` are what take the refused action
+   * off the screen, and that is the only honest way to show "you may no longer
+   * do this". But the sentence was written the moment the refusal arrived,
+   * while the re-read was still in flight — so for as long as it took to answer,
+   * the notice said the record *had been* re-read and the controls were current
+   * when neither was true yet, over a screen still drawing the control the
+   * person had just been refused.
+   *
+   * So it is published as `"pending"` and the hook moves it on when the
+   * invalidation settles. The notice says what is true at each point and never
+   * reaches for the next one — including at the end, because settling is not
+   * answering:
+   *
+   * - `"done"`: every read that was asked came back. The controls on screen are
+   *   the server's current answer, which is the sentence this state earns.
+   * - `"failed"`: at least one of them did not — a 503, a dropped connection, a
+   *   fetch paused offline, a read abandoned when the person left the record,
+   *   or no affected read to ask at all. The screen is still
+   *   drawing the `allowed_actions` the refused press was made under, so the
+   *   notice says the controls may still offer what was just refused rather
+   *   than claiming they are current. See `refetch`.
+   */
+  reread?: "pending" | "done" | "failed";
+  /**
    * The area's own words for this refusal — `deliveryMessage` by default (the
    * notice applies it), `documentMessage` where the surface passes one.
    *
    * Held as the function rather than the finished sentence so the copy tables
    * stay in the component layer: `errors.ts` imports *this* module, so this
    * module may not import it back.
+   *
+   * `hint` is read only for `why: "refused"`. A §11 row carries both halves —
+   * row 8's hint ("Sign in in a browser and record the decision there — an API
+   * token cannot approve or reject") is the only actionable thing about it, and
+   * dropping it in the move from the dialog to this region would have been the
+   * sentence losing its point. On a `why: "left"` notice it is deliberately not
+   * read: those hints are about pressing the control again, which is the one
+   * thing a notice over another record may not invite.
    */
-  describe?: (error: unknown) => { message: string } | null;
+  describe?: (error: unknown) => { message: string; hint?: string | null } | null;
   /** The visitor scope this failure was published under, as a key. */
   scope: string;
 }
@@ -1200,9 +1595,44 @@ function announceOutlived(store: OutlivedWrites) {
   for (const listener of Array.from(store.listeners)) listener();
 }
 
-function publishOutlived(store: OutlivedWrites, entry: Omit<OutlivedWrite, "id">) {
-  store.held = [...store.held, { ...entry, id: store.next }];
+/** Put one on screen, handing back the id the hook needs to follow it. */
+function publishOutlived(store: OutlivedWrites, entry: Omit<OutlivedWrite, "id">): number {
+  const id = store.next;
+  store.held = [...store.held, { ...entry, id }];
   store.next += 1;
+  announceOutlived(store);
+  return id;
+}
+
+/**
+ * The re-read this notice was published alongside has settled.
+ *
+ * `answered` is the difference between the two endings, and it is the whole
+ * reason this takes an argument: a notice that moved to `"done"` on every
+ * settle told the person the controls were current after reads that came back
+ * 503, over a screen still drawing the control the server had just refused —
+ * which is the early claim this state exists to stop, one step later. See
+ * `OutlivedWrite.reread`.
+ *
+ * A fresh array, because `useOutlivedWrites` compares the snapshot by identity.
+ * A notice already dismissed is simply gone, and this is a no-op — the person
+ * closing a notice is not a thing a late read may undo.
+ */
+/**
+ * What one invalidated key is evidence of — see `refetch`.
+ *
+ * - `"answered"`: every reader this key had when the ask went out is still on
+ *   screen and holding data the ask put there.
+ * - `"unread"`: nobody was reading it, so no request was sent and there is
+ *   nothing to have come back. Neither an answer nor a failure.
+ * - `"lost"`: a read failed, was abandoned, or never left the browser.
+ */
+type ReadEvidence = "answered" | "unread" | "lost";
+
+function rereadSettled(store: OutlivedWrites, id: number, answered: boolean) {
+  if (!store.held.some((entry) => entry.id === id && entry.reread === "pending")) return;
+  const next = answered ? ("done" as const) : ("failed" as const);
+  store.held = store.held.map((entry) => (entry.id === id ? { ...entry, reread: next } : entry));
   announceOutlived(store);
 }
 
@@ -1293,6 +1723,12 @@ interface WriteIntent<V, T> {
    */
   generation: number;
   label: string;
+  /**
+   * Which thing *within* the collection this create is about, where the surface
+   * composes requests for several of them in turn — see `WriteTarget.subject`.
+   * `null` for every write whose target is already named by `guarded`.
+   */
+  subject: string | null;
   /** The object whose `If-Match` this write names, and whose floor it raises. */
   guarded: readonly unknown[] | null;
   /** The project a refusal of this write is scoped to; `null` for the area. */
@@ -1343,6 +1779,15 @@ function sameTarget(a: readonly unknown[], b: readonly unknown[]): boolean {
  */
 function nameOf<V>(label: string | ((vars: V) => string), vars: V): string {
   return typeof label === "function" ? label(vars) : label;
+}
+
+/**
+ * Which thing in the collection this request was for, as an entry key member —
+ * `null` where the surface names none. See `WriteTarget.subject`.
+ */
+function subjectOf<V>(subject: ((vars: V) => string | number | null) | undefined, vars: V): string | null {
+  const chosen = subject?.(vars);
+  return chosen === null || chosen === undefined ? null : String(chosen);
 }
 
 /** `projectId` as the options allow it — a value, a function of the variables, or unset. */
@@ -1428,6 +1873,12 @@ export interface OutstandingWrite {
    * things a person may be waiting on — an icon upload and an icon delete are
    * both guarded on the project, and a delete that succeeded is not an answer to
    * an upload that failed.
+   *
+   * A create guards no object, so where the surface chooses *what* it creates
+   * the chosen thing is named here too — see `WriteTarget.subject`. Without it
+   * every add through one picker was a press on "the collection" and the second
+   * one took the first's only voice, which is the same defect per-target
+   * outcomes were introduced to end, one level down.
    */
   id: string;
   /** The object's full name, as this write's `identity.label` resolved it. */
@@ -1474,10 +1925,14 @@ let outcomeOrdinal = 0;
  * `guards(vars)` already names it — that is the object `If-Match` locks — so
  * this is the write target the audit means rather than a second notion of one.
  * A write that guards nothing (a create: there is no row yet) is keyed on the
- * collection alone, which is exactly what its target is.
+ * collection, which is what its target is — unless the surface says *which*
+ * thing in that collection the request was for, in which case that is the target
+ * and the collection alone would merge several of them into one entry. See
+ * `WriteTarget.subject`.
  */
-function targetIdOf(operation: string, guarded: readonly unknown[] | null): string {
-  return `${operation}|${guarded ? JSON.stringify(guarded) : "collection"}`;
+function targetIdOf(operation: string, guarded: readonly unknown[] | null, subject: string | null): string {
+  const object = guarded ? JSON.stringify(guarded) : "collection";
+  return subject === null ? `${operation}|${object}` : `${operation}|${object}|${subject}`;
 }
 
 /**
@@ -1534,6 +1989,36 @@ export interface WriteTarget<V = unknown> {
    * record the screen is of.
    */
   label: string | ((vars: V) => string);
+  /**
+   * Which thing *inside* the collection a create is about, where the surface
+   * composes requests for several of them one after another.
+   *
+   * Outcomes are filed one per target, and the target is the object `If-Match`
+   * locks — `guards(vars)`. A create guards nothing, so every press through one
+   * hook is a press on "the collection", and the second one **replaced** the
+   * first's entry: on the member picker, candidate B's press erased candidate
+   * A's unconfirmed 500 ("this may have landed"), and B landing cleared it
+   * outright. A's original-key Try again — the only way to find out whether a
+   * membership row exists — went with it, which is the gap G4 was un-waived for
+   * once over, in the one place the un-waiver did not reach.
+   *
+   * So a surface that *chooses* what it creates says so here, as a stable id of
+   * the thing chosen (the candidate's `user_id`). It is resolved as the request
+   * goes out and carried on the intent, like `label` and `guarded`: a retry is
+   * the same request about the same subject, so it lands on its own entry and
+   * keeps its ordinal, while another subject's press files beside it.
+   *
+   * Deliberately **not** every create. Where the thing being created is the one
+   * draft a dialog holds — a milestone, a project, a document, a task — a second
+   * press is that same draft once more, and replacing its entry is the intended
+   * answer; keying those per press would leave a 422 about a title the person has
+   * since corrected standing under a Try again that re-sends it.
+   *
+   * It does not touch the concurrency guards: `pendingRef` is per generation, and
+   * `guards`, `If-Match` and the `Idempotency-Key` are untouched. This is the
+   * identity of a *report*, not of a request.
+   */
+  subject?: (vars: V) => string | number | null;
 }
 
 export interface UseDeliveryWriteOptions<V, T> {
@@ -1659,17 +2144,30 @@ export interface UseDeliveryWriteOptions<V, T> {
    * Is this refusal about the **object** the write named, or about something
    * else entirely? Default: about the object.
    *
-   * A 401, the password-change 403 and the generic 403/404 all mean the records
-   * this screen is showing may no longer be the visitor's to see, so they are
-   * buried and the session is reconciled. But an area can define a 403 that is
-   * decided *before* any object is looked up — W6's
-   * `APPROVAL_REQUIRES_HUMAN_SESSION` refuses the credential **kind**, not the
-   * document — and burying on one replaces the record with the generic
-   * not-found, taking the one sentence that explains the refusal with it.
+   * A 401, the password-change 403 and the disabled-account 403 all mean the
+   * records this screen is showing may no longer be the visitor's to see, so
+   * they are buried. What happens to the *session* beside the burial is not one
+   * rule: `useRefusalHandler` reconciles against `GET /session` for the 401 and
+   * sends the account to the change-password screen for its own 403, while the
+   * disabled-account 403 (§11 row 5, the generic `HTTP_ERROR`) is read as an
+   * ordinary denial and **only** conceals — no sign-out happens on that path,
+   * which is a session-layer gap raised upward rather than patched here.
    *
-   * Returning `false` skips the burial only; the error is still published, and
-   * the write is still refused. Fails closed: anything the caller does not
-   * recognise keeps the concealment.
+   * An area that can name a refusal which is about neither the object nor the
+   * account says so here, and returning `false` skips the burial only: the
+   * error is still published and the write is still refused. Fails closed —
+   * anything the caller does not recognise keeps the concealment.
+   *
+   * **A second guard, as of Leonardo's write-403 ruling.** The one refusal this
+   * was built for, W6's `APPROVAL_REQUIRES_HUMAN_SESSION`, is now answered by
+   * `isWriteRefusal` *before* this is consulted, together with the generic 404
+   * it shares a rule with — because "do not bury" was only half of what that
+   * row needed, and the other half (say it where the withdrawal cannot close it
+   * over) could not be expressed per area. So on a write no error reaches this
+   * option today. It is kept because it states the area's own answer to the
+   * question, and because narrowing the central branch later must not silently
+   * re-bury the row; the test that pins the row is
+   * `w6-write-403.test.tsx`, not this option.
    */
   conceals?: (error: ApiError) => boolean;
 }
@@ -1910,6 +2408,10 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
   // see `WriteTarget.label`. Published at commit with the rest: the name of a
   // record a render only considered is not this screen's name for anything.
   const labelRef = useRef(identity.label);
+  // Which thing in the collection a press is for, where the surface chooses one
+  // — read as the request goes out, for the same reason the label is, and
+  // published at commit with the rest. See `WriteTarget.subject`.
+  const subjectRef = useRef(identity.subject);
   const describeRef = useRef(describe);
 
   /**
@@ -1994,6 +2496,7 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
     staleAfterRef.current = staleAfter;
     concealsRef.current = conceals;
     labelRef.current = identity.label;
+    subjectRef.current = identity.subject;
     describeRef.current = describe;
   });
 
@@ -2002,11 +2505,90 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
   const outlived = outlivedOf(client);
   const scopeOfWrites = scopeKey(scope);
 
+  /**
+   * Re-ask the reads a write affected, and say whether they came back.
+   *
+   * Returns when every one of them has settled — which only the refusal branch
+   * waits for, because only it says something about the re-read in front of the
+   * person. Every other caller is firing and forgetting, as it always was, and
+   * says so with `void`. Never rejects: a read that failed has still settled,
+   * and a notice may not be left claiming a re-read is in flight because one of
+   * the keys came back 503.
+   *
+   * `true` means every read this invalidation actually re-asked **came back
+   * with records** — which is the only thing that entitles the refusal notice to
+   * say the controls beside it are current. Settling is not answering, so the
+   * answer is read as evidence of the reads themselves rather than off the
+   * aggregate promise, which resolves for several things that are not an answer:
+   *
+   * - a read that **failed**. `throwOnError` is what surfaces that at all:
+   *   `refetchQueries` swallows every individual failure by default
+   *   (`promise.catch(noop)`), so the aggregate promise resolved identically
+   *   whether the record came back or every key answered 503 — which is exactly
+   *   the claim this function was asked for and could not make.
+   * - a read that was **abandoned**. query-core cancels a fetch whose last
+   *   observer goes with `revert: true` when the query function consumed
+   *   `signal` (`removeObserver`), and `Query.fetch` *resolves* such a fetch with
+   *   the restored data rather than rejecting it — so leaving the record, or
+   *   walking to a sibling one, while the re-read was in flight settled the
+   *   invalidation with the cache untouched and nothing asked a second time. The
+   *   abandoned query is also no longer *active*, and `[].every(…)` is `true`,
+   *   so reading the answer off the list of readers that are left turned
+   *   "nothing came back" into "everything came back".
+   * - a read the browser **paused**, offline. query-core returns
+   *   `Promise.resolve()` for a fetch that was paused at the start
+   *   (`isPaused ? Promise.resolve() : promise`), so an offline re-read resolves
+   *   without a request having left at all. It writes no data, so the freshness
+   *   test below answers it without naming `fetchStatus` — and keeps answering
+   *   it after a resume, where the same read did eventually come back.
+   * - **nothing to re-ask.** A write names the whole family of reads its change
+   *   could have moved, and most of those keys have no reader on the screen the
+   *   press was made from: `refetchQueries` sends a request for the *active*
+   *   entries alone, so a key nobody is reading is evidence of nothing either
+   *   way — it is neither an answer nor a failure, and a re-read in which every
+   *   key was like that is a claim about a request that was never made.
+   *
+   * So each key is judged on the readers it had **when the ask went out**: they
+   * have to still be on screen and holding data this invalidation put there.
+   * Failing closed is deliberate throughout — the notice's other sentence only
+   * says the controls *may* still change, which stays true however the re-read
+   * ended.
+   */
   const refetch = useCallback(
-    (keys: readonly (readonly unknown[])[]) => {
-      for (const key of keys) {
-        void client.invalidateQueries({ queryKey: [...scope, ...key] });
-      }
+    (keys: readonly (readonly unknown[])[]): Promise<boolean> => {
+      const cache = client.getQueryCache();
+      const asked = keys.map((key) => {
+        const queryKey = [...scope, ...key];
+        /* The readers this key has on screen as the ask goes out — which is
+           exactly the set query-core is about to re-ask — and what each of them
+           is holding. `dataUpdateCount` moves only when data is written, and a
+           cancelled fetch restores the state captured at fetch start, count
+           included, so an abandoned read cannot leave evidence behind. */
+        const reading = cache
+          .findAll({ queryKey, type: "active" })
+          .map((entry) => ({ entry, held: entry.state.dataUpdateCount }));
+        return client
+          .invalidateQueries({ queryKey }, { throwOnError: true })
+          .then((): ReadEvidence => {
+            if (reading.length === 0) return "unread";
+            /* Matched by hash, not by count: a reader that went and a newcomer
+               under the same key prefix are the same *number* of readers.
+               Walking from document 41 to 42 is exactly that — the invalidated
+               key is the project's, 41's read is abandoned and 42's answers —
+               and 41 is the record the notice is about. */
+            const live = new Set(cache.findAll({ queryKey, type: "active" }).map((entry) => entry.queryHash));
+            return reading.every(
+              ({ entry, held }) =>
+                live.has(entry.queryHash) && entry.state.status === "success" && entry.state.dataUpdateCount > held,
+            )
+              ? "answered"
+              : "lost";
+          })
+          .catch((): ReadEvidence => "lost");
+      });
+      return Promise.all(asked).then(
+        (answers) => answers.every((answer) => answer !== "lost") && answers.includes("answered"),
+      );
     },
     // The scope members are the visitor identity; spreading them keeps the
     // callback honest when a session change rewrites the scope.
@@ -2016,7 +2598,7 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
 
   const perform = useCallback(
     async (intent: WriteIntent<V, T>): Promise<WriteResult<T>> => {
-      const { vars, key, run: send, guarded, project, invalidate: affected, generation, label } = intent;
+      const { vars, key, run: send, guarded, project, invalidate: affected, generation, label, subject } = intent;
       // The generation the *intent* was minted in, not the one this attempt
       // starts in: that is the whole point — by the time it settles,
       // `generationRef` may belong to the record that replaced this one, and a
@@ -2037,7 +2619,7 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
        * the screen it belongs to: a repeat of an intent whose screen has gone is
        * reported by the attempt already in flight, wherever that reports.
        */
-      const target = targetIdOf(operation, guarded);
+      const target = targetIdOf(operation, guarded, subject);
       if (pendingRef.current.has(generation)) {
         const already = inFlight();
         if (!superseded()) {
@@ -2071,7 +2653,7 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
            sentence about the record they left on top of the record they are on;
            dropping it would be the silence this notice exists to end. */
         if (superseded()) {
-          publishOutlived(outlived, { label, error: stop, describe: describeRef.current, scope: scopeOfWrites });
+          publishOutlived(outlived, { label, error: stop, describe: describeRef.current, scope: scopeOfWrites, why: "left" });
         } else {
           setError(stop);
           setStatus("error");
@@ -2128,7 +2710,7 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
          * finish — see `WriteSuperseded`.
          */
         if (superseded()) {
-          refetch(affected?.(vars, response.data) ?? []);
+          void refetch(affected?.(vars, response.data) ?? []);
           return { ok: false, superseded: true, error: null, unknown: false };
         }
         setData(response.data);
@@ -2137,7 +2719,7 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
            this one: a role change that landed for member 32 is not an answer to
            the removal of member 31 that failed beside it. */
         clearOutcome(target);
-        refetch(affected?.(vars, response.data) ?? []);
+        void refetch(affected?.(vars, response.data) ?? []);
         onSuccessRef.current?.(result, vars);
         return result;
       } catch (cause) {
@@ -2159,21 +2741,37 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
              second used to take the press made first's only voice. */
           fileOutcome({ id: target, label, error: apiError, intent });
         }
-        // A refusal is not an ordinary error: a 401 ends the session every
-        // cached record was read under, the password-change 403 is about the
-        // account, and a 403/404 refuses the object this write named. Each one
-        // buries what it refuses and reconciles, exactly as a refused read
-        // does — otherwise the records the server just refused stay on screen
-        // behind the error, and nobody asks who is still signed in. Nothing is
-        // invalidated afterwards: a refetch would re-ask for what was refused.
+        // A refusal is not an ordinary error: it is answered exactly as a
+        // refused *read* is answered, by `useRefusalHandler`, because it says
+        // exactly what a refused read says. Each of its three branches buries
+        // what was refused — otherwise the records the server has just refused
+        // stay on screen behind the error — and what else it does differs by
+        // status, which is worth stating precisely because this comment used to
+        // claim all three reconciled the session:
+        //   - 401: the session every cached record was read under is gone, so
+        //     the burial is session-wide and `refreshSession()` asks who, if
+        //     anyone, is still signed in. The only branch that reconciles.
+        //   - the password-change 403: `requirePasswordChange()`, which puts the
+        //     account on the change-password screen.
+        //   - any other 403/404, which includes `"Account is disabled"` (§11
+        //     row 5, a generic `HTTP_ERROR`): `isDenial`, which **conceals and
+        //     nothing more**. The disabled account is told apart from an
+        //     authority refusal only by a message, so the screen answers it the
+        //     way it answers every "you may not see this" — with the generic
+        //     not-found over the buried records. Signing such a session out is
+        //     the session layer's to do and it does not do it on this path (the
+        //     login form has the only disabled-account sign-out); nothing is
+        //     duplicated here, and the gap is Michelangelo's to route.
+        // Nothing is invalidated afterwards: a refetch would re-ask for what was
+        // refused.
+        // What no longer reaches here is a refusal of the *write*: the branch
+        // above answers the generic 404 and §11 row 8 before this, because
+        // neither says the records may not be read. See `isWriteRefusal`.
         // `project` is the one this request was sent for, read when it started:
         // a refusal must bury the records of the project that was refused, not
         // of whichever project the screen has since moved to.
         // `aggregates`: a refused write is also refused in the cross-project
         // queue, where the same task record sits with its own Accept.
-        // `conceals` is the one exception: a refusal an area decides before it
-        // looks the object up is not about the object, and burying the records
-        // takes the sentence explaining it off the screen with them.
         /**
          * The screen this failure belongs to is gone, so nobody has been told.
          *
@@ -2188,8 +2786,13 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
          * of the screen the refusal belongs to: burying project 41's records
          * tells somebody reading project 41, and this person is reading 42,
          * where nothing changed and nothing was said. Their press on 41 simply
-         * disappeared. The burial still happens, the session is still
-         * reconciled — this is the one sentence saying the change did not land.
+         * disappeared. This is the one sentence saying the change did not land.
+         *
+         * And it is now the *whole* of what a 403/404 does once its screen is
+         * gone: the burial below is waived for it, because "project 41" is also
+         * what project 41's other records are keyed under and the person is
+         * usually reading one of them. A 401 still buries and reconciles — that
+         * one is about the session, not the record. See `RefusalScope.records`.
          */
         if (outlivedScreen) {
           publishOutlived(outlived, {
@@ -2197,9 +2800,118 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
             error: apiError,
             describe: describeRef.current,
             scope: scopeOfWrites,
+            why: "left",
           });
         }
-        if (concealsRef.current?.(apiError) !== false && refusalRef.current(apiError, project, { aggregates: true })) {
+        /**
+         * The server refused this write itself, and the record it named is
+         * still readable: the generic 404 every authority-refused write carries,
+         * or §11 row 8's 403 about the credential kind (see `isWriteRefusal`).
+         *
+         * Handled **before** the refusal classification below, and deliberately
+         * not by it: that path buries every cached read of the project the
+         * request named, and a buried project renders as the generic
+         * not-found. So pressing Save on a record a demotion had just taken the
+         * authority for replaced the whole screen with "Page not found" and
+         * never mentioned the press at all — on project edit, the milestone
+         * patch, the board's accept and the documents decision alike. The record
+         * is still readable; it was the *change* that was refused.
+         *
+         * Three things happen instead, and the order is the point.
+         *
+         * 1. **The screen stays.** Nothing is concealed, so nothing navigates.
+         * 2. **The failure is named where it survives the control.** Not in the
+         *    surface's own notice: step 3 is about to withdraw the action, which
+         *    closes the dialog that notice lives in and, on a dialog-only
+         *    surface, takes the sentence with it. The shell's `OutlivedWrite`
+         *    region is mounted above every delivery screen and outlives all of
+         *    it, which is exactly the property wanted here — with `why:
+         *    "refused"`, because the person has *not* left the record and
+         *    "there is nothing to try again" needs the other reason. There is no
+         *    Try again either way: the server's answer will not change.
+         *    The per-target outcome and the error are dropped so the sentence is
+         *    said once rather than twice.
+         * 3. **The record is re-read.** If it answers 200 the refreshed
+         *    `allowed_actions` remove the control in front of them, which is the
+         *    only honest way to show "you may no longer do this". If that read
+         *    is refused in turn, its own 404 buries as a read's always has — and
+         *    *then* the screen is the not-found, answered by the read that
+         *    earned it.
+         */
+        if (isWriteRefusal(apiError)) {
+          let notice: number | null = null;
+          if (!outlivedScreen) {
+            notice = publishOutlived(outlived, {
+              label,
+              error: apiError,
+              /**
+               * The area's words when the refusal has a **code**, and the shared
+               * table when its only name is a status.
+               *
+               * An area's copy is consulted by code first and by status only as
+               * a fallback, and a status table can state nothing but what the
+               * status means for a *read* of that area: the documents tab
+               * answers a 404 with "That document is not available." (§1.2 — one
+               * indistinguishable sentence for a denied area, a missing row and
+               * a cross-project id), which is right for a refused download and
+               * false here, where the document is on screen beside the notice
+               * saying it. An authority-refused write is the one 404 that
+               * carries no §11 code, so there is nothing of the area's to lose
+               * and the server's own sentence ("You may not do that.") is the
+               * accurate one — which is what the shared `deliveryMessage` falls
+               * through to.
+               *
+               * §11 row 8 is the other side of that: it is a *coded* refusal, so
+               * the area's table answers it by its own row — "A decision on a
+               * revision has to come from a signed-in browser session." — which
+               * is the one sentence that explains it, and the whole reason it
+               * must not be buried. So the test is the code, not the status.
+               */
+              describe: deliveryErrorCode(apiError) === null ? undefined : describeRef.current,
+              scope: scopeOfWrites,
+              why: "refused",
+              /* Raised when the re-read below answers: until then the notice may
+                 not say the controls are current. */
+              reread: "pending",
+            });
+            clearOutcome(target);
+            /* The surface says nothing of its own: the sentence is on the shell
+               notice, and leaving `error` set would put a second copy of it
+               under a control step 3 is about to remove. */
+            setError(null);
+            setStatus("idle");
+          }
+          const reread = refetch(affected?.(vars, undefined as unknown as T) ?? []);
+          /* Not awaited: the press is answered now. The notice is what waits —
+             and it waits on `rereadSettled` rather than on this function, so an
+             unmount between the two cannot leave the sentence half-said.
+             `answered` is carried through because step 3 is only step 3 if the
+             reads came back: a 503 leaves the refused control on screen, which
+             is a different sentence rather than the same one said later. */
+          if (notice !== null) {
+            const published = notice;
+            void reread.then((answered) => rereadSettled(outlived, published, answered));
+          }
+          return { ok: false, error: apiError, unknown: false };
+        }
+        /**
+         * `records`: the burial is about the screen showing the refused
+         * records, so it reaches only as far as the person who was shown them.
+         *
+         * `outlivedScreen` is exactly "they are not on that record any more",
+         * and the one thing they *are* on is a sibling of it — one component
+         * serves every `:projectId` and every `:documentId`, so the walk that
+         * outlived this write is usually a walk inside the project the burial is
+         * keyed on. Burying it replaced their screen with the generic not-found
+         * over records nothing had refused, while the refusal's own notice sat
+         * above it saying they had left the record. The session branches are not
+         * waived: a 401 and the password-change 403 are about every record read
+         * under that session, wherever the person now stands. See `RefusalScope`.
+         */
+        if (
+          concealsRef.current?.(apiError) !== false
+          && refusalRef.current(apiError, project, { aggregates: true, records: !outlivedScreen })
+        ) {
           // Nothing more is published *on this screen* for a refusal that was
           // handled: a 401 ends the session and a 403/404 replaces the refused
           // records with their own state, so the person is already being told —
@@ -2227,7 +2939,7 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
           outcomeUnknown(apiError) ||
           staleAfterRef.current?.(apiError) === true
         ) {
-          refetch(affected?.(vars, undefined as unknown as T) ?? []);
+          void refetch(affected?.(vars, undefined as unknown as T) ?? []);
         }
         return { ok: false, error: apiError, unknown: outcomeUnknown(apiError) };
       } finally {
@@ -2260,6 +2972,9 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
         // failure is reported the picker may point elsewhere and the row may
         // have left the read entirely.
         label: nameOf(labelRef.current, vars),
+        /* And which of the collection's candidates it is for, where the surface
+           picks one — the entry key a second press must not land on. */
+        subject: subjectOf(subjectRef.current, vars),
         guarded: guardsRef.current(vars),
         project: projectOfWrite(projectIdRef.current, vars),
         invalidate: invalidateRef.current,

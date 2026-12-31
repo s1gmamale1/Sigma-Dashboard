@@ -48,6 +48,8 @@ import {
   isActionLive,
   Pagination,
   ReopenDialog,
+  readAnswered,
+  useClearWhenWithdrawn,
   useCompactShell,
   useLastValidPage,
   useRetryControl,
@@ -130,11 +132,39 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
   const projects = useProjectFilterOptions(data);
   const projectOptions = projects.options;
 
+  /**
+   * May the screen choose a review for the person?
+   *
+   * `true` while nothing has been taken from them: before the first page, after
+   * a filter or a page change, and after a decision of their own drained the row
+   * they were reading. `false` once a selection was **withdrawn** — see
+   * `decided` and the clear below.
+   */
+  const [offerFirst, setOfferFirst] = useState(true);
+  /**
+   * Which rows left the queue because *this* visitor finished with them.
+   *
+   * A row leaves on an accept or a reopen, and falling to the next review there
+   * is the queue-working flow the panel was built for. It also leaves when the
+   * actor's authority over its project is withdrawn — `/reviews` returns only
+   * tasks in projects where the caller resolves to admin or manager
+   * (docs/authz-matrix.md), so a demotion takes every one of that project's rows
+   * out — and that is the opposite case: nothing was finished, something was
+   * removed, and selecting another project's review for them puts an Accept they
+   * never asked for under their cursor. Raphael's live check watched the panel
+   * walk from one task to the next on a demotion.
+   *
+   * A ref rather than state: it is read and emptied in the same breath as the
+   * selection it explains, and it must not be a render of its own.
+   */
+  const decided = useRef<Set<number>>(new Set());
+
   /** A filter change starts again: page 3 of the old filter is not page 3 of the new one. */
   const refilter = (apply: () => void) => {
     apply();
     setOffset(0);
     setSelectedTaskId(null);
+    setOfferFirst(true);
   };
 
   /**
@@ -150,10 +180,36 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
    */
   const firstTaskId = items.length > 0 ? items[0].task.id : null;
   const hasSelection = selectedTaskId !== null && items.some((item) => item.task.id === selectedTaskId);
+  /**
+   * A selection the queue stopped holding, and whether it was taken or finished.
+   *
+   * Decided during the render that first sees the row gone — React's documented
+   * "adjust state while rendering" — so the panel never commits a row nobody
+   * selected.
+   *
+   * The gate is "the server answered with a **list**", which is narrower than
+   * `readAnswered` on purpose, and the two differ in exactly the case that
+   * matters. `items` is empty before the first reply and between two filters,
+   * where nothing left anything. It is also empty when the read was **refused**:
+   * `readAnswered` counts that as an answer, rightly — the records are buried
+   * and the queue says it is unavailable — but a burial is not a row leaving a
+   * list, and holding the panel empty across it would mean a visitor whose
+   * refused read later recovered found no review selected and no reason why.
+   * A refusal is already answered one line down, where it closes the dialog.
+   */
+  if (data !== undefined && selectedTaskId !== null && !hasSelection) {
+    const finished = decided.current.delete(selectedTaskId);
+    setSelectedTaskId(null);
+    /* Withdrawn, not finished: the panel empties and stays empty until the
+       person picks a review themselves. Choosing one for them is what put
+       another project's Accept in front of somebody who had just had this
+       project's taken away. */
+    if (!finished) setOfferFirst(false);
+  }
   useEffect(() => {
-    if (compact || firstTaskId === null || hasSelection) return;
+    if (compact || firstTaskId === null || hasSelection || !offerFirst) return;
     setSelectedTaskId(firstTaskId);
-  }, [compact, firstTaskId, hasSelection]);
+  }, [compact, firstTaskId, hasSelection, offerFirst]);
 
   const byTaskId = (taskId: number | null) =>
     taskId === null ? null : items.find((item) => item.task.id === taskId) ?? null;
@@ -190,6 +246,35 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
    */
   const acceptOpen = accepting !== null;
   const reopenOpen = reopening !== null;
+  /**
+   * And the selection goes with the decision it was for.
+   *
+   * `decidable` closes the dialog whenever the queue stops offering that
+   * decision on that row — the *render* only. `acceptingTaskId` stayed pointing
+   * at the task, so the next read to answer with `task.accept` back on it put
+   * the confirmation on screen again, note and all, for a decision nobody
+   * re-asked for: a refused accept refetches the queue, and the row coming back
+   * with its action restored is exactly what that refetch may answer. The
+   * outcome survives the clear — an absent key member is read as *unchanged* —
+   * so the notice below keeps the sentence under the task's own name. See
+   * `useClearWhenWithdrawn`.
+   *
+   * A queue read that has not answered is **not** a withdrawal — `items` is
+   * empty before the first reply and between two filters, and an empty queue
+   * has no row's `allowed_actions` to be live. A queue the server **refused**
+   * has answered: the rows are buried, the screen says so, and a later
+   * authorized read would otherwise put the confirmation back over them. See
+   * `readAnswered`, which is that distinction named.
+   */
+  const queueAnswered = readAnswered(reviews);
+  useClearWhenWithdrawn(
+    acceptingTaskId === null || !queueAnswered || accepting !== null,
+    () => setAcceptingTaskId(null),
+  );
+  useClearWhenWithdrawn(
+    reopeningTaskId === null || !queueAnswered || reopening !== null,
+    () => setReopeningTaskId(null),
+  );
 
   /**
    * The decision surface's identity: which decision, on which row, named by the
@@ -238,6 +323,11 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
     // The task row this queue is deciding — its version is what `If-Match`
     // names, and what an edit draft opened on that task has to be above.
     guards: (v) => guardKeys.task(v.item.project.id, v.item.task.id),
+    /* The row is about to leave the queue because this person finished with it,
+       so the next review is the right place for them to land — see `decided`.
+       Recorded on the landed write rather than on the press: an accept that was
+       refused leaves the row exactly where it was. */
+    onSuccess: (_result, v) => decided.current.add(v.item.task.id),
   });
   const reopen = useDeliveryWrite<{ item: ReviewItem; reason: string }, TaskOut>({
     run: (v, ctx) =>
@@ -252,6 +342,9 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
     identity: identityOf("reopen", reopeningTaskId),
     authority: (v) => liveActions(v.item.task.id)?.["task.reopen"],
     guards: (v) => guardKeys.task(v.item.project.id, v.item.task.id),
+    /* Same as the accept beside it: a reopened task leaves the queue because
+       this person reopened it. */
+    onSuccess: (_result, v) => decided.current.add(v.item.task.id),
   });
 
   /**
@@ -305,6 +398,8 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
     onOffsetChange: (next) => {
       setOffset(next);
       setSelectedTaskId(null);
+      /* A new page is a new set of rows, so the panel may fill itself again. */
+      setOfferFirst(true);
     },
   });
 
@@ -407,7 +502,12 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
                     className="d-card delivery-reviews__row"
                     aria-current={item.task.id === selectedTaskId ? "true" : undefined}
                     aria-controls="delivery-reviews-panel"
-                    onClick={() => setSelectedTaskId(item.task.id)}
+                    onClick={() => {
+                      setSelectedTaskId(item.task.id);
+                      /* Their own choice ends the hold a withdrawal put on the
+                         panel filling itself — see `offerFirst`. */
+                      setOfferFirst(true);
+                    }}
                   >
                     <span className="delivery-reviews__row-title">{item.task.title}</span>
                     <span className="d-row__meta">

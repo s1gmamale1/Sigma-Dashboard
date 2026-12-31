@@ -174,9 +174,14 @@ export function MembersPanel({ projectId, addAction, projectName }: MembersPanel
           failure is never replaced by a press on another member — see
           `WriteNoticeList`. */}
       <WriteNoticeList outcomes={outcomes} pending={patch.pending || remove.pending} readOnly={readOnly} />
-      {readOnly ? null : (
-        <AddMemberForm projectId={projectId} action={addAction} projectName={projectName} />
-      )}
+      {/* Mounted at every width, and it decides for itself whether to draw a
+          picker. Gating it on `readOnly` here is what made a rotation past 860px
+          erase an add nobody had an answer to: the outcome is that form's own
+          hook state, the request had already settled, so there was no in-flight
+          answer left for the shell's `OutlivedWriteNotices` to carry either —
+          which is the same silence G4 was un-waived to end. Down here the form
+          renders its report and no control. */}
+      <AddMemberForm projectId={projectId} action={addAction} projectName={projectName} />
     </Panel>
   );
 }

@@ -15,10 +15,16 @@
  */
 import { useEffect, useRef, useState } from "react";
 
-import { ApiError, isPasswordChangeRequired } from "../../../lib/api";
-import { deliveryApi, guardKeys, projectReadKeys, useDeliveryRefusal, useDeliveryWrite } from "../../../lib/deliveryApi";
+import {
+  deliveryApi,
+  deliveryKeys,
+  guardKeys,
+  projectReadKeys,
+  useDeliveryRefusal,
+  useDeliveryWrite,
+} from "../../../lib/deliveryApi";
 import type { DeletedOut, IconDetail, IconUploaded } from "../../../lib/deliveryApi";
-import { ActionButton, isActionLive, rowLabel } from "../shared";
+import { ActionButton, isActionLive, rowLabel, useClearWhenWithdrawn, useReseedWhenRecordChanges } from "../shared";
 import { WriteNoticeList } from "./parts";
 
 /** The client-side hint. The server's own cap is what actually decides. */
@@ -40,6 +46,20 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
   const [hint, setHint] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  /**
+   * The hint is about a file picked for *this* project's icon.
+   *
+   * One workspace shell serves every `/projects/:projectId`, so a walk to an
+   * already-cached sibling re-renders this panel rather than remounting it:
+   * "That image is over 2 MB" stayed under the new project's header, said about
+   * a file nobody offered it. There is no held draft to carry here — the upload
+   * goes out on the pick itself — so the hint is the whole of what this panel
+   * knows about a project it has left. The file input's own chosen-file name is
+   * a DOM value and cannot be cleared from a render-phase re-seed; it is
+   * rewritten by the next pick, and either refusal above already empties it.
+   * See `useReseedWhenRecordChanges`.
+   */
+  useReseedWhenRecordChanges(projectId, () => setHint(null));
 
   // The refusal handling every delivery call shares, through a ref so the read
   // effect below does not re-run on each render of this panel.
@@ -72,21 +92,25 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
         setObjectUrl(url);
       } catch (error) {
         if (revoked) return;
-        // A 401, or the 403 that means this account owes a password change, is
-        // about the session and not about this image: it buries the delivery
-        // cache and asks who is signed in, exactly as a refused read does.
+        // Classified by its key, like every other delivery read. The icon's
+        // bytes are an **auxiliary** read — this route answers one
+        // indistinguishable 404 for "no access *or* no icon"
+        // (`icon_routes.read_project_icon`) while the project header beside this
+        // panel has already been read successfully — so a 403/404 buries the
+        // icon's own family and nothing else, which is no cache entry at all:
+        // nothing is stored under `deliveryKeys.icon`, the bytes become an
+        // object URL. Concealing the project over a deleted icon would hide a
+        // record the server is still serving.
         //
-        // A 403/404 is **not** forwarded as a project refusal: this route
-        // answers one indistinguishable 404 for "no access *or* no icon"
-        // (`icon_routes.read_project_icon`), and the project header beside this
-        // panel has already been read successfully. Concealing the project over
-        // a deleted icon would hide a record the server is still serving.
-        if (error instanceof ApiError && (error.status === 401 || isPasswordChangeRequired(error))) {
-          refusalRef.current(error);
-          return;
-        }
-        // Anything else — refused bytes, a timeout, an unreachable API — is
-        // simply no icon: the monogram shows.
+        // A 401, or the 403 that means this account owes a password change, is
+        // about the session and not about this image, and the handler's session
+        // branches are not scoped by the read: they bury the delivery cache and
+        // ask who is signed in, exactly as a refused cached read does. This
+        // panel used to pick those two statuses out by hand — the per-screen
+        // exception the central classification was written to replace.
+        refusalRef.current(error, projectId, { read: deliveryKeys.icon(projectId) });
+        // Whatever it was — refused bytes, a timeout, an unreachable API — this
+        // panel shows no icon either way: the monogram stands in.
       }
     })();
     return () => {
@@ -196,6 +220,16 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
   const controlsOffered = !readOnly && (canUpload || canRemove);
   /** Is the disclosure actually showing them? The expression it is drawn with. */
   const controlsOpen = open && controlsOffered;
+  /**
+   * And the disclosure closes with the controls it discloses.
+   *
+   * `controlsOpen` hides them on a withdrawal — the *render* only. `open` stayed
+   * `true`, so the next read to answer with `icon.upload` back reopened the
+   * picker on its own, under a trigger nobody pressed. The notice row below is
+   * not inside the disclosure (it stays for as long as an outcome does), so
+   * closing loses no failed upload. See `useClearWhenWithdrawn`.
+   */
+  useClearWhenWithdrawn(!open || controlsOffered, () => setOpen(false));
 
   return (
     <div className="delivery-icon">

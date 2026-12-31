@@ -68,10 +68,13 @@ import {
   deliveryMessage,
   draftRefresh,
   isActionLive,
+  readAnswered,
   rowLabel,
+  useClearWhenWithdrawn,
   useCloseWhenReadOnly,
   useMobileReadOnly,
   usePinnedDraft,
+  useReseedWhenRecordChanges,
 } from "../shared";
 import type { DraftRefresh } from "../shared";
 /* The board's own notices are a list of per-card outcomes, and that list is one
@@ -477,6 +480,31 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
    */
   const [acceptingId, setAcceptingId] = useState<number | null>(null);
   const [reopeningId, setReopeningId] = useState<number | null>(null);
+  /**
+   * Everything this board holds that is about *one* project.
+   *
+   * One board serves every `/projects/:projectId/work`, so a walk to an
+   * already-cached sibling is a prop change: the two filters name milestones and
+   * members of the project that has left (filtering 13's board by 12's
+   * milestone 7 asks the server about a row that is not 13's), and the window is
+   * a page of the old board.
+   *
+   * The two decision ids need no clearing — a task id is unique across projects,
+   * so `byId` finds nothing in the new board and `useClearWhenWithdrawn` below
+   * drops them — but `creating` does: `createOpen` reads the **new** project's
+   * own `task.create`, so for anyone who manages both, the New task dialog
+   * stayed on screen holding the title typed for the project they left, one
+   * press away from creating that task here. The dialog stays open and
+   * `CreateTaskDialog` re-seeds its fields on the same fact, which is what G7
+   * pins for the milestone create one tab over — see
+   * `useReseedWhenRecordChanges` for why this is a re-seed and not a close.
+   */
+  useReseedWhenRecordChanges(projectId, () => {
+    setPages(1);
+    setMilestoneId(null);
+    setAssigneeId(null);
+    setCommitted(null);
+  });
 
   const params = useMemo<Omit<TaskListParams, "limit" | "offset">>(
     () => ({
@@ -573,6 +601,30 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
   // The breakpoint hides every write control, so it also dismisses the ones
   // already open: a dialog opened at a desktop width is a write control.
   useCloseWhenReadOnly(readOnly, closeDialogs);
+  /**
+   * And a withdrawal takes the selection with the dialog it closed.
+   *
+   * `decidable` and `canCreate` above close the dialog on a refetch that
+   * withdraws the action — the *render* only. `acceptingId` stayed pointing at
+   * the card, and `creating` stayed `true`, so the next read to answer with the
+   * action back (a retried read, a tab return, the refetch a failed decision's
+   * own Try again sets off) put the confirmation on screen again, note and all,
+   * for a decision nobody re-asked for. Each outcome survives the clear — an
+   * absent key member is read as *unchanged* — so the panel notice above keeps
+   * the sentence under the card's own name. See `useClearWhenWithdrawn`.
+   *
+   * A read that has not answered is **not** a withdrawal: with the board or the
+   * project record in flight there is no `allowed_actions` to be live, and this
+   * one component serves every project. A read the server **refused** has
+   * answered — see `readAnswered`: the cards are buried behind the not-found,
+   * and a selection held across that put the confirmation back on screen the
+   * moment a later read answered authorized.
+   */
+  const boardAnswered = readAnswered(tasks);
+  const projectAnswered = readAnswered(project);
+  useClearWhenWithdrawn(acceptingId === null || !boardAnswered || accepting !== null, () => setAcceptingId(null));
+  useClearWhenWithdrawn(reopeningId === null || !boardAnswered || reopening !== null, () => setReopeningId(null));
+  useClearWhenWithdrawn(!creating || !projectAnswered || canCreate, () => setCreating(false));
 
   /**
    * The card a transition has just been asked for, so the keyboard can follow it.
@@ -1032,6 +1084,26 @@ function CreateTaskDialog({
   const [weight, setWeight] = useState("1");
   const [milestoneId, setMilestoneId] = useState("");
   const [assigneeId, setAssigneeId] = useState("");
+  /**
+   * The draft belongs to the collection it creates into.
+   *
+   * This dialog is mounted for as long as the board is (`Dialog` returns `null`
+   * when closed, so only its contents come and go), and one board serves every
+   * project — so a title typed for project 12, with the dialog left open across
+   * a walk to 13, was still in the fields while `write.submit` posts to 13. The
+   * milestone create next door had the same defect and Raphael's live check
+   * drove it end to end there. The chosen milestone and assignee are worse than
+   * stale: they are rows of the project that has left, which is what
+   * `ASSIGNEE_NOT_MEMBER` exists to refuse. Re-seeded, like every other draft
+   * whose record changed — see `useReseedWhenRecordChanges`.
+   */
+  useReseedWhenRecordChanges(projectId, () => {
+    setTitle("");
+    setDescription("");
+    setWeight("1");
+    setMilestoneId("");
+    setAssigneeId("");
+  });
   const detail = deliveryMessage(write.error);
   const fields = detail?.fields ?? {};
   const weightNumber = Number(weight);
@@ -1187,6 +1259,18 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
    * screen hides.
    */
   const [historyOffset, setHistoryOffset] = useState(0);
+  /**
+   * The window is a page of *this* task's history.
+   *
+   * One component serves every `/projects/:p/work/:taskId`, so a walk to a
+   * sibling record is a prop change: page 3 of 301's changes is not page 3 of
+   * 302's, and asking for it is a read of a window the new record may not have.
+   * The four dialog flags are deliberately **not** cleared — `w6-identity-review1`
+   * finding 2 pins that a decision dialog stays open across exactly this step —
+   * so what re-seeds is the text inside them, keyed on the record by each
+   * dialog's own `identity`.
+   */
+  useReseedWhenRecordChanges(`${projectId}/${taskId}`, () => setHistoryOffset(0));
   const historyParams = useMemo(
     () => ({ limit: HISTORY_PAGE, offset: historyOffset }),
     [historyOffset],
@@ -1234,6 +1318,39 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
     setReopening(false);
     setScoping(false);
   });
+  /**
+   * And each flag goes with the authority behind it.
+   *
+   * `live.*` inside the render below already closes each dialog on a withdrawal
+   * — the render only. The flag stayed `true`, so the next read to answer with
+   * `task.accept` (or `task.reopen`, `task.update`, the scope action) back put
+   * the dialog on screen again on its own, for a decision nobody re-asked for.
+   * Read from `task.data` rather than from the `ready` callback's `data`,
+   * because a hook cannot be called inside it.
+   *
+   * A record the read has not produced is **not** a withdrawal, though — and on
+   * this screen that is not a corner case: one component serves every
+   * `/projects/:p/work/:t`, so a walk from 301 to 302 is a prop change with
+   * 302's read in flight, and clearing there closed the dialog review-1's
+   * finding 2 pins open across exactly that step. `answered` is what tells the
+   * two apart; while it is false nothing is drawn either way. A record the
+   * server **refused** is not in that window: `readAnswered` counts the burial
+   * as the answer it is (the screen below is the generic not-found), so a later
+   * authorized read cannot put the dialog back over it.
+   *
+   * Each decision's outcome survives the clear (an absent key member is read as
+   * *unchanged*; this screen's identity is the task either way), so the panel's
+   * `WriteNoticeList` keeps the sentence. See `useClearWhenWithdrawn`.
+   */
+  const answered = readAnswered(task);
+  const liveTaskActions = task.data?.allowed_actions;
+  const liveScopeAction = task.data?.committed === true ? "task.uncommit" : "task.commit";
+  const stillOffered = (held: boolean, action: ActionState | undefined) =>
+    !held || !answered || isActionLive(action);
+  useClearWhenWithdrawn(stillOffered(editing, liveTaskActions?.["task.update"]), () => setEditing(false));
+  useClearWhenWithdrawn(stillOffered(accepting, liveTaskActions?.["task.accept"]), () => setAccepting(false));
+  useClearWhenWithdrawn(stillOffered(reopening, liveTaskActions?.["task.reopen"]), () => setReopening(false));
+  useClearWhenWithdrawn(stillOffered(scoping, liveTaskActions?.[liveScopeAction]), () => setScoping(false));
 
   if (task.denied) return <NotFoundPage />;
 
@@ -1795,6 +1912,17 @@ function ScopeDialog({
   task: TaskDetail;
 }) {
   const [reason, setReason] = useState("");
+  /**
+   * The reason is about the task it is being recorded against.
+   *
+   * This dialog is mounted for as long as the record screen is, and one screen
+   * serves every `/projects/:p/work/:taskId` — and `scoping` is deliberately
+   * kept across that walk (`w6-identity-review1` finding 2), so without this the
+   * reason written about 301 was still in the textarea when the commit went out
+   * for 302, into 302's scope history. Re-seeded instead of closed, for the
+   * reason `useReseedWhenRecordChanges` states.
+   */
+  useReseedWhenRecordChanges(`${task.project_id}/${task.id}`, () => setReason(""));
   const label = committed ? "Take out of scope" : "Commit to scope";
   const empty = reason.trim().length === 0;
 

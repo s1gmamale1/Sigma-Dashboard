@@ -20,10 +20,11 @@
  * exports rendering no control at all — not hidden with CSS, which would leave
  * them in the tab order.
  */
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 
 import {
+  deliveryKeys,
   guardKeys,
   isActionLive,
   projectReadKeys,
@@ -47,6 +48,7 @@ import {
   countLabel,
   draftRefresh,
   rowLabel,
+  useClearWhenWithdrawn,
   useCloseWhenReadOnly,
   useLastValidPage,
   useMobileReadOnly,
@@ -106,9 +108,11 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
    * the action again would silently reopen the dialog.
    */
   const offered = !creating || isActionLive(documents.data?.allowed_actions?.["document.create"]);
-  useEffect(() => {
-    if (!offered) setCreating(false);
-  }, [offered]);
+  /* The shared form of that rule — `useClearWhenWithdrawn` is this effect,
+     named, so the other eight write surfaces in the area cannot each forget it
+     and the predicate's shape ("nothing selected, or the action is live") is
+     written once. */
+  useClearWhenWithdrawn(offered, () => setCreating(false));
   /**
    * Is the create dialog actually on screen? The same expression it is drawn
    * with, named once so the panel notice below is excluded on exactly that and
@@ -220,6 +224,7 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
     if (subject === "export:project") {
       return {
         fetch: () => documentsApi.exportProject(projectId),
+        readKey: deliveryKeys.projectExport(projectId),
         authority: () => documents.data?.allowed_actions?.["documents.export"],
         blocked: readOnly,
       };
@@ -230,6 +235,7 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
       if (!liveRow(id)) return null;
       return {
         fetch: () => documentsApi.exportDocument(projectId, id),
+        readKey: deliveryKeys.documentExport(projectId, id),
         authority: () => liveRow(id)?.allowed_actions?.["document.export"],
         blocked: readOnly,
       };
@@ -244,6 +250,7 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
       if (!row) return null;
       return {
         fetch: () => documentsApi.revisionContent(projectId, row.id, row.latest_revision),
+        readKey: deliveryKeys.revisionContent(projectId, row.id, id),
         authority: () => row.latest_revision.allowed_actions?.["revision.download"],
       };
     }
@@ -451,13 +458,18 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
         {/* A refusal can withdraw the action it refused, which closes the dialog
             that was carrying its explanation. The sentence stays, on the panel
             the dialog was opened from — and only while the dialog is not
-            actually on screen (`createOpen`), or it would be said twice. */}
-        <WriteNotice
-          error={createOpen ? null : create.error}
-          onRetry={create.canRetry ? create.retry : undefined}
+            actually on screen (`createOpen`), or it would be said twice.
+
+            Drawn from `outstanding` rather than from `error`, so it **names**
+            what did not land: a bare `WriteNotice` renders no subject line, so
+            this panel reported a failed create as one sentence floating over a
+            table of documents the create had nothing to do with. The create's
+            own target is the collection (`Project 41`, see `targetName`), which
+            is what the archive list beside it has always said. */}
+        <WriteNoticeList
+          outcomes={createOpen ? [] : create.outstanding}
           pending={create.pending}
           readOnly={readOnly}
-          identity={String(projectId)}
           describe={documentMessage}
         />
 
@@ -471,16 +483,22 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
 
       <UploadDialog
         open={createOpen}
+        /* The collection this create creates into — see `DialogRecordProps`. */
+        identity={String(projectId)}
         mode="create"
         limits={limits}
         pending={create.pending}
         error={create.error}
         onRetry={create.canRetry ? create.retry : undefined}
         readOnly={readOnly}
-        onClose={() => {
-          create.reset();
-          setCreating(false);
-        }}
+        /* Cancel and Escape close the dialog; they do not answer the create.
+           This used to `create.reset()` first, which dropped the outstanding
+           outcome with the error — so a create that failed and was then
+           cancelled said nothing anywhere, while the same create closed by a
+           withdrawn `document.create` reported on the panel notice above. §11's
+           "the document was busy" is an *unknown* outcome: the document may
+           exist, and the bytes were already sent. */
+        onClose={() => setCreating(false)}
         onSubmit={(body) => void create.submit(body)}
       />
     </section>

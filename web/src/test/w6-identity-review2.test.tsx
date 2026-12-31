@@ -668,10 +668,14 @@ describe("G4 — the add-member form's refusal belongs to the candidate it named
   /**
    * A create has no row of its own, so inside one project this form is
    * re-pointed by its own picker — and "that person is already a member" is not
-   * a sentence about the next candidate. There is no close handler anywhere near
-   * it, which is why the hook has to answer this itself.
+   * a sentence about the next candidate.
+   *
+   * Since Leo's G4 ruling the form says so by **naming** candidate 4 rather than
+   * by forgetting the add: dropping it was what left an unknown outcome with no
+   * sentence and no re-send. See `w6-identity-review1` and
+   * `w6-g4-add-member-orphan`, which drives the whole of that ruling.
    */
-  it("drops candidate 4's refusal, and its Try again, when candidate 9 is picked", async () => {
+  it("keeps candidate 4's refusal, named for candidate 4, when candidate 9 is picked", async () => {
     const user = userEvent.setup();
     answerGet = (path) =>
       /\/member-candidates$/.test(path) ? json(200, envelope(candidates())) : projectReads(path);
@@ -685,8 +689,11 @@ describe("G4 — the add-member form's refusal belongs to the candidate it named
 
     await user.selectOptions(screen.getByRole("combobox", { name: "Account" }), "9");
 
-    expect(screen.queryByText(/could not be confirmed/)).toBeNull();
-    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    const notice = screen.getByText(/could not be confirmed/).closest(".delivery-notice");
+    if (notice === null) throw new Error("the sentence is not in a notice");
+    expect(within(notice as HTMLElement).getByText("Academy Platform — Shirin Tosheva")).toBeInTheDocument();
+    expect(within(notice as HTMLElement).getByRole("button", { name: "Try again" })).toBeInTheDocument();
+    // The pick itself sends nothing.
     expect(writesSent()).toHaveLength(1);
   });
 });

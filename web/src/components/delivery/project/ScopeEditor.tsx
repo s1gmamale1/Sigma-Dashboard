@@ -24,7 +24,17 @@ import {
 } from "../../../lib/deliveryApi";
 import type { ProgressOut, TaskOut, TaskRefs } from "../../../lib/deliveryApi";
 import { formatTimestamp } from "../../w3/primitives";
-import { ActionButton, Dialog, isActionLive, rowLabel, useCloseWhenReadOnly, useMobileReadOnly } from "../shared";
+import {
+  ActionButton,
+  Dialog,
+  isActionLive,
+  readAnswered,
+  rowLabel,
+  useClearWhenWithdrawn,
+  useCloseWhenReadOnly,
+  useMobileReadOnly,
+  useReseedWhenRecordChanges,
+} from "../shared";
 import { Panel, WriteNotice, WriteNoticeList } from "./parts";
 
 const HISTORY_LIMIT = 5;
@@ -51,6 +61,25 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
   const readOnly = useMobileReadOnly();
   const [intent, setIntent] = useState<Intent | null>(null);
   const [reason, setReason] = useState("");
+  /**
+   * The reason belongs to the project it is being written about.
+   *
+   * One editor serves every `/projects/:projectId/scope`, so a walk to an
+   * already-cached sibling is a prop change: the baseline dialog's `open` is
+   * `intentLive`, which reads the *new* project's own `scope.baseline_set` — so
+   * where the visitor manages both, the dialog stayed on screen holding the
+   * reason they typed about the first project, and Save baseline recorded it
+   * against the second. Raphael's live check measured the carry-over on this
+   * surface beside the milestone draft.
+   *
+   * A *task* intent cannot survive the walk — `intentTask` resolves out of this
+   * project's own task list, so `intentLive` is false and
+   * `useClearWhenWithdrawn` drops it — and the baseline intent is kept on
+   * purpose: the new project has a baseline too, and the dialog the person
+   * opened stays open, re-seeded, exactly as `ProjectEditDialog` does. See
+   * `useReseedWhenRecordChanges`.
+   */
+  useReseedWhenRecordChanges(projectId, () => setReason(""));
 
   const taskParams = useMemo(() => ({ limit: 100, order: "id" as const }), []);
   const tasks = useProjectTasks(projectId, taskParams);
@@ -178,6 +207,32 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
   }
 
   useCloseWhenReadOnly(readOnly, closeDialog);
+  /**
+   * And the intent goes with the authority behind it.
+   *
+   * `intentLive` closes the reason dialog the moment a refetch withdraws the
+   * action — the *render* only. `intent` stayed naming the task (or the
+   * baseline), so the next read to answer with `task.commit`/`task.uncommit`/
+   * `scope.baseline_set` back put the dialog on screen again, reason and all,
+   * for a change nobody re-asked for — and a refused scope change is exactly
+   * the press whose own refetch brings the action back. The outcome survives
+   * the clear: an absent key member is read as *unchanged*, so the panel notice
+   * below keeps the sentence under the row's own name. See
+   * `useClearWhenWithdrawn`.
+   *
+   * A read that has not answered is **not** a withdrawal: `intentLive` is false
+   * while either read is in flight, and one editor serves every project. A read
+   * the server **refused** has answered — `readAnswered` is that distinction
+   * named, and without it the dialog came back over buried records as soon as a
+   * later read answered authorized.
+   */
+  const intentOffered =
+    intent === null
+      ? true
+      : intent.kind === "baseline"
+        ? !readAnswered(project) || intentLive
+        : !readAnswered(tasks) || intentLive;
+  useClearWhenWithdrawn(intentOffered, closeDialog);
 
   const pending = baseline.pending || scopeTask.pending;
   /** Is the reason dialog actually on screen? The same expression it is drawn with. */
@@ -309,10 +364,23 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
         }
         description="The reason is recorded in the scope history."
         busy={pending}
-        onClose={() => { if (!pending) { baseline.reset(); scopeTask.reset(); closeDialog(); } }}
+        /* Cancel and Escape close the dialog; they do not answer either write.
+         *
+         * Both used to `reset()` *both* hooks first, which dropped the
+         * outstanding outcome along with the error — so a scope change or a
+         * baseline that failed and was then cancelled said nothing anywhere,
+         * while the same failure closed by the compact breakpoint or by a
+         * withdrawal reported on the panel notice below. A 5xx leaves the
+         * outcome unknown, so that is a committed task, or a baseline every
+         * later "scope changed by" is measured against, that may exist with
+         * nobody told. Clearing the intent is enough: it leaves the key member
+         * `null`, read as *unchanged*, so the outcome keeps its name and its
+         * ordinal and `WriteNoticeList` above draws it. Opening another row is
+         * what ends it, which is `taskIdentity`'s job and G5's contract. */
+        onClose={() => { if (!pending) closeDialog(); }}
         footer={
           <>
-            <button type="button" className="action action--quiet" aria-disabled={pending ? true : undefined} onClick={() => { if (!pending) { baseline.reset(); scopeTask.reset(); closeDialog(); } }}>
+            <button type="button" className="action action--quiet" aria-disabled={pending ? true : undefined} onClick={() => { if (!pending) closeDialog(); }}>
               Cancel
             </button>
             <button type="button" className="action" aria-disabled={pending ? true : undefined} onClick={submit}>

@@ -120,7 +120,18 @@ export function ProjectEditDialog({ open, project, version, refresh, onClose }: 
       open={open}
       title="Edit project"
       busy={patch.pending}
-      onClose={() => { if (!patch.pending) { patch.reset(); onClose(); } }}
+      /* Closing is not an answer to the save.
+       *
+       * This used to `patch.reset()` first, which dropped the outstanding
+       * outcome along with the error — so Escape or the backdrop, the only two
+       * dismissals this dialog has, erased a failure the panel notice below was
+       * built to carry. A 5xx leaves the outcome *unknown*: the PATCH may well
+       * have landed, and the person who pressed it had been told nothing. The
+       * identity does not move when the dialog closes (same project), so the
+       * hook does not route the answer to the shell either; the sentence had
+       * nowhere left to go. Nothing is in flight here — the handler refuses
+       * while `pending` — so there is no generation that needs closing. */
+      onClose={() => { if (!patch.pending) onClose(); }}
       footer={
         <>
           <button

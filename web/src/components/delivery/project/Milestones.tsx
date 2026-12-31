@@ -31,7 +31,9 @@ import {
   DraftWaiting,
   draftRefresh,
   isActionLive,
+  readAnswered,
   rowLabel,
+  useClearWhenWithdrawn,
   useCloseWhenReadOnly,
   useMobileReadOnly,
   usePinnedDraft,
@@ -92,6 +94,36 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
   const editing: Milestone | "new" | null =
     editingId === "new" ? (canCreate ? "new" : null) : canEdit ? row : null;
   useCloseWhenReadOnly(readOnly, () => setEditingId(null));
+  /**
+   * And the selection goes with the authority behind it.
+   *
+   * `editing` above already closes the dialog on a withdrawal — but it closed
+   * only the *render*: `editingId` was still 51, or still `"new"`, so the next
+   * read to answer with `milestone.update`/`milestone.create` back (a retried
+   * read, a tab return, the refetch a failed save's own Try again sets off) put
+   * the editor on screen again, seeded, for an action nobody re-asked for. The
+   * failure it was carrying survives the clear: an absent key member is read as
+   * *unchanged*, so `patch.outstanding` keeps its entry under the row's own
+   * name on the panel notice below. See `useClearWhenWithdrawn`.
+   *
+   * A read that has not answered is **not** a withdrawal: `canEdit` and
+   * `canCreate` are both `false` while the list or the project record is in
+   * flight, and one component serves every project — so a walk to a sibling's
+   * milestones with the create dialog open would otherwise close it for good,
+   * which is the opposite of what G7 pins.
+   *
+   * A read the server **refused** has answered, though: its records are buried
+   * and the screen says so, and `editingId` outliving that put the editor back
+   * the moment a later read answered authorized. `readAnswered` is the term that
+   * tells the two apart — an absent `data` alone does not.
+   */
+  const selectionOffered =
+    editingId === null
+      ? true
+      : editingId === "new"
+        ? !readAnswered(project) || canCreate
+        : !readAnswered(milestones) || canEdit;
+  useClearWhenWithdrawn(selectionOffered, () => setEditingId(null));
   /**
    * What the one dialog is actually open on — the same expression it is drawn
    * with (`target` below), named once so nothing else can drift from it.
@@ -514,7 +546,24 @@ function MilestoneDialog({
    * somebody else's change where a 412 was the correct answer.
    */
   const draft = usePinnedDraft<MilestoneDraft, Milestone>({
-    identity: creating ? "new" : existing?.id ?? null,
+    /**
+     * Which *collection* a create is for, not merely "a create".
+     *
+     * `"new"` alone was the same identity on every project, and this dialog is
+     * mounted for as long as the screen is while one screen serves every
+     * `/projects/:projectId/milestones` — so a title typed on project 12, with
+     * the dialog left open across a walk to 13, was still in the fields when
+     * Create milestone was pressed, and `create.submit` posts to the
+     * **current** `projectId`. Raphael's live check drove exactly that and read
+     * the milestone back off the other project. Keyed on the project, the walk
+     * re-seeds the draft empty, which is what `ProjectEditDialog` has always
+     * done with the record's own fields — see `useReseedWhenRecordChanges` for
+     * why this is a re-seed and not a close (G7 keeps the dialog open).
+     *
+     * An edit is keyed on the milestone row, which is unique across projects
+     * and resolved out of *this* project's list, so it needs no second half.
+     */
+    identity: creating ? `new:${projectId}` : existing?.id ?? null,
     record: existing,
     seed: (row) => ({
       title: row?.title ?? "",
@@ -567,10 +616,20 @@ function MilestoneDialog({
       open={target !== null}
       title={creating ? "New milestone" : "Edit milestone"}
       busy={pending}
-      onClose={() => { if (!pending) { create.reset(); onClose(); } }}
+      /* Cancel and Escape close the dialog; they do not answer the write.
+       *
+       * Both used to `create.reset()` first, which dropped the create's
+       * outstanding outcome with it — so a create that failed and was then
+       * cancelled said nothing anywhere, while the same create closed by the
+       * compact breakpoint or by a withdrawal reported on the panel notice. A
+       * 5xx leaves the outcome unknown, so that is a milestone that may exist
+       * and nobody was told. The selection is what closes (`onClose`); the
+       * outcome stays until it is answered, retried or navigated away from,
+       * exactly like the card presses on the same panel. */
+      onClose={() => { if (!pending) onClose(); }}
       footer={
         <>
-          <button type="button" className="action action--quiet" aria-disabled={pending ? true : undefined} onClick={() => { if (!pending) { create.reset(); onClose(); } }}>
+          <button type="button" className="action action--quiet" aria-disabled={pending ? true : undefined} onClick={() => { if (!pending) onClose(); }}>
             Cancel
           </button>
           <button

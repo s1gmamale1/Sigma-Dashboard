@@ -556,17 +556,36 @@ describe("the gate belongs to the write, not to the parent (Important 1)", () =>
     }));
   }
 
-  it("refuses an add-member write on a compact shell with no parent gate", async () => {
-    const user = userEvent.setup();
+  /**
+   * The add-member form answers the compact rule **itself**, which is this
+   * finding one step further on.
+   *
+   * It used to be pressed here: the panel still unmounted the form at 860px, so
+   * a parent-free render was the only way to reach the picker down there, and
+   * what it proved was the write refusing on its own `blocked`. Then G4 review 1
+   * found the other half of that parent gate — `readOnly ? null :` threw away an
+   * add nobody had an answer to, because the retained outcome is this form's own
+   * state (`w6-g4-review1.test.tsx`) — so the form is mounted at every width and
+   * decides for itself: no picker, no Add, no candidate read. There is no
+   * control left to press, which is the stronger form of the same rule rather
+   * than a weaker one, and `blocked` stands behind it for the retry path
+   * (`WriteNoticeList`'s `readOnly`) and for the next caller.
+   *
+   * The hook-level refusal itself is pinned by `mountWrite` above, which drives
+   * `blocked` with no surface at all.
+   */
+  it("renders no add-member write control on a compact shell with no parent gate", async () => {
     narrowShell();
     mount(<AddMemberForm projectId={12} action={allowed()} />, "/projects/12");
 
-    const picker = await screen.findByLabelText("Account");
-    await user.selectOptions(picker, "9");
-    await user.click(screen.getByRole("button", { name: "Add member" }));
-
-    await screen.findByText(/read-only on a small screen/i);
+    // Mounted — its notice host is on screen in every state — and offering
+    // nothing: this is the read-only surface, not an unmounted one.
+    await waitFor(() => expect(document.querySelector(".delivery-notice")).not.toBeNull());
+    expect(screen.queryByLabelText("Account")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add member" })).toBeNull();
+    expect(screen.queryByText("Add a member")).toBeNull();
     expect(writeCalls()).toHaveLength(0);
+    expect(calls.filter((call) => call.url.includes("member-candidates"))).toHaveLength(0);
   });
 });
 
