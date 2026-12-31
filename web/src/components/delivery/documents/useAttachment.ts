@@ -20,9 +20,11 @@
  *   Try again cannot re-send a different one than the message is about.
  * - **A refusal is a refusal.** A 401, the password-change 403 and the generic
  *   403/404 reach `useDeliveryRefusal`, the handling every other delivery call
- *   shares: the session is reconciled and this project's records are buried.
- *   Holding the message alone left records the server had just refused on
- *   screen behind the error.
+ *   shares: this project's records are buried, and — for the 401 and the
+ *   password-change 403 only — the session is reconciled or the account is sent
+ *   to the change-password screen. A generic 403/404 (the disabled account
+ *   among them) conceals and nothing more. Holding the message alone left
+ *   records the server had just refused on screen behind the error.
  *
  * **Only the subject is held.** The call, the server action behind it and "does
  * the compact shell render a control for this at all" are resolved from the

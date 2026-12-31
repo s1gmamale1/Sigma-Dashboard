@@ -1353,7 +1353,8 @@ export interface OutlivedWrite {
    * - `"done"`: every read that was asked came back. The controls on screen are
    *   the server's current answer, which is the sentence this state earns.
    * - `"failed"`: at least one of them did not — a 503, a dropped connection, a
-   *   fetch paused offline, or no affected read to ask. The screen is still
+   *   fetch paused offline, a read abandoned when the person left the record,
+   *   or no affected read to ask at all. The screen is still
    *   drawing the `allowed_actions` the refused press was made under, so the
    *   notice says the controls may still offer what was just refused rather
    *   than claiming they are current. See `refetch`.
@@ -1424,6 +1425,17 @@ function publishOutlived(store: OutlivedWrites, entry: Omit<OutlivedWrite, "id">
  * A notice already dismissed is simply gone, and this is a no-op — the person
  * closing a notice is not a thing a late read may undo.
  */
+/**
+ * What one invalidated key is evidence of — see `refetch`.
+ *
+ * - `"answered"`: every reader this key had when the ask went out is still on
+ *   screen and holding data the ask put there.
+ * - `"unread"`: nobody was reading it, so no request was sent and there is
+ *   nothing to have come back. Neither an answer nor a failure.
+ * - `"lost"`: a read failed, was abandoned, or never left the browser.
+ */
+type ReadEvidence = "answered" | "unread" | "lost";
+
 function rereadSettled(store: OutlivedWrites, id: number, answered: boolean) {
   if (!store.held.some((entry) => entry.id === id && entry.reread === "pending")) return;
   const next = answered ? ("done" as const) : ("failed" as const);
@@ -1886,11 +1898,17 @@ export interface UseDeliveryWriteOptions<V, T> {
    *
    * A 401, the password-change 403 and the disabled-account 403 all mean the
    * records this screen is showing may no longer be the visitor's to see, so
-   * they are buried and the session is reconciled. An area that can name a
-   * refusal which is about neither the object nor the account says so here, and
-   * returning `false` skips the burial only: the error is still published and
-   * the write is still refused. Fails closed — anything the caller does not
-   * recognise keeps the concealment.
+   * they are buried. What happens to the *session* beside the burial is not one
+   * rule: `useRefusalHandler` reconciles against `GET /session` for the 401 and
+   * sends the account to the change-password screen for its own 403, while the
+   * disabled-account 403 (§11 row 5, the generic `HTTP_ERROR`) is read as an
+   * ordinary denial and **only** conceals — no sign-out happens on that path,
+   * which is a session-layer gap raised upward rather than patched here.
+   *
+   * An area that can name a refusal which is about neither the object nor the
+   * account says so here, and returning `false` skips the burial only: the
+   * error is still published and the write is still refused. Fails closed —
+   * anything the caller does not recognise keeps the concealment.
    *
    * **A second guard, as of Leonardo's write-403 ruling.** The one refusal this
    * was built for, W6's `APPROVAL_REQUIRES_HUMAN_SESSION`, is now answered by
@@ -2244,44 +2262,80 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
    * and a notice may not be left claiming a re-read is in flight because one of
    * the keys came back 503.
    *
-   * `true` means *every* read that was asked answered with records — which is
-   * the only thing that entitles the refusal notice to say the controls beside
-   * it are current. Settling is not answering, so three things make it `false`,
-   * and each one leaves the screen drawing the `allowed_actions` the refused
-   * press was made under:
+   * `true` means every read this invalidation actually re-asked **came back
+   * with records** — which is the only thing that entitles the refusal notice to
+   * say the controls beside it are current. Settling is not answering, so the
+   * answer is read as evidence of the reads themselves rather than off the
+   * aggregate promise, which resolves for several things that are not an answer:
    *
-   * - a read that failed. `throwOnError` is what surfaces that at all:
+   * - a read that **failed**. `throwOnError` is what surfaces that at all:
    *   `refetchQueries` swallows every individual failure by default
    *   (`promise.catch(noop)`), so the aggregate promise resolved identically
    *   whether the record came back or every key answered 503 — which is exactly
    *   the claim this function was asked for and could not make.
+   * - a read that was **abandoned**. query-core cancels a fetch whose last
+   *   observer goes with `revert: true` when the query function consumed
+   *   `signal` (`removeObserver`), and `Query.fetch` *resolves* such a fetch with
+   *   the restored data rather than rejecting it — so leaving the record, or
+   *   walking to a sibling one, while the re-read was in flight settled the
+   *   invalidation with the cache untouched and nothing asked a second time. The
+   *   abandoned query is also no longer *active*, and `[].every(…)` is `true`,
+   *   so reading the answer off the list of readers that are left turned
+   *   "nothing came back" into "everything came back".
    * - a read the browser **paused**, offline. query-core returns
    *   `Promise.resolve()` for a fetch that was paused at the start
    *   (`isPaused ? Promise.resolve() : promise`), so an offline re-read resolves
-   *   without a request having left at all. Read after the settle, because
-   *   `fetchStatus` is still `"paused"` until the connection returns.
-   * - no keys. A write that names no reads sets off no re-read, and "the record
-   *   has been re-read" is a claim about a request that was never made.
+   *   without a request having left at all. It writes no data, so the freshness
+   *   test below answers it without naming `fetchStatus` — and keeps answering
+   *   it after a resume, where the same read did eventually come back.
+   * - **nothing to re-ask.** A write names the whole family of reads its change
+   *   could have moved, and most of those keys have no reader on the screen the
+   *   press was made from: `refetchQueries` sends a request for the *active*
+   *   entries alone, so a key nobody is reading is evidence of nothing either
+   *   way — it is neither an answer nor a failure, and a re-read in which every
+   *   key was like that is a claim about a request that was never made.
    *
-   * Failing closed in all three is deliberate: the notice's other sentence only
+   * So each key is judged on the readers it had **when the ask went out**: they
+   * have to still be on screen and holding data this invalidation put there.
+   * Failing closed is deliberate throughout — the notice's other sentence only
    * says the controls *may* still change, which stays true however the re-read
    * ended.
    */
   const refetch = useCallback(
     (keys: readonly (readonly unknown[])[]): Promise<boolean> => {
+      const cache = client.getQueryCache();
       const asked = keys.map((key) => {
         const queryKey = [...scope, ...key];
+        /* The readers this key has on screen as the ask goes out — which is
+           exactly the set query-core is about to re-ask — and what each of them
+           is holding. `dataUpdateCount` moves only when data is written, and a
+           cancelled fetch restores the state captured at fetch start, count
+           included, so an abandoned read cannot leave evidence behind. */
+        const reading = cache
+          .findAll({ queryKey, type: "active" })
+          .map((entry) => ({ entry, held: entry.state.dataUpdateCount }));
         return client
           .invalidateQueries({ queryKey }, { throwOnError: true })
-          .then(() =>
-            client
-              .getQueryCache()
-              .findAll({ queryKey, type: "active" })
-              .every((query) => query.state.fetchStatus !== "paused"),
-          )
-          .catch(() => false);
+          .then((): ReadEvidence => {
+            if (reading.length === 0) return "unread";
+            /* Matched by hash, not by count: a reader that went and a newcomer
+               under the same key prefix are the same *number* of readers.
+               Walking from document 41 to 42 is exactly that — the invalidated
+               key is the project's, 41's read is abandoned and 42's answers —
+               and 41 is the record the notice is about. */
+            const live = new Set(cache.findAll({ queryKey, type: "active" }).map((entry) => entry.queryHash));
+            return reading.every(
+              ({ entry, held }) =>
+                live.has(entry.queryHash) && entry.state.status === "success" && entry.state.dataUpdateCount > held,
+            )
+              ? "answered"
+              : "lost";
+          })
+          .catch((): ReadEvidence => "lost");
       });
-      return Promise.all(asked).then((answers) => answers.length > 0 && answers.every(Boolean));
+      return Promise.all(asked).then(
+        (answers) => answers.every((answer) => answer !== "lost") && answers.includes("answered"),
+      );
     },
     // The scope members are the visitor identity; spreading them keeps the
     // callback honest when a session change rewrites the scope.

@@ -756,9 +756,13 @@ describe("G10 — a reviews decision shows nothing of the row before it", () => 
     const user = userEvent.setup();
     answerGet = projectReads;
     mount(<ReviewsQueue />, "/reviews");
-    await screen.findByText("Weekly summary export");
-
-    await user.click(screen.getByRole("button", { name: /Weekly summary export/ }));
+    /* The row, by the control this case is about to press — not by its text. The
+       queue selects its first review for a wide shell (`offerFirst`), so once
+       that effect has committed the title is on screen *twice*: the row and the
+       selected-review panel's own heading. `findByText` resolved only while the
+       first poll happened to land between the list's render and that commit,
+       which under a loaded two-worker gate it does not. */
+    await user.click(await screen.findByRole("button", { name: /Weekly summary export/ }));
     const panel = screen.getByRole("region", { name: "Selected review" });
     await user.click(within(panel).getByRole("button", { name: /Accept/ }));
     await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Accept" }));

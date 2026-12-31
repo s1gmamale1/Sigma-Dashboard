@@ -120,7 +120,7 @@ let historyAnswer = revisionList();
  * read the refusal set off is still in flight. Installed only after the first
  * read has answered, or the screen would never render at all.
  */
-let heldRead: { gate: Promise<void>; release: () => void } | null = null;
+let heldRead: { gate: Promise<void>; release: () => void; documentId: number } | null = null;
 /**
  * How the record read answers once a case has rewritten it.
  *
@@ -136,12 +136,19 @@ let recordAnswer: (() => Response) | null = null;
 const readUnavailable = () =>
   json(503, { data: null, meta: {}, error: { code: "HTTP_ERROR", message: "Service unavailable" } });
 
-function holdTheRead() {
+/**
+ * Hold one document's record read open.
+ *
+ * Scoped to a single id, because the sibling-record case needs document 42 to
+ * answer while 41's re-read is still in flight — that is what makes it a
+ * question about *which* read came back rather than about a slow screen.
+ */
+function holdTheRead(documentId = DOCUMENT) {
   let release = () => {};
   const gate = new Promise<void>((resolve) => {
     release = () => resolve();
   });
-  heldRead = { gate, release };
+  heldRead = { gate, release, documentId };
 }
 
 const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -152,7 +159,7 @@ const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => 
   if (method !== "GET") return writeAnswer();
   if (/\/projects\/\d+\/documents\/\d+\/revisions$/.test(path)) return json(200, envelope(historyAnswer));
   if (/\/projects\/\d+\/documents\/\d+$/.test(path)) {
-    if (heldRead) await heldRead.gate;
+    if (heldRead && heldRead.documentId === Number(path.slice(path.lastIndexOf("/") + 1))) await heldRead.gate;
     if (recordAnswer) return recordAnswer();
     const record = documentRead();
     return json(200, envelope(record, documentMeta()), { ETag: `"${record.version}"` });
@@ -211,7 +218,7 @@ afterEach(async () => {
 
 function mount(node: React.ReactNode, entry: string) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-  const view = render(
+  const tree = (inner: React.ReactNode) => (
     <QueryClientProvider client={client}>
       <AuthProvider>
         <MemoryRouter initialEntries={[entry]}>
@@ -219,12 +226,20 @@ function mount(node: React.ReactNode, entry: string) {
               screen, which is what makes "the screen the person is on" true
               whichever screen that is. */}
           <OutlivedWriteNotices />
-          {node}
+          {inner}
         </MemoryRouter>
       </AuthProvider>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
-  return { ...view, client };
+  const view = render(tree(node));
+  /**
+   * The person leaves the record, and the shell stays — which is the one thing
+   * a `view.unmount()` could not express: the notice region is above the screen,
+   * so it outlives it, and the notice under test is read *after* the record's
+   * reads have lost their last observer.
+   */
+  const leave = () => view.rerender(tree(null));
+  return { ...view, client, leave };
 }
 
 /** Every cache key the burial has written its sentinel over. */
@@ -538,5 +553,132 @@ describe("the refusal notice does not claim a re-read that failed", () => {
     });
     await waitFor(() => expect(countOf(/\/documents\/41$/)).toBeGreaterThan(before));
     expect(item).toHaveTextContent(/could not be re-read/);
+  });
+});
+
+/* ========================================================================== */
+/* 5 — a re-read nobody stayed for is not a re-read                            */
+/* ========================================================================== */
+
+describe("the refusal notice does not claim a re-read that was abandoned", () => {
+  /**
+   * The third way a settled re-read is not an answered one, and the one that
+   * resolves rather than rejecting.
+   *
+   * query-core cancels a fetch whose last observer goes with `revert: true` when
+   * the query function consumed `signal` (`removeObserver`), and `Query.fetch`
+   * **resolves** such a fetch with the restored data instead of rejecting it
+   * (`error.revert` → `return this.state.data`). So leaving the record while the
+   * refusal's re-read was in flight settled the invalidation with the cache
+   * untouched and nothing asked a second time — and the cancelled query is no
+   * longer *active*, so the list the hook read its evidence from was empty.
+   * `[].every(…)` is `true`: "nothing came back" was read as "everything came
+   * back", and the notice told the person the record had been re-read and the
+   * controls were current, having received no answer at all.
+   *
+   * The shell is where the notice lives, so it stays mounted — this is a person
+   * walking off the record, not a tab closing.
+   *
+   * Pinned for **both** statuses, like the wait and the failure above, because
+   * the sentence belongs to the rule rather than to either one.
+   */
+  it.each([
+    ["the generic 404", () => notByYou(), REFUSED],
+    ["§11 row 8's 403", humanSession, "A decision on a revision has to come from a signed-in browser session."],
+  ])("says so when the person leaves the record mid-re-read, for %s", async (_label, answer, sentence) => {
+    const user = userEvent.setup();
+    const { leave } = mount(
+      <DocumentRecord projectId={PROJECT} documentId={DOCUMENT} />,
+      `/projects/${PROJECT}/documents/${DOCUMENT}`,
+    );
+    const dialog = await openApproval(user);
+
+    // The re-read will not answer on its own: this case is about what happens
+    // when nobody is left waiting for it.
+    holdTheRead();
+    writeAnswer = answer;
+    await user.click(within(dialog).getByRole("button", { name: "Record approval" }));
+
+    const item = await shellItem(REVISION_LABEL);
+    expect(item).toHaveTextContent(/being re-read/);
+
+    // The record's reads lose their last observer here, which is what cancels
+    // the one in flight.
+    await act(async () => {
+      leave();
+    });
+
+    await waitFor(() => expect(item).toHaveTextContent(/could not be re-read/));
+    expect(item).not.toHaveTextContent(/has been re-read/);
+    expect(item).not.toHaveTextContent(/being re-read/);
+    // The refusal itself is untouched, and still has nothing to press: a
+    // re-read that was abandoned says nothing about how the write would answer.
+    expect(item).toHaveTextContent(sentence);
+    expect(item).toHaveTextContent(/nothing to try again here/);
+    expect(within(item).queryByRole("button", { name: "Try again" })).toBeNull();
+
+    /* Let the abandoned request go, inside `act`, rather than leaving it for the
+       teardown to settle after the tree has been taken down. */
+    const held = heldRead;
+    heldRead = null;
+    await act(async () => {
+      held?.release();
+    });
+    // And it is still the same sentence: a read that lands with nobody waiting
+    // for it does not retroactively become the re-read this notice is about.
+    expect(item).toHaveTextContent(/could not be re-read/);
+  });
+
+  /**
+   * The same abandonment, one record sideways rather than out of the screen —
+   * and the one that cannot be answered by counting.
+   *
+   * One component serves every `:documentId`, so walking to a sibling is a prop
+   * change: the record read's key moves, the old key's last observer goes with
+   * it, and the re-read the refusal set off is abandoned exactly as above. But
+   * the key the write invalidates is the project's (`document`, 12), so the
+   * sibling's read is a *newcomer under the same prefix* — a reader that went
+   * and a reader that arrived are the same number of readers, and document 42
+   * answering says nothing about document 41, which is the record this notice
+   * names. So only 41's read is held open here; 42's answers normally.
+   *
+   * Only one status, for the reason the offline case gives: by this point the
+   * two refusals are one rule, and the pair above is what pins that.
+   */
+  it("says so when the person walks to a sibling record mid-re-read", async () => {
+    const user = userEvent.setup();
+    const { rerender, client } = mount(
+      <DocumentRecord projectId={PROJECT} documentId={DOCUMENT} />,
+      `/projects/${PROJECT}/documents/${DOCUMENT}`,
+    );
+    const dialog = await openApproval(user);
+
+    holdTheRead(DOCUMENT);
+    writeAnswer = humanSession;
+    await user.click(within(dialog).getByRole("button", { name: "Record approval" }));
+
+    const item = await shellItem(REVISION_LABEL);
+    expect(item).toHaveTextContent(/being re-read/);
+
+    const SIBLING = 42;
+    await act(async () => {
+      rerender(
+        <QueryClientProvider client={client}>
+          <AuthProvider>
+            <MemoryRouter initialEntries={[`/projects/${PROJECT}/documents/${SIBLING}`]}>
+              <OutlivedWriteNotices />
+              <DocumentRecord projectId={PROJECT} documentId={SIBLING} />
+            </MemoryRouter>
+          </AuthProvider>
+        </QueryClientProvider>,
+      );
+    });
+
+    // The sibling's record read answers, under the same key prefix — and the
+    // notice still may not claim the record it names was re-read.
+    await waitFor(() => expect(countOf(/\/documents\/42$/)).toBeGreaterThan(0));
+    await waitFor(() => expect(item).toHaveTextContent(/could not be re-read/));
+    expect(item).not.toHaveTextContent(/has been re-read/);
+    expect(item).toHaveTextContent(HUMAN_SESSION);
   });
 });

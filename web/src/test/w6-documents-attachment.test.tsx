@@ -12,9 +12,11 @@
  *    and a refetch that withdrew the action was never seen.
  * 2. **A refused download is a refusal, not just a message.** A 401, the
  *    password-change 403 and the generic 403/404 each reach the shared delivery
- *    refusal handling: the session is reconciled and this project's records are
- *    buried, exactly as a refused read or a refused write does it. Without that
- *    the records the server had just refused stayed on screen behind the error.
+ *    refusal handling: this project's records are buried, exactly as a refused
+ *    read or a refused write does it, and the session is reconciled for the 401
+ *    alone (the generic 403 — the disabled account among them — conceals and
+ *    nothing more). Without the burial the records the server had just refused
+ *    stayed on screen behind the error.
  * 3. **`title` is counted in characters, as the server counts them** (§11:
  *    1–200 characters). `.length` is UTF-16 code units, so 101 emoji read as
  *    202 and were refused before anything was sent.
