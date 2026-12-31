@@ -593,10 +593,20 @@ function MilestoneDialog({
       open={target !== null}
       title={creating ? "New milestone" : "Edit milestone"}
       busy={pending}
-      onClose={() => { if (!pending) { create.reset(); onClose(); } }}
+      /* Cancel and Escape close the dialog; they do not answer the write.
+       *
+       * Both used to `create.reset()` first, which dropped the create's
+       * outstanding outcome with it — so a create that failed and was then
+       * cancelled said nothing anywhere, while the same create closed by the
+       * compact breakpoint or by a withdrawal reported on the panel notice. A
+       * 5xx leaves the outcome unknown, so that is a milestone that may exist
+       * and nobody was told. The selection is what closes (`onClose`); the
+       * outcome stays until it is answered, retried or navigated away from,
+       * exactly like the card presses on the same panel. */
+      onClose={() => { if (!pending) onClose(); }}
       footer={
         <>
-          <button type="button" className="action action--quiet" aria-disabled={pending ? true : undefined} onClick={() => { if (!pending) { create.reset(); onClose(); } }}>
+          <button type="button" className="action action--quiet" aria-disabled={pending ? true : undefined} onClick={() => { if (!pending) onClose(); }}>
             Cancel
           </button>
           <button

@@ -454,13 +454,18 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
         {/* A refusal can withdraw the action it refused, which closes the dialog
             that was carrying its explanation. The sentence stays, on the panel
             the dialog was opened from — and only while the dialog is not
-            actually on screen (`createOpen`), or it would be said twice. */}
-        <WriteNotice
-          error={createOpen ? null : create.error}
-          onRetry={create.canRetry ? create.retry : undefined}
+            actually on screen (`createOpen`), or it would be said twice.
+
+            Drawn from `outstanding` rather than from `error`, so it **names**
+            what did not land: a bare `WriteNotice` renders no subject line, so
+            this panel reported a failed create as one sentence floating over a
+            table of documents the create had nothing to do with. The create's
+            own target is the collection (`Project 41`, see `targetName`), which
+            is what the archive list beside it has always said. */}
+        <WriteNoticeList
+          outcomes={createOpen ? [] : create.outstanding}
           pending={create.pending}
           readOnly={readOnly}
-          identity={String(projectId)}
           describe={documentMessage}
         />
 
@@ -480,10 +485,14 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
         error={create.error}
         onRetry={create.canRetry ? create.retry : undefined}
         readOnly={readOnly}
-        onClose={() => {
-          create.reset();
-          setCreating(false);
-        }}
+        /* Cancel and Escape close the dialog; they do not answer the create.
+           This used to `create.reset()` first, which dropped the outstanding
+           outcome with the error — so a create that failed and was then
+           cancelled said nothing anywhere, while the same create closed by a
+           withdrawn `document.create` reported on the panel notice above. §11's
+           "the document was busy" is an *unknown* outcome: the document may
+           exist, and the bytes were already sent. */
+        onClose={() => setCreating(false)}
         onSubmit={(body) => void create.submit(body)}
       />
     </section>

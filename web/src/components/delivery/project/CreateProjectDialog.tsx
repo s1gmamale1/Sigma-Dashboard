@@ -81,10 +81,21 @@ export function CreateProjectDialog({ open, action, onClose }: CreateProjectDial
       title="New project"
       description="The short name appears in links and cannot be changed later."
       busy={create.pending}
-      onClose={() => { if (!create.pending) { create.reset(); onClose(); } }}
+      /* Cancel and Escape close the dialog; they do not answer the create.
+       *
+       * Both used to `create.reset()` first, which dropped the outstanding
+       * outcome with the error — so a create that failed and was then cancelled
+       * said nothing anywhere, while the same create closed by the compact
+       * breakpoint or by a withdrawn `project.create` reported on the panel
+       * notice below. A 5xx leaves the outcome unknown, and an unknown create
+       * is the one answer a person most needs: the project may exist. The
+       * fields are kept too — they always were, since nothing clears them short
+       * of a create that landed — so re-opening shows the same draft under the
+       * same explanation. */
+      onClose={() => { if (!create.pending) onClose(); }}
       footer={
         <>
-          <button type="button" className="action action--quiet" aria-disabled={create.pending ? true : undefined} onClick={() => { if (!create.pending) { create.reset(); onClose(); } }}>
+          <button type="button" className="action action--quiet" aria-disabled={create.pending ? true : undefined} onClick={() => { if (!create.pending) onClose(); }}>
             Cancel
           </button>
           <button type="button" className="action" aria-disabled={create.pending ? true : undefined} onClick={submit}>

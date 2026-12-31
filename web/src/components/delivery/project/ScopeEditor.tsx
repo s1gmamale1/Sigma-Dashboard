@@ -340,10 +340,23 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
         }
         description="The reason is recorded in the scope history."
         busy={pending}
-        onClose={() => { if (!pending) { baseline.reset(); scopeTask.reset(); closeDialog(); } }}
+        /* Cancel and Escape close the dialog; they do not answer either write.
+         *
+         * Both used to `reset()` *both* hooks first, which dropped the
+         * outstanding outcome along with the error — so a scope change or a
+         * baseline that failed and was then cancelled said nothing anywhere,
+         * while the same failure closed by the compact breakpoint or by a
+         * withdrawal reported on the panel notice below. A 5xx leaves the
+         * outcome unknown, so that is a committed task, or a baseline every
+         * later "scope changed by" is measured against, that may exist with
+         * nobody told. Clearing the intent is enough: it leaves the key member
+         * `null`, read as *unchanged*, so the outcome keeps its name and its
+         * ordinal and `WriteNoticeList` above draws it. Opening another row is
+         * what ends it, which is `taskIdentity`'s job and G5's contract. */
+        onClose={() => { if (!pending) closeDialog(); }}
         footer={
           <>
-            <button type="button" className="action action--quiet" aria-disabled={pending ? true : undefined} onClick={() => { if (!pending) { baseline.reset(); scopeTask.reset(); closeDialog(); } }}>
+            <button type="button" className="action action--quiet" aria-disabled={pending ? true : undefined} onClick={() => { if (!pending) closeDialog(); }}>
               Cancel
             </button>
             <button type="button" className="action" aria-disabled={pending ? true : undefined} onClick={submit}>
