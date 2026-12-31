@@ -27,12 +27,40 @@ And where an arm claims one lane was *held back* by another's lock, the held sta
 issued while the other is parked and proved still uncommitted before the park is released,
 because releasing first makes "it landed afterwards" indistinguishable from the scheduler
 having simply run it later.
+
+**Contention is observed from the engine, and the observation is falsifiable.** A
+checkpoint saying "the competing statement was issued" plus "it had not committed yet"
+is necessary and *not sufficient*: a lane that never dispatched its SQL produces exactly
+the same two records, which is the round-3 review's Important #1. So every arm that
+claims one transaction was *blocked by* another now asks the engine:
+
+- **PostgreSQL 17** — the blocked backend names itself with
+  `set_config('application_name', …, true)` (unique per test), and a *third* connection
+  polls `pg_stat_activity`, under a bounded timeout, until that backend shows
+  `wait_event_type = 'Lock'` **and** `pg_blocking_pids(pid)` contains the holder's
+  `pg_backend_pid()`. Only then is the holder released, so the wait is a fact the server
+  reported while the holder still held the lock.
+- **SQLite** — there are no per-row locks and no `pg_stat_activity`, so the engine's
+  answer is `SQLITE_BUSY`: a *second* `sqlite3` connection on the same file attempts
+  `BEGIN IMMEDIATE` with `timeout=0` while the lane is parked. "database is locked" is
+  the engine saying another transaction holds RESERVED. Deferred would be the wrong
+  probe — it takes SHARED first and deadlocks against a committing writer instead of
+  reporting busy.
+
+Each race carries a **negative control** (`..._negative_control`) that removes the
+serialization with a *test-only* switch — `LaneHooks(remove_locks=True)` replaces
+`lock_users`/`lock_project` with no-ops for the hooked lanes, or the lane is parked
+before it takes any write lock where an engine-wide lock cannot be removed at all — and
+asserts the probe **fails** to observe contention. Production code is untouched: the
+switch lives in this module. A proof that cannot fail is not a proof.
 """
 
 from __future__ import annotations
 
+import sqlite3
 import threading
 import time
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import event, func, select, text
@@ -84,28 +112,55 @@ class CheckpointLog:
     """`(lane, event, monotonic_ns)`, mutex-protected. Every assertion reads this."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        #: A `Condition`, not a bare `Lock`, so `await_event` can block on a checkpoint
+        #: instead of sleeping until one is probably there.
+        self._cond = threading.Condition()
         self.entries: list[tuple[str, str, int]] = []
 
     def record(self, lane: str, event: str) -> None:
-        with self._lock:
+        with self._cond:
             self.entries.append((lane, event, time.monotonic_ns()))
+            self._cond.notify_all()
 
     def events(self, lane: str) -> list[str]:
-        with self._lock:
+        with self._cond:
             return [event for name, event, _ in self.entries if name == lane]
 
     def order(self, event: str) -> list[str]:
-        with self._lock:
+        with self._cond:
             return [name for name, candidate, _ in self.entries if candidate == event]
 
     def finished(self) -> dict[str, str]:
-        with self._lock:
+        with self._cond:
             return {
                 name: event.partition("(")[2].rstrip(")")
                 for name, event, _ in self.entries
                 if event.startswith("lane.finished")
             }
+
+    def await_event(self, lane: str, event: str, *, timeout: float, prefix: bool = False) -> bool:
+        """Block until `(lane, event)` is recorded; return whether it arrived.
+
+        Bounded, and the timeout is *returned* rather than slept through — the caller
+        records it as evidence and asserts on it, so a lane that never reached the
+        checkpoint fails loudly instead of being waited out. `prefix=True` matches
+        `lane.finished(...)`, whose status is part of the event name.
+        """
+
+        def present() -> bool:
+            return any(
+                name == lane and (found.startswith(event) if prefix else found == event)
+                for name, found, _ in self.entries
+            )
+
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while not present():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(remaining)
+            return True
 
 
 @pytest.fixture
@@ -302,9 +357,10 @@ class LaneHooks:
     """
 
     #: Where the barrier sits. `pre_lock` is before `lock_users` (position 1, which every
-    #: engine reaches); `post_perform` is inside `lock_credential` (position 4, after
-    #: `perform` and while positions 1-3 are still held).
-    POSITIONS = ("pre_lock", "post_perform")
+    #: engine reaches); `post_lock` is after `lock_project` (position 2, so the lane holds
+    #: the project row and has run nothing of `perform`); `post_perform` is inside
+    #: `lock_credential` (position 4, after `perform` and while positions 1-3 are held).
+    POSITIONS = ("pre_lock", "post_lock", "post_perform")
 
     def __init__(
         self,
@@ -313,6 +369,8 @@ class LaneHooks:
         position: str,
         *,
         gate: threading.Event | None = None,
+        park_lanes: tuple[str, ...] | None = None,
+        remove_locks: bool = False,
     ) -> None:
         assert position in self.POSITIONS, position
         self.log = log
@@ -323,10 +381,30 @@ class LaneHooks:
         #: provably in flight before the write is allowed to commit, which is the
         #: difference between "the revocation landed afterwards" and "the lock held it".
         self.gate = gate
+        #: Which lanes park at `position`. `None` parks every hooked lane (the symmetric
+        #: races); a holder/waiter race parks only the holder, so the waiter is free to
+        #: run into the holder's lock and be *seen* waiting on it.
+        self.park_lanes = park_lanes
+        #: **Test-only** falsifying switch (§12.2 negative controls): skip the runner's
+        #: `lock_users`/`lock_project` statements for hooked lanes, so the serialization
+        #: this file claims to prove is genuinely absent and the probe must fail to
+        #: observe it. Nothing in `backend/app` changes — this is a monkeypatch in the
+        #: test process, and lanes without the test header are never affected.
+        self.remove_locks = remove_locks
+        #: Unique per test: a stale `application_name` from an earlier test (or another
+        #: worker's cluster) must never be mistaken for this test's backend.
+        self.tag = uuid4().hex[:12]
         self.lanes: dict[int, str] = {}
+        #: Per lane, filled in on PostgreSQL by `_identify`.
+        self.app_names: dict[str, str] = {}
+        self.pids: dict[str, int] = {}
 
     def lane(self) -> str | None:
         return self.lanes.get(threading.get_ident())
+
+    def app_name(self, lane: str) -> str:
+        """The `application_name` this lane's backend answers to in `pg_stat_activity`."""
+        return f"w6-race-{lane}-{self.tag}"
 
     #: Set by `install` so the fixture can take the global `Session` listeners off
     #: again: a leaked listener would record checkpoints for every later test.
@@ -335,6 +413,7 @@ class LaneHooks:
     def install(self, monkeypatch) -> None:
         real_run_write = documents_routes.run_write
         real_lock_users = concurrency.lock_users
+        real_lock_project = concurrency.lock_project
         real_lock_credential = concurrency.lock_credential
 
         def hooked_run_write(**kwargs):
@@ -346,13 +425,32 @@ class LaneHooks:
         def hooked_lock_users(db, user_ids, *, mode="share"):
             lane = self.lane()
             if lane is not None:
+                self._identify(db, lane)
                 self.log.record(lane, "auth.read_rolled_back")
                 if self.position == "pre_lock":
                     self._park(lane)
-            result = real_lock_users(db, user_ids, mode=mode)
+            if lane is not None and self.remove_locks:
+                self.log.record(lane, "write.locks_removed")
+            else:
+                real_lock_users(db, user_ids, mode=mode)
             if lane is not None:
                 self.log.record(lane, "write.locks_acquired")
-            return result
+
+        def hooked_lock_project(db, project_id, *, missing_ok=False):
+            lane = self.lane()
+            if lane is not None and self.remove_locks:
+                # The project row is never touched, so two writes in the project are no
+                # longer serialized by it. `True` is what a successful real lock returns;
+                # every control runs against a project that exists.
+                self.log.record(lane, "write.project_lock_removed")
+                locked = True
+            else:
+                locked = real_lock_project(db, project_id, missing_ok=missing_ok)
+            if lane is not None:
+                self.log.record(lane, "write.project_locked")
+                if self.position == "post_lock":
+                    self._park(lane)
+            return locked
 
         def hooked_lock_credential(db, credential):
             lane = self.lane()
@@ -364,6 +462,7 @@ class LaneHooks:
 
         monkeypatch.setattr(documents_routes, "run_write", hooked_run_write)
         monkeypatch.setattr(concurrency, "lock_users", hooked_lock_users)
+        monkeypatch.setattr(concurrency, "lock_project", hooked_lock_project)
         monkeypatch.setattr(concurrency, "lock_credential", hooked_lock_credential)
 
         def before_commit(session):
@@ -404,9 +503,32 @@ class LaneHooks:
             event.remove(Session, "after_flush", after_flush)
             self._listener = None
 
+    def _identify(self, db, lane: str) -> None:
+        """Name this lane's backend and record its pid, so a **third** connection can find
+        it in `pg_stat_activity` and cross-check `pg_blocking_pids`.
+
+        `SET` takes no bind parameters, so the name goes through
+        `set_config(name, value, is_local)` with `is_local = true`: the name then belongs
+        to *this* transaction and cannot ride a pooled connection into a later test.
+
+        PostgreSQL only. SQLite has no such catalogue, and a statement here would also
+        stop `lock_users`' no-op `UPDATE` from being the write transaction's **first**
+        statement, which is the whole of position 1 on that engine.
+        """
+        if db.get_bind().dialect.name != "postgresql":
+            return
+        name = self.app_name(lane)
+        db.execute(text("SELECT set_config('application_name', :name, true)"), {"name": name})
+        self.app_names[lane] = name
+        # `setdefault`: a contention retry re-enters this hook on the same connection, so
+        # the pid is unchanged, but the transaction-local name has to be re-applied.
+        self.pids.setdefault(lane, int(db.scalar(text("SELECT pg_backend_pid()"))))
+
     def _park(self, lane: str) -> None:
         """One wait per lane: a contention retry re-enters the hook, and a second wait
         would deadlock against a barrier nobody else is going to enter."""
+        if self.park_lanes is not None and lane not in self.park_lanes:
+            return
         if "barrier.entered" in self.log.events(lane):
             return
         self.log.record(lane, "barrier.entered")
@@ -426,8 +548,17 @@ def lane_hooks(monkeypatch):
         position: str,
         *,
         gate: threading.Event | None = None,
+        park_lanes: tuple[str, ...] | None = None,
+        remove_locks: bool = False,
     ) -> LaneHooks:
-        hooks = LaneHooks(log, barrier, position, gate=gate)
+        hooks = LaneHooks(
+            log,
+            barrier,
+            position,
+            gate=gate,
+            park_lanes=park_lanes,
+            remove_locks=remove_locks,
+        )
         hooks.install(monkeypatch)
         built.append(hooks)
         return hooks
@@ -462,15 +593,220 @@ def _join(threads, log: CheckpointLog, barrier: threading.Barrier) -> None:
         barrier.abort()
 
 
-def _assert_lanes_clean(log: CheckpointLog, results: dict, lanes: tuple[str, ...]) -> dict:
-    """§12.2's four failure conditions, checked before any arm-specific assertion."""
+def _assert_lanes_clean(
+    log: CheckpointLog,
+    results: dict,
+    lanes: tuple[str, ...],
+    *,
+    parked: tuple[str, ...] | None = None,
+) -> dict:
+    """§12.2's four failure conditions, checked before any arm-specific assertion.
+
+    `parked` names the lanes that were supposed to meet the barrier; in a holder/waiter
+    race only the holder does, because the waiter's job is to run into the holder's lock.
+    """
+    parked = lanes if parked is None else parked
     finished = log.finished()
     assert set(finished) == set(lanes), finished
     for lane in lanes:
         assert not isinstance(results.get(lane), BaseException), results.get(lane)
         assert "BrokenBarrierError" not in finished[lane], finished
-        assert "barrier.entered" in log.events(lane), log.events(lane)
+        if lane in parked:
+            assert "barrier.entered" in log.events(lane), log.events(lane)
     return finished
+
+
+# --------------------------------------------------------------------------- #
+# Engine-observed contention: ask the server, do not infer it from checkpoints
+# --------------------------------------------------------------------------- #
+
+#: How long the `pg_stat_activity` poll waits for the blocked backend to show up.
+LOCK_WAIT_TIMEOUT = 5.0
+#: The same poll in a negative control, where the point is that it finds nothing. Shorter
+#: on purpose — the control also asserts the competing statement *committed* inside the
+#: window, which is the independent half of "it was never blocked".
+CONTROL_LOCK_WAIT_TIMEOUT = 2.0
+#: Poll interval. Not a synchronization sleep: `pg_stat_activity` publishes no event to
+#: wait on, so the only way to read it is to read it again. Every *decision* this file
+#: makes is still taken from the row the server returned, never from elapsed time.
+LOCK_WAIT_POLL_INTERVAL = 0.02
+
+_ACTIVITY = text(
+    "SELECT pid, state, wait_event_type, wait_event, pg_blocking_pids(pid) AS blockers, "
+    "left(query, 120) AS query "
+    "FROM pg_stat_activity WHERE application_name = :name"
+)
+
+
+def _engine(factory):
+    with factory() as db:
+        return db.get_bind()
+
+
+def _await_lock_wait(
+    factory,
+    *,
+    application_name: str,
+    holder_pid: int | None,
+    timeout: float = LOCK_WAIT_TIMEOUT,
+) -> tuple[dict | None, list[dict]]:
+    """Poll `pg_stat_activity` until `application_name`'s backend waits on a **lock** held
+    by `holder_pid`. Returns `(observed row | None, the samples taken)`.
+
+    A *third* connection: the holder is parked and the waiter is blocked, so neither of
+    them can answer this. The two predicates are both required — `wait_event_type` alone
+    says "waiting on some lock", and `pg_blocking_pids` is what ties the wait to *this*
+    test's holder rather than to anything else on the cluster.
+
+    Each poll ends its own transaction. `pg_stat_activity` is snapshotted per transaction
+    (`stats_fetch_consistency`), so re-running the query inside one transaction would
+    return the first reading forever and the poll could never see the wait begin.
+    """
+    if holder_pid is None:
+        return None, []
+    deadline = time.monotonic() + timeout
+    samples: list[dict] = []
+    with _engine(factory).connect() as probe:
+        while True:
+            rows = probe.execute(_ACTIVITY, {"name": application_name}).mappings().all()
+            probe.rollback()  # New transaction per poll; see the docstring.
+            for row in rows:
+                sample = dict(row)
+                samples.append(sample)
+                if sample["wait_event_type"] == "Lock" and holder_pid in (
+                    sample["blockers"] or []
+                ):
+                    return sample, samples
+            if time.monotonic() >= deadline:
+                return None, samples
+            time.sleep(LOCK_WAIT_POLL_INTERVAL)
+
+
+def _sqlite_write_lock_probe(factory) -> str:
+    """Can a **second** connection take SQLite's write lock right now? The engine answers.
+
+    `BEGIN IMMEDIATE` with `timeout=0` asks for RESERVED and refuses to busy-wait, so
+    `SQLITE_BUSY` ("database is locked") is the engine stating that another transaction
+    already holds it. A *deferred* `BEGIN` would be the wrong probe: it takes SHARED
+    first and then deadlocks against a writer that needs EXCLUSIVE to commit, which
+    reports busy for a reason that has nothing to do with the lane under test.
+    """
+    path = _engine(factory).url.database
+    assert path, "file_env must be file-backed for a second connection to contend"
+    connection = sqlite3.connect(path, timeout=0)
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError as exc:
+        return f"sqlite_busy({exc})"
+    else:
+        connection.rollback()
+        return "acquired"
+    finally:
+        connection.close()
+
+
+def _assert_contention_observed(evidence: dict) -> None:
+    """The engine reported the wait **while the holder was still parked**."""
+    if evidence["dialect"] == "postgresql":
+        observed = evidence.get("pg_lock_wait")
+        assert observed is not None, evidence
+        assert observed["wait_event_type"] == "Lock", evidence
+        assert evidence["holder_pid"] in (observed["blockers"] or []), evidence
+    else:
+        assert str(evidence.get("sqlite_probe", "")).startswith("sqlite_busy"), evidence
+
+
+def _assert_contention_not_observed(evidence: dict) -> None:
+    """The falsifying half: with the serialization removed, the probe finds nothing."""
+    if evidence["dialect"] == "postgresql":
+        assert evidence.get("pg_lock_wait") is None, evidence
+    else:
+        assert evidence.get("sqlite_probe") == "acquired", evidence
+
+
+def _run_observed_race(
+    *,
+    factory,
+    hooks: LaneHooks,
+    log: CheckpointLog,
+    barrier: threading.Barrier,
+    gate: threading.Event,
+    holder: str,
+    waiter: str,
+    holder_call,
+    waiter_call,
+    lock_wait_timeout: float = LOCK_WAIT_TIMEOUT,
+    wait_for_waiter_finish: bool = False,
+) -> tuple[dict, dict]:
+    """Two concurrent writers, with the engine asked whether the second really waited.
+
+    1. The holder starts and parks at `hooks.position`, holding whatever the runner has
+       taken by then. This thread is the barrier's **second party**, so the park is a
+       handshake rather than a guess.
+    2. **On SQLite the probe is taken here, before the waiter exists** — that engine has
+       one write lock, so a probe taken while the waiter is also writing could not say
+       whose transaction it hit.
+    3. The waiter starts and is allowed to reach its first locking statement
+       (`auth.read_rolled_back` is recorded by the hook *before* the real lock, so this
+       wait cannot be satisfied by the lock having already been taken).
+    4. **On PostgreSQL the probe is the `pg_stat_activity` poll**, cross-checked against
+       the holder's `pg_backend_pid()`.
+    5. Only then is the holder released.
+
+    `wait_for_waiter_finish` is for the **controls**: with the serialization removed the
+    waiter is expected to run straight through, so the holder is kept parked until it has
+    finished. That makes the control's outcome deterministic (the waiter wins, the holder
+    answers 412 off its own CAS) instead of two unserialized lanes racing for real.
+
+    Returns `(results, evidence)` and asserts nothing about either, so the same driver
+    serves a proof and its falsifying control.
+    """
+    dialect = _dialect(factory)
+    results: dict[str, object] = {}
+    evidence: dict[str, object] = {"dialect": dialect}
+    started: list[threading.Thread] = []
+    holder_thread = threading.Thread(
+        target=_run_lane, args=(log, results, holder, holder_call), daemon=True
+    )
+    waiter_thread = threading.Thread(
+        target=_run_lane, args=(log, results, waiter, waiter_call), daemon=True
+    )
+    try:
+        holder_thread.start()
+        started.append(holder_thread)
+        try:
+            barrier.wait(timeout=BARRIER_TIMEOUT)
+        except threading.BrokenBarrierError:
+            evidence["barrier"] = "broken"
+        if dialect == "sqlite":
+            evidence["sqlite_probe"] = _sqlite_write_lock_probe(factory)
+        waiter_thread.start()
+        started.append(waiter_thread)
+        evidence["waiter_reached_locks"] = log.await_event(
+            waiter, "auth.read_rolled_back", timeout=BARRIER_TIMEOUT
+        )
+        if dialect == "postgresql":
+            evidence["holder_pid"] = hooks.pids.get(holder)
+            observed, samples = _await_lock_wait(
+                factory,
+                application_name=hooks.app_name(waiter),
+                holder_pid=hooks.pids.get(holder),
+                timeout=lock_wait_timeout,
+            )
+            evidence["pg_lock_wait"] = observed
+            evidence["pg_samples"] = samples[-4:]
+        if wait_for_waiter_finish:
+            evidence["waiter_finished_while_held"] = log.await_event(
+                waiter, "lane.finished", timeout=JOIN_TIMEOUT, prefix=True
+            )
+    finally:
+        # Cleanup, never a result: releasing the holder is what lets a failing arm end.
+        gate.set()
+        barrier.abort()
+    for thread in started:
+        thread.join(timeout=JOIN_TIMEOUT)
+        assert not thread.is_alive(), "a lane never finished"
+    return results, evidence
 
 
 def _flushed(log: CheckpointLog, lane: str) -> set[str]:
@@ -766,32 +1102,59 @@ BLOCKED_PROBE_SECONDS = 0.6
 
 
 def _blocking_revocation(
-    factory, kind: str, *, pid: int, uid: int, log: CheckpointLog, issued, committed
+    factory,
+    kind: str,
+    *,
+    pid: int,
+    uid: int,
+    log: CheckpointLog,
+    issued,
+    committed,
+    app_name: str,
 ) -> None:
     """Issue the revoking statements from a second connection and record both moments.
 
     Round 2 released the parked write *first* and only then issued this SQL, so "the
     revocation landed after the write" was equally consistent with the scheduler simply
     running it later — the review's I9 finding. It is now issued **while the write is
-    parked and holding positions 1-3**, and the caller proves it is still uncommitted
-    before releasing the write.
+    parked and holding positions 1-3**, and the caller proves from the engine that it is
+    stuck there before releasing the write.
+
+    **`revoke.sql_issued` is recorded where the statement is actually dispatched**, which
+    round 3 found it was not: it used to fire before the `BEGIN IMMEDIATE`/`UPDATE` on
+    every engine, so a lane that delayed its dispatch produced an identical log. On
+    PostgreSQL this backend first names itself (`set_config`, which touches no row the
+    write holds and therefore cannot block) and the event is recorded immediately before
+    the first blocking statement, so the caller's `pg_stat_activity` poll is looking at a
+    statement that is provably in flight.
 
     On SQLite the first act has to be `BEGIN IMMEDIATE`, not the `UPDATE` itself: a
     deferred transaction takes SHARED to read before it asks for RESERVED, while a writer
     trying to `COMMIT` needs EXCLUSIVE — each then holds what the other wants and SQLite
     answers both with `SQLITE_BUSY` instead of queueing. `BEGIN IMMEDIATE` releases SHARED
     on a failed attempt and holds nothing while it retries, so this genuinely queues
-    behind the write. On PostgreSQL the `UPDATE` blocks on the row lock directly and holds
-    nothing the write needs, so no such care is required.
+    behind the write. That statement *is* the blocking one, so `issued` is necessarily set
+    before it — which is exactly why SQLite's contention evidence is the caller's
+    independent `BEGIN IMMEDIATE` probe (`_sqlite_write_lock_probe`) and never this event.
     """
     statements, _status = REVOCATIONS[kind]
     with factory() as rival:
         connection = rival.connection()  # The pool checkout, before the blocking act.
         dialect = rival.get_bind().dialect.name
-        log.record("revoke", "revoke.sql_issued")
-        issued.set()
-        if dialect == "sqlite" and not connection.connection.driver_connection.in_transaction:
+        if dialect == "postgresql":
+            rival.execute(
+                text("SELECT set_config('application_name', :name, true)"), {"name": app_name}
+            )
+            log.record("revoke", "revoke.named")
+        elif not connection.connection.driver_connection.in_transaction:
+            # `BEGIN IMMEDIATE` *is* the blocking statement here, so the signal has to
+            # precede it; the engine evidence on this dialect is the caller's own probe.
+            log.record("revoke", "revoke.sql_issued")
+            issued.set()
             connection.exec_driver_sql("BEGIN IMMEDIATE")
+        if not issued.is_set():
+            log.record("revoke", "revoke.sql_issued")
+            issued.set()
         for statement in statements:
             rival.execute(
                 text(statement), {"now": utc_now(), "uid": uid, "pid": pid, "off": False}
@@ -928,6 +1291,15 @@ def test_s12_2_5b_a_late_revocation_is_serialized_behind_the_write(
     cannot be the scheduler having simply run it later, which is what releasing the write
     first could never rule out.
 
+    **And the engine is asked (round-3 I1).** Those two records are still not proof: a
+    revoking lane that simply delayed its dispatch logs the same pair, which is how a
+    reviewer passed this arm with the SQL held back. So on PostgreSQL 17 the revoking
+    backend names itself and a third connection polls `pg_stat_activity` until it shows
+    `wait_event_type = 'Lock'` with this write's `pg_backend_pid()` in
+    `pg_blocking_pids(pid)` — and only then is the write released. On SQLite the engine's
+    answer is `SQLITE_BUSY` from a second connection's `BEGIN IMMEDIATE`, taken while the
+    write is parked and before the rival connection exists.
+
     On PostgreSQL the logout arm is the one exception §12.2 spells out — `auth_sessions`
     is held by nothing in positions 1-3 — so the expectation is asserted **by dialect**
     and a silent SQLite fallback cannot pass as the PostgreSQL case.
@@ -945,8 +1317,9 @@ def test_s12_2_5b_a_late_revocation_is_serialized_behind_the_write(
     log = CheckpointLog()
     barrier = threading.Barrier(2)
     gate = threading.Event()
-    lane_hooks(log, barrier, "post_perform", gate=gate)
+    hooks = lane_hooks(log, barrier, "post_perform", gate=gate)
     results: dict[str, object] = {}
+    evidence: dict[str, object] = {"dialect": dialect}
 
     # **Which side of the gate the revocation sits on is the engine's answer, not a
     # convenience.** Where the locks serialize it, the revoking statement is issued while
@@ -968,6 +1341,13 @@ def test_s12_2_5b_a_late_revocation_is_serialized_behind_the_write(
             gate.set()
             log.record("revoke", "lane.finished(0)")
             return
+        # **SQLite's probe is taken here, before the revoking connection exists.** That
+        # engine has a single write lock, so a probe taken once the rival is also asking
+        # for it could not say whose transaction answered busy. With the write parked at
+        # position 4 it has already written, so RESERVED is held and the engine says so.
+        if dialect == "sqlite":
+            evidence["sqlite_probe"] = _sqlite_write_lock_probe(factory)
+            log.record("revoke", f"revoke.sqlite_probe({evidence['sqlite_probe']})")
         issued = threading.Event()
         committed = threading.Event()
         applier = threading.Thread(
@@ -979,17 +1359,32 @@ def test_s12_2_5b_a_late_revocation_is_serialized_behind_the_write(
                 "log": log,
                 "issued": issued,
                 "committed": committed,
+                "app_name": f"w6-race-revoker-{hooks.tag}",
             },
             daemon=True,
         )
         applier.start()
         if not issued.wait(timeout=BARRIER_TIMEOUT):
             log.record("revoke", "revoke.never_issued")
-        # **The probe, and the whole point of the arm.** The revoking statement is in
-        # flight and the write is still parked holding positions 1-3. A `committed` that
-        # fires inside this window means the lock does not hold what §12.2 claims, so the
-        # timeout is the pass and the event is the failure — recorded either way, then
-        # asserted, so a different valid outcome fails loudly instead of hanging.
+        # **The engine-observed probe, and the whole point of the arm (round-3 I1).** The
+        # revoking statement is in flight and the write is still parked holding positions
+        # 1-3, so PostgreSQL itself is asked whether that backend is waiting on a lock
+        # *this write's backend* holds. A checkpoint saying the SQL was issued cannot make
+        # that claim: a lane that delayed its dispatch logs the same thing.
+        if dialect == "postgresql":
+            evidence["holder_pid"] = hooks.pids.get("write")
+            observed, samples = _await_lock_wait(
+                factory,
+                application_name=f"w6-race-revoker-{hooks.tag}",
+                holder_pid=hooks.pids.get("write"),
+            )
+            evidence["pg_lock_wait"] = observed
+            evidence["pg_samples"] = samples[-4:]
+            log.record("revoke", f"revoke.lock_wait({observed is not None})")
+        # Still necessary, no longer sufficient: a `committed` that fires inside this
+        # window means the lock does not hold what §12.2 claims, so the timeout is the
+        # pass and the event is the failure — recorded either way, then asserted, so a
+        # different valid outcome fails loudly instead of hanging.
         blocked = not committed.wait(timeout=BLOCKED_PROBE_SECONDS)
         log.record("revoke", f"revoke.blocked({blocked})")
         gate.set()
@@ -1047,6 +1442,12 @@ def test_s12_2_5b_a_late_revocation_is_serialized_behind_the_write(
         assert _strictly_before(
             log, ("revoke", "revoke.sql_issued"), ("write", "write.commit_issued")
         ), log.entries
+        # ...and **the engine said so**, which is the half round 3 was missing: on
+        # PostgreSQL the revoking backend was reported waiting on a lock held by this
+        # write's own backend; on SQLite a second connection could not take RESERVED.
+        # `test_..._negative_control` below removes the serialization and requires this
+        # same probe to come back empty, so it cannot be a predicate that always holds.
+        _assert_contention_observed(evidence)
         # ...and only landed once the write's own `COMMIT` was on its way.
         assert _strictly_before(
             log, ("write", "write.commit_issued"), ("revoke", "revoke.committed")
@@ -1067,6 +1468,12 @@ def test_s12_2_5b_a_late_revocation_is_serialized_behind_the_write(
                     .where(AuditLog.action == "delivery.document.revision_added")
                 )
                 == 1
+            )
+            # No partial rows: one revision means one contents row, never a revision
+            # whose bytes are missing or a second set left behind by the loser.
+            assert (
+                db.scalar(select(func.count()).select_from(DeliveryDocumentRevisionContent))
+                == 2
             )
             assert db.get(DeliveryDocument, document_id).version == document["version"] + 1
         # And the **next** request from that caller is refused.
@@ -1152,3 +1559,482 @@ def test_s12_2_5b_a_bearer_lane_has_no_session_row_and_needs_none(
     assert "BrokenBarrierError" not in finished["write"], finished
     assert results["write"].status_code == 200, results["write"].text
     assert log.order("write.committed") == ["write"], log.entries
+
+
+# --------------------------------------------------------------------------- #
+# §12.2 item 5 — the falsifying control for the late-revocation proof
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("kind", ("deactivate", "membership"))
+def test_s12_2_5b_negative_control_without_the_locks_nothing_holds_the_revocation(
+    revocation_env, lane_hooks, kind
+):
+    """**The proof above must be able to fail, so here it does.**
+
+    `deactivate` is held back by position 1 (`FOR SHARE` on the actor's `users` row) and
+    `membership` by position 2 (the `delivery_projects` row), so between them the control
+    covers both locks the serialized arms rely on. With those statements removed the
+    revoking transaction must commit **inside** the window and the engine must report no
+    wait at all — if the probe still claimed contention it would be a predicate that
+    always holds, which is no evidence.
+
+    **How the switch differs by engine, and why.** PostgreSQL takes its locks in
+    `lock_users`/`lock_project`, so a test-only monkeypatch can simply not issue them and
+    the write stays parked at position 4 with nothing held. SQLite's write lock is
+    engine-wide and taken by *every* write statement, so it cannot be removed at all;
+    there the falsifying construction is the same claim from the other side — park the
+    lane at `pre_lock`, before it has issued any write, and the second connection's
+    `BEGIN IMMEDIATE` then succeeds. Production code is untouched either way.
+
+    What the control also shows on PostgreSQL is *why* the locks are there: with them
+    gone the write commits 200 on an account that was deactivated, or on a membership
+    that was deleted, while it was in flight. That is the control's construction, **not**
+    a finding about the shipped code, which takes both locks.
+    """
+    client, factory, _settings, pid, document, manager_id = revocation_env
+    document_id = document["id"]
+    dialect = _dialect(factory)
+    csrf = cookie_login(client, "manager")
+
+    position = "post_perform" if dialect == "postgresql" else "pre_lock"
+    log = CheckpointLog()
+    barrier = threading.Barrier(2)
+    gate = threading.Event()
+    hooks = lane_hooks(
+        log, barrier, position, gate=gate, remove_locks=dialect == "postgresql"
+    )
+    app_name = f"w6-race-revoker-{hooks.tag}"
+    results: dict[str, object] = {}
+    evidence: dict[str, object] = {"dialect": dialect}
+
+    def revoke():
+        barrier.wait(timeout=BARRIER_TIMEOUT)
+        if dialect == "sqlite":
+            evidence["sqlite_probe"] = _sqlite_write_lock_probe(factory)
+            log.record("revoke", f"revoke.sqlite_probe({evidence['sqlite_probe']})")
+        issued = threading.Event()
+        committed = threading.Event()
+        applier = threading.Thread(
+            target=_blocking_revocation,
+            args=(factory, kind),
+            kwargs={
+                "pid": pid,
+                "uid": manager_id,
+                "log": log,
+                "issued": issued,
+                "committed": committed,
+                "app_name": app_name,
+            },
+            daemon=True,
+        )
+        applier.start()
+        if not issued.wait(timeout=BARRIER_TIMEOUT):
+            log.record("revoke", "revoke.never_issued")
+        if dialect == "postgresql":
+            evidence["holder_pid"] = hooks.pids.get("write")
+            observed, samples = _await_lock_wait(
+                factory,
+                application_name=app_name,
+                holder_pid=hooks.pids.get("write"),
+                timeout=CONTROL_LOCK_WAIT_TIMEOUT,
+            )
+            evidence["pg_lock_wait"] = observed
+            evidence["pg_samples"] = samples[-4:]
+        blocked = not committed.wait(timeout=BLOCKED_PROBE_SECONDS)
+        log.record("revoke", f"revoke.blocked({blocked})")
+        gate.set()
+        applier.join(timeout=JOIN_TIMEOUT)
+        if applier.is_alive():
+            log.record("revoke", "revoke.applier_alive")
+        log.record("revoke", "lane.finished(0)")
+
+    threads = [
+        threading.Thread(
+            target=_run_lane,
+            args=(
+                log,
+                results,
+                "write",
+                lambda: _revision_upload(
+                    client,
+                    pid,
+                    document_id,
+                    version=document["version"],
+                    key=f"control-{kind}",
+                    lane="write",
+                    csrf=csrf,
+                ),
+            ),
+            daemon=True,
+        ),
+        threading.Thread(target=revoke, daemon=True),
+    ]
+    _join(threads, log, barrier)
+
+    finished = log.finished()
+    assert set(finished) == {"write", "revoke"}, finished
+    assert "revoke.never_issued" not in log.events("revoke"), log.entries
+    assert "revoke.applier_alive" not in log.events("revoke"), log.entries
+    assert "revoke.committed" in log.events("revoke"), log.entries
+
+    # **The falsification.** Nothing held the revoking statement back...
+    assert "revoke.blocked(False)" in log.events("revoke"), (log.entries, evidence)
+    # ...and the engine agrees: no `Lock` wait on PostgreSQL, RESERVED free on SQLite.
+    _assert_contention_not_observed(evidence)
+    # The probe used in the proof is the same code path, so it is now shown to be able
+    # to come back empty. Assert it would have failed the proof's own check.
+    with pytest.raises(AssertionError):
+        _assert_contention_observed(evidence)
+
+    if dialect == "postgresql":
+        # The guarantee the locks buy, visibly gone: the write committed anyway.
+        assert results["write"].status_code == 200, results["write"].text
+        assert "write.committed" in log.events("write"), log.entries
+    else:
+        # Parked before position 1, this is §12.2(a): the revocation lands first and the
+        # write is refused with nothing committed.
+        assert results["write"].status_code == REVOCATIONS[kind][1], results["write"].text
+        assert log.order("write.committed") == [], log.entries
+
+
+# --------------------------------------------------------------------------- #
+# §12.2 item 1, engine-observed — two concurrent writers on one validator
+# --------------------------------------------------------------------------- #
+
+
+def _require_pg_for_a_cookie_holder_waiter_race(factory) -> None:
+    """A cookie-session lane cannot be **served at all** on SQLite while another
+    transaction holds the engine-wide write lock, so a holder/waiter construction on the
+    decision routes is PostgreSQL-only. Skipped, with the reason, rather than weakened.
+
+    `touch_session` (`backend/app/platform/sessions.py:167-169`) stamps `last_used_at` and
+    **commits** on *every* cookie-authenticated request. With a lane parked at position 2
+    that write cannot proceed, so the waiter's auth dependency raises `OperationalError`
+    long before it reaches the runner's locks — the request 500s instead of reaching the
+    412 §12.2 item 1 documents. The decision routes are cookie-session-only by contract,
+    so there is no bearer variant of this pair.
+
+    SQLite's serialization evidence for this race is therefore carried by two other arms
+    in this file, neither of which is skipped:
+
+    - `test_s12_2_1_approve_and_reject_racing_on_one_validator`, whose lanes park
+      **symmetrically** before position 1 — both authenticate before either locks — and
+      whose loser is asserted to reach position 1 only after the winner's `COMMIT` was
+      issued;
+    - `test_upload_and_archive_race_with_the_wait_observed_from_the_engine`, the same
+      single-winner claim with the `SQLITE_BUSY` probe, which authenticates by bearer
+      token and so performs no write before the runner.
+    """
+    if _dialect(factory) != "postgresql":
+        pytest.skip(
+            "cookie-session lanes cannot be served while SQLite's engine-wide write lock "
+            "is held (touch_session commits on every cookie request); see this helper's "
+            "docstring for the arms that carry the SQLite evidence"
+        )
+
+
+def _decision_lanes(client, pid, document_id, revision_id, csrf, *, version=5):
+    """`(approve, reject)` callables racing on one revision under one `If-Match`.
+
+    Distinct `Idempotency-Key`s, exactly as §12.2 item 1 requires: a shared key would
+    make the loser a *replay* of the winner and test nothing.
+    """
+
+    def call(lane: str, decision: str):
+        return client.post(
+            f"{PREFIX}/{pid}/documents/{document_id}/revisions/{revision_id}/decision",
+            json={"decision": decision, "note": "racing" if decision == "rejected" else ""},
+            headers={
+                "If-Match": f'"{version}"',
+                "Idempotency-Key": f"observed-{lane}",
+                "X-CSRF-Token": csrf,
+                LANE_HEADER: lane,
+            },
+        )
+
+    return (lambda: call("approve", "approved"), lambda: call("reject", "rejected"))
+
+
+def test_s12_2_1_the_engine_shows_the_loser_waiting_on_the_winners_lock(race_env, lane_hooks):
+    """§12.2 item 1 again, with the **wait itself** observed from the engine.
+
+    `test_s12_2_1_approve_and_reject_racing_on_one_validator` above parks both lanes
+    symmetrically and reads the single winner off the commit log, which is the outcome
+    half. It cannot say the loser was *held back* by the winner: a second lane that was
+    merely scheduled later produces the same records. So this arm fixes the roles — the
+    approver parks at position 2 holding the `delivery_projects` row, the rejecter is set
+    running into it — and then asks the server, while the holder is still parked:
+
+    - **PostgreSQL 17**: the rejecter's named backend shows `wait_event_type = 'Lock'`
+      and `pg_blocking_pids(pid)` contains the approver's `pg_backend_pid()`.
+    - **SQLite**: a second connection cannot take RESERVED (`SQLITE_BUSY`), the only
+      serialization that engine has.
+
+    Only then is the approver released. Outcome per §12.2: the winner's CAS bumps 5 → 6
+    and answers 200, the loser's matches 0 rows and answers **412 `VERSION_CONFLICT`**
+    (§10 puts a stale validator ahead of every business refusal), exactly one approval
+    row, and no audit or receipt row from the loser.
+
+    PostgreSQL only — see `_require_pg_for_a_cookie_holder_waiter_race` for why, and for
+    the two arms that carry SQLite's evidence for the same claim.
+    """
+    client, factory, settings, pid = race_env
+    _require_pg_for_a_cookie_holder_waiter_race(factory)
+    document_id, revision_id = _version_five_document(client, settings, pid)
+    csrf = cookie_login(client, "admin")
+
+    log = CheckpointLog()
+    barrier = threading.Barrier(2)
+    gate = threading.Event()
+    hooks = lane_hooks(log, barrier, "post_lock", gate=gate, park_lanes=("approve",))
+    approve, reject = _decision_lanes(client, pid, document_id, revision_id, csrf)
+
+    results, evidence = _run_observed_race(
+        factory=factory,
+        hooks=hooks,
+        log=log,
+        barrier=barrier,
+        gate=gate,
+        holder="approve",
+        waiter="reject",
+        holder_call=approve,
+        waiter_call=reject,
+    )
+
+    assert evidence.get("barrier") != "broken", evidence
+    assert evidence["waiter_reached_locks"] is True, (evidence, log.entries)
+    _assert_contention_observed(evidence)
+
+    finished = _assert_lanes_clean(log, results, ("approve", "reject"), parked=("approve",))
+    assert finished == {"approve": "200", "reject": "412"}, (finished, evidence)
+    envelope(results["reject"], 412, code="VERSION_CONFLICT")
+    assert results["approve"].headers["ETag"] == '"6"'
+
+    # Commits and rows, attributed (I9): only the approver committed, and the rejecter's
+    # transaction inserted nothing at all — no approval, no audit row, no receipt.
+    assert log.order("write.committed") == ["approve"], log.entries
+    assert {"DeliveryDocumentApproval", "AuditLog", "IdempotencyRecord"} <= _flushed(
+        log, "approve"
+    ), log.entries
+    assert _flushed(log, "reject") == set(), log.entries
+
+    with factory() as db:
+        assert db.scalar(select(func.count()).select_from(DeliveryDocumentApproval)) == 1
+        approval = db.scalars(select(DeliveryDocumentApproval)).one()
+        assert approval.revision_id == revision_id
+        assert approval.decision == "approved"
+        assert db.get(DeliveryDocument, document_id).version == 6, "the CAS bumped once"
+        assert (
+            db.scalar(
+                select(func.count())
+                .select_from(IdempotencyRecord)
+                .where(IdempotencyRecord.key == "observed-reject")
+            )
+            == 0
+        ), "the loser stored no receipt"
+
+
+def test_s12_2_1_negative_control_without_the_project_lock_no_wait_is_observed(
+    race_env, lane_hooks
+):
+    """The falsifying control for the arm above: remove the serialization, lose the proof.
+
+    With `lock_users` and `lock_project` monkeypatched away for the hooked lanes, the
+    rejecter no longer meets anything the approver holds, and the probe must come back
+    empty on both engines. The **outcome** still holds — the conditional
+    `UPDATE … WHERE version = 5` is a second, independent guard, so there is still
+    exactly one winner — which is the point: a passing single-winner assertion is not
+    evidence of *blocking*, and only the probe can be.
+
+    Paired with the arm it falsifies, so it is skipped on SQLite for the same reason.
+    """
+    client, factory, settings, pid = race_env
+    _require_pg_for_a_cookie_holder_waiter_race(factory)
+    document_id, revision_id = _version_five_document(client, settings, pid)
+    csrf = cookie_login(client, "admin")
+
+    log = CheckpointLog()
+    barrier = threading.Barrier(2)
+    gate = threading.Event()
+    hooks = lane_hooks(
+        log, barrier, "post_lock", gate=gate, park_lanes=("approve",), remove_locks=True
+    )
+    approve, reject = _decision_lanes(client, pid, document_id, revision_id, csrf)
+
+    results, evidence = _run_observed_race(
+        factory=factory,
+        hooks=hooks,
+        log=log,
+        barrier=barrier,
+        gate=gate,
+        holder="approve",
+        waiter="reject",
+        holder_call=approve,
+        waiter_call=reject,
+        lock_wait_timeout=CONTROL_LOCK_WAIT_TIMEOUT,
+        wait_for_waiter_finish=True,
+    )
+
+    assert evidence["waiter_reached_locks"] is True, (evidence, log.entries)
+    assert "write.locks_removed" in log.events("reject"), log.entries
+    assert "write.project_lock_removed" in log.events("reject"), log.entries
+    # The rejecter ran to completion while the approver was still parked, which is the
+    # plainest statement that nothing was holding it.
+    assert evidence["waiter_finished_while_held"] is True, (evidence, log.entries)
+    _assert_contention_not_observed(evidence)
+    with pytest.raises(AssertionError):
+        _assert_contention_observed(evidence)
+
+    finished = _assert_lanes_clean(log, results, ("approve", "reject"), parked=("approve",))
+    assert sorted(finished.values()) == ["200", "412"], (finished, evidence)
+    with factory() as db:
+        assert db.scalar(select(func.count()).select_from(DeliveryDocumentApproval)) == 1
+
+
+# --------------------------------------------------------------------------- #
+# A second concurrent-writer pair — revision upload against archive
+# --------------------------------------------------------------------------- #
+
+
+def _upload_and_archive_lanes(client, settings, pid, document_id, *, version):
+    """`(upload, archive)` callables, both legal on a live document at `version`.
+
+    Two *different* writes on one aggregate, so the pair exercises the serialization
+    point rather than one route against itself: both take `If-Match`, both bump the
+    document's `version` through the same CAS, and §10 therefore answers the loser 412.
+    """
+
+    def upload():
+        return _revision_upload(
+            client,
+            pid,
+            document_id,
+            version=version,
+            key="observed-upload",
+            lane="upload",
+            bearer=headers(settings, "admin"),
+        )
+
+    def archive():
+        sent = upload_headers(
+            settings,
+            "admin",
+            content_type="application/json",
+            key="observed-archive",
+            if_match=version,
+        )
+        sent[LANE_HEADER] = "archive"
+        return client.post(f"{PREFIX}/{pid}/documents/{document_id}/archive", headers=sent)
+
+    return upload, archive
+
+
+def test_upload_and_archive_race_with_the_wait_observed_from_the_engine(race_env, lane_hooks):
+    """A revision upload and an archive racing on one document, serialization observed.
+
+    The uploader parks at position 2 holding the project row; the archiver runs into it
+    and the engine is asked to confirm the wait before the uploader is released. Outcome:
+    the uploader's CAS bumps 1 → 2 and answers 200 with `ETag: "2"`, the archiver's
+    matches 0 rows and answers **412 `VERSION_CONFLICT`**, the document stays live
+    (`archived_at is None`), and there is exactly one new revision, one contents row and
+    one audit row — with none of the archiver's.
+    """
+    client, factory, settings, pid = race_env
+    created, _ = create_document(client, settings, pid, key="race-upload-archive")
+    document_id = created["document"]["id"]
+    assert created["document"]["version"] == 1
+
+    log = CheckpointLog()
+    barrier = threading.Barrier(2)
+    gate = threading.Event()
+    hooks = lane_hooks(log, barrier, "post_lock", gate=gate, park_lanes=("upload",))
+    upload, archive = _upload_and_archive_lanes(client, settings, pid, document_id, version=1)
+
+    results, evidence = _run_observed_race(
+        factory=factory,
+        hooks=hooks,
+        log=log,
+        barrier=barrier,
+        gate=gate,
+        holder="upload",
+        waiter="archive",
+        holder_call=upload,
+        waiter_call=archive,
+    )
+
+    assert evidence.get("barrier") != "broken", evidence
+    assert evidence["waiter_reached_locks"] is True, (evidence, log.entries)
+    _assert_contention_observed(evidence)
+
+    finished = _assert_lanes_clean(log, results, ("upload", "archive"), parked=("upload",))
+    assert finished == {"upload": "200", "archive": "412"}, (finished, evidence)
+    envelope(results["archive"], 412, code="VERSION_CONFLICT")
+    assert results["upload"].headers["ETag"] == '"2"'
+
+    assert log.order("write.committed") == ["upload"], log.entries
+    assert _flushed(log, "archive") == set(), log.entries
+
+    with factory() as db:
+        document = db.get(DeliveryDocument, document_id)
+        assert document.version == 2, "one CAS, one bump"
+        assert document.archived_at is None, "the loser's effect never landed"
+        assert (
+            db.scalar(
+                select(func.count())
+                .select_from(DeliveryDocumentRevision)
+                .where(DeliveryDocumentRevision.document_id == document_id)
+            )
+            == 2
+        )
+        assert (
+            db.scalar(select(func.count()).select_from(DeliveryDocumentRevisionContent)) == 2
+        ), "no revision without its bytes"
+        for action, expected in (
+            ("delivery.document.revision_added", 1),
+            ("delivery.document.archived", 0),
+        ):
+            assert (
+                db.scalar(
+                    select(func.count()).select_from(AuditLog).where(AuditLog.action == action)
+                )
+                == expected
+            ), action
+
+
+def test_upload_and_archive_race_negative_control_observes_no_wait(race_env, lane_hooks):
+    """The falsifying control for the upload/archive pair, same switch and same shape."""
+    client, factory, settings, pid = race_env
+    created, _ = create_document(client, settings, pid, key="control-upload-archive")
+    document_id = created["document"]["id"]
+
+    log = CheckpointLog()
+    barrier = threading.Barrier(2)
+    gate = threading.Event()
+    hooks = lane_hooks(
+        log, barrier, "post_lock", gate=gate, park_lanes=("upload",), remove_locks=True
+    )
+    upload, archive = _upload_and_archive_lanes(client, settings, pid, document_id, version=1)
+
+    results, evidence = _run_observed_race(
+        factory=factory,
+        hooks=hooks,
+        log=log,
+        barrier=barrier,
+        gate=gate,
+        holder="upload",
+        waiter="archive",
+        holder_call=upload,
+        waiter_call=archive,
+        lock_wait_timeout=CONTROL_LOCK_WAIT_TIMEOUT,
+        wait_for_waiter_finish=True,
+    )
+
+    assert evidence["waiter_reached_locks"] is True, (evidence, log.entries)
+    assert evidence["waiter_finished_while_held"] is True, (evidence, log.entries)
+    _assert_contention_not_observed(evidence)
+    with pytest.raises(AssertionError):
+        _assert_contention_observed(evidence)
+
+    finished = _assert_lanes_clean(log, results, ("upload", "archive"), parked=("upload",))
+    assert sorted(finished.values()) == ["200", "412"], (finished, evidence)
