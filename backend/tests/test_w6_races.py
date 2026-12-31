@@ -42,10 +42,11 @@ claims one transaction was *blocked by* another now asks the engine:
   reported while the holder still held the lock.
 - **SQLite** — there are no per-row locks and no `pg_stat_activity`, so the engine's
   answer is `SQLITE_BUSY`: a *second* `sqlite3` connection on the same file attempts
-  `BEGIN IMMEDIATE` with `timeout=0` while the lane is parked. "database is locked" is
-  the engine saying another transaction holds RESERVED. Deferred would be the wrong
-  probe — it takes SHARED first and deadlocks against a committing writer instead of
-  reporting busy.
+  `BEGIN IMMEDIATE` with `timeout=0` while the lane is parked, and the driver's own
+  result code — not the exception class, and not its message — is what says another
+  transaction holds RESERVED. Any other `OperationalError` is re-raised. Deferred would
+  be the wrong probe: it takes SHARED first and deadlocks against a committing writer
+  instead of reporting busy.
 
 Each race carries a **negative control** (`..._negative_control`) that removes the
 serialization with a *test-only* switch — `LaneHooks(remove_locks=True)` replaces
@@ -63,7 +64,8 @@ import time
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import event, func, select, text
+from sqlalchemy import create_engine, event, func, select, text
+from sqlalchemy.exc import OperationalError as SAOperationalError
 from sqlalchemy.orm import Session
 
 from backend.app.db import utc_now
@@ -369,6 +371,7 @@ class LaneHooks:
         position: str,
         *,
         gate: threading.Event | None = None,
+        gate_timeout: float = BARRIER_TIMEOUT,
         park_lanes: tuple[str, ...] | None = None,
         remove_locks: bool = False,
     ) -> None:
@@ -381,6 +384,10 @@ class LaneHooks:
         #: provably in flight before the write is allowed to commit, which is the
         #: difference between "the revocation landed afterwards" and "the lock held it".
         self.gate = gate
+        #: How long the park waits on that gate before recording `gate.timeout` and
+        #: running on. Bounded, and every arm treats the timeout as a **failure**; it is
+        #: a parameter only so a meta-test can shorten it and prove those checks fire.
+        self.gate_timeout = gate_timeout
         #: Which lanes park at `position`. `None` parks every hooked lane (the symmetric
         #: races); a holder/waiter race parks only the holder, so the waiter is free to
         #: run into the holder's lock and be *seen* waiting on it.
@@ -533,7 +540,7 @@ class LaneHooks:
             return
         self.log.record(lane, "barrier.entered")
         self.barrier.wait(timeout=BARRIER_TIMEOUT)
-        if self.gate is not None and not self.gate.wait(timeout=BARRIER_TIMEOUT):
+        if self.gate is not None and not self.gate.wait(timeout=self.gate_timeout):
             self.log.record(lane, "gate.timeout")
 
 
@@ -548,6 +555,7 @@ def lane_hooks(monkeypatch):
         position: str,
         *,
         gate: threading.Event | None = None,
+        gate_timeout: float = BARRIER_TIMEOUT,
         park_lanes: tuple[str, ...] | None = None,
         remove_locks: bool = False,
     ) -> LaneHooks:
@@ -556,6 +564,7 @@ def lane_hooks(monkeypatch):
             barrier,
             position,
             gate=gate,
+            gate_timeout=gate_timeout,
             park_lanes=park_lanes,
             remove_locks=remove_locks,
         )
@@ -682,6 +691,38 @@ def _await_lock_wait(
             time.sleep(LOCK_WAIT_POLL_INTERVAL)
 
 
+#: SQLite's two contention result codes. `SQLITE_BUSY` is "another connection holds the
+#: lock"; `SQLITE_LOCKED` is the same answer for a conflict inside the same connection or
+#: on a shared cache. Extended codes carry these in their low byte (`SQLITE_BUSY_SNAPSHOT`
+#: is `5 | (2 << 8)`), so the comparison is against `code & 0xFF`.
+SQLITE_BUSY = 5
+SQLITE_LOCKED = 6
+
+
+def _sqlite_lock_error(exc: BaseException) -> str | None:
+    """The engine's **result code** for `exc`, or `None` if it is not lock contention.
+
+    `sqlite3.OperationalError` is not a lock signal: the driver raises the same class for
+    "disk I/O error", "no such table" and "attempt to write a readonly database", and a
+    probe that read every one of them as `SQLITE_BUSY` would report contention whenever
+    the database was simply broken — the round-6 review's Minor #1. Python 3.11+ exposes
+    the driver's own answer as `sqlite_errorcode`/`sqlite_errorname`, so the code is read
+    rather than the message guessed at, and an exception carrying no code at all (a
+    hand-constructed one, or anything SQLAlchemy raised itself) is **not** evidence.
+
+    `.orig` is unwrapped so a `sqlalchemy.exc.OperationalError` answers from the driver
+    exception it wraps.
+    """
+    for candidate in (exc, getattr(exc, "orig", None)):
+        if candidate is None:
+            continue
+        code = getattr(candidate, "sqlite_errorcode", None)
+        if isinstance(code, int) and code & 0xFF in (SQLITE_BUSY, SQLITE_LOCKED):
+            name = getattr(candidate, "sqlite_errorname", None)
+            return str(name or code)
+    return None
+
+
 def _sqlite_write_lock_probe(factory) -> str:
     """Can a **second** connection take SQLite's write lock right now? The engine answers.
 
@@ -690,6 +731,10 @@ def _sqlite_write_lock_probe(factory) -> str:
     already holds it. A *deferred* `BEGIN` would be the wrong probe: it takes SHARED
     first and then deadlocks against a writer that needs EXCLUSIVE to commit, which
     reports busy for a reason that has nothing to do with the lane under test.
+
+    Only a genuine `SQLITE_BUSY`/`SQLITE_LOCKED` is reported as contention. Any other
+    `OperationalError` is **re-raised**: it is a broken database, not a held lock, and
+    swallowing it here would turn a failure into this file's central piece of evidence.
     """
     path = _engine(factory).url.database
     assert path, "file_env must be file-backed for a second connection to contend"
@@ -697,7 +742,10 @@ def _sqlite_write_lock_probe(factory) -> str:
     try:
         connection.execute("BEGIN IMMEDIATE")
     except sqlite3.OperationalError as exc:
-        return f"sqlite_busy({exc})"
+        name = _sqlite_lock_error(exc)
+        if name is None:
+            raise
+        return f"sqlite_busy({name}: {exc})"
     else:
         connection.rollback()
         return "acquired"
@@ -722,6 +770,141 @@ def _assert_contention_not_observed(evidence: dict) -> None:
         assert evidence.get("pg_lock_wait") is None, evidence
     else:
         assert evidence.get("sqlite_probe") == "acquired", evidence
+
+
+class _RaisingConnection:
+    """A `sqlite3` connection stand-in whose `BEGIN IMMEDIATE` raises `error`."""
+
+    def __init__(self, error: BaseException) -> None:
+        self._error = error
+        self.closed = False
+
+    def execute(self, _sql):
+        raise self._error
+
+    def rollback(self):
+        raise AssertionError("the probe never acquired anything, so it cannot roll back")
+
+    def close(self):
+        self.closed = True
+
+
+def _sqlite_probe_factory(path):
+    """The smallest `factory` `_sqlite_write_lock_probe` accepts: it only reads the bind."""
+    engine = create_engine(f"sqlite:///{path}")
+
+    class _Db:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def get_bind(self):
+            return engine
+
+    return _Db
+
+
+def test_only_a_genuine_busy_result_code_is_sqlite_lock_evidence(tmp_path, monkeypatch):
+    """r6 Minor #1: `OperationalError` alone is not the engine reporting contention.
+
+    Three claims, in one place because they are the same claim:
+
+    1. A real second connection locked out by `BEGIN IMMEDIATE` still reads as
+       contention, and the verdict now carries the driver's own `SQLITE_BUSY`.
+    2. The probe can come back `acquired`, so (1) is falsifiable rather than constant.
+    3. An injected `OperationalError("disk I/O error")` — the review's reproduction — is
+       **re-raised**, not returned: a broken database must fail the test rather than
+       become its evidence. The pre-fix string for that very exception is shown passing
+       `_assert_contention_observed`, which is what the re-raise prevents.
+
+    A `sqlalchemy.exc.OperationalError` wrapping a driver busy error is also recognised
+    through `.orig`, since that is how the same code arrives from a SQLAlchemy session.
+    """
+    path = tmp_path / "probe.db"
+    holder = sqlite3.connect(path)
+    driver_busy: sqlite3.OperationalError | None = None
+    try:
+        holder.execute("CREATE TABLE t (x INTEGER)")
+        holder.commit()
+        holder.execute("BEGIN IMMEDIATE")
+        holder.execute("INSERT INTO t VALUES (1)")
+        verdict = _sqlite_write_lock_probe(_sqlite_probe_factory(path))
+        rival = sqlite3.connect(path, timeout=0)
+        try:
+            rival.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            driver_busy = exc
+        finally:
+            rival.close()
+    finally:
+        holder.rollback()
+        holder.close()
+
+    # (3) comes first: it is the review's own reproduction, so the pre-fix probe must
+    # fail *here* rather than on the wording of (1). A hand-constructed error carries no
+    # result code at all, which is exactly the "not the engine's answer" case.
+    injected = sqlite3.OperationalError("disk I/O error")
+    assert getattr(injected, "sqlite_errorcode", None) is None
+    assert _sqlite_lock_error(injected) is None
+    opened: list[_RaisingConnection] = []
+
+    def fake_connect(*_args, **_kwargs):
+        opened.append(_RaisingConnection(injected))
+        return opened[-1]
+
+    monkeypatch.setattr(sqlite3, "connect", fake_connect)
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+        _sqlite_write_lock_probe(_sqlite_probe_factory(path))
+    assert len(opened) == 1 and opened[0].closed, "the probe still closes its connection"
+    monkeypatch.undo()  # The remaining halves use the real driver again.
+
+    # Non-vacuity: the pre-fix probe returned this string for that exception, and the
+    # contention assertion accepts it — so the refusal has to happen in the probe.
+    _assert_contention_observed({"dialect": "sqlite", "sqlite_probe": f"sqlite_busy({injected})"})
+
+    # (1) The genuine path, naming the engine's result code rather than its prose.
+    assert verdict.startswith("sqlite_busy(SQLITE_BUSY"), verdict
+    _assert_contention_observed({"dialect": "sqlite", "sqlite_probe": verdict})
+    assert driver_busy is not None, "the second connection was never locked out"
+    assert _sqlite_lock_error(driver_busy) == "SQLITE_BUSY"
+    # ...including when SQLAlchemy wraps it.
+    assert (
+        _sqlite_lock_error(SAOperationalError("BEGIN IMMEDIATE", None, driver_busy))
+        == "SQLITE_BUSY"
+    )
+
+    # (2) With the holder's transaction gone the same probe acquires.
+    assert _sqlite_write_lock_probe(_sqlite_probe_factory(path)) == "acquired"
+
+
+#: Checkpoints that prove a parked lane has moved on. `write.commit_issued` is recorded
+#: before the `COMMIT` is sent and `write.committed` after it, so either one means the
+#: holder was no longer merely holding its locks.
+_HOLDER_RELEASED_EVENTS = ("write.commit_issued", "write.committed")
+
+
+def _assert_waiter_finished_while_held(evidence: dict, log: CheckpointLog) -> None:
+    """The waiter ran to completion **while the holder was still parked**.
+
+    The negative controls' whole claim is that nothing held the waiter back, and that is
+    only true if the holder was still sitting on its locks when the waiter finished. So
+    each half is asserted on its own:
+
+    - the holder's gate did **not** time out (a timeout is a failure, never evidence —
+      a holder that ran on could have committed before the waiter even started);
+    - the waiter's `lane.finished` arrived inside the bounded wait;
+    - the holder had issued no `COMMIT` and had not finished at that sampled instant.
+    """
+    assert evidence.get("holder_gate_timed_out") is False, (
+        "the holder's gate timed out: it was not parked when the waiter finished",
+        evidence,
+        log.entries,
+    )
+    assert evidence.get("waiter_finished") is True, (evidence, log.entries)
+    assert evidence.get("holder_parked_at_waiter_finish") is True, (evidence, log.entries)
+    assert evidence.get("waiter_finished_while_held") is True, (evidence, log.entries)
 
 
 def _run_observed_race(
@@ -796,8 +979,27 @@ def _run_observed_race(
             evidence["pg_lock_wait"] = observed
             evidence["pg_samples"] = samples[-4:]
         if wait_for_waiter_finish:
-            evidence["waiter_finished_while_held"] = log.await_event(
+            finished_in_time = log.await_event(
                 waiter, "lane.finished", timeout=JOIN_TIMEOUT, prefix=True
+            )
+            # Sampled the moment the waiter's finish is seen and **before** the `finally`
+            # releases anything, because "while held" is a claim about this instant. A
+            # holder whose gate timed out is no longer parked: it ran on, took its locks
+            # and may well have committed first, so the waiter's completion then says
+            # nothing at all — the r6 review reproduced exactly that by shortening the
+            # gate. Both conditions are recorded separately so each fails by name.
+            holder_events = log.events(holder)
+            left_park = [
+                name
+                for name in holder_events
+                if name in _HOLDER_RELEASED_EVENTS or name.startswith("lane.finished")
+            ]
+            evidence["waiter_finished"] = finished_in_time
+            evidence["holder_gate_timed_out"] = "gate.timeout" in holder_events
+            evidence["holder_left_park_by"] = left_park
+            evidence["holder_parked_at_waiter_finish"] = not left_park
+            evidence["waiter_finished_while_held"] = bool(
+                finished_in_time and not evidence["holder_gate_timed_out"] and not left_park
             )
     finally:
         # Cleanup, never a result: releasing the holder is what lets a failing arm end.
@@ -1880,8 +2082,9 @@ def test_s12_2_1_negative_control_without_the_project_lock_no_wait_is_observed(
     assert "write.locks_removed" in log.events("reject"), log.entries
     assert "write.project_lock_removed" in log.events("reject"), log.entries
     # The rejecter ran to completion while the approver was still parked, which is the
-    # plainest statement that nothing was holding it.
-    assert evidence["waiter_finished_while_held"] is True, (evidence, log.entries)
+    # plainest statement that nothing was holding it — and the approver's being *parked*
+    # at that instant is asserted, not assumed.
+    _assert_waiter_finished_while_held(evidence, log)
     _assert_contention_not_observed(evidence)
     with pytest.raises(AssertionError):
         _assert_contention_observed(evidence)
@@ -2031,10 +2234,84 @@ def test_upload_and_archive_race_negative_control_observes_no_wait(race_env, lan
     )
 
     assert evidence["waiter_reached_locks"] is True, (evidence, log.entries)
-    assert evidence["waiter_finished_while_held"] is True, (evidence, log.entries)
+    _assert_waiter_finished_while_held(evidence, log)
     _assert_contention_not_observed(evidence)
     with pytest.raises(AssertionError):
         _assert_contention_observed(evidence)
 
     finished = _assert_lanes_clean(log, results, ("upload", "archive"), parked=("upload",))
     assert sorted(finished.values()) == ["200", "412"], (finished, evidence)
+
+
+#: A gate wait nothing can satisfy: `_run_observed_race` only sets the gate in its
+#: `finally`, after the waiter-finished wait, so a park placed before it always times out.
+IMPOSSIBLE_GATE_TIMEOUT = 0.05
+
+
+def test_a_holder_gate_timeout_is_not_waiter_finished_while_held(race_env, lane_hooks):
+    """r6 Minor #2: shorten the holder's gate and the controls' own check must now fail.
+
+    The negative controls assert "the waiter ran to completion *while the holder was
+    held*". Before this round that was read off the waiter's `lane.finished` alone, so a
+    holder whose `gate.wait` had expired — released, locks taken, very possibly committed
+    first — still produced `waiter_finished_while_held = True`. This arm reproduces that
+    state on purpose and asserts the evidence is refused.
+
+    Construction, deterministic rather than timed: the uploader parks at position 2 with
+    a 50 ms gate that nothing sets until cleanup, so it **always** records `gate.timeout`
+    and runs on; it commits (1 → 2), the archiver — held behind its locks until then —
+    unblocks and answers 412. So `waiter_finished` is `True`, exactly what the pre-fix
+    control asserted, while the holder was demonstrably not parked at that moment.
+
+    The locks are deliberately left in place (this is the *proof* arm's shape, not the
+    control's): what is under test is the evidence this driver builds, and with the locks
+    removed the two lanes would genuinely overlap on SQLite's single write lock. The
+    engine probe is not asserted here for the same reason.
+    """
+    client, factory, settings, pid = race_env
+    created, _ = create_document(client, settings, pid, key="gate-timeout-upload-archive")
+    document_id = created["document"]["id"]
+    assert created["document"]["version"] == 1
+
+    log = CheckpointLog()
+    barrier = threading.Barrier(2)
+    gate = threading.Event()
+    hooks = lane_hooks(
+        log,
+        barrier,
+        "post_lock",
+        gate=gate,
+        gate_timeout=IMPOSSIBLE_GATE_TIMEOUT,
+        park_lanes=("upload",),
+    )
+    upload, archive = _upload_and_archive_lanes(client, settings, pid, document_id, version=1)
+
+    results, evidence = _run_observed_race(
+        factory=factory,
+        hooks=hooks,
+        log=log,
+        barrier=barrier,
+        gate=gate,
+        holder="upload",
+        waiter="archive",
+        holder_call=upload,
+        waiter_call=archive,
+        lock_wait_timeout=CONTROL_LOCK_WAIT_TIMEOUT,
+        wait_for_waiter_finish=True,
+    )
+
+    # The holder really did leave its park on the timeout, and the waiter really did
+    # finish — the two facts the pre-fix control could not tell apart.
+    assert "gate.timeout" in log.events("upload"), log.entries
+    assert evidence["holder_gate_timed_out"] is True, evidence
+    assert evidence["waiter_finished"] is True, (evidence, log.entries)
+
+    # The check now refuses it, and says why.
+    assert evidence["waiter_finished_while_held"] is False, evidence
+    with pytest.raises(AssertionError, match="gate timed out"):
+        _assert_waiter_finished_while_held(evidence, log)
+
+    # Both lanes still ended cleanly, so this arm fails on the evidence rather than on a
+    # lane that crashed: the holder committed first and the archiver's If-Match went stale.
+    finished = _assert_lanes_clean(log, results, ("upload", "archive"), parked=("upload",))
+    assert finished == {"upload": "200", "archive": "412"}, (finished, evidence)
