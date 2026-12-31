@@ -31,7 +31,9 @@
  *    hook clears its own `error` and its per-target outcome.
  * 3. **The record is re-read**, and the refreshed `allowed_actions` are what
  *    take the control off the screen — the only honest way to show "you may no
- *    longer do this".
+ *    longer do this". The notice says where that read has got to rather than
+ *    claiming it ahead of time; `w6-write-403.test.tsx` pins the wording, for
+ *    this status as well as for the 403 it now shares the rule with.
  *
  * And the line that is deliberately *not* moved: a 404 on a **read** still
  * buries and still shows the not-found page. The last section is that pair,
@@ -451,16 +453,27 @@ describe("only a read may say not-found", () => {
   });
 
   /**
-   * The boundary beside it: a write refused with a **403** is not this rule.
+   * The boundary beside it: **which** 403 on a write is this rule.
    *
-   * No delivery write route answers 403 for want of authority — the matrix gives
-   * every one of them the generic 404 — so the only 403s that reach a write are
-   * the ones about the *credential*: the password-change state, and W6's
-   * `APPROVAL_REQUIRES_HUMAN_SESSION` (which opts out of the burial through the
-   * area's own `conceals`). Those still conceal, and this case pins that the
-   * 404 branch did not widen to take them with it.
+   * Leonardo's ruling names the two the API sends and splits them. §11 row 8's
+   * `APPROVAL_REQUIRES_HUMAN_SESSION` takes this file's rule — it refuses the
+   * credential *kind* before any object is looked up, so the record is as
+   * readable as it ever was — and `w6-write-403.test.tsx` is where that is
+   * pinned, on the surface the row belongs to. `"Account is disabled"` (§11 row
+   * 5, the generic `HTTP_ERROR`) does not: it is about the account every cached
+   * record was read under, so it is left to the session layer that already
+   * answers the auth 403s and its burial stands.
+   *
+   * This case is the second half, driven here because the milestone editor is
+   * the plainest surface in the file and has no area copy of its own: the
+   * disabled-account 403 still buries, and the 404 branch did not widen to take
+   * it with it.
+   *
+   * The response it used to drive — a 403 with the generic code and the message
+   * `"Forbidden"` — is not one the API sends, which is the part of the old case
+   * the ruling corrected.
    */
-  it("still buries on a write refused with 403", async () => {
+  it("still buries on a write refused because the account is disabled", async () => {
     const user = userEvent.setup();
     const { client } = mount(<ProjectMilestones projectId={PROJECT} />, `/projects/${PROJECT}/milestones`);
     await screen.findByText(MILESTONE_TITLE);
@@ -469,12 +482,14 @@ describe("only a read may say not-found", () => {
     await user.click(within(row).getByRole("button", { name: "Edit" }));
     const dialog = await screen.findByRole("dialog", { name: "Edit milestone" });
 
-    writeAnswer = () => json(403, { data: null, meta: {}, error: { code: "HTTP_ERROR", message: "Forbidden" } });
+    writeAnswer = () =>
+      json(403, { data: null, meta: {}, error: { code: "HTTP_ERROR", message: "Account is disabled" } });
     await user.click(within(dialog).getByRole("button", { name: "Save milestone" }));
 
     await waitFor(() => expect(concealedKeys(client).length).toBeGreaterThan(0));
-    // Nothing in the shell notice: the screen answers a 403 itself, as it always
-    // has, by replacing the records it refused.
+    // Nothing in the shell notice: the screen answers this 403 itself, as it
+    // always has, by replacing the records it may no longer show — and this
+    // region does not say it a second time.
     expect(document.querySelectorAll(".outlived__item")).toHaveLength(0);
   });
 });

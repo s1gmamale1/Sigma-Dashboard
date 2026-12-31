@@ -65,14 +65,31 @@ export function OutlivedWriteNotices() {
             </p>
             {/* Why there is nothing to press, which is a different fact in each
                 of the two cases this region serves — see `OutlivedWrite.why`.
-                A write refused for want of authority is reported here *while the
-                person is still on the record*, because the re-read it sets off
-                is about to take the control away and, with it, any notice drawn
-                inside a dialog. Telling them they had left would be false. */}
+                A refused write is reported here *while the person is still on
+                the record*, because the re-read it sets off is about to take
+                the control away and, with it, any notice drawn inside a dialog.
+                Telling them they had left would be false.
+
+                The second sentence of the refused case is a claim about the
+                controls beside it, so it waits for the read that makes it true:
+                `reread` is published as "pending" and raised when the
+                invalidation settles. Said too early it was the wrong half of
+                this region's whole purpose — a notice claiming the controls were
+                current, over a screen still drawing the control that had just
+                been refused. */}
             {notice.why === "refused" ? (
               <p className="outlived__hint">
-                There is nothing to try again here — the server will answer the same way. This record has been
-                re-read, so the controls now show what you may still do.
+                {/* The area's own hint, where its table has one. §11 row 8's is
+                    the only thing a person can act on about that refusal, and
+                    it would have been lost in the move out of the dialog. Only
+                    here: a `"left"` notice's hint is about pressing the control
+                    again, which is what another record's screen may not
+                    invite. */}
+                {detail?.hint ? `${detail.hint} ` : null}
+                There is nothing to try again here — the server will answer the same way.{" "}
+                {notice.reread === "done"
+                  ? "This record has been re-read, so the controls now show what you may still do."
+                  : "The record is being re-read, so the controls may still change."}
               </p>
             ) : (
               <p className="outlived__hint">

@@ -1,0 +1,399 @@
+/**
+ * W6 UI — the two 403s a delivery **write** can be answered with, and the one
+ * claim the refusal notice may not make early.
+ *
+ * Leonardo's ruling, and the whole of this file. The API sends exactly two 403s
+ * on a write, and they are about different things:
+ *
+ * - **`APPROVAL_REQUIRES_HUMAN_SESSION`** (§11 row 8, §5.5) is about the write.
+ *   `require_human_session` raises it on the decision route *before any object
+ *   is looked up*, so it refuses the credential **kind** and says nothing at all
+ *   about the document — which is why a bearer-holding project manager and a
+ *   bearer-holding stranger get the identical answer. It therefore takes the
+ *   same rule the generic write 404 took in `w6-write-404.test.tsx`: the screen
+ *   stays, nothing is buried, nothing navigates, and the named refusal is said
+ *   in the shell's `.outlived__item` with its §11 sentence and no Try again.
+ *   It had half of that already — the documents tab opted out of the burial
+ *   through `conceals` — and the half it was missing is the half that matters:
+ *   the sentence lived inside the dialog that the re-read's withdrawal closes.
+ * - **`"Account is disabled"`** (§11 row 5, the generic `HTTP_ERROR`) is about
+ *   the *account* every cached record was read under, not about this write. It
+ *   is left to the session layer that already answers the auth 403s, so nothing
+ *   here duplicates it and its burial stands.
+ *
+ * A **read's** 403 is untouched by either — `w6-documents-states.test.tsx` rows
+ * 5, 6 and 8 keep it.
+ *
+ * The third section is the claim: the refusal notice ends by telling the person
+ * the controls beside it are current, which is only true once the re-read the
+ * refusal set off has answered. It used to be said the instant the refusal
+ * arrived, over a screen still drawing the control that had just been refused.
+ * It is pinned for **both** statuses, because the sentence belongs to the rule
+ * rather than to either one.
+ *
+ * Implemented centrally in `isWriteRefusal` and the one refusal branch of
+ * `useDeliveryWrite`, so these surfaces are the proof rather than the fix.
+ *
+ * jsdom caveat: these renders check the DOM and the requests, not a laid-out
+ * window. No spacing, overflow, touch target or contrast is measured here.
+ */
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { AuthProvider } from "../lib/auth";
+import { OutlivedWriteNotices } from "../app/OutlivedWrites";
+import { DocumentRecord } from "../components/delivery/documents";
+import { ProjectMilestones } from "../components/delivery/project";
+import { serverAreas } from "./serverFixtures";
+import {
+  activityList,
+  envelope,
+  memberList,
+  milestoneList,
+  progressOut,
+  projectDetail,
+  projectList,
+  taskList,
+} from "./deliveryFixtures";
+import { documentMeta, documentRead, revisionList, unauthorizedDoc } from "./documentFixtures";
+
+const ADMIN = {
+  username: "synth_admin",
+  display_name: "Synthetic Admin",
+  role: "admin",
+  must_change_password: false,
+  areas: serverAreas("admin"),
+};
+
+const PROJECT = 12;
+const DOCUMENT = 41;
+/** As `revisionTarget` resolves it, with the row in hand, as the request goes out. */
+const REVISION_LABEL = "Statement of work revision 3";
+const MILESTONE_TITLE = "Attendance rebuild";
+
+/** §11 row 8's own sentence, from `documents/copy.ts` — the one that explains it. */
+const HUMAN_SESSION = /A decision on a revision has to come from a signed-in browser session/;
+
+function json(status: number, body: unknown, headers: Record<string, string> = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json", ...headers },
+  });
+}
+
+/** §11 row 8: the only coded 403 in the contract. */
+const humanSession = () =>
+  json(403, {
+    data: null,
+    meta: {},
+    error: { code: "APPROVAL_REQUIRES_HUMAN_SESSION", message: "Human session required" },
+  });
+
+/** §11 row 5: the generic 403 `auth.py` raises for a disabled account. */
+const accountDisabled = () =>
+  json(403, { data: null, meta: {}, error: { code: "HTTP_ERROR", message: "Account is disabled" } });
+
+/** The generic 404 every authority-refused write carries. */
+const REFUSED = "You may not do that.";
+const notByYou = () => json(404, { data: null, meta: {}, error: { code: "HTTP_ERROR", message: REFUSED } });
+
+let calls: { path: string; method: string }[] = [];
+/** How every write answers. */
+let writeAnswer: () => Response;
+/* The history as the *next* read will have it: a case rewrites it before the
+   press, so the re-read the refusal sets off answers with the action withdrawn,
+   which is what the real server does. */
+let historyAnswer = revisionList();
+/**
+ * Holds the document re-read open, so a test can read the notice *while* the
+ * read the refusal set off is still in flight. Installed only after the first
+ * read has answered, or the screen would never render at all.
+ */
+let heldRead: { gate: Promise<void>; release: () => void } | null = null;
+
+function holdTheRead() {
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = () => resolve();
+  });
+  heldRead = { gate, release };
+}
+
+const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+  const path = new URL(String(input), "http://localhost").pathname;
+  const method = (init?.method ?? "GET").toUpperCase();
+  calls.push({ path, method });
+  if (path.endsWith("/auth/session")) return json(200, envelope(ADMIN));
+  if (method !== "GET") return writeAnswer();
+  if (/\/projects\/\d+\/documents\/\d+\/revisions$/.test(path)) return json(200, envelope(historyAnswer));
+  if (/\/projects\/\d+\/documents\/\d+$/.test(path)) {
+    if (heldRead) await heldRead.gate;
+    const record = documentRead();
+    return json(200, envelope(record, documentMeta()), { ETag: `"${record.version}"` });
+  }
+  if (/\/projects\/\d+\/tasks$/.test(path)) return json(200, envelope(taskList()), { ETag: '"6"' });
+  if (/\/projects\/\d+\/milestones$/.test(path)) return json(200, envelope(milestoneList()));
+  if (/\/projects\/\d+\/members$/.test(path)) return json(200, envelope(memberList()));
+  if (/\/projects\/\d+\/progress$/.test(path)) return json(200, envelope(progressOut()));
+  if (/\/projects\/\d+\/activity$/.test(path)) return json(200, envelope(activityList({ items: [] })));
+  if (/\/projects\/\d+\/icon$/.test(path)) return notByYou();
+  if (/\/projects\/\d+$/.test(path)) {
+    const record = projectDetail();
+    return json(200, envelope(record), { ETag: `"${record.version}"` });
+  }
+  if (path.endsWith("/projects")) return json(200, envelope(projectList()));
+  return notByYou();
+});
+
+/** A wide shell: every surface here renders its write controls. */
+function installMedia() {
+  vi.stubGlobal("matchMedia", (text: string) => ({
+    matches: false,
+    media: text,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  }));
+}
+
+beforeEach(() => {
+  calls = [];
+  heldRead = null;
+  historyAnswer = revisionList();
+  writeAnswer = () => json(503, { data: null, meta: {}, error: { code: "WRITE_CONFLICT_RETRY", message: "Busy" } });
+  fetchMock.mockClear();
+  vi.stubGlobal("fetch", fetchMock);
+  vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: () => "blob:x", revokeObjectURL: () => {} }));
+  installMedia();
+});
+
+afterEach(async () => {
+  // Never leave a gated fetch holding a promise nobody will settle.
+  heldRead?.release();
+  heldRead = null;
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+function mount(node: React.ReactNode, entry: string) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+  const view = render(
+    <QueryClientProvider client={client}>
+      <AuthProvider>
+        <MemoryRouter initialEntries={[entry]}>
+          {/* The shell's own notice region — mounted once, above every delivery
+              screen, which is what makes "the screen the person is on" true
+              whichever screen that is. */}
+          <OutlivedWriteNotices />
+          {node}
+        </MemoryRouter>
+      </AuthProvider>
+    </QueryClientProvider>,
+  );
+  return { ...view, client };
+}
+
+/** Every cache key the burial has written its sentinel over. */
+function concealedKeys(client: QueryClient): readonly unknown[][] {
+  return client
+    .getQueryCache()
+    .getAll()
+    .filter((entry) => (entry.state.data as { w3Concealed?: unknown } | undefined)?.w3Concealed === true)
+    .map((entry) => [...entry.queryKey]);
+}
+
+/** How many times a path was asked with a method — the re-read evidence. */
+function countOf(suffix: RegExp, method = "GET"): number {
+  return calls.filter((call) => call.method === method && suffix.test(call.path)).length;
+}
+
+/** The shell notice naming one record, or a thrown error naming what was found. */
+async function shellItem(label: string): Promise<HTMLElement> {
+  const named = await screen.findByText(label, { selector: ".outlived__record" });
+  const item = named.closest(".outlived__item");
+  if (item === null) throw new Error(`"${label}" is not inside an .outlived__item`);
+  return item as HTMLElement;
+}
+
+/** Open the Approve confirmation on the latest revision. */
+async function openApproval(user: ReturnType<typeof userEvent.setup>) {
+  await screen.findByText("Revision history");
+  await user.click(await screen.findByRole("button", { name: "Approve" }));
+  return screen.findByRole("dialog", { name: /Approve/ });
+}
+
+/* ========================================================================== */
+/* 1 — §11 row 8 takes the write-refusal rule                                  */
+/* ========================================================================== */
+
+describe("the named write 403 — APPROVAL_REQUIRES_HUMAN_SESSION", () => {
+  it("keeps the record, names the revision in the shell with its §11 sentence, and offers nothing to press", async () => {
+    const user = userEvent.setup();
+    const { client } = mount(
+      <DocumentRecord projectId={PROJECT} documentId={DOCUMENT} />,
+      `/projects/${PROJECT}/documents/${DOCUMENT}`,
+    );
+    const dialog = await openApproval(user);
+
+    writeAnswer = humanSession;
+    await user.click(within(dialog).getByRole("button", { name: "Record approval" }));
+
+    /* The host is named rather than "somewhere on screen", because "somewhere"
+       is what the dialog's own notice also satisfied — and that notice is
+       exactly what the withdrawal below closes over. */
+    const item = await shellItem(REVISION_LABEL);
+    expect(item).toHaveTextContent(HUMAN_SESSION);
+    expect(item).toHaveTextContent(/nothing to try again here/);
+    expect(within(item).queryByRole("button", { name: "Try again" })).toBeNull();
+
+    // Nothing buried, so nothing navigated: this 403 is decided before any
+    // object is looked up and says nothing about whether the document is
+    // visible.
+    expect(concealedKeys(client)).toEqual([]);
+    expect(screen.queryByRole("heading", { name: "Page not found" })).toBeNull();
+    expect(screen.getByText("Statement of work")).toBeInTheDocument();
+    expect(screen.getByText("Revision history")).toBeInTheDocument();
+
+    // Said once, and said there: the surface's own notice is cleared, so the
+    // sentence is not also sitting under a control the withdrawal is about to
+    // remove.
+    expect(document.querySelectorAll(".outlived__item")).toHaveLength(1);
+    expect(screen.getAllByText(HUMAN_SESSION)).toHaveLength(1);
+    expect(within(dialog).getByRole("status")).toHaveAttribute("data-empty", "true");
+  });
+
+  it("re-reads the record, and the refreshed authority is what takes Approve away", async () => {
+    const user = userEvent.setup();
+    mount(
+      <DocumentRecord projectId={PROJECT} documentId={DOCUMENT} />,
+      `/projects/${PROJECT}/documents/${DOCUMENT}`,
+    );
+    const dialog = await openApproval(user);
+    const before = countOf(/\/documents\/41$/);
+
+    // The server refuses the decision and, on the next read, no longer offers
+    // it — the refusal and the withdrawal being the same fact.
+    writeAnswer = humanSession;
+    historyAnswer = revisionList({
+      items: revisionList().items.map((item) =>
+        item.revision_no === 3
+          ? {
+              ...item,
+              allowed_actions: {
+                ...item.allowed_actions,
+                "revision.approve": unauthorizedDoc(),
+                "revision.reject": unauthorizedDoc(),
+              },
+            }
+          : item,
+      ),
+    });
+    await user.click(within(dialog).getByRole("button", { name: "Record approval" }));
+    await shellItem(REVISION_LABEL);
+
+    await waitFor(() => expect(countOf(/\/documents\/41$/)).toBeGreaterThan(before));
+    // Which is the only honest way to show "you may no longer do this": the
+    // control goes, and the dialog drawn from the same live authority with it.
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Approve" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    // The explanation survives the dialog that was holding it.
+    expect(await shellItem(REVISION_LABEL)).toHaveTextContent(HUMAN_SESSION);
+  });
+});
+
+/* ========================================================================== */
+/* 2 — the other write 403 is the session layer's, and still buries            */
+/* ========================================================================== */
+
+describe("a disabled account is not a refusal of this write", () => {
+  it("still buries, and says nothing of its own in the shell", async () => {
+    const user = userEvent.setup();
+    const { client } = mount(<ProjectMilestones projectId={PROJECT} />, `/projects/${PROJECT}/milestones`);
+    await screen.findByText(MILESTONE_TITLE);
+
+    const row = screen.getByText(MILESTONE_TITLE).closest("li") as HTMLElement;
+    await user.click(within(row).getByRole("button", { name: "Edit" }));
+    const dialog = await screen.findByRole("dialog", { name: "Edit milestone" });
+
+    writeAnswer = accountDisabled;
+    await user.click(within(dialog).getByRole("button", { name: "Save milestone" }));
+
+    await waitFor(() => expect(concealedKeys(client).length).toBeGreaterThan(0));
+    // The screen answers it, as it always has, by replacing the records it may
+    // no longer show — and this region stays silent rather than saying it twice.
+    expect(document.querySelectorAll(".outlived__item")).toHaveLength(0);
+  });
+
+  it("is told from §11 row 8 by its code, on the same surface", async () => {
+    const user = userEvent.setup();
+    const { client } = mount(
+      <DocumentRecord projectId={PROJECT} documentId={DOCUMENT} />,
+      `/projects/${PROJECT}/documents/${DOCUMENT}`,
+    );
+    const dialog = await openApproval(user);
+
+    writeAnswer = accountDisabled;
+    await user.click(within(dialog).getByRole("button", { name: "Record approval" }));
+
+    await waitFor(() => expect(concealedKeys(client).length).toBeGreaterThan(0));
+    expect(document.querySelectorAll(".outlived__item")).toHaveLength(0);
+  });
+});
+
+/* ========================================================================== */
+/* 3 — the notice may not claim a re-read it is still waiting for             */
+/* ========================================================================== */
+
+describe("the refusal notice waits for the re-read before claiming it", () => {
+  /**
+   * The sentence under a refused write ends in a claim about the controls
+   * beside it: the refreshed `allowed_actions` are what take the refused action
+   * off the screen, and that is the only honest way to show "you may no longer
+   * do this". It was written the moment the refusal arrived, though — so for as
+   * long as the re-read took to answer, the notice said the record *had been*
+   * re-read and the controls were current, over a screen still drawing the
+   * control the person had just been refused.
+   */
+  it.each([
+    ["the generic 404", () => notByYou(), REFUSED],
+    ["§11 row 8's 403", humanSession, "A decision on a revision has to come from a signed-in browser session."],
+  ])("says the read is in flight for %s, and only then that it has answered", async (_label, answer, sentence) => {
+    const user = userEvent.setup();
+    mount(
+      <DocumentRecord projectId={PROJECT} documentId={DOCUMENT} />,
+      `/projects/${PROJECT}/documents/${DOCUMENT}`,
+    );
+    const dialog = await openApproval(user);
+
+    // The re-read the refusal is about to set off will not answer until this
+    // test lets it.
+    holdTheRead();
+    writeAnswer = answer;
+    await user.click(within(dialog).getByRole("button", { name: "Record approval" }));
+
+    const item = await shellItem(REVISION_LABEL);
+    // What did happen is named; what has not happened yet is not.
+    expect(item).toHaveTextContent(sentence);
+    expect(item).toHaveTextContent(/nothing to try again here/);
+    expect(item).toHaveTextContent(/being re-read/);
+    expect(item).not.toHaveTextContent(/has been re-read/);
+    expect(within(item).queryByRole("button", { name: "Try again" })).toBeNull();
+
+    const held = heldRead;
+    heldRead = null;
+    await act(async () => {
+      held?.release();
+    });
+
+    await waitFor(() => expect(item).toHaveTextContent(/has been re-read/));
+    expect(item).not.toHaveTextContent(/being re-read/);
+    // And the refusal itself is still the sentence it always was.
+    expect(item).toHaveTextContent(sentence);
+  });
+});

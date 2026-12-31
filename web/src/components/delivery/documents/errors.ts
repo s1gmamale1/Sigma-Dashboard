@@ -125,8 +125,19 @@ export function documentReadsStale(error: unknown): boolean {
  * the record with the generic not-found — which took its own explanation, the
  * one §12.3 lists for that row, off the screen.
  *
- * Everything else keeps the burial, including every other 403: a refusal this
- * table does not recognise is a refusal of the record.
+ * Everything else keeps the burial, including the other 403 a write can get —
+ * `"Account is disabled"` (§11 row 5), which is about the account rather than
+ * the record and is left to the session layer that already answers the auth
+ * 403s rather than answered a second time here.
+ *
+ * **Redundant on a write since Leonardo's ruling, and kept deliberately.** The
+ * write hook answers row 8 centrally now (`isWriteRefusal`), ahead of
+ * `conceals`, because not burying was only half of what the row needed: the
+ * re-read the refusal sets off withdraws the action, which closes the dialog
+ * this tab's own notice lives in, so the sentence has to be published where it
+ * outlives the control. This function still states the tab's answer to the
+ * narrower question, and a narrowing of that central branch must not quietly
+ * re-bury the row.
  */
 export function documentRefusalConceals(error: unknown): boolean {
   return documentErrorCode(error) !== "APPROVAL_REQUIRES_HUMAN_SESSION";

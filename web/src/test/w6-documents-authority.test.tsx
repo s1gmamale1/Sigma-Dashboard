@@ -16,7 +16,11 @@
  *    it before any object is looked up (§5.5), so it refuses the *credential
  *    kind*, not the document. Treated as a denial it buried the project's reads
  *    and replaced the record with the generic not-found — which took the one
- *    sentence §12.3 lists for that row with it.
+ *    sentence §12.3 lists for that row with it. Leonardo's write-403 ruling then
+ *    moved where that sentence is *said* — to the shell notice, which outlives
+ *    the dialog the re-read's withdrawal closes — and the other write 403,
+ *    `"Account is disabled"`, stays with the session layer and its burial.
+ *    `w6-write-403.test.tsx` owns the rule; this file keeps the tab's half.
  * 4. **"The history has been reloaded" is a claim.** The copy table marks the
  *    states that leave this screen's reads stale (§11); before this the write
  *    hook refetched only for 412, 428 and an unknown outcome, so every 409
@@ -32,6 +36,7 @@ import { MemoryRouter, Route, Routes, useNavigate, useParams } from "react-route
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AuthProvider } from "../lib/auth";
+import { OutlivedWriteNotices } from "../app/OutlivedWrites";
 import { DocumentRecord, ProjectDocuments } from "../components/delivery/documents";
 import { serverAreas } from "./serverFixtures";
 import { envelope } from "./deliveryFixtures";
@@ -143,6 +148,10 @@ function mount(ui: React.ReactElement, initial: string) {
     <QueryClientProvider client={client}>
       <AuthProvider>
         <MemoryRouter initialEntries={[initial]}>
+          {/* The shell's own notice region, as the real shell mounts it: a
+              refused *write* is reported there rather than inside a dialog the
+              re-read's withdrawal is about to close. See `w6-write-403`. */}
+          <OutlivedWriteNotices />
           <Routes>
             <Route path="/projects/:projectId/documents/*" element={ui} />
             <Route path="*" element={ui} />
@@ -402,7 +411,18 @@ describe("an open dialog follows the server's authority", () => {
 /* -------------------------------------------------------------------------- */
 
 describe("the human-session 403 (§11 row 8, §5.5)", () => {
-  it("explains itself on the record instead of concealing it", async () => {
+  /**
+   * Where the sentence is said moved with Leonardo's write-403 ruling, and the
+   * reason it had to is the second half of this row's problem. Not burying kept
+   * the record on screen, but the explanation was drawn inside the decision
+   * dialog — and the re-read the refusal sets off withdraws the action, which
+   * closes that dialog and takes the sentence with it. So the refusal is
+   * published to the shell's `.outlived__item`, where it outlives the control,
+   * and the surface's own notice is cleared so it is said once. That rule is
+   * `w6-write-403.test.tsx`; this case pins the part that is this tab's — the
+   * record is not concealed, and the words are §11 row 8's own.
+   */
+  it("explains itself over the record instead of concealing it", async () => {
     recordRoutes(DOCUMENT);
     route(
       `/api/v1/platform/projects/${PROJECT}/documents/${DOCUMENT}/revisions/301/decision`,
@@ -417,21 +437,29 @@ describe("the human-session 403 (§11 row 8, §5.5)", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Approve" }));
     await userEvent.click(screen.getByRole("button", { name: "Record approval" }));
 
-    expect(
-      await screen.findByText(/A decision on a revision has to come from a signed-in browser session/),
-    ).toBeInTheDocument();
-    expect(screen.getByText(/an API token cannot approve or reject/)).toBeInTheDocument();
+    const named = await screen.findByText(/revision 3$/, { selector: ".outlived__record" });
+    const item = named.closest(".outlived__item") as HTMLElement;
+    expect(item).toHaveTextContent(/A decision on a revision has to come from a signed-in browser session/);
+    // Both halves of the row's copy: the hint is the only actionable thing
+    // about this refusal.
+    expect(item).toHaveTextContent(/an API token cannot approve or reject/);
     // The record is still a record: this 403 is decided before any object is
     // looked up, so it says nothing about whether this document is visible.
     expect(screen.queryByText("Page not found")).toBeNull();
     expect(screen.getByText("Statement of work")).toBeInTheDocument();
     expect(screen.getByText(/Newest first/)).toBeInTheDocument();
-    // And it is not a stale-reads state: nothing claimed a reload (§11 row 8
-    // carries no `details` and no refetch).
-    expect(countOf(`/projects/${PROJECT}/documents/${DOCUMENT}`)).toBe(1);
+    /* And the record is re-read exactly once more. Not because this row leaves
+       the reads stale — §11 row 8 carries no `details` and `documentReadsStale`
+       answers false for it, which is what the third case in this file pins — but
+       because clause 3 of the write-refusal rule re-reads whatever the refused
+       write named: the refreshed `allowed_actions` are the only honest way to
+       show "you may no longer do this", and the notice above now says where
+       that read has got to. */
+    await waitFor(() => expect(countOf(`/projects/${PROJECT}/documents/${DOCUMENT}`)).toBe(2));
+    expect(item).toHaveTextContent(/has been re-read/);
   });
 
-  it("still conceals every other 403 on a write", async () => {
+  it("leaves the other write 403 — a disabled account — to the session layer, which conceals", async () => {
     recordRoutes(DOCUMENT);
     route(
       `/api/v1/platform/projects/${PROJECT}/documents/${DOCUMENT}/revisions/301/decision`,

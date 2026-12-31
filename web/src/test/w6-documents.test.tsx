@@ -35,6 +35,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AuthProvider } from "../lib/auth";
+import { OutlivedWriteNotices } from "../app/OutlivedWrites";
 import { DocumentRecord, ProjectDocuments } from "../components/delivery/documents";
 import { serverAreas } from "./serverFixtures";
 import { envelope, projectDetail } from "./deliveryFixtures";
@@ -149,6 +150,11 @@ function mount(ui: React.ReactElement, initial = `/projects/${PROJECT}/documents
     <QueryClientProvider client={client}>
       <AuthProvider>
         <MemoryRouter initialEntries={[initial]}>
+          {/* The shell's own notice region, as the real shell mounts it. A
+              refused *write* — the generic 404 and §11 row 8's 403 — is
+              reported there rather than inside a dialog the re-read's
+              withdrawal is about to close. See `w6-write-403.test.tsx`. */}
+          <OutlivedWriteNotices />
           <Routes>
             <Route path="/projects/:projectId/documents/*" element={ui} />
             <Route path="*" element={ui} />
@@ -696,16 +702,56 @@ describe("a refused write says which refusal it was (§12.3)", () => {
     { label: "403 APPROVAL_REQUIRES_HUMAN_SESSION", response: () => refusal(403, "APPROVAL_REQUIRES_HUMAN_SESSION", "Human session required"), text: /signed-in browser session/ },
   ];
 
-  it.each(UPLOAD_STATES)("renders the $label state inside the upload dialog", async ({ response, text }) => {
-    listRoute();
-    route(`/api/v1/platform/projects/${PROJECT}/documents`, response, "POST");
-    mountList();
-
+  /** Fill the create dialog and send it. */
+  async function createDocument() {
     await userEvent.click(await screen.findByRole("button", { name: "New document" }));
     await userEvent.type(screen.getByLabelText("Title"), "Scope note");
     await userEvent.upload(screen.getByLabelText("File"), new File(["x"], "a.txt", { type: "text/plain" }));
     await userEvent.click(screen.getByRole("button", { name: "Create document" }));
+  }
+
+  /* The title says "in words" rather than "inside the upload dialog", which is
+     what it used to claim and never asserted: §11 row 8 is a refusal of the
+     *write*, and since Leonardo's ruling it is said in the shell's notice
+     region instead — the case below pins which. Every other row here is the
+     dialog's own. */
+  it.each(UPLOAD_STATES)("renders the $label state in words", async ({ response, text }) => {
+    listRoute();
+    route(`/api/v1/platform/projects/${PROJECT}/documents`, response, "POST");
+    mountList();
+
+    await createDocument();
     expect(await screen.findByText(text)).toBeInTheDocument();
+  });
+
+  /**
+   * Where row 8 is said, now that it is a refusal of the write rather than of
+   * the record: the shell's `.outlived__item`, which outlives the dialog the
+   * refusal's re-read is about to close, and not the dialog's own notice.
+   *
+   * The create route cannot in fact answer this row — `require_human_session`
+   * guards the decision routes alone (§5.5) — so what this drives is the
+   * *central* rule arriving on a second surface, which is the property that
+   * makes it one rule rather than one patch.
+   */
+  it("says §11 row 8 in the shell notice and not in the dialog", async () => {
+    listRoute();
+    route(
+      `/api/v1/platform/projects/${PROJECT}/documents`,
+      () => refusal(403, "APPROVAL_REQUIRES_HUMAN_SESSION", "Human session required"),
+      "POST",
+    );
+    mountList();
+
+    await createDocument();
+
+    const sentence = await screen.findByText(/signed-in browser session/);
+    expect(sentence.closest(".outlived__item")).not.toBeNull();
+    expect(within(screen.getByRole("dialog")).queryByText(/signed-in browser session/)).toBeNull();
+    // The server's answer will not change, so there is nothing to press.
+    expect(
+      within(sentence.closest(".outlived__item") as HTMLElement).queryByRole("button", { name: "Try again" }),
+    ).toBeNull();
   });
 });
 
