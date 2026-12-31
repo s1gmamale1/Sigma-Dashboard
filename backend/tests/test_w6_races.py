@@ -885,6 +885,37 @@ def test_only_a_genuine_busy_result_code_is_sqlite_lock_evidence(tmp_path, monke
 _HOLDER_RELEASED_EVENTS = ("write.commit_issued", "write.committed")
 
 
+def _sample_holder_park(log: CheckpointLog, holder: str, *, waiter_finished: bool) -> dict:
+    """The three facts behind "the waiter finished while the holder was still parked".
+
+    **Called at the instant the waiter's completion is observed and before anything
+    releases the holder**, because "while held" is a claim about that instant, and shared
+    by every negative control so the rule cannot be implemented twice and drift — which is
+    exactly what the r7 review found had happened (Minor #1: the revocation controls grew
+    their own ordering check and it accepted a holder whose gate had expired).
+
+    The "waiter" is whatever ran alongside the park: a second request lane in the
+    holder/waiter races, or the revoking transaction of the §12.2 item 5 controls. Each
+    fact is a separate key so `_assert_waiter_finished_while_held` fails by name.
+    """
+    holder_events = log.events(holder)
+    left_park = [
+        name
+        for name in holder_events
+        if name in _HOLDER_RELEASED_EVENTS or name.startswith("lane.finished")
+    ]
+    gate_timed_out = "gate.timeout" in holder_events
+    return {
+        "waiter_finished": waiter_finished,
+        "holder_gate_timed_out": gate_timed_out,
+        "holder_left_park_by": left_park,
+        "holder_parked_at_waiter_finish": not left_park,
+        "waiter_finished_while_held": bool(
+            waiter_finished and not gate_timed_out and not left_park
+        ),
+    }
+
+
 def _assert_waiter_finished_while_held(evidence: dict, log: CheckpointLog) -> None:
     """The waiter ran to completion **while the holder was still parked**.
 
@@ -988,20 +1019,13 @@ def _run_observed_race(
             # and may well have committed first, so the waiter's completion then says
             # nothing at all — the r6 review reproduced exactly that by shortening the
             # gate. Both conditions are recorded separately so each fails by name.
-            holder_events = log.events(holder)
-            left_park = [
-                name
-                for name in holder_events
-                if name in _HOLDER_RELEASED_EVENTS or name.startswith("lane.finished")
-            ]
-            evidence["waiter_finished"] = finished_in_time
-            evidence["holder_gate_timed_out"] = "gate.timeout" in holder_events
-            evidence["holder_left_park_by"] = left_park
-            evidence["holder_parked_at_waiter_finish"] = not left_park
-            evidence["waiter_finished_while_held"] = bool(
-                finished_in_time and not evidence["holder_gate_timed_out"] and not left_park
-            )
+            evidence.update(_sample_holder_park(log, holder, waiter_finished=finished_in_time))
     finally:
+        # Recorded for **every** arm, proof and control alike, and sampled here because
+        # the `gate.set()` below is what ends the park: an arm whose holder ran on was not
+        # parked while its probe was taken, whatever the probe came back with. The
+        # `setdefault` leaves the waiter-finish sample above untouched where it was taken.
+        evidence.setdefault("holder_gate_timed_out", "gate.timeout" in log.events(holder))
         # Cleanup, never a result: releasing the holder is what lets a failing arm end.
         gate.set()
         barrier.abort()
@@ -1759,6 +1783,9 @@ def test_s12_2_5b_a_bearer_lane_has_no_session_row_and_needs_none(
     finished = log.finished()
     assert set(finished) == {"write", "revoke"}, finished
     assert "BrokenBarrierError" not in finished["write"], finished
+    # The park is a handshake with the revoking lane, so a lane released by its own gate
+    # timeout is a failed construction here too, exactly as in arms (a) and (b).
+    assert "gate.timeout" not in log.events("write"), log.entries
     assert results["write"].status_code == 200, results["write"].text
     assert log.order("write.committed") == ["write"], log.entries
 
@@ -1768,44 +1795,40 @@ def test_s12_2_5b_a_bearer_lane_has_no_session_row_and_needs_none(
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize("kind", ("deactivate", "membership"))
-def test_s12_2_5b_negative_control_without_the_locks_nothing_holds_the_revocation(
-    revocation_env, lane_hooks, kind
-):
-    """**The proof above must be able to fail, so here it does.**
+def _run_late_revocation_control(
+    *,
+    client,
+    factory,
+    log: CheckpointLog,
+    barrier: threading.Barrier,
+    gate: threading.Event,
+    hooks: LaneHooks,
+    kind: str,
+    pid: int,
+    document: dict,
+    manager_id: int,
+    csrf: str,
+    hold_until_holder_leaves: bool = False,
+) -> tuple[dict, dict]:
+    """Drive the late-revocation **control**: a parked write and a revoking transaction.
 
-    `deactivate` is held back by position 1 (`FOR SHARE` on the actor's `users` row) and
-    `membership` by position 2 (the `delivery_projects` row), so between them the control
-    covers both locks the serialized arms rely on. With those statements removed the
-    revoking transaction must commit **inside** the window and the engine must report no
-    wait at all — if the probe still claimed contention it would be a predicate that
-    always holds, which is no evidence.
+    The revoking statements are issued from a second connection while the write lane is
+    parked, the engine is asked whether that connection is blocked, and the park evidence
+    is sampled through `_sample_holder_park` at the instant the revocation's `COMMIT` is
+    observed — the same rule the holder/waiter controls use, with the revoking transaction
+    as the "waiter". Nothing is asserted here, so the control and the meta-test that
+    falsifies its evidence (`test_a_revocation_control_refuses_a_holder_gate_timeout`) run
+    the *same* controller rather than two copies of it.
 
-    **How the switch differs by engine, and why.** PostgreSQL takes its locks in
-    `lock_users`/`lock_project`, so a test-only monkeypatch can simply not issue them and
-    the write stays parked at position 4 with nothing held. SQLite's write lock is
-    engine-wide and taken by *every* write statement, so it cannot be removed at all;
-    there the falsifying construction is the same claim from the other side — park the
-    lane at `pre_lock`, before it has issued any write, and the second connection's
-    `BEGIN IMMEDIATE` then succeeds. Production code is untouched either way.
+    `hold_until_holder_leaves` is for that meta-test only: it delays the revoking
+    statements until the holder's bounded gate has expired and its request has ended, which
+    is the state the r7 review reproduced — holder timeout → holder commit → revocation
+    commit — and which the pre-fix control accepted.
 
-    What the control also shows on PostgreSQL is *why* the locks are there: with them
-    gone the write commits 200 on an account that was deactivated, or on a membership
-    that was deleted, while it was in flight. That is the control's construction, **not**
-    a finding about the shipped code, which takes both locks.
+    Returns `(results, evidence)`.
     """
-    client, factory, _settings, pid, document, manager_id = revocation_env
     document_id = document["id"]
     dialect = _dialect(factory)
-    csrf = cookie_login(client, "manager")
-
-    position = "post_perform" if dialect == "postgresql" else "pre_lock"
-    log = CheckpointLog()
-    barrier = threading.Barrier(2)
-    gate = threading.Event()
-    hooks = lane_hooks(
-        log, barrier, position, gate=gate, remove_locks=dialect == "postgresql"
-    )
     app_name = f"w6-race-revoker-{hooks.tag}"
     results: dict[str, object] = {}
     evidence: dict[str, object] = {"dialect": dialect}
@@ -1815,6 +1838,14 @@ def test_s12_2_5b_negative_control_without_the_locks_nothing_holds_the_revocatio
         if dialect == "sqlite":
             evidence["sqlite_probe"] = _sqlite_write_lock_probe(factory)
             log.record("revoke", f"revoke.sqlite_probe({evidence['sqlite_probe']})")
+        if hold_until_holder_leaves:
+            # Deterministic, not timed: wait for the holder's own checkpoints rather than
+            # for a duration, so the revoking statement is provably issued against a lane
+            # that has left its park.
+            timed_out = log.await_event("write", "gate.timeout", timeout=BARRIER_TIMEOUT)
+            log.record("revoke", f"revoke.held_for_gate_timeout({timed_out})")
+            ended = log.await_event("write", "lane.finished", timeout=JOIN_TIMEOUT, prefix=True)
+            log.record("revoke", f"revoke.held_for_holder_finish({ended})")
         issued = threading.Event()
         committed = threading.Event()
         applier = threading.Thread(
@@ -1845,6 +1876,11 @@ def test_s12_2_5b_negative_control_without_the_locks_nothing_holds_the_revocatio
             evidence["pg_samples"] = samples[-4:]
         blocked = not committed.wait(timeout=BLOCKED_PROBE_SECONDS)
         log.record("revoke", f"revoke.blocked({blocked})")
+        # **Sampled here, before `gate.set()` releases the holder** (r7 Minor #1). "The
+        # revocation committed while nothing held it" is a claim about this instant: a
+        # holder whose gate expired has already run on, taken its locks and quite possibly
+        # committed first, and a revocation that then lands says nothing at all.
+        evidence.update(_sample_holder_park(log, "write", waiter_finished=not blocked))
         gate.set()
         applier.join(timeout=JOIN_TIMEOUT)
         if applier.is_alive():
@@ -1873,6 +1909,71 @@ def test_s12_2_5b_negative_control_without_the_locks_nothing_holds_the_revocatio
         threading.Thread(target=revoke, daemon=True),
     ]
     _join(threads, log, barrier)
+    return results, evidence
+
+
+@pytest.mark.parametrize("kind", ("deactivate", "membership"))
+def test_s12_2_5b_negative_control_without_the_locks_nothing_holds_the_revocation(
+    revocation_env, lane_hooks, kind
+):
+    """**The proof above must be able to fail, so here it does.**
+
+    `deactivate` is held back by position 1 (`FOR SHARE` on the actor's `users` row) and
+    `membership` by position 2 (the `delivery_projects` row), so between them the control
+    covers both locks the serialized arms rely on. With those statements removed the
+    revoking transaction must commit **inside** the window and the engine must report no
+    wait at all — if the probe still claimed contention it would be a predicate that
+    always holds, which is no evidence.
+
+    **How the switch differs by engine, and why.** PostgreSQL takes its locks in
+    `lock_users`/`lock_project`, so a test-only monkeypatch can simply not issue them and
+    the write stays parked at position 4 with nothing held. SQLite's write lock is
+    engine-wide and taken by *every* write statement, so it cannot be removed at all;
+    there the falsifying construction is the same claim from the other side — park the
+    lane at `pre_lock`, before it has issued any write, and the second connection's
+    `BEGIN IMMEDIATE` then succeeds. Production code is untouched either way.
+
+    What the control also shows on PostgreSQL is *why* the locks are there: with them
+    gone the write commits 200 on an account that was deactivated, or on a membership
+    that was deleted, while it was in flight. That is the control's construction, **not**
+    a finding about the shipped code, which takes both locks.
+
+    **And the holder has to have been parked the whole time** (r7 Minor #1). "The
+    revocation committed inside the window" was read off `revoke.blocked(False)` alone,
+    which a holder whose bounded `gate.wait` had expired also produces: it runs on, takes
+    its locks, commits — and the revocation then lands freely a moment later. So this
+    control goes through exactly the rule the holder/waiter controls use,
+    `_assert_waiter_finished_while_held`, with the revoking transaction as the waiter: the
+    gate must not have timed out, and the holder must still have been parked (no
+    `write.commit_issued`, no `lane.finished`) at the instant the revocation's `COMMIT` was
+    seen. `test_a_revocation_control_refuses_a_holder_gate_timeout` drives this same
+    controller with a 50 ms gate and proves the check fires.
+    """
+    client, factory, _settings, pid, document, manager_id = revocation_env
+    dialect = _dialect(factory)
+    csrf = cookie_login(client, "manager")
+
+    position = "post_perform" if dialect == "postgresql" else "pre_lock"
+    log = CheckpointLog()
+    barrier = threading.Barrier(2)
+    gate = threading.Event()
+    hooks = lane_hooks(
+        log, barrier, position, gate=gate, remove_locks=dialect == "postgresql"
+    )
+
+    results, evidence = _run_late_revocation_control(
+        client=client,
+        factory=factory,
+        log=log,
+        barrier=barrier,
+        gate=gate,
+        hooks=hooks,
+        kind=kind,
+        pid=pid,
+        document=document,
+        manager_id=manager_id,
+        csrf=csrf,
+    )
 
     finished = log.finished()
     assert set(finished) == {"write", "revoke"}, finished
@@ -1882,6 +1983,10 @@ def test_s12_2_5b_negative_control_without_the_locks_nothing_holds_the_revocatio
 
     # **The falsification.** Nothing held the revoking statement back...
     assert "revoke.blocked(False)" in log.events("revoke"), (log.entries, evidence)
+    # ...and it got that far while the write was still parked on its locks, which is the
+    # half `revoke.blocked(False)` cannot state on its own: a holder released by its own
+    # gate timeout produces the very same record.
+    _assert_waiter_finished_while_held(evidence, log)
     # ...and the engine agrees: no `Lock` wait on PostgreSQL, RESERVED free on SQLite.
     _assert_contention_not_observed(evidence)
     # The probe used in the proof is the same code path, so it is now shown to be able
@@ -2006,6 +2111,9 @@ def test_s12_2_1_the_engine_shows_the_loser_waiting_on_the_winners_lock(race_env
 
     assert evidence.get("barrier") != "broken", evidence
     assert evidence["waiter_reached_locks"] is True, (evidence, log.entries)
+    # The probe has to have been taken while the holder was *parked*, so a holder released
+    # by its own gate timeout fails this arm instead of quietly changing what it observed.
+    assert evidence["holder_gate_timed_out"] is False, (evidence, log.entries)
     _assert_contention_observed(evidence)
 
     finished = _assert_lanes_clean(log, results, ("approve", "reject"), parked=("approve",))
@@ -2168,6 +2276,9 @@ def test_upload_and_archive_race_with_the_wait_observed_from_the_engine(race_env
 
     assert evidence.get("barrier") != "broken", evidence
     assert evidence["waiter_reached_locks"] is True, (evidence, log.entries)
+    # Same rule as the controls, from the other side: the engine's answer counts only
+    # because the uploader was still parked when it was given.
+    assert evidence["holder_gate_timed_out"] is False, (evidence, log.entries)
     _assert_contention_observed(evidence)
 
     finished = _assert_lanes_clean(log, results, ("upload", "archive"), parked=("upload",))
@@ -2243,8 +2354,10 @@ def test_upload_and_archive_race_negative_control_observes_no_wait(race_env, lan
     assert sorted(finished.values()) == ["200", "412"], (finished, evidence)
 
 
-#: A gate wait nothing can satisfy: `_run_observed_race` only sets the gate in its
-#: `finally`, after the waiter-finished wait, so a park placed before it always times out.
+#: A gate wait nothing can satisfy: both controllers set the gate only *after* the
+#: competing lane has finished (`_run_observed_race` in its `finally`,
+#: `_run_late_revocation_control` after the blocked-probe window), so a park placed before
+#: that point always times out.
 IMPOSSIBLE_GATE_TIMEOUT = 0.05
 
 
@@ -2315,3 +2428,95 @@ def test_a_holder_gate_timeout_is_not_waiter_finished_while_held(race_env, lane_
     # lane that crashed: the holder committed first and the archiver's If-Match went stale.
     finished = _assert_lanes_clean(log, results, ("upload", "archive"), parked=("upload",))
     assert finished == {"upload": "200", "archive": "412"}, (finished, evidence)
+
+
+@pytest.mark.parametrize("kind", ("deactivate", "membership"))
+def test_a_revocation_control_refuses_a_holder_gate_timeout(revocation_env, lane_hooks, kind):
+    """r7 Minor #1: the same proof for the **late-revocation** controls, which had their
+    own ordering check and accepted exactly this state.
+
+    The review's reproduction, reproduced: shorten the holder's gate to 50 ms and delay the
+    revoking statements until the holder has run on and ended, so the real ordering is
+    *holder timeout → holder commit → revocation commit*. Everything the pre-fix control
+    asserted still passes on that state — the revocation committed inside its window
+    (`revoke.blocked(False)`), the engine reported no contention, and the revocation is
+    recorded after `revoke.sql_issued` — which is why those checks were not enough.
+
+    The delay is deterministic rather than timed: the revoking lane waits on the holder's
+    own `gate.timeout` and `lane.finished` checkpoints, so the statements are provably
+    issued against a lane that is no longer parked. Everything else is the control's own
+    controller, called with the control's own engine switch, so what is under test is the
+    evidence `_run_late_revocation_control` builds and not a second copy of it.
+    """
+    client, factory, _settings, pid, document, manager_id = revocation_env
+    dialect = _dialect(factory)
+    csrf = cookie_login(client, "manager")
+
+    position = "post_perform" if dialect == "postgresql" else "pre_lock"
+    log = CheckpointLog()
+    barrier = threading.Barrier(2)
+    gate = threading.Event()
+    hooks = lane_hooks(
+        log,
+        barrier,
+        position,
+        gate=gate,
+        gate_timeout=IMPOSSIBLE_GATE_TIMEOUT,
+        remove_locks=dialect == "postgresql",
+    )
+
+    results, evidence = _run_late_revocation_control(
+        client=client,
+        factory=factory,
+        log=log,
+        barrier=barrier,
+        gate=gate,
+        hooks=hooks,
+        kind=kind,
+        pid=pid,
+        document=document,
+        manager_id=manager_id,
+        csrf=csrf,
+        hold_until_holder_leaves=True,
+    )
+
+    # The construction landed: the holder left its park on the timeout and the revocation
+    # was held until it had, so the write won the race it was supposed to be parked for.
+    assert "gate.timeout" in log.events("write"), log.entries
+    assert "revoke.held_for_gate_timeout(True)" in log.events("revoke"), log.entries
+    assert "revoke.held_for_holder_finish(True)" in log.events("revoke"), log.entries
+    assert results["write"].status_code == 200, results["write"].text
+
+    # **Everything the pre-fix control checked still passes here.** That is the finding.
+    assert "revoke.blocked(False)" in log.events("revoke"), (log.entries, evidence)
+    assert "revoke.committed" in log.events("revoke"), log.entries
+    assert "revoke.never_issued" not in log.events("revoke"), log.entries
+    assert _strictly_before(
+        log, ("revoke", "revoke.sql_issued"), ("revoke", "revoke.committed")
+    ), log.entries
+    _assert_contention_not_observed(evidence)
+
+    # The ordering the control exists to rule out, read off the log: the holder's `COMMIT`
+    # was on its way before the revocation landed, so nothing about this says the locks
+    # were absent — it says the park was.
+    assert _strictly_before(
+        log, ("write", "gate.timeout"), ("write", "write.commit_issued")
+    ), log.entries
+    assert _strictly_before(
+        log, ("write", "write.commit_issued"), ("revoke", "revoke.committed")
+    ), log.entries
+
+    # And the shared rule refuses it, by name.
+    assert evidence["holder_gate_timed_out"] is True, evidence
+    assert evidence["waiter_finished"] is True, (evidence, log.entries)
+    assert evidence["holder_parked_at_waiter_finish"] is False, evidence
+    assert evidence["holder_left_park_by"], evidence
+    assert evidence["waiter_finished_while_held"] is False, evidence
+    with pytest.raises(AssertionError, match="gate timed out"):
+        _assert_waiter_finished_while_held(evidence, log)
+
+    # Both lanes ended cleanly, so this arm fails on the evidence and not on a crash.
+    finished = log.finished()
+    assert set(finished) == {"write", "revoke"}, finished
+    assert "revoke.applier_alive" not in log.events("revoke"), log.entries
+    assert not isinstance(results["write"], BaseException), results["write"]
