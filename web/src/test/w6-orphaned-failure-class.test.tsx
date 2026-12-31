@@ -79,7 +79,7 @@
  * | scope.baseline_set — scope editor     | ✓     | ✓          | ✓       | ✓     | —⁵    |
  * | member.update — row                   | —¹    | ✓          | ✓       | ✓     | —⁵    |
  * | member.delete — row                   | —¹    | ✓          | ✓       | ✓     | —⁵    |
- * | member.add (G4)                       | —¹    | **fails**  | **fails**⁷ | —⁷ | —⁵    |
+ * | member.add (G4)                       | —¹    | ✓⁷         | ✓       | ✓     | ✓⁷    |
  * | icon.delete                           | ✓     | ✓          | ✓       | ✓     | —⁵    |
  * | icon.upload                           | ✓     | ✓          | ✓       | ✓     | —⁵    |
  * | project.update                        | ✓ ×2  | ✓          | ✓       | ✓     | —⁵    |
@@ -118,12 +118,16 @@
  *   screen stays mounted. That is the empty *route* cell, and it is not the
  *   whole question: leaving the queue takes the screen off the tree, and both of
  *   its hooks press that cell.
- * ⁷ `AddMemberForm` early-returns `null` the moment `member.add` is withdrawn
- *   and its `WriteNotice` is *inside* that return, so for this one hook the
- *   withdrawal and the unmount are the same event — and every other removal
- *   erases the sentence by the same mechanism. That is G4, below: one marker for
- *   the class rather than four copies of one failure. Its route cell is empty for
- *   the same reason the failure is: there is nothing left to publish from.
+ * ⁷ `AddMemberForm` early-returns `null` the moment `member.add` is withdrawn, so
+ *   for this one hook the withdrawal and a *render's* unmount are the same event.
+ *   Its notice used to be inside that return, which is what made every removal
+ *   erase the sentence — G4, the gap Leo un-waived. The notice is a
+ *   `WriteNoticeList` outside the branch now, so the withdrawal keeps the
+ *   sentence and takes the Try again; the unmount cell below is the other one,
+ *   leaving the overview, and the route cell is the walk to a sibling project,
+ *   which this hook does have — the project is its identity now that the
+ *   candidate is not. The candidate change, the key and the idempotent replay
+ *   are `w6-g4-add-member-orphan.test.tsx`.
  * ⁸ `CreateProjectDialog` writes into the one collection this app has, so there
  *   is no second portfolio for its identity to move to and the *route* cell is
  *   empty. Leaving the portfolio with a create still out is a different removal,
@@ -275,14 +279,15 @@
  * outcome about a record this screen is not of, and a Try again, which would
  * re-send the other record's request under the other record's `If-Match`.
  *
- * ## The one case that is expected to fail
+ * ## The one case that used to fail
  *
- * `AddMemberForm` early-returns `null` the moment `member.add` is withdrawn, and
- * its notice is *inside* that return — so an add that failed is erased by the
- * same refetch that is most likely to report it. That is **G4**, a known gap
- * with an owner ruling pending on whether a screen-level fallback is wanted, so
- * it is marked `it.fails` rather than fixed here. Every other case genuinely
- * passes.
+ * `AddMemberForm` early-returned `null` the moment `member.add` was withdrawn,
+ * and its notice was *inside* that return — so an add that failed was erased by
+ * the same refetch that is most likely to report it. That was **G4**, carried
+ * here as a single `it.fails` while the owner ruling on a fallback was pending.
+ * Leo un-waived it, so the marker is an ordinary `it()` and three cells of that
+ * row (withdrawal, unmount, route) are pressed like every other hook's. No
+ * expected-failure marker is left anywhere under `src/test`.
  *
  * What none of this is: a rendered window. jsdom lays nothing out, so no
  * spacing, contrast, overflow or touch target is checked here, and `matchMedia`
@@ -2399,18 +2404,20 @@ describe("The members panel — a row's failure outlives the row's control", () 
   }
 });
 
-describe("The add-member form — G4, the known gap", () => {
+describe("The add-member form — G4, the gap Leo un-waived", () => {
   /**
-   * `AddMemberForm` renders `null` the moment `member.add` is withdrawn, and its
-   * `WriteNotice` is inside that return — so the refetch most likely to carry a
-   * withdrawal is also the one that erases the add it just refused. The form has
-   * no panel-level list and no screen-level fallback, so there is nowhere for
-   * the sentence to go.
+   * `AddMemberForm` rendered `null` the moment `member.add` was withdrawn, with
+   * its `WriteNotice` inside that return — so the refetch most likely to carry a
+   * withdrawal was also the one that erased the add it had just refused, and
+   * there was nowhere for the sentence to go.
    *
-   * Left failing on purpose: pending owner ruling on screen-level fallback.
+   * The notice is a `WriteNoticeList` outside that branch now: the picker goes
+   * with the authority, the entry stays, and `canRetry` — the same authority,
+   * per entry — takes the Try again with the control that launched the write.
+   * Its siblings are in `w6-g4-add-member-orphan.test.tsx`, which drives the
+   * rest of the ruling (the candidate change, the key, the replay).
    */
-  // pending owner ruling on screen-level fallback
-  it.fails("keeps a failed add when member.add is withdrawn and the form returns null", async () => {
+  it("keeps a failed add when member.add is withdrawn and the picker goes", async () => {
     const user = userEvent.setup();
     const { rerender } = mount(
       <AddMemberForm projectId={PROJECT} action={allowed()} projectName={PROJECT_NAME} />,
@@ -2432,10 +2439,57 @@ describe("The add-member form — G4, the known gap", () => {
       </QueryClientProvider>,
     );
 
-    /* Not even `namedInNotice`: the form's own notice renders no subject line,
-       so the claim this case makes is the weakest one there is — that the
-       sentence is somewhere on the screen at all. It is not. */
-    expect(screen.queryAllByText(UNCONFIRMED).length).toBeGreaterThan(0);
+    // The picker really is gone — this is the early return, not a disabled form.
+    await waitFor(() => expect(screen.queryByLabelText("Account")).toBeNull());
+
+    /* `namedInNotice` now, not the weakest form: the list draws the candidate's
+       own name, resolved as the request went out. */
+    const notice = namedInNotice(UNCONFIRMED, `${PROJECT_NAME} — Nigora Tursunova`);
+    // And the re-send goes with the authority it would have gone out on.
+    expect(within(notice).queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
+  /**
+   * The press, pressed and held, then the picker it belongs to taken away.
+   *
+   * One helper for both removals this form has, as every other hook in the table
+   * uses it: a walk to a sibling project (a prop change — the project is this
+   * create's identity now that the candidate is not) and leaving the overview
+   * altogether (the removal a generation cannot see). Either way the answer is
+   * the shell's to say, naming the candidate the request was sent for.
+   */
+  const CANDIDATE_LABEL = `${PROJECT_NAME} — Nigora Tursunova`;
+  const pressAdd = (user: ReturnType<typeof userEvent.setup>) => async () => {
+    await user.selectOptions(await screen.findByLabelText("Account"), "9");
+    await user.click(screen.getByRole("button", { name: "Add member" }));
+  };
+
+  it("reports an add to the shell when the form walks to another project", async () => {
+    const user = userEvent.setup();
+    await afterRemoval(
+      ({ id, name }: { id: number; name: string }) => (
+        <AddMemberForm projectId={id} action={allowed()} projectName={name} />
+      ),
+      `/projects/${PROJECT}`,
+      { id: PROJECT, name: PROJECT_NAME },
+      { id: SIBLING, name: "Parent Portal" },
+      pressAdd(user),
+    );
+
+    outlivedInShell(UNCONFIRMED, CANDIDATE_LABEL);
+  });
+
+  it("reports an add to the shell when the person leaves the overview", async () => {
+    const user = userEvent.setup();
+    await afterRemoval(
+      gone(() => <AddMemberForm projectId={PROJECT} action={allowed()} projectName={PROJECT_NAME} />),
+      `/projects/${PROJECT}`,
+      true,
+      false,
+      pressAdd(user),
+    );
+
+    outlivedInShell(UNCONFIRMED, CANDIDATE_LABEL);
   });
 });
 

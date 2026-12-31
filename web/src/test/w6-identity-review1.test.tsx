@@ -708,8 +708,17 @@ describe("G4 — the add-member form's notice belongs to the candidate it was fo
    * and "that person is already a member" is not a sentence about the next
    * candidate. Picking another candidate is a change of record with no
    * navigation and no close handler anywhere near it.
+   *
+   * **Leo's G4 ruling reverses what that change does.** Dropping the sentence is
+   * one way to stop it being read as a sentence about candidate 9, and it is the
+   * way that loses the add: an unknown outcome ("this may have landed") left no
+   * sentence, no Try again and no way to re-send under the key it was minted
+   * with. The sentence belongs to candidate 4, so it is **named** for candidate 4
+   * and kept — which is what the panel notice beside the members table has always
+   * done for its own rows. What the pick may still not do is move the retry onto
+   * candidate 9, and the key is what proves it.
    */
-  it("drops candidate 4's refusal, and its Try again, when candidate 9 is picked", async () => {
+  it("keeps candidate 4's refusal, named and re-sendable, when candidate 9 is picked", async () => {
     const user = userEvent.setup();
     answerGet = (path) =>
       /\/member-candidates$/.test(path) ? json(200, envelope(candidates())) : projectReads(path);
@@ -730,16 +739,27 @@ describe("G4 — the add-member form's notice belongs to the candidate it was fo
     expect(screen.getByText(/could not be confirmed/)).toBeInTheDocument();
 
     await user.selectOptions(screen.getByRole("combobox", { name: "Account" }), "9");
+    expect(screen.getByRole("combobox", { name: "Account" })).toHaveValue("9");
 
-    expect(screen.queryByText(/could not be confirmed/)).toBeNull();
-    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    // The sentence is still there, and it still says who it is about.
+    const notice = screen.getByText(/could not be confirmed/).closest(".delivery-notice");
+    if (notice === null) throw new Error("the sentence is not in a notice");
+    expect(within(notice as HTMLElement).getByText("Academy Platform — Shirin Tosheva")).toBeInTheDocument();
+    // Its own retry is still in flight, so its button refuses a repeat — and the
+    // pick sent nothing of its own.
+    expect(screen.getByRole("button", { name: "Try again" })).toHaveAttribute("aria-disabled", "true");
+    expect(writesSent()).toHaveLength(2);
 
-    // And candidate 4's request, still out, reports nowhere on candidate 9.
+    // And candidate 4's request, settling under candidate 9's selection, reports
+    // against candidate 4.
     await act(async () => {
       hang.settle(busy());
       await Promise.resolve();
     });
-    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Try again" })).not.toHaveAttribute("aria-disabled"));
+    expect(screen.getByText("Academy Platform — Shirin Tosheva")).toBeInTheDocument();
+    expect(writesSent().every((call) => call.path.endsWith(`/projects/${PROJECT}/members`))).toBe(true);
   });
 });
 

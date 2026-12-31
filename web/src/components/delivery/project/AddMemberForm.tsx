@@ -22,6 +22,12 @@
  * server's count after `q` and the exclusion — "2 of 140" is two fields, not a
  * length this screen measured. The search is committed on submit rather than
  * per keystroke: each keystroke would otherwise be a staff-directory read.
+ *
+ * An add whose outcome is unknown outlives the pick it was made for: the notice
+ * is a `WriteNoticeList` drawn from `outstanding`, it names the candidate the
+ * request went out for, and it sits **outside** the `authorized` branch so the
+ * refetch that withdraws `member.add` takes the picker and not the report. That
+ * is Leo's G4 ruling; see the `identity` note below for what it replaced.
  */
 import { useMemo, useState } from "react";
 
@@ -34,7 +40,7 @@ import {
 } from "../../../lib/deliveryApi";
 import type { ActionState, MemberCandidateList, MemberOut } from "../../../lib/deliveryApi";
 import { isActionLive, rowLabel, useMobileReadOnly, useReseedWhenRecordChanges } from "../shared";
-import { ScreenState, WriteNotice } from "./parts";
+import { ScreenState, WriteNoticeList } from "./parts";
 
 /** One page of the picker. The route allows 1–100; a picker wants a short list. */
 const PAGE = 20;
@@ -48,10 +54,12 @@ export interface AddMemberFormProps {
 }
 
 export function AddMemberForm({ projectId, action, projectName }: AddMemberFormProps) {
-  // `authorized: false` renders nothing at all — the contract guarantees no
-  // reason there, so there is nothing to explain — and asks for nothing either.
+  // `authorized: false` renders no picker — the contract guarantees no reason
+  // there, so there is nothing to explain — and asks the server for nothing
+  // either. It is not "nothing at all": an add this form has already sent and
+  // not yet had an answer to is still reported below, outside that branch.
   // Read on every render from the project record the panel re-reads, so a
-  // refetch that withdraws `member.add` takes this form with it; `isActionLive`
+  // refetch that withdraws `member.add` takes the picker with it; `isActionLive`
   // rather than `authorized` so an add the server has already ruled out does not
   // get a picker and a candidate read either.
   const authorized = isActionLive(action);
@@ -97,21 +105,32 @@ export function AddMemberForm({ projectId, action, projectName }: AddMemberFormP
     invalidate: () => projectReadKeys(projectId),
     projectId,
     /**
-     * The project *and the candidate chosen for it*.
+     * The project this form adds into — and **not** the candidate chosen for it.
      *
-     * A create has no row of its own, so the project is what navigation
-     * changes — but inside one project this form is also re-pointed by the
-     * picker, and an add refused for candidate X ("that person is already a
-     * member") is not a sentence about candidate Y. Picking another candidate
-     * closes the generation X's message and retry belonged to.
+     * A create has no row of its own, so the collection it creates into is what
+     * navigation changes: a walk to a sibling project closes the generation this
+     * form's sentence and its Try again belong to, and the answer to a request
+     * still out is reported on the shell, naming the candidate it was for.
      *
-     * The name is the candidate's too, resolved as the request goes out: a
-     * refusal reported once the picker has moved on — or once the person has
-     * left the project — named only "Academy Platform", which is true of every
-     * press this form makes and tells them nothing about which one failed.
+     * The candidate was in this key until Leo un-waived G4, and the reason it
+     * was is still true: an add refused for candidate X ("that person is already
+     * a member") is not a sentence about candidate Y. What a generation change
+     * cannot do is say so — it is the display *and* the offer, so picking
+     * another candidate dropped X's outcome (`setOutcomes([])`) and withdrew
+     * `canRetry` with it. An add that ended with an **unknown** outcome ("this
+     * may have landed") was therefore erased by the next pick, with nothing left
+     * to re-send under the key it was minted with and no way to find out whether
+     * a membership row exists.
+     *
+     * Attribution is what that was about, and the notice below answers it by
+     * **naming** the candidate instead of forgetting them: one entry per target,
+     * labelled as the request goes out, so X's sentence says X while the picker
+     * shows Y — under a Try again that re-sends X's own request. Y's press is a
+     * new intent under a new key; the key and the call it was minted for live in
+     * one `WriteIntent` and never travel apart.
      */
     identity: {
-      key: [...guardKeys.project(projectId), "candidate", userId],
+      key: guardKeys.project(projectId),
       label: (body) =>
         rowLabel(
           projectName ?? `Project ${projectId}`,
@@ -130,7 +149,22 @@ export function AddMemberForm({ projectId, action, projectName }: AddMemberFormP
        projects screens may be written to; the write declares the same gate so
        it does not depend on that. */
     blocked: readOnly,
-    onSuccess: () => { setUserId(""); setKind("member"); },
+    /**
+     * The picker is cleared only where the account it is pointing at is the one
+     * that has just been added.
+     *
+     * A retry outlives the pick it was made for now that the candidate is not in
+     * the key, so this callback can arrive while the person is composing the
+     * *next* add: a replayed receipt for candidate X landing under candidate Y's
+     * selection must not empty the field they are standing in. The published
+     * callback is the committed render's, so `userId` here is the selection as
+     * it is now.
+     */
+    onSuccess: (_result, body) => {
+      if (userId !== String(body.user_id)) return;
+      setUserId("");
+      setKind("member");
+    },
   });
 
   const chosen = items.find((candidate) => String(candidate.user_id) === userId) ?? null;
@@ -138,8 +172,6 @@ export function AddMemberForm({ projectId, action, projectName }: AddMemberFormP
   // "manager" falls back the moment it points at a candidate the write would
   // refuse as one, so the submitted kind is always one the server accepts.
   const effectiveKind = chosen?.can_manage ? kind : "member";
-
-  if (!authorized) return null;
 
   /**
    * Apply a query. The text is a parameter rather than read off `draft`,
@@ -163,7 +195,7 @@ export function AddMemberForm({ projectId, action, projectName }: AddMemberFormP
   const shownFrom = total === 0 ? 0 : offset + 1;
   const shownTo = offset + items.length;
 
-  return (
+  const picker = authorized ? (
     <div className="delivery-add-member">
       <h3 className="delivery-subhead">Add a member</h3>
 
@@ -269,18 +301,30 @@ export function AddMemberForm({ projectId, action, projectName }: AddMemberFormP
           Next
         </button>
       </div>
-
-      {/* The candidate is part of this write's identity, so it is part of this
-          notice's too: the hook drops its own `error` when the picker moves,
-          but the held message-and-callback pair is this component's state and
-          a Try again in flight on candidate X otherwise stayed on screen,
-          naming X, while the form showed Y. */}
-      <WriteNotice
-        error={add.error}
-        onRetry={add.canRetry ? add.retry : undefined}
-        pending={add.pending}
-        identity={`${projectId}:candidate:${userId === "" ? "none" : userId}`}
-      />
     </div>
+  ) : null;
+
+  return (
+    <>
+      {picker}
+      {/*
+        Every add this form is still waiting on, one entry per target, each
+        naming the candidate its request was sent for and each re-reading
+        `member.add` from the project record on every render.
+
+        Outside the `authorized` branch above, which is the whole of G4: the
+        refetch an unknown outcome performs is the likeliest place a withdrawal
+        arrives, so the render that takes this form away is usually the one that
+        was about to report the add it had just refused — and the sentence went
+        with it. Here the withdrawal takes the Try again (`canRetry` is that same
+        authority) and leaves the sentence, which is what happened.
+
+        A list rather than one `WriteNotice`, for the reason the Members table
+        above has one: this notice has to say *who* was not added. A bare notice
+        renders no subject line, so a failed add was one sentence floating over a
+        picker already pointing at somebody else.
+      */}
+      <WriteNoticeList outcomes={add.outstanding} pending={add.pending} readOnly={readOnly} />
+    </>
   );
 }
