@@ -203,6 +203,21 @@ def _json_body_schema(model: type[BaseModel], description: str) -> dict:
     }
 
 
+def _json_invalid(position: int, reason: str) -> RequestValidationError:
+    """The one refusal for "these bytes are not a JSON document", at `position`."""
+    return RequestValidationError(
+        [
+            {
+                "type": "json_invalid",
+                "loc": ("body", position),
+                "msg": "JSON decode error",
+                "input": {},
+                "ctx": {"error": reason},
+            }
+        ]
+    )
+
+
 def _json_body(model: type[_BodyModel], raw: bytes) -> _BodyModel:
     """Validate the raw body **after** containment, with FastAPI's own refusals.
 
@@ -212,6 +227,15 @@ def _json_body(model: type[_BodyModel], raw: bytes) -> _BodyModel:
     `body` — the same conversion `_validated_fields` already does for the multipart text
     parts, and the only error class `main.validation_exception_handler` renders into the
     envelope's `details.errors`.
+
+    `json.loads` **decodes the bytes itself**, sniffing the encoding from the first ones (a
+    UTF-16/32 BOM wins over UTF-8), so bytes that are invalid in the encoding they declare
+    that way raise `UnicodeDecodeError` *before* the decoder runs — neither a
+    `JSONDecodeError` nor a `RequestValidationError`, so it escaped this function and
+    became `INTERNAL_ERROR`, a 500 driven entirely by caller-supplied bytes (round-3 minor
+    finding). It is the same class of fault as unparseable JSON and gets the identical
+    refusal, which is also how the sibling parser in this lane already answers the same
+    question for a multipart text part (`multipart.py:352-357`, 422 `MULTIPART_INVALID`).
     """
     if not raw.strip():
         raise RequestValidationError(
@@ -220,17 +244,9 @@ def _json_body(model: type[_BodyModel], raw: bytes) -> _BodyModel:
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise RequestValidationError(
-            [
-                {
-                    "type": "json_invalid",
-                    "loc": ("body", exc.pos),
-                    "msg": "JSON decode error",
-                    "input": {},
-                    "ctx": {"error": exc.msg},
-                }
-            ]
-        ) from None
+        raise _json_invalid(exc.pos, exc.msg) from None
+    except UnicodeDecodeError as exc:
+        raise _json_invalid(exc.start, exc.reason) from None
     try:
         return model.model_validate(data)
     except ValidationError as exc:
