@@ -18,7 +18,15 @@ import { NavLink, Outlet, useOutletContext, useParams } from "react-router-dom";
 import NotFoundPage from "../../../routes/NotFoundPage";
 import { useCrumbTitle } from "../../../app/crumbTitles";
 import { parseRecordId, useProject } from "../../../lib/deliveryApi";
-import { ActionButton, countLabel, draftRefresh, isActionLive, useCloseWhenReadOnly, useMobileReadOnly } from "../shared";
+import {
+  ActionButton,
+  countLabel,
+  draftRefresh,
+  isActionLive,
+  useClearWhenWithdrawn,
+  useCloseWhenReadOnly,
+  useMobileReadOnly,
+} from "../shared";
 import { IconPanel } from "./IconPanel";
 import { ProjectEditDialog } from "./ProjectEditDialog";
 import "./project.css";
@@ -73,6 +81,26 @@ export function ProjectWorkspace() {
   const mobileReadOnly = useMobileReadOnly();
   const [editing, setEditing] = useState(false);
   useCloseWhenReadOnly(mobileReadOnly, () => setEditing(false));
+  /**
+   * And the flag goes with `project.update`.
+   *
+   * The dialog's `open` below already closes it when a refetch demotes the
+   * visitor — the *render* only. `editing` stayed `true`, so the next read to
+   * answer with the action back (a retried read, a tab return, the refetch a
+   * failed save's own Try again sets off) put the editor on screen again, draft
+   * and all, for an edit nobody re-asked for. `ProjectEditDialog` keeps its own
+   * always-mounted notice, so the save's outcome is not lost by closing. See
+   * `useClearWhenWithdrawn`.
+   *
+   * A record the read has not produced is **not** a withdrawal: this shell is
+   * one component for every `/projects/:projectId`, so a walk to a sibling is a
+   * param change with the next read in flight, and there is no `project.update`
+   * on it to be live until it answers.
+   */
+  useClearWhenWithdrawn(
+    !editing || project.data === undefined || isActionLive(project.data.allowed_actions?.["project.update"]),
+    () => setEditing(false),
+  );
   // The trail says "Academy Platform", not "12". Published while this shell is
   // mounted and dropped with it, so no name outlives the record it came from.
   useCrumbTitle(projectId === null ? null : `/projects/${projectId}`, project.data?.name);

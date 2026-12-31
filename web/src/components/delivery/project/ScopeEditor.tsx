@@ -24,7 +24,15 @@ import {
 } from "../../../lib/deliveryApi";
 import type { ProgressOut, TaskOut, TaskRefs } from "../../../lib/deliveryApi";
 import { formatTimestamp } from "../../w3/primitives";
-import { ActionButton, Dialog, isActionLive, rowLabel, useCloseWhenReadOnly, useMobileReadOnly } from "../shared";
+import {
+  ActionButton,
+  Dialog,
+  isActionLive,
+  rowLabel,
+  useClearWhenWithdrawn,
+  useCloseWhenReadOnly,
+  useMobileReadOnly,
+} from "../shared";
 import { Panel, WriteNotice, WriteNoticeList } from "./parts";
 
 const HISTORY_LIMIT = 5;
@@ -178,6 +186,29 @@ export function ScopeEditor({ projectId, progress }: ScopeEditorProps) {
   }
 
   useCloseWhenReadOnly(readOnly, closeDialog);
+  /**
+   * And the intent goes with the authority behind it.
+   *
+   * `intentLive` closes the reason dialog the moment a refetch withdraws the
+   * action — the *render* only. `intent` stayed naming the task (or the
+   * baseline), so the next read to answer with `task.commit`/`task.uncommit`/
+   * `scope.baseline_set` back put the dialog on screen again, reason and all,
+   * for a change nobody re-asked for — and a refused scope change is exactly
+   * the press whose own refetch brings the action back. The outcome survives
+   * the clear: an absent key member is read as *unchanged*, so the panel notice
+   * below keeps the sentence under the row's own name. See
+   * `useClearWhenWithdrawn`.
+   *
+   * A read that has not answered is **not** a withdrawal: `intentLive` is false
+   * while either read is in flight, and one editor serves every project.
+   */
+  const intentOffered =
+    intent === null
+      ? true
+      : intent.kind === "baseline"
+        ? project.data === undefined || intentLive
+        : tasks.data === undefined || intentLive;
+  useClearWhenWithdrawn(intentOffered, closeDialog);
 
   const pending = baseline.pending || scopeTask.pending;
   /** Is the reason dialog actually on screen? The same expression it is drawn with. */

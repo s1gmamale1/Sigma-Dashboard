@@ -32,6 +32,7 @@ import {
   draftRefresh,
   isActionLive,
   rowLabel,
+  useClearWhenWithdrawn,
   useCloseWhenReadOnly,
   useMobileReadOnly,
   usePinnedDraft,
@@ -92,6 +93,31 @@ export function ProjectMilestones({ projectId }: ProjectScreenProps) {
   const editing: Milestone | "new" | null =
     editingId === "new" ? (canCreate ? "new" : null) : canEdit ? row : null;
   useCloseWhenReadOnly(readOnly, () => setEditingId(null));
+  /**
+   * And the selection goes with the authority behind it.
+   *
+   * `editing` above already closes the dialog on a withdrawal — but it closed
+   * only the *render*: `editingId` was still 51, or still `"new"`, so the next
+   * read to answer with `milestone.update`/`milestone.create` back (a retried
+   * read, a tab return, the refetch a failed save's own Try again sets off) put
+   * the editor on screen again, seeded, for an action nobody re-asked for. The
+   * failure it was carrying survives the clear: an absent key member is read as
+   * *unchanged*, so `patch.outstanding` keeps its entry under the row's own
+   * name on the panel notice below. See `useClearWhenWithdrawn`.
+   *
+   * A read that has not answered is **not** a withdrawal: `canEdit` and
+   * `canCreate` are both `false` while the list or the project record is in
+   * flight, and one component serves every project — so a walk to a sibling's
+   * milestones with the create dialog open would otherwise close it for good,
+   * which is the opposite of what G7 pins.
+   */
+  const selectionOffered =
+    editingId === null
+      ? true
+      : editingId === "new"
+        ? project.data === undefined || canCreate
+        : rows === undefined || canEdit;
+  useClearWhenWithdrawn(selectionOffered, () => setEditingId(null));
   /**
    * What the one dialog is actually open on — the same expression it is drawn
    * with (`target` below), named once so nothing else can drift from it.

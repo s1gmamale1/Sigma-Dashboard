@@ -20,7 +20,7 @@
  * At ≤ 860 px: list, history, approval state and a single-revision download
  * only (§5.8, D10). No inline preview anywhere (§15, Spec-only).
  */
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 
 import NotFoundPage from "../../../routes/NotFoundPage";
@@ -54,6 +54,7 @@ import {
   Pagination,
   countLabel,
   draftRefresh,
+  useClearWhenWithdrawn,
   useCloseWhenReadOnly,
   useLastValidPage,
   useMobileReadOnly,
@@ -168,9 +169,10 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
             ]
           : liveRevision(dialog.revision.id)?.allowed_actions?.["revision.restore"];
   const offered = dialog === null || isActionLive(dialogAction);
-  useEffect(() => {
-    if (!offered) setDialog(null);
-  }, [offered]);
+  /* The shared form of that rule — see `useClearWhenWithdrawn`, which is this
+     effect named so every other write surface in the area states it the same
+     way instead of each remembering its own. */
+  useClearWhenWithdrawn(offered, () => setDialog(null));
   /**
    * Is each dialog actually on screen? The same expression each is drawn with,
    * named once so the panel notices are excluded on exactly that.

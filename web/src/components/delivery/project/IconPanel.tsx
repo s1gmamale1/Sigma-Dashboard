@@ -18,7 +18,7 @@ import { useEffect, useRef, useState } from "react";
 import { ApiError, isPasswordChangeRequired } from "../../../lib/api";
 import { deliveryApi, guardKeys, projectReadKeys, useDeliveryRefusal, useDeliveryWrite } from "../../../lib/deliveryApi";
 import type { DeletedOut, IconDetail, IconUploaded } from "../../../lib/deliveryApi";
-import { ActionButton, isActionLive, rowLabel } from "../shared";
+import { ActionButton, isActionLive, rowLabel, useClearWhenWithdrawn } from "../shared";
 import { WriteNoticeList } from "./parts";
 
 /** The client-side hint. The server's own cap is what actually decides. */
@@ -196,6 +196,16 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
   const controlsOffered = !readOnly && (canUpload || canRemove);
   /** Is the disclosure actually showing them? The expression it is drawn with. */
   const controlsOpen = open && controlsOffered;
+  /**
+   * And the disclosure closes with the controls it discloses.
+   *
+   * `controlsOpen` hides them on a withdrawal — the *render* only. `open` stayed
+   * `true`, so the next read to answer with `icon.upload` back reopened the
+   * picker on its own, under a trigger nobody pressed. The notice row below is
+   * not inside the disclosure (it stays for as long as an outcome does), so
+   * closing loses no failed upload. See `useClearWhenWithdrawn`.
+   */
+  useClearWhenWithdrawn(!open || controlsOffered, () => setOpen(false));
 
   return (
     <div className="delivery-icon">

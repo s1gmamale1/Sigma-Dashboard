@@ -20,7 +20,7 @@
  * exports rendering no control at all — not hidden with CSS, which would leave
  * them in the tab order.
  */
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 
 import {
@@ -47,6 +47,7 @@ import {
   countLabel,
   draftRefresh,
   rowLabel,
+  useClearWhenWithdrawn,
   useCloseWhenReadOnly,
   useLastValidPage,
   useMobileReadOnly,
@@ -106,9 +107,11 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
    * the action again would silently reopen the dialog.
    */
   const offered = !creating || isActionLive(documents.data?.allowed_actions?.["document.create"]);
-  useEffect(() => {
-    if (!offered) setCreating(false);
-  }, [offered]);
+  /* The shared form of that rule — `useClearWhenWithdrawn` is this effect,
+     named, so the other eight write surfaces in the area cannot each forget it
+     and the predicate's shape ("nothing selected, or the action is live") is
+     written once. */
+  useClearWhenWithdrawn(offered, () => setCreating(false));
   /**
    * Is the create dialog actually on screen? The same expression it is drawn
    * with, named once so the panel notice below is excluded on exactly that and

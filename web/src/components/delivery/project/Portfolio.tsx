@@ -19,6 +19,7 @@ import {
   countLabel,
   isActionLive,
   Pagination,
+  useClearWhenWithdrawn,
   useCloseWhenReadOnly,
   useLastValidPage,
   useMobileReadOnly,
@@ -49,6 +50,26 @@ export function ProjectPortfolio() {
      because the dialog it opens is a write control and a refetch that withdraws
      the action has to take that with the button. */
   const createAction = projects.data?.allowed_actions?.["project.create"];
+  /** Is the create dialog actually on screen? The expression it is drawn with. */
+  const createOpen = creating && !readOnly && isActionLive(createAction);
+  /**
+   * And the flag goes with the action behind it.
+   *
+   * `createOpen` already closes the dialog when a refetch withdraws
+   * `project.create` — the *render* only. `creating` stayed `true`, so the next
+   * list read to answer with the action back put the form on screen again, draft
+   * and all, for a create nobody re-asked for. `CreateProjectDialog` keeps its
+   * own always-mounted notice (it owns the write), so nothing is lost by
+   * closing. See `useClearWhenWithdrawn`.
+   *
+   * A list read that has not answered is **not** a withdrawal: there is no
+   * `allowed_actions` on it to be live while it is in flight, and a filter
+   * change puts it back in flight under an open dialog.
+   */
+  useClearWhenWithdrawn(
+    !creating || projects.data === undefined || isActionLive(createAction),
+    () => setCreating(false),
+  );
   /* The same drain the Reviews queue has: a filter's last page can empty while
      somebody is on it (a project archived out of "Active"), and an empty page 20
      of 21 projects is a page that drained, not an empty portfolio. */
@@ -127,7 +148,7 @@ export function ProjectPortfolio() {
       />
 
       <CreateProjectDialog
-        open={creating && !readOnly && isActionLive(createAction)}
+        open={createOpen}
         action={createAction}
         onClose={() => setCreating(false)}
       />

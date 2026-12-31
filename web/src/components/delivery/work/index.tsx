@@ -69,6 +69,7 @@ import {
   draftRefresh,
   isActionLive,
   rowLabel,
+  useClearWhenWithdrawn,
   useCloseWhenReadOnly,
   useMobileReadOnly,
   usePinnedDraft,
@@ -573,6 +574,27 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
   // The breakpoint hides every write control, so it also dismisses the ones
   // already open: a dialog opened at a desktop width is a write control.
   useCloseWhenReadOnly(readOnly, closeDialogs);
+  /**
+   * And a withdrawal takes the selection with the dialog it closed.
+   *
+   * `decidable` and `canCreate` above close the dialog on a refetch that
+   * withdraws the action — the *render* only. `acceptingId` stayed pointing at
+   * the card, and `creating` stayed `true`, so the next read to answer with the
+   * action back (a retried read, a tab return, the refetch a failed decision's
+   * own Try again sets off) put the confirmation on screen again, note and all,
+   * for a decision nobody re-asked for. Each outcome survives the clear — an
+   * absent key member is read as *unchanged* — so the panel notice above keeps
+   * the sentence under the card's own name. See `useClearWhenWithdrawn`.
+   *
+   * A read that has not answered is **not** a withdrawal: with the board or the
+   * project record in flight there is no `allowed_actions` to be live, and this
+   * one component serves every project.
+   */
+  const boardAnswered = loaded !== undefined;
+  const projectAnswered = project.data !== undefined;
+  useClearWhenWithdrawn(acceptingId === null || !boardAnswered || accepting !== null, () => setAcceptingId(null));
+  useClearWhenWithdrawn(reopeningId === null || !boardAnswered || reopening !== null, () => setReopeningId(null));
+  useClearWhenWithdrawn(!creating || !projectAnswered || canCreate, () => setCreating(false));
 
   /**
    * The card a transition has just been asked for, so the keyboard can follow it.
@@ -1234,6 +1256,36 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
     setReopening(false);
     setScoping(false);
   });
+  /**
+   * And each flag goes with the authority behind it.
+   *
+   * `live.*` inside the render below already closes each dialog on a withdrawal
+   * — the render only. The flag stayed `true`, so the next read to answer with
+   * `task.accept` (or `task.reopen`, `task.update`, the scope action) back put
+   * the dialog on screen again on its own, for a decision nobody re-asked for.
+   * Read from `task.data` rather than from the `ready` callback's `data`,
+   * because a hook cannot be called inside it.
+   *
+   * A record the read has not produced is **not** a withdrawal, though — and on
+   * this screen that is not a corner case: one component serves every
+   * `/projects/:p/work/:t`, so a walk from 301 to 302 is a prop change with
+   * 302's read in flight, and clearing there closed the dialog review-1's
+   * finding 2 pins open across exactly that step. `answered` is what tells the
+   * two apart; while it is false nothing is drawn either way.
+   *
+   * Each decision's outcome survives the clear (an absent key member is read as
+   * *unchanged*; this screen's identity is the task either way), so the panel's
+   * `WriteNoticeList` keeps the sentence. See `useClearWhenWithdrawn`.
+   */
+  const answered = task.data !== undefined;
+  const liveTaskActions = task.data?.allowed_actions;
+  const liveScopeAction = task.data?.committed === true ? "task.uncommit" : "task.commit";
+  const stillOffered = (held: boolean, action: ActionState | undefined) =>
+    !held || !answered || isActionLive(action);
+  useClearWhenWithdrawn(stillOffered(editing, liveTaskActions?.["task.update"]), () => setEditing(false));
+  useClearWhenWithdrawn(stillOffered(accepting, liveTaskActions?.["task.accept"]), () => setAccepting(false));
+  useClearWhenWithdrawn(stillOffered(reopening, liveTaskActions?.["task.reopen"]), () => setReopening(false));
+  useClearWhenWithdrawn(stillOffered(scoping, liveTaskActions?.[liveScopeAction]), () => setScoping(false));
 
   if (task.denied) return <NotFoundPage />;
 

@@ -48,6 +48,7 @@ import {
   isActionLive,
   Pagination,
   ReopenDialog,
+  useClearWhenWithdrawn,
   useCompactShell,
   useLastValidPage,
   useRetryControl,
@@ -190,6 +191,32 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
    */
   const acceptOpen = accepting !== null;
   const reopenOpen = reopening !== null;
+  /**
+   * And the selection goes with the decision it was for.
+   *
+   * `decidable` closes the dialog whenever the queue stops offering that
+   * decision on that row — the *render* only. `acceptingTaskId` stayed pointing
+   * at the task, so the next read to answer with `task.accept` back on it put
+   * the confirmation on screen again, note and all, for a decision nobody
+   * re-asked for: a refused accept refetches the queue, and the row coming back
+   * with its action restored is exactly what that refetch may answer. The
+   * outcome survives the clear — an absent key member is read as *unchanged* —
+   * so the notice below keeps the sentence under the task's own name. See
+   * `useClearWhenWithdrawn`.
+   *
+   * A queue read that has not answered is **not** a withdrawal — `items` is
+   * empty before the first reply and between two filters, and an empty queue
+   * has no row's `allowed_actions` to be live.
+   */
+  const queueAnswered = data !== undefined;
+  useClearWhenWithdrawn(
+    acceptingTaskId === null || !queueAnswered || accepting !== null,
+    () => setAcceptingTaskId(null),
+  );
+  useClearWhenWithdrawn(
+    reopeningTaskId === null || !queueAnswered || reopening !== null,
+    () => setReopeningTaskId(null),
+  );
 
   /**
    * The decision surface's identity: which decision, on which row, named by the
