@@ -53,7 +53,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { AuthProvider } from "../lib/auth";
+import { AuthProvider, useAuth, type AuthContextValue } from "../lib/auth";
 import { OutlivedWriteNotices } from "../app/OutlivedWrites";
 import { DocumentRecord } from "../components/delivery/documents";
 import { ProjectMilestones, ProjectWorkspace } from "../components/delivery/project";
@@ -201,6 +201,17 @@ function mount(node: React.ReactNode, entry: string) {
     </QueryClientProvider>,
   );
   return { ...view, client };
+}
+
+/**
+ * The session as the app itself sees it, for the one case that asserts a write
+ * refusal left it alone. Renders nothing: the question is the provider's state,
+ * not a screen.
+ */
+let auth!: AuthContextValue;
+function SessionProbe() {
+  auth = useAuth();
+  return null;
 }
 
 /** Every cache key the burial has written its sentinel over. */
@@ -476,11 +487,28 @@ describe("only a read may say not-found", () => {
    * The response it used to drive — a 403 with the generic code and the message
    * `"Forbidden"` — is not one the API sends, which is the part of the old case
    * the ruling corrected.
+   *
+   * The two facts the sentence above *claims* are asserted here as well as
+   * reasoned, because they are the ones a reviewer otherwise has to re-probe by
+   * hand every round — and they are the ones that would move the day the
+   * session layer rules the other way: **no `GET /session` is asked** (nothing
+   * on this path reconciles; only a 401 does) and the session the press was made
+   * under is **still authenticated** afterwards. Whichever way that ruling goes,
+   * flipping this case is what records it.
    */
   it("still buries on a write refused because the account is disabled", async () => {
     const user = userEvent.setup();
-    const { client } = mount(<ProjectMilestones projectId={PROJECT} />, `/projects/${PROJECT}/milestones`);
+    const { client } = mount(
+      <>
+        <SessionProbe />
+        <ProjectMilestones projectId={PROJECT} />
+      </>,
+      `/projects/${PROJECT}/milestones`,
+    );
     await screen.findByText(MILESTONE_TITLE);
+    await waitFor(() => expect(auth.status).toBe("authenticated"));
+    const sessionReads = () => calls.filter((call) => call.path.endsWith("/auth/session")).length;
+    const askedBefore = sessionReads();
 
     const row = screen.getByText(MILESTONE_TITLE).closest("li") as HTMLElement;
     await user.click(within(row).getByRole("button", { name: "Edit" }));
@@ -495,5 +523,8 @@ describe("only a read may say not-found", () => {
     // always has, by replacing the records it may no longer show — and this
     // region does not say it a second time.
     expect(document.querySelectorAll(".outlived__item")).toHaveLength(0);
+    // And nothing of the session's moved. The burial is the whole of it.
+    expect(sessionReads()).toBe(askedBefore);
+    expect(auth.status).toBe("authenticated");
   });
 });

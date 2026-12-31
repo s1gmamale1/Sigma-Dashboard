@@ -792,8 +792,17 @@ const HUMAN_SESSION_REFUSAL = "APPROVAL_REQUIRES_HUMAN_SESSION";
  * the same as for any other "you may not see this". Nothing on this path signs
  * such a session out (only a 401 reconciles; the login form has the one
  * disabled-account sign-out), and whether a disabled account should be signed
- * out mid-session is a session-layer decision, not this hook's to take. It
- * carries the generic `HTTP_ERROR`, so the code is what separates the two.
+ * out mid-session is a session-layer decision, not this hook's to take. Nor is
+ * it one this hook *could* take by handing the error to the session layer: a
+ * `GET /session` answering 403 is knowledge the auth provider records as
+ * **unknown**, which renders as the recovery screen rather than a sign-out, and
+ * a reconciliation that comes back 200 clears the query cache — lifting the very
+ * burial this branch just wrote. Both halves were measured (a probe adding
+ * `refreshSession()` to the denial branch took `w6-write-404`'s disabled-account
+ * case from one session read to two and left nothing concealed). A real
+ * sign-out is a change to how `auth.tsx` classifies that 403, raised upward.
+ * The error carries the generic `HTTP_ERROR`, so the code is what separates the
+ * two.
  *
  * Which is why neither may be handled like a refused *read*. A read's 404 is
  * the screen's own answer — the records are buried and the page becomes the

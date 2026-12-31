@@ -514,8 +514,12 @@ describe("the refusal notice does not claim a re-read that failed", () => {
    * start (`isPaused ? Promise.resolve() : promise`), so with the browser
    * offline the invalidation resolves without a request having left at all —
    * indistinguishable, through the promise alone, from a record that came back.
-   * `fetchStatus` is still `"paused"` after the settle, which is what the hook
-   * reads.
+   * The hook does not name `fetchStatus` for it: it judges the readers each key
+   * had **when the ask went out**, by `queryHash` and by `dataUpdateCount`
+   * advancing, and a paused fetch writes no data — so the count has not moved
+   * and the key reads as lost. Which is also why the sentence does not change
+   * when the browser comes back and the same read finally answers: the evidence
+   * is about the ask the notice was published for.
    *
    * Only one status here: the paused branch is in `refetch`, below the point
    * where the two refusals have already become one rule — the pair above is
