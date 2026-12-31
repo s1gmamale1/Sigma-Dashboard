@@ -25,9 +25,13 @@
  *
  * An add whose outcome is unknown outlives the pick it was made for: the notice
  * is a `WriteNoticeList` drawn from `outstanding`, it names the candidate the
- * request went out for, and it sits **outside** the `authorized` branch so the
- * refetch that withdraws `member.add` takes the picker and not the report. That
- * is Leo's G4 ruling; see the `identity` note below for what it replaced.
+ * request went out for, one entry per candidate, and it sits **outside** the
+ * branch that draws the picker — so neither a refetch that withdraws
+ * `member.add` nor a rotation past the compact breakpoint takes the report with
+ * the picker. That is Leo's G4 ruling; see the `identity` note below for what it
+ * replaced. This form is therefore mounted whatever the width: the panel above
+ * no longer decides, because the outcomes it would be unmounting are this hook's
+ * own state.
  */
 import { useMemo, useState } from "react";
 
@@ -64,6 +68,19 @@ export function AddMemberForm({ projectId, action, projectName }: AddMemberFormP
   // get a picker and a candidate read either.
   const authorized = isActionLive(action);
   const readOnly = useMobileReadOnly();
+  /**
+   * Is there a picker at all?
+   *
+   * The compact shell renders no write control on the projects screens, so there
+   * is none down here — but the *report* is not a control, and this form is
+   * where an unconfirmed add is reported. Measured here rather than by the panel
+   * above choosing not to render this form, which is what used to happen: a
+   * rotation past 860px unmounted the whole form, and the retained outcome is
+   * this hook's own state, so a 500 the person was still deciding what to do
+   * about disappeared with the picker. Same rule as a withdrawal — the sentence
+   * stays, the Try again goes (`blocked` below, and `readOnly` on the notice).
+   */
+  const offering = authorized && !readOnly;
 
   const [draft, setDraft] = useState("");
   const [q, setQ] = useState("");
@@ -94,7 +111,7 @@ export function AddMemberForm({ projectId, action, projectName }: AddMemberFormP
     () => ({ limit: PAGE, offset, ...(q === "" ? {} : { q }) }),
     [offset, q],
   );
-  const candidates = useProjectMemberCandidates(projectId, params, authorized);
+  const candidates = useProjectMemberCandidates(projectId, params, offering);
   /* Declared above the write because its identity reads it: the candidate's
      name is resolved as the request goes out, from the list the person chose
      from. */
@@ -131,6 +148,19 @@ export function AddMemberForm({ projectId, action, projectName }: AddMemberFormP
      */
     identity: {
       key: guardKeys.project(projectId),
+      /**
+       * One entry per candidate, not one per picker.
+       *
+       * An outcome is filed against the object `If-Match` locks, and a create
+       * locks none — so both adds went into the same entry: candidate B's press
+       * replaced candidate A's unconfirmed 500, and B landing cleared it
+       * outright. A's original-key Try again is the only way to find out whether
+       * a membership row exists, so that is the whole of G4 happening once more
+       * through the one door the identity change no longer closes. The candidate
+       * is the subject of the request, so it names the report; the request
+       * itself — key, body, `If-Match`, the in-flight guard — is untouched.
+       */
+      subject: (body) => body.user_id,
       label: (body) =>
         rowLabel(
           projectName ?? `Project ${projectId}`,
@@ -195,7 +225,7 @@ export function AddMemberForm({ projectId, action, projectName }: AddMemberFormP
   const shownFrom = total === 0 ? 0 : offset + 1;
   const shownTo = offset + items.length;
 
-  const picker = authorized ? (
+  const picker = offering ? (
     <div className="delivery-add-member">
       <h3 className="delivery-subhead">Add a member</h3>
 
@@ -312,12 +342,14 @@ export function AddMemberForm({ projectId, action, projectName }: AddMemberFormP
         naming the candidate its request was sent for and each re-reading
         `member.add` from the project record on every render.
 
-        Outside the `authorized` branch above, which is the whole of G4: the
+        Outside the `offering` branch above, which is the whole of G4: the
         refetch an unknown outcome performs is the likeliest place a withdrawal
         arrives, so the render that takes this form away is usually the one that
         was about to report the add it had just refused — and the sentence went
         with it. Here the withdrawal takes the Try again (`canRetry` is that same
-        authority) and leaves the sentence, which is what happened.
+        authority) and leaves the sentence, which is what happened. A rotation
+        past 860px is the same removal through another door, and it is answered
+        the same way: `readOnly` takes the button, the sentence stays.
 
         A list rather than one `WriteNotice`, for the reason the Members table
         above has one: this notice has to say *who* was not added. A bare notice

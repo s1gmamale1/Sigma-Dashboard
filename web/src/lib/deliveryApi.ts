@@ -1723,6 +1723,12 @@ interface WriteIntent<V, T> {
    */
   generation: number;
   label: string;
+  /**
+   * Which thing *within* the collection this create is about, where the surface
+   * composes requests for several of them in turn — see `WriteTarget.subject`.
+   * `null` for every write whose target is already named by `guarded`.
+   */
+  subject: string | null;
   /** The object whose `If-Match` this write names, and whose floor it raises. */
   guarded: readonly unknown[] | null;
   /** The project a refusal of this write is scoped to; `null` for the area. */
@@ -1773,6 +1779,15 @@ function sameTarget(a: readonly unknown[], b: readonly unknown[]): boolean {
  */
 function nameOf<V>(label: string | ((vars: V) => string), vars: V): string {
   return typeof label === "function" ? label(vars) : label;
+}
+
+/**
+ * Which thing in the collection this request was for, as an entry key member —
+ * `null` where the surface names none. See `WriteTarget.subject`.
+ */
+function subjectOf<V>(subject: ((vars: V) => string | number | null) | undefined, vars: V): string | null {
+  const chosen = subject?.(vars);
+  return chosen === null || chosen === undefined ? null : String(chosen);
 }
 
 /** `projectId` as the options allow it — a value, a function of the variables, or unset. */
@@ -1858,6 +1873,12 @@ export interface OutstandingWrite {
    * things a person may be waiting on — an icon upload and an icon delete are
    * both guarded on the project, and a delete that succeeded is not an answer to
    * an upload that failed.
+   *
+   * A create guards no object, so where the surface chooses *what* it creates
+   * the chosen thing is named here too — see `WriteTarget.subject`. Without it
+   * every add through one picker was a press on "the collection" and the second
+   * one took the first's only voice, which is the same defect per-target
+   * outcomes were introduced to end, one level down.
    */
   id: string;
   /** The object's full name, as this write's `identity.label` resolved it. */
@@ -1904,10 +1925,14 @@ let outcomeOrdinal = 0;
  * `guards(vars)` already names it — that is the object `If-Match` locks — so
  * this is the write target the audit means rather than a second notion of one.
  * A write that guards nothing (a create: there is no row yet) is keyed on the
- * collection alone, which is exactly what its target is.
+ * collection, which is what its target is — unless the surface says *which*
+ * thing in that collection the request was for, in which case that is the target
+ * and the collection alone would merge several of them into one entry. See
+ * `WriteTarget.subject`.
  */
-function targetIdOf(operation: string, guarded: readonly unknown[] | null): string {
-  return `${operation}|${guarded ? JSON.stringify(guarded) : "collection"}`;
+function targetIdOf(operation: string, guarded: readonly unknown[] | null, subject: string | null): string {
+  const object = guarded ? JSON.stringify(guarded) : "collection";
+  return subject === null ? `${operation}|${object}` : `${operation}|${object}|${subject}`;
 }
 
 /**
@@ -1964,6 +1989,36 @@ export interface WriteTarget<V = unknown> {
    * record the screen is of.
    */
   label: string | ((vars: V) => string);
+  /**
+   * Which thing *inside* the collection a create is about, where the surface
+   * composes requests for several of them one after another.
+   *
+   * Outcomes are filed one per target, and the target is the object `If-Match`
+   * locks — `guards(vars)`. A create guards nothing, so every press through one
+   * hook is a press on "the collection", and the second one **replaced** the
+   * first's entry: on the member picker, candidate B's press erased candidate
+   * A's unconfirmed 500 ("this may have landed"), and B landing cleared it
+   * outright. A's original-key Try again — the only way to find out whether a
+   * membership row exists — went with it, which is the gap G4 was un-waived for
+   * once over, in the one place the un-waiver did not reach.
+   *
+   * So a surface that *chooses* what it creates says so here, as a stable id of
+   * the thing chosen (the candidate's `user_id`). It is resolved as the request
+   * goes out and carried on the intent, like `label` and `guarded`: a retry is
+   * the same request about the same subject, so it lands on its own entry and
+   * keeps its ordinal, while another subject's press files beside it.
+   *
+   * Deliberately **not** every create. Where the thing being created is the one
+   * draft a dialog holds — a milestone, a project, a document, a task — a second
+   * press is that same draft once more, and replacing its entry is the intended
+   * answer; keying those per press would leave a 422 about a title the person has
+   * since corrected standing under a Try again that re-sends it.
+   *
+   * It does not touch the concurrency guards: `pendingRef` is per generation, and
+   * `guards`, `If-Match` and the `Idempotency-Key` are untouched. This is the
+   * identity of a *report*, not of a request.
+   */
+  subject?: (vars: V) => string | number | null;
 }
 
 export interface UseDeliveryWriteOptions<V, T> {
@@ -2353,6 +2408,10 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
   // see `WriteTarget.label`. Published at commit with the rest: the name of a
   // record a render only considered is not this screen's name for anything.
   const labelRef = useRef(identity.label);
+  // Which thing in the collection a press is for, where the surface chooses one
+  // — read as the request goes out, for the same reason the label is, and
+  // published at commit with the rest. See `WriteTarget.subject`.
+  const subjectRef = useRef(identity.subject);
   const describeRef = useRef(describe);
 
   /**
@@ -2437,6 +2496,7 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
     staleAfterRef.current = staleAfter;
     concealsRef.current = conceals;
     labelRef.current = identity.label;
+    subjectRef.current = identity.subject;
     describeRef.current = describe;
   });
 
@@ -2538,7 +2598,7 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
 
   const perform = useCallback(
     async (intent: WriteIntent<V, T>): Promise<WriteResult<T>> => {
-      const { vars, key, run: send, guarded, project, invalidate: affected, generation, label } = intent;
+      const { vars, key, run: send, guarded, project, invalidate: affected, generation, label, subject } = intent;
       // The generation the *intent* was minted in, not the one this attempt
       // starts in: that is the whole point — by the time it settles,
       // `generationRef` may belong to the record that replaced this one, and a
@@ -2559,7 +2619,7 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
        * the screen it belongs to: a repeat of an intent whose screen has gone is
        * reported by the attempt already in flight, wherever that reports.
        */
-      const target = targetIdOf(operation, guarded);
+      const target = targetIdOf(operation, guarded, subject);
       if (pendingRef.current.has(generation)) {
         const already = inFlight();
         if (!superseded()) {
@@ -2912,6 +2972,9 @@ export function useDeliveryWrite<V, T>(options: UseDeliveryWriteOptions<V, T>): 
         // failure is reported the picker may point elsewhere and the row may
         // have left the read entirely.
         label: nameOf(labelRef.current, vars),
+        /* And which of the collection's candidates it is for, where the surface
+           picks one — the entry key a second press must not land on. */
+        subject: subjectOf(subjectRef.current, vars),
         guarded: guardsRef.current(vars),
         project: projectOfWrite(projectIdRef.current, vars),
         invalidate: invalidateRef.current,
