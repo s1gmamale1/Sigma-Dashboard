@@ -30,7 +30,7 @@ from ...models import (
 )
 from ..delivery.authority import Actor, auth_only, full
 from ..delivery.hydrate import user_refs
-from ..delivery.schemas import UserRef
+from ..delivery.schemas import ActionState, UserRef
 from . import authority as authz
 from .schemas import (
     ApprovalOut,
@@ -46,6 +46,30 @@ from .schemas import (
 #: names, so this is unreachable through the API — it exists so a serializer cannot be
 #: the thing that raises when a database is in a state the API would not have produced.
 _UNKNOWN_USER = UserRef(user_id=0, username="unknown", display_name="Unknown")
+
+
+def partly(allowed: bool, reason: str | None) -> ActionState:
+    """The third capability shape, beside `auth_only` and `full` (`delivery/authority.py`).
+
+    `full` answers `eligible: true` when its predicate finds no refusal; `auth_only` answers
+    `eligible: null` always. `document.upload_revision` is neither: the document can refuse
+    an upload **regardless of the body** (archived, or already at the revision cap), and
+    when it does not, the bytes are still the only judge. So a refusal publishes
+    `{authorized: true, eligible: false, reason: <code>}` — exactly the code the write
+    answers with — and its absence stays `eligible: null`, never `true`, because a read
+    cannot promise that a body it has not seen will be accepted.
+
+    `authorized: false` keeps `{false, null, null}` like every other key: an unauthorized
+    action never carries a reason (§5.2).
+
+    It lives here rather than in `delivery/authority.py` because no delivery capability has
+    this shape; the two it builds on are imported from there unchanged.
+    """
+    if not allowed:
+        return ActionState(authorized=False, eligible=None, reason=None)
+    if reason is None:
+        return ActionState(authorized=True, eligible=None, reason=None)
+    return ActionState(authorized=True, eligible=False, reason=reason)
 
 
 @dataclass(frozen=True)
@@ -211,7 +235,9 @@ def document_actions(
     may_write = authz.authorize_document_write(actor, authority)
     may_read = authz.authorize_document_read(authority)
     return DocumentActions(
-        document_upload_revision=auth_only(may_write),
+        # Partly decidable: the two refusals below hold whatever the body is, so a read can
+        # and must publish them; anything else is left to the bytes (`eligible: null`).
+        document_upload_revision=partly(may_write, authz.eligible_upload_revision(facts)),
         document_archive=full(may_write, authz.eligible_document_archive(facts)),
         document_unarchive=full(may_write, authz.eligible_document_unarchive(facts)),
         document_export=full(may_read, authz.eligible_export(export)),

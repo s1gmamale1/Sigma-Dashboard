@@ -23,9 +23,12 @@ the same functions:
   ``REVISION_ALREADY_DECIDED`` → ``SELF_APPROVAL_FORBIDDEN``
 * restore: ``DOCUMENT_ARCHIVED`` → ``REVISION_ALREADY_LATEST`` →
   ``DOCUMENT_REVISION_LIMIT_REACHED``
+* upload_revision: ``DOCUMENT_ARCHIVED`` → ``DOCUMENT_REVISION_LIMIT_REACHED``
 
 — the document-level refusal first, then the request that is a no-op, then the capacity
-refusal, which is the only one of the three that depends on how much history exists.
+refusal, which is the only one that depends on how much history exists. `upload_revision`
+has no no-op step (every upload asks for a new revision), so it is the same order with the
+middle one absent.
 """
 
 from __future__ import annotations
@@ -180,9 +183,16 @@ def eligible_export(facts: ExportFacts) -> str | None:
 
 
 def eligible_upload_revision(document: DocumentFacts) -> str | None:
-    """Not published — `document.upload_revision` is authorization-only, because the
-    bytes are the body. Kept beside its siblings because the *write* needs the same two
-    refusals in the same order, and a second copy of that order is how the two drift.
+    """Both refusals are **body-independent**, so `document.upload_revision` publishes them.
+
+    An archived document and a document at the cap refuse every upload whatever the bytes
+    are, which makes them decidable at read time — a published `eligible: null` there left a
+    screen free to render an Upload control whose only possible outcome was a 409. When this
+    returns `None` the key stays `eligible: null`, never `true`: the bytes are still the
+    only judge of a document that has no standing refusal.
+
+    The read and the write call this same function, so the order below is the one
+    precedence both follow and a second copy of it cannot drift.
     """
     if document.archived:
         return "DOCUMENT_ARCHIVED"

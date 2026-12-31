@@ -74,7 +74,9 @@ class CollectionActions(CapabilityModel):
 
 
 class DocumentActions(CapabilityModel):
-    #: Authorization-only, for the same reason `icon.upload` is.
+    #: Partly decidable: `eligible: false` with the write's own code when the document
+    #: refuses an upload whatever the body is (archived, or at the revision cap), else
+    #: `null` — the bytes decide the rest.
     document_upload_revision: ActionState = _capability("document.upload_revision")
     document_archive: ActionState = _capability("document.archive")
     document_unarchive: ActionState = _capability("document.unarchive")

@@ -440,11 +440,13 @@ def test_row10_a_document_at_the_revision_cap(capability_env):
     read, _ = read_document(client, settings, pid, document["id"])
     assert read["revision_count"] == limits.MAX_REVISIONS_PER_DOCUMENT
 
-    # `document.upload_revision` stays authorization-only: the bytes are the body.
+    # `document.upload_revision` is *partly* decidable: the bytes still decide whether a
+    # well-formed upload is accepted, but at the cap no body can get through, so the read
+    # publishes the capacity refusal the write below really answers with.
     assert read["allowed_actions"]["document.upload_revision"] == {
         "authorized": True,
-        "eligible": None,
-        "reason": None,
+        "eligible": False,
+        "reason": "DOCUMENT_REVISION_LIMIT_REACHED",
     }
 
     page = data_of(
@@ -484,6 +486,124 @@ def test_row10_a_document_at_the_revision_cap(capability_env):
         status_code=409,
         code="DOCUMENT_REVISION_LIMIT_REACHED",
     )
+
+
+# --------------------------------------------------------------------------- #
+# `document.upload_revision`: the two refusals the bytes do not decide
+# --------------------------------------------------------------------------- #
+
+
+def _upload_capability(client, settings, pid, document_id, *, actor="admin"):
+    read, _ = read_document(client, settings, pid, document_id, actor=actor)
+    return read, read["allowed_actions"]["document.upload_revision"]
+
+
+def test_a_healthy_document_publishes_an_undecidable_upload_and_the_write_gets_through(
+    capability_env,
+):
+    """`eligible: null` is the *residual* case, not the default.
+
+    Nothing about this document refuses an upload, so the bytes are still the only judge
+    and the read says so — and the real write accepts a well-formed body, which is what
+    makes `null` the honest answer rather than a missing check.
+    """
+    client, db, settings, pid, document, revision = capability_env
+    read, upload = _upload_capability(client, settings, pid, document["id"])
+    assert upload == {"authorized": True, "eligible": None, "reason": None}
+    upload_revision(client, settings, pid, document["id"], read["version"], key="healthy-rev")
+
+
+def test_an_archived_document_publishes_the_archived_refusal_and_the_write_agrees(
+    capability_env,
+):
+    """An archived document refuses **every** upload regardless of body (§5.8), so the
+    read must publish it: `eligible: null` there let a screen render an Upload control
+    whose only possible outcome is 409 `DOCUMENT_ARCHIVED`.
+    """
+    client, db, settings, pid, document, revision = capability_env
+    archived = envelope(
+        client.post(
+            f"{PREFIX}/{pid}/documents/{document['id']}/archive",
+            headers=headers(settings, "admin", if_match=document["version"]),
+        ),
+        200,
+    )["data"]["document"]
+    assert archived["allowed_actions"]["document.upload_revision"] == {
+        "authorized": True,
+        "eligible": False,
+        "reason": "DOCUMENT_ARCHIVED",
+    }
+    _read, upload = _upload_capability(client, settings, pid, document["id"])
+    assert upload == {
+        "authorized": True,
+        "eligible": False,
+        "reason": "DOCUMENT_ARCHIVED",
+    }
+    # The real write agrees, with the same code.
+    upload_revision(
+        client,
+        settings,
+        pid,
+        document["id"],
+        archived["version"],
+        key="archived-rev",
+        status_code=409,
+        code="DOCUMENT_ARCHIVED",
+    )
+
+
+def test_an_archived_document_at_the_cap_publishes_the_document_refusal(capability_env):
+    """`DOCUMENT_ARCHIVED` → `DOCUMENT_REVISION_LIMIT_REACHED`, the §5.2 order.
+
+    Both refusals are live here, which is the only state that can tell the precedence
+    apart from "the only check that fired" — and `eligible_upload_revision` is the single
+    source of that order for the read and for the write.
+    """
+    client, db, settings, pid, document, revision = capability_env
+    _fill_to_cap(db, document["id"])
+    archived = envelope(
+        client.post(
+            f"{PREFIX}/{pid}/documents/{document['id']}/archive",
+            headers=headers(settings, "admin", if_match=document["version"]),
+        ),
+        200,
+    )["data"]["document"]
+    read, upload = _upload_capability(client, settings, pid, document["id"])
+    assert read["revision_count"] == limits.MAX_REVISIONS_PER_DOCUMENT
+    assert upload == {
+        "authorized": True,
+        "eligible": False,
+        "reason": "DOCUMENT_ARCHIVED",
+    }
+    upload_revision(
+        client,
+        settings,
+        pid,
+        document["id"],
+        archived["version"],
+        key="archived-cap-rev",
+        status_code=409,
+        code="DOCUMENT_ARCHIVED",
+    )
+
+
+def test_an_unauthorized_reader_never_learns_why_an_upload_would_be_refused(capability_env):
+    """`authorized: false` keeps `{false, null, null}` even once a *specific* code exists.
+
+    A member reading an archived document would otherwise be told `DOCUMENT_ARCHIVED` on a
+    key it has no authority for — the one thing §5.2's "an unauthorized action never
+    carries a reason" exists to prevent.
+    """
+    client, db, settings, pid, document, revision = capability_env
+    envelope(
+        client.post(
+            f"{PREFIX}/{pid}/documents/{document['id']}/archive",
+            headers=headers(settings, "admin", if_match=document["version"]),
+        ),
+        200,
+    )
+    _read, upload = _upload_capability(client, settings, pid, document["id"], actor="viewer")
+    assert upload == {"authorized": False, "eligible": None, "reason": None}
 
 
 # --------------------------------------------------------------------------- #

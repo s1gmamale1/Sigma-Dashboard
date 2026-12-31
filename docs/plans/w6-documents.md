@@ -449,11 +449,15 @@ decidable at read time, because the outcome depends on a body a read does not ha
 `authorized: false` **always** carries `reason: null`, so an authority refusal stays
 indistinguishable from what project authority already says.
 
+A key can be **partly decidable**: `document.upload_revision` depends on a body, *and* the document
+itself can refuse every upload whatever that body is. Those refusals are published; their absence is
+`eligible: null`, never `true`, because no read can promise that bytes it has not seen will pass.
+
 | Model | Key | `eligible` | Refusal codes it can publish |
 |---|---|---|---|
 | `CollectionActions` | `document.create` | `null` (the bytes are the body) | — |
 | `CollectionActions` | `documents.export` | decidable | `EXPORT_EMPTY`, `EXPORT_TOO_LARGE` |
-| `DocumentActions` | `document.upload_revision` | `null` (the bytes are the body) | — |
+| `DocumentActions` | `document.upload_revision` | partly decidable: `false` with a reason when the document refuses regardless of body, else `null` | `DOCUMENT_ARCHIVED`, `DOCUMENT_REVISION_LIMIT_REACHED` |
 | `DocumentActions` | `document.archive` | decidable | `DOCUMENT_ARCHIVED` |
 | `DocumentActions` | `document.unarchive` | decidable | `DOCUMENT_NOT_ARCHIVED` |
 | `DocumentActions` | `document.export` | decidable | `EXPORT_TOO_LARGE` |
@@ -469,8 +473,18 @@ document-level refusal first, then the request that is a no-op, then the capacit
 the only one of the three that depends on how much history exists. At 500 revisions
 `revision.restore` therefore publishes `{authorized: true, eligible: false, reason:
 "DOCUMENT_REVISION_LIMIT_REACHED"}` on every revision except the latest, which keeps
-`REVISION_ALREADY_LATEST`. [Test row 10](w6-documents-tests.md) drives a state where two codes are
-live at once — for both actions — and asserts the published `reason` equals the write's code.
+`REVISION_ALREADY_LATEST`. `document.upload_revision` refuses in the order **`DOCUMENT_ARCHIVED` →
+`DOCUMENT_REVISION_LIMIT_REACHED`** — the same two, in the same order, from the same function
+(`authority.eligible_upload_revision`) the §5.4 write calls after its CAS, so the read and the write
+cannot carry two copies of it. [Test row 10](w6-documents-tests.md) drives a state where two codes are
+live at once — for all three actions — and asserts the published `reason` equals the write's code.
+
+**There is no band for this key either.** Every published `eligible: false` is a refusal the write
+really answers with: an archived document and a document at the cap refuse an upload whatever the
+body is. The converse is deliberately weaker — `eligible: null` promises nothing, because the §5.4
+body rules (envelope size, part headers and media type, the per-type cap, then the content checks)
+run *before* `perform` and refuse a malformed upload with their own code on any document, archived or
+not. So a published reason is what a request whose body would otherwise be accepted receives.
 
 **Two things `authorized` depends on beyond project authority, because the write does.**
 

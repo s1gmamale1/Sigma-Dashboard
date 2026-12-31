@@ -555,9 +555,14 @@ resource is ever fetched on a user's behalf.
 - **`allowed_actions` is published on the collection, the document and every revision**, with every
   key always present whatever the caller's authority. `authorized` is role/area/project authority
   and never status; `eligible` is the object's current state, `null` when the outcome depends on a
-  body a read does not have (`document.create`, `document.upload_revision` — the bytes *are* the
-  body); `reason` is the exact code the write would answer with, and an `authorized: false` **always**
-  carries `reason: null`. `documents.export`/`document.export` are judged by the **same size
+  body a read does not have (`document.create` — the bytes *are* the body); `reason` is the exact
+  code the write would answer with, and an `authorized: false` **always** carries `reason: null`.
+  `document.upload_revision` is **partly decidable**: the bytes decide a normal upload, but an
+  archived document and a document at the 500-revision cap refuse *every* upload whatever the body
+  is, so the read publishes those two — `eligible: false` with `DOCUMENT_ARCHIVED` or
+  `DOCUMENT_REVISION_LIMIT_REACHED`, in that order, from the same function the write calls — and
+  keeps `eligible: null` (never `true`) otherwise.
+  `documents.export`/`document.export` are judged by the **same size
   calculation the endpoint's preflight uses** — document count, revision count and stored bytes, with
   the manifest, `SHA256SUMS` and per-member ZIP overhead charged at their per-row ceilings — so an
   `eligible: true` is never followed by a 413 `EXPORT_TOO_LARGE` on an unchanged bundle.
