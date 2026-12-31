@@ -18,13 +18,19 @@
  * - **One request at a time, and a retry is the same request.** The subject —
  *   which revision, which archive — travels with the job, so a notice offering
  *   Try again cannot re-send a different one than the message is about.
- * - **A refusal is a refusal.** A 401, the password-change 403 and the generic
- *   403/404 reach `useDeliveryRefusal`, the handling every other delivery call
- *   shares: this project's records are buried, and — for the 401 and the
- *   password-change 403 only — the session is reconciled or the account is sent
- *   to the change-password screen. A generic 403/404 (the disabled account
- *   among them) conceals and nothing more. Holding the message alone left
- *   records the server had just refused on screen behind the error.
+ * - **A refusal is a refusal, classified like every other read's.** A 401, the
+ *   password-change 403 and the generic 403/404 reach `useDeliveryRefusal`, the
+ *   handling every other delivery call shares — and they reach it carrying this
+ *   read's own key (`scope.read`), so `burialOf` answers for a download exactly
+ *   as it answers for a cached read. A download is an **auxiliary** read: it
+ *   buries its own family, which is no cache entry at all, and the screen it was
+ *   pressed on stays standing. Handing it the project instead was the burial a
+ *   refused *record* read gets, and a single revision answering 404 then took
+ *   the document record and its revision history down with it while
+ *   `GET /documents/{id}` beside it answered 200. For the 401 and the
+ *   password-change 403 only, the session is reconciled or the account is sent
+ *   to the change-password screen — neither is scoped by the read, because
+ *   both are about the session wherever the person is standing.
  *
  * **Only the subject is held.** The call, the server action behind it and "does
  * the compact shell render a control for this at all" are resolved from the
@@ -40,9 +46,10 @@
  * its *answer* must not land on the surface that replaced it: document A's
  * export answering 503 after a navigation published "Try again" on document B,
  * where the held subject had already been cleared, so the retry had nothing to
- * re-send. The refusal handling still runs — a 401 is session-wide and a
- * 403/404 is about the project the request was for, both of which outlive the
- * screen — and only the displayed state is dropped.
+ * re-send. The refusal handling still runs — a 401 and the password-change 403
+ * are about the session wherever the person stands, and the generic 403/404
+ * is about the read this request was, neither of which stops being true because
+ * the screen moved on — and only the displayed state is dropped.
  *
  * Nothing is cached: the bytes go straight to the browser's save flow and are
  * never held, which is also why a failure here leaves no stale state behind.
@@ -62,6 +69,20 @@ import type { Attachment } from "../../../lib/documentsApi";
 export interface AttachmentTarget {
   /** Perform the read. */
   fetch: () => Promise<Attachment>;
+  /**
+   * The cache key naming this read, from `deliveryKeys` — `revisionContent`,
+   * `documentExport`, `projectExport`.
+   *
+   * Required, so a download added later cannot forget it: the key is what
+   * *classifies* the refusal. These reads hold no cache entry at all (the bytes
+   * go straight to the browser's save flow and are never held), and the
+   * classification is what says so — an auxiliary read buries its own family
+   * and nothing else, where this hook used to hand every refusal the project
+   * burial a refused *record* read gets, so one revision's 404 buried the
+   * document record and its history that `GET /documents/{id}` was still
+   * answering 200 for.
+   */
+  readKey: readonly unknown[];
   /** The server action behind the control, re-read as the request goes out. */
   authority: () => ActionLike | undefined | null;
   /** This control is not rendered on the compact shell (export, §5.8). */
@@ -175,12 +196,19 @@ export function useAttachment(projectId: number, resolve: AttachmentResolve): At
         // never keeps. No cache is written, so nothing here can go stale.
         saveBlob(attachment.blob, attachment.filename);
       } catch (cause) {
-        // Before the message: a refused binary read is a refusal of this
-        // project's records, exactly as a refused list read is. It runs for an
-        // obsolete generation too — a 401 is session-wide and a 403/404 is
-        // about the project this request named, neither of which stops being
-        // true because the screen moved on.
-        refusalRef.current(cause, projectId);
+        // Before the message: a refused binary read is classified exactly as a
+        // refused cached read is, by its own key (`burialOf`). A download is an
+        // *auxiliary* read, so it buries its own family — which is no cache
+        // entry, since nothing here is cached — and the screen stays standing:
+        // `GET /documents/{id}` answering 200 beside a revision-content 404 is
+        // the server refusing the bytes of one revision and nothing else.
+        // Passing the project instead was the record-read burial, and it
+        // replaced a document the server was still serving with the not-found.
+        //
+        // It runs for an obsolete generation too: the session branches a 401
+        // and the password-change 403 take do not stop being true because the
+        // screen moved on.
+        refusalRef.current(cause, projectId, { read: target.readKey });
         // The message, though, is this screen's: a completion that belongs to
         // the surface this one replaced publishes nothing, or it would offer a
         // Try again for a subject that is no longer held.

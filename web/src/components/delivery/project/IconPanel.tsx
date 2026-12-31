@@ -15,8 +15,14 @@
  */
 import { useEffect, useRef, useState } from "react";
 
-import { ApiError, isPasswordChangeRequired } from "../../../lib/api";
-import { deliveryApi, guardKeys, projectReadKeys, useDeliveryRefusal, useDeliveryWrite } from "../../../lib/deliveryApi";
+import {
+  deliveryApi,
+  deliveryKeys,
+  guardKeys,
+  projectReadKeys,
+  useDeliveryRefusal,
+  useDeliveryWrite,
+} from "../../../lib/deliveryApi";
 import type { DeletedOut, IconDetail, IconUploaded } from "../../../lib/deliveryApi";
 import { ActionButton, isActionLive, rowLabel, useClearWhenWithdrawn, useReseedWhenRecordChanges } from "../shared";
 import { WriteNoticeList } from "./parts";
@@ -86,21 +92,25 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
         setObjectUrl(url);
       } catch (error) {
         if (revoked) return;
-        // A 401, or the 403 that means this account owes a password change, is
-        // about the session and not about this image: it buries the delivery
-        // cache and asks who is signed in, exactly as a refused read does.
+        // Classified by its key, like every other delivery read. The icon's
+        // bytes are an **auxiliary** read — this route answers one
+        // indistinguishable 404 for "no access *or* no icon"
+        // (`icon_routes.read_project_icon`) while the project header beside this
+        // panel has already been read successfully — so a 403/404 buries the
+        // icon's own family and nothing else, which is no cache entry at all:
+        // nothing is stored under `deliveryKeys.icon`, the bytes become an
+        // object URL. Concealing the project over a deleted icon would hide a
+        // record the server is still serving.
         //
-        // A 403/404 is **not** forwarded as a project refusal: this route
-        // answers one indistinguishable 404 for "no access *or* no icon"
-        // (`icon_routes.read_project_icon`), and the project header beside this
-        // panel has already been read successfully. Concealing the project over
-        // a deleted icon would hide a record the server is still serving.
-        if (error instanceof ApiError && (error.status === 401 || isPasswordChangeRequired(error))) {
-          refusalRef.current(error);
-          return;
-        }
-        // Anything else — refused bytes, a timeout, an unreachable API — is
-        // simply no icon: the monogram shows.
+        // A 401, or the 403 that means this account owes a password change, is
+        // about the session and not about this image, and the handler's session
+        // branches are not scoped by the read: they bury the delivery cache and
+        // ask who is signed in, exactly as a refused cached read does. This
+        // panel used to pick those two statuses out by hand — the per-screen
+        // exception the central classification was written to replace.
+        refusalRef.current(error, projectId, { read: deliveryKeys.icon(projectId) });
+        // Whatever it was — refused bytes, a timeout, an unreachable API — this
+        // panel shows no icon either way: the monogram stands in.
       }
     })();
     return () => {

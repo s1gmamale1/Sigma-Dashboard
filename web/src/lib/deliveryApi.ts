@@ -907,6 +907,25 @@ export const deliveryKeys = {
   document: (projectId: number, documentId: number) => ["document", projectId, documentId] as const,
   revisions: (projectId: number, documentId: number, params: Record<string, unknown> = {}) =>
     ["revisions", projectId, documentId, params] as const,
+  /* The binary reads: the project icon's bytes above, a revision's content
+     (§5.7) and the two ZIP exports (§8).
+   *
+   * Nothing is cached under these — the bytes go straight to the browser's save
+   * flow and are never held — so no sentinel can ever be written over them.
+   * They are here because a refusal is classified by its *key*: these are
+   * auxiliary reads, so `burialOf` narrows their burial to the read itself,
+   * which is the whole point. Before they had keys there was nothing to
+   * classify, so a refused download was handed the project burial a refused
+   * record read gets, and one revision's 404 replaced a document record the
+   * server was still serving with the generic not-found.
+   *
+   * Keyed `[family, projectId, …]` like every other project-scoped read so the
+   * project they name is readable from the key alone. */
+  projectExport: (projectId: number) => ["project-export", projectId] as const,
+  documentExport: (projectId: number, documentId: number) =>
+    ["document-export", projectId, documentId] as const,
+  revisionContent: (projectId: number, documentId: number, revisionId: number) =>
+    ["revision-content", projectId, documentId, revisionId] as const,
 };
 
 /** Everything under one project — what a project-scoped write invalidates. */
@@ -954,6 +973,11 @@ const PROJECT_SCOPED_READS = new Set([
   // W6 documents: every documents read is one project's, and a 404 on one of
   // them is the generic "no access or no such project" for *that* project.
   "documents", "document", "revisions",
+  // The binary reads. They hold no cache entry, so being here changes nothing
+  // a sentinel can reach; it keeps `projectOfKey` able to answer for them, so
+  // the one classification covers every delivery read and not only the cached
+  // ones.
+  "project-export", "document-export", "revision-content",
 ]);
 
 /** The project a cache key is about, or null when the key spans projects. */
@@ -1025,8 +1049,13 @@ function withinProject(projectId: number, aggregates = false) {
  * So an auxiliary refusal buries **only its own read**, which hides or disables
  * that one part of the UI (`ScreenState` draws its empty sentence over a
  * concealed read) and leaves the screen standing. Classified here, once, rather
- * than opted out of per screen — `IconPanel` had to do exactly that by hand for
- * the icon bytes, and a read that forgot to is the one that buries a screen.
+ * than opted out of per screen: `IconPanel` used to hand-roll exactly that
+ * exception for the icon bytes, and a read that forgot to is the one that
+ * buries a screen. That is what happened to the **binary** reads — a download
+ * and an export are not React Query reads, so they inherited nothing from this
+ * and were handed the project burial by hand, which took a document record down
+ * over one revision's 404. Every read now names its key (`RefusalScope.read`
+ * for the ones with no cache entry) and is classified here.
  */
 const PRIMARY_RECORD_READS = new Set(["project", "document", "task"]);
 
@@ -1057,9 +1086,18 @@ function withinRead(identity: readonly unknown[]) {
 /**
  * How wide a refused *read* of this key buries — the project for the record
  * reads a screen is, the read alone for everything else.
+ *
+ * Total in the key: it derives the project itself rather than being handed one,
+ * so there is no second answer for a read whose key names no project. Those
+ * are the two cross-project reads (`projects`, `reviews`) and they are
+ * auxiliary like all the rest, so they bury their own family. Leaving them to
+ * the area default instead was the other half of the same defect: Reviews reads
+ * `GET /projects` as its filter-options list, and a 404 for those options
+ * buried the queue beside them, which had answered 200.
  */
-function burialOf(key: readonly unknown[], projectId: number) {
-  return typeof key[0] === "string" && PRIMARY_RECORD_READS.has(key[0])
+function burialOf(key: readonly unknown[]) {
+  const projectId = projectOfKey(key);
+  return typeof key[0] === "string" && PRIMARY_RECORD_READS.has(key[0]) && projectId !== null
     ? withinProject(projectId)
     : withinRead(readIdentity(key));
 }
@@ -1087,22 +1125,48 @@ export interface RefusalScope {
    * honest thing to say to someone standing somewhere else.
    */
   records?: boolean;
+  /**
+   * The cache key of the **read** this refusal answers, for a read that is not
+   * a React Query one: the binary downloads and exports (§5.7, §8) and the
+   * project icon's bytes.
+   *
+   * Set it and the burial is `burialOf(read)` — the same classification every
+   * cached read gets, from the same table. A write leaves it unset: a write
+   * names an *object*, not a read of one, and its burial is the project it
+   * named (widened to the aggregates, waived when it outlived its screen).
+   *
+   * This is the member that keeps the rule central. A binary read inherits
+   * nothing from `useDeliveryQuery`, so before it had a key to be classified by
+   * it was handed `withinProject`, and a revision-content 404 buried the
+   * document record and its history while `GET /documents/{id}` beside it
+   * answered 200 — an auxiliary refusal taking a screen down, which is the
+   * defect `PRIMARY_RECORD_READS` exists to end.
+   */
+  read?: readonly unknown[];
 }
 
 /**
  * The refusal handling every delivery call shares: concealment scoped to the
  * project when the caller names one, the session reconciliation and the
- * password-change route-away. Used by the write hook and by the icon's binary
- * read, which is not a React Query read and so cannot inherit it from one.
+ * password-change route-away. Used by the write hook and by the binary reads —
+ * the downloads, the exports and the icon's bytes — which are not React Query
+ * reads and so cannot inherit it from one.
+ *
+ * A caller that is a **read** passes its key as `scope.read` and is classified
+ * exactly as a cached read is (`burialOf`); a caller that is a **write** names
+ * only the project. The session branches — a 401, the password-change 403 —
+ * are not scoped by either and run whatever is passed.
  */
 export function useDeliveryRefusal() {
   const handle = useRefusalHandler(DELIVERY_NAMESPACE, "projects");
-  return (error: unknown, projectId?: number | null, scope: RefusalScope = {}): boolean =>
-    handle(
-      error,
-      typeof projectId === "number" ? withinProject(projectId, scope.aggregates) : undefined,
-      { records: scope.records },
-    );
+  return (error: unknown, projectId?: number | null, scope: RefusalScope = {}): boolean => {
+    const within = scope.read
+      ? burialOf(scope.read)
+      : typeof projectId === "number"
+        ? withinProject(projectId, scope.aggregates)
+        : undefined;
+    return handle(error, within, { records: scope.records });
+  };
 }
 
 /**
@@ -1121,14 +1185,17 @@ export function useDeliveryQuery<T>(
   fetcher: (signal: AbortSignal) => Promise<DeliveryResponse<T>>,
   enabled = true,
 ) {
-  const projectId = projectOfKey(key);
   const query = useScopedQuery<DeliveryResponse<T>>(
     DELIVERY_NAMESPACE,
     "projects",
     key,
     async (signal) => fetcher(signal),
     enabled,
-    projectId === null ? undefined : burialOf(key, projectId),
+    // Always classified, including the two reads whose key names no project:
+    // `projects` and `reviews` are auxiliary like the rest, so each buries its
+    // own family. Falling through to the area default here is what let a
+    // refused filter-options list bury the queue rendering it.
+    burialOf(key),
   );
   return {
     ...query,

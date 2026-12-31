@@ -273,7 +273,7 @@ describe("a refused download conceals and reconciles like every other call", () 
     );
   });
 
-  it("buries this project's records after a 404", async () => {
+  it("says a 404 beside the list and buries nothing", async () => {
     installMedia(1440);
     listRoute();
     route(contentPath, () => refusal(404, "HTTP_ERROR", "Not found"), "GET");
@@ -282,11 +282,25 @@ describe("a refused download conceals and reconciles like every other call", () 
     await screen.findByRole("row", { name: /Statement of work/ });
     await userEvent.click(screen.getByRole("button", { name: "Download r3" }));
 
-    // §1.2's one sentence for "no access or no such thing", and the row the
-    // server just refused is gone rather than sitting behind the message.
+    // §1.2's one sentence for "no access or no such thing".
     expect(await screen.findByText("That document is not available.")).toBeInTheDocument();
-    await waitFor(() => expect(screen.queryByRole("row", { name: /Statement of work/ })).toBeNull());
-    expect(screen.getByText(/These documents are not available/)).toBeInTheDocument();
+    /**
+     * And the list beside it stays.
+     *
+     * This case used to assert the opposite — the refused row gone and "These
+     * documents are not available" in its place — because a download had no
+     * cache key to be classified by, so its refusal was handed the burial a
+     * refused *record* read gets. That is the burial rule for a read a screen
+     * **is**, and a download is not one: the server refused the bytes of one
+     * revision while `GET /documents` beside it answered 200, so burying the
+     * collection hid records nothing had refused. On the record screen the same
+     * hole replaced the whole document with the generic not-found. A download is
+     * an auxiliary read, keyed `deliveryKeys.revisionContent` and classified by
+     * `burialOf` like every other read — and it holds no cache entry, so there
+     * is nothing of it to bury.
+     */
+    expect(screen.getByRole("row", { name: /Statement of work/ })).toBeInTheDocument();
+    expect(screen.queryByText(/These documents are not available/)).toBeNull();
   });
 
   it("routes a password-change 403 to the obligation, not to copy", async () => {

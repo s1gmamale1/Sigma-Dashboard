@@ -24,6 +24,7 @@ import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 
 import {
+  deliveryKeys,
   guardKeys,
   isActionLive,
   projectReadKeys,
@@ -223,6 +224,7 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
     if (subject === "export:project") {
       return {
         fetch: () => documentsApi.exportProject(projectId),
+        readKey: deliveryKeys.projectExport(projectId),
         authority: () => documents.data?.allowed_actions?.["documents.export"],
         blocked: readOnly,
       };
@@ -233,6 +235,7 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
       if (!liveRow(id)) return null;
       return {
         fetch: () => documentsApi.exportDocument(projectId, id),
+        readKey: deliveryKeys.documentExport(projectId, id),
         authority: () => liveRow(id)?.allowed_actions?.["document.export"],
         blocked: readOnly,
       };
@@ -247,6 +250,7 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
       if (!row) return null;
       return {
         fetch: () => documentsApi.revisionContent(projectId, row.id, row.latest_revision),
+        readKey: deliveryKeys.revisionContent(projectId, row.id, id),
         authority: () => row.latest_revision.allowed_actions?.["revision.download"],
       };
     }

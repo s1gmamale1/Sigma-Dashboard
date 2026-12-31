@@ -471,7 +471,7 @@ describe("the 422 notices", () => {
     await user.click(screen.getByRole("button", { name: "Upload new revision" }));
     await user.upload(
       screen.getByLabelText("File"),
-      new File([" not-an-image"], "broken.png", { type: "image/png" }),
+      new File(["\u0000not-an-image"], "broken.png", { type: "image/png" }),
     );
     writeAnswer = () => refusal(422, "DOCUMENT_REJECTED", "Rejected", { reason: "IMAGE_DECODE_FAILED" });
     await user.click(screen.getByRole("button", { name: "Upload revision" }));
@@ -502,5 +502,173 @@ describe("the 422 notices", () => {
     expect(
       fieldErrors(error({ errors: [{ loc: ["body", "title"], msg: "TITLE_REQUIRED" }] })),
     ).toEqual({});
+  });
+});
+
+/* ========================================================================== */
+/* 4 — the reads rule 1 did not reach: the binary ones, and the two whose key   */
+/*     names no project                                                        */
+/* ========================================================================== */
+
+/**
+ * Rule 1 classified every *cached* read of a named project. Two kinds of read
+ * fell outside that and kept the old project-wide burial, and Codex's review
+ * reproduced each one against this build:
+ *
+ * - A **download or export** is not a React Query read at all — no cache entry,
+ *   no key — so `useAttachment` had nothing to be classified by and handed the
+ *   refusal the project. One revision answering 404 then buried `document` and
+ *   `revisions` and replaced a record `GET /documents/{id}` was answering 200
+ *   for with the generic not-found. The same hole covered the project icon's
+ *   bytes, which `IconPanel` had to pick the session statuses out of by hand.
+ * - A read whose key **names no project** (`projects`, `reviews`) fell through
+ *   to the area default, which is every delivery read there is. Reviews uses
+ *   `GET /projects` as its project filter-options list, so a 404 for those
+ *   options buried the queue rendering them.
+ *
+ * Both are auxiliary reads and both now go through `burialOf` off their own
+ * key — `deliveryKeys.revisionContent` / `documentExport` / `projectExport` /
+ * `icon` for the binary ones, which hold no cache entry, so their burial
+ * reaches nothing and the screen stays standing.
+ */
+describe("a refused binary read", () => {
+  /**
+   * Has the refusal been answered — one way or the other?
+   *
+   * A burial and a notice both land a tick after the press, so waiting on the
+   * notice alone makes a *buried* screen fail on the timeout rather than on the
+   * defect. This resolves on either outcome, which leaves the assertion after it
+   * free to say which one the build chose.
+   */
+  function settledRefusal(sentence: RegExp): boolean {
+    return (
+      screen.queryByText(sentence) !== null ||
+      screen.queryByRole("heading", { name: "Page not found" }) !== null
+    );
+  }
+
+  /** `documentRoutes` keys the history on `300 + documentId`. */
+  const REVISION = 300 + DOCUMENT;
+  const contentPath = `/api/v1/platform/projects/${PROJECT}/documents/${DOCUMENT}/revisions/${REVISION}/content`;
+  const exportPath = `/api/v1/platform/projects/${PROJECT}/documents/${DOCUMENT}/export`;
+
+  it("leaves the document record standing when a revision download answers 404", async () => {
+    const user = userEvent.setup();
+    documentRoutes(DOCUMENT);
+    route(contentPath, () => notByYou(), "GET");
+    const { client: shared } = mount(
+      <DocumentRecord projectId={PROJECT} documentId={DOCUMENT} />,
+      `/projects/${PROJECT}/documents/${DOCUMENT}`,
+    );
+
+    await screen.findByText("Revision history");
+    await user.click(await screen.findByRole("button", { name: "Download" }));
+
+    // Wait for the refusal to have been *answered* either way — said beside the
+    // record, or said by replacing it — so the assertion below is about which of
+    // the two happened rather than about a race.
+    await waitFor(() => expect(settledRefusal(/That document is not available/)).toBe(true));
+    // It is reported *beside* the record, not instead of it: the server refused
+    // the bytes of one revision and answered 200 for everything else.
+    expect(screen.queryByRole("heading", { name: "Page not found" })).toBeNull();
+    expect(await screen.findByText(/That document is not available/)).toBeInTheDocument();
+    expect(screen.getByText("Statement of work")).toBeInTheDocument();
+    expect(screen.getByText("Revision history")).toBeInTheDocument();
+    // Nothing is buried at all: a download holds no cache entry to bury.
+    expect(concealedKeys(shared)).toEqual([]);
+    // Named explicitly, because these two are what the probe found buried.
+    expect(buriedFamilies(shared)).not.toContain("document");
+    expect(buriedFamilies(shared)).not.toContain("revisions");
+  });
+
+  it("leaves the document record standing when its export answers 404", async () => {
+    const user = userEvent.setup();
+    documentRoutes(DOCUMENT);
+    route(exportPath, () => notByYou(), "GET");
+    const { client: shared } = mount(
+      <DocumentRecord projectId={PROJECT} documentId={DOCUMENT} />,
+      `/projects/${PROJECT}/documents/${DOCUMENT}`,
+    );
+
+    await screen.findByText("Revision history");
+    await user.click(await screen.findByRole("button", { name: "Export document (ZIP)" }));
+
+    await waitFor(() => expect(settledRefusal(/That document is not available/)).toBe(true));
+    expect(screen.queryByRole("heading", { name: "Page not found" })).toBeNull();
+    expect(await screen.findByText(/That document is not available/)).toBeInTheDocument();
+    expect(screen.getByText("Statement of work")).toBeInTheDocument();
+    expect(concealedKeys(shared)).toEqual([]);
+  });
+
+  /* The guard: only the *records* burial is narrowed. A 401 is about the
+     session every cached read was made under, wherever it was answered. */
+  it("still buries the session when a download answers 401", async () => {
+    const user = userEvent.setup();
+    documentRoutes(DOCUMENT);
+    route(contentPath, () => refusal(401, "HTTP_ERROR", "Invalid session"), "GET");
+    const { client: shared } = mount(
+      <DocumentRecord projectId={PROJECT} documentId={DOCUMENT} />,
+      `/projects/${PROJECT}/documents/${DOCUMENT}`,
+    );
+
+    await screen.findByText("Revision history");
+    await user.click(await screen.findByRole("button", { name: "Download" }));
+
+    await waitFor(() => expect(concealedKeys(shared).length).toBeGreaterThan(0));
+  });
+
+  /* The icon's bytes, the third binary read — `projectRoutes` already answers
+     its route 404, so this is the whole project screen standing over one. It is
+     the case `IconPanel` used to keep by hand, picking the session statuses out
+     of the error before forwarding it; the classification keeps it now. */
+  it("leaves the project screen standing when the icon's bytes answer 404", async () => {
+    projectRoutes();
+    const { client: shared } = mount(workspace, `/projects/${PROJECT}`);
+
+    expect(await screen.findByRole("heading", { name: "Academy Platform", level: 1 })).toBeInTheDocument();
+    // Asked and refused, with the monogram standing in for the image.
+    await waitFor(() =>
+      expect(calls.some((entry) => entry.path.endsWith(`/projects/${PROJECT}/icon`))).toBe(true),
+    );
+    expect(screen.queryByRole("heading", { name: "Page not found" })).toBeNull();
+    // Nothing buried: nothing is cached under `deliveryKeys.icon`, so an
+    // auxiliary burial of that key reaches no entry at all.
+    expect(concealedKeys(shared)).toEqual([]);
+  });
+});
+
+describe("a refused read whose key names no project", () => {
+  it("leaves the reviews queue standing when its project filter options answer 404", async () => {
+    route("/api/v1/platform/reviews", () => json(200, envelope(reviewList())), "GET");
+    // §5 of the queue reads `GET /projects` for the project filter's options.
+    // It is a secondary read: the options a row needs are folded in from the
+    // rows themselves, so the queue is usable without it.
+    route("/api/v1/platform/projects", () => notByYou(), "GET");
+    const { client: shared } = mount(<ReviewsQueue />, "/reviews");
+
+    // The queue answered 200 and is on screen.
+    expect(await screen.findByRole("button", { name: /Weekly summary export/ })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Page not found" })).toBeNull();
+    // Only the options list is buried — the burial used to fall through to the
+    // area, which is every delivery read there is, the queue among them.
+    await waitFor(() => expect(buriedFamilies(shared)).toContain("projects"));
+    expect(new Set(buriedFamilies(shared))).toEqual(new Set(["projects"]));
+  });
+
+  it("buries every page and filter of the refused list, and nothing beside it", async () => {
+    // Two cache entries under one family: the queue's own options page, and the
+    // portfolio's first page. A refusal of that read is a refusal of all of it.
+    route("/api/v1/platform/reviews", () => json(200, envelope(reviewList())), "GET");
+    route("/api/v1/platform/projects", () => notByYou(), "GET");
+    const { client: shared } = mount(<ReviewsQueue />, "/reviews");
+
+    await screen.findByRole("button", { name: /Weekly summary export/ });
+    await waitFor(() => expect(buriedFamilies(shared)).toContain("projects"));
+    // `readIdentity` stops at the params object, so the page and the filter are
+    // inside the burial rather than beside it.
+    expect(
+      concealedKeys(shared).every((key) => key[SCOPE_MEMBERS] === "projects"),
+    ).toBe(true);
+    expect(buriedFamilies(shared)).not.toContain("reviews");
   });
 });

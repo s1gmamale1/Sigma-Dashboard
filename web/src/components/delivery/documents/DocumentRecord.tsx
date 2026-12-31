@@ -26,6 +26,7 @@ import { Link } from "react-router-dom";
 import NotFoundPage from "../../../routes/NotFoundPage";
 import { useCrumbTitle } from "../../../app/crumbTitles";
 import {
+  deliveryKeys,
   guardKeys,
   isActionLive,
   projectReadKeys,
@@ -369,6 +370,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
     if (subject === "export:document") {
       return {
         fetch: () => documentsApi.exportDocument(projectId, documentId),
+        readKey: deliveryKeys.documentExport(projectId, documentId),
         authority: () => document.data?.allowed_actions?.["document.export"],
         blocked: readOnly,
       };
@@ -379,6 +381,7 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
       if (!revision) return null;
       return {
         fetch: () => documentsApi.revisionContent(projectId, documentId, revision),
+        readKey: deliveryKeys.revisionContent(projectId, documentId, revision.id),
         authority: () => liveRevision(revision.id)?.allowed_actions?.["revision.download"],
       };
     }
