@@ -6,7 +6,7 @@ Each wave below is a contract: goal, deliverables, scope, evidence, risks, and a
 definition of done. This file is the phase plan; [WISHLIST.md](WISHLIST.md) is the append-only
 capture inbox; [docs/adr/](docs/adr/) holds the architecture decisions this plan depends on.
 
-**Status: W1, W2, W3, W4 and W5 Built and merged (W5 = PR #21, squash `a74c770`) · W6 is in progress (build): the schema, migration and storage module are Built on Donatello's lane and the Documents API is Built on Leonardo's; the Documents tab (Michelangelo) and the QA gate (Raphael) are still Spec-only, and three `[Proposed]` owner decisions (D1, D5, D6) are built against their defaults pending sign-off; W7 and later remain Spec-only.**
+**Status: W1, W2, W3, W4 and W5 Built and merged (W5 = PR #21, squash `a74c770`) · W6 Documents is Built on the PR #22 branch — the schema, migration and storage module (Donatello), the Documents API (Leonardo) and the Documents tab (Michelangelo) all land there — and is not merged and not deployed, pending its QA gate (Raphael), which has run and is not yet green; three `[Proposed]` owner decisions (D1, D5, D6) are built against their defaults pending sign-off; W7 and later remain Spec-only.**
 
 ## Product-truth legend
 
@@ -570,11 +570,13 @@ end-to-end proof was never done for the platform UI at all
 
 # W6 — Documents
 
-**Status: In progress (build) — steps 1 and 2 of the plan's §13 are Built:
-`backend/app/models.py` + migration `0007` + `backend/app/document_storage.py` (Donatello) and
-`backend/app/platform/documents/` + `contracts/` + `docs/API.md` (Leonardo). Step 2′ (the Documents
-tab, Michelangelo) and step 3 (the QA gate, Raphael) are Spec-only, and the `[Proposed]` owner
-decisions D1, D5, D6, D7 and D11 are built against their defaults pending sign-off.**
+**Status: Built on the PR #22 branch — not merged, not deployed. Steps 1, 2 and 2′ of the plan's
+§13 are Built there: `backend/app/models.py` + migration `0007` +
+`backend/app/document_storage.py` (Donatello), `backend/app/platform/documents/` + `contracts/` +
+`docs/API.md` (Leonardo) and `web/src/components/delivery/documents/` +
+`web/src/lib/documentsApi.ts` (Michelangelo). Step 3, the QA gate (Raphael), is pending: it has run
+and is not yet green, and W6 stays unmerged until it is. The `[Proposed]` owner decisions D1, D5,
+D6, D7 and D11 are built against their defaults pending sign-off.**
 Nov phase mapping: **P3** (immutable document revisions, approval, restore, export).
 
 ### Goal
