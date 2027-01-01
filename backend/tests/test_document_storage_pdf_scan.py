@@ -984,6 +984,91 @@ def test_an_image_codec_beside_subtype_image_is_accepted(label: str, dictionary:
     _accepts(_stream(dictionary), label)
 
 
+# --------------------------------------------------------------------------- #
+# `/Filter null` is no filter at all (ISO 32000-1 §7.3.7).
+# --------------------------------------------------------------------------- #
+#
+# "A dictionary entry whose value is the null object shall be treated the same
+# as if the entry does not exist." So `/Filter null` says what an absent
+# `/Filter` says — nothing was encoded — and the raw body behind it is already
+# read by the file-wide name scan. An empty array is the same statement written
+# the other way: a filter array applies its elements in order, and there are
+# none. These are shapes real producers write, and the first cut of the
+# allowlist refused all of them (W6-I1 fix 1).
+
+#: Each of these is "no filter", so each must be accepted on a benign body.
+_NULL_FILTERS: tuple[tuple[str, bytes], ...] = (
+    ("/Filter null", b"/Filter null"),
+    ("/Filter null beside /Length", b"/Length 16/Filter null"),
+    ("an empty filter array", b"/Filter[]"),
+    ("an array holding only null", b"/Filter[null]"),
+    ("an array holding only null, spaced", b"/Filter [ null ]"),
+    # The deciding key for an image codec is `/Subtype`, but a null filter needs
+    # no codec at all: an image whose body was never encoded reads raw like any
+    # other unencoded stream.
+    ("/Filter null on an image", b"/Subtype/Image/Filter null"),
+    ("an empty filter array on an image", b"/Type/XObject/Subtype/Image/Filter[]"),
+)
+
+
+@pytest.mark.parametrize(("label", "dictionary"), _NULL_FILTERS, ids=[c[0] for c in _NULL_FILTERS])
+def test_a_null_filter_is_read_as_no_filter_at_all(label: str, dictionary: bytes) -> None:
+    _accepts(_stream(dictionary), label)
+
+
+@pytest.mark.parametrize(("label", "dictionary"), _NULL_FILTERS, ids=[c[0] for c in _NULL_FILTERS])
+def test_a_null_filter_does_not_stop_the_raw_body_being_scanned(
+    label: str, dictionary: bytes
+) -> None:
+    """Accepting "no filter" is only sound because those bytes were read: the same
+    dictionary over a body carrying a raw `/JS` is `PDF_ACTIVE_CONTENT`, the
+    verdict a stream with no `/Filter` has always got."""
+    rejection = _rejects(_stream(dictionary, b"2 0 <</S/JS>>"), label)
+    assert rejection.code == "PDF_ACTIVE_CONTENT", label
+    assert rejection.details == {"found": "JS"}, label
+
+
+#: The other side: `null` buys nothing for a filter this gate still cannot carry
+#: out, and it is not a name, so `/null` is refused like any other invented one.
+_NULL_STAYS_REFUSED: tuple[tuple[str, bytes], ...] = (
+    ("null in front of a refused filter", b"/Filter[null/ASCIIHexDecode]"),
+    ("null behind a refused filter", b"/Filter[/ASCIIHexDecode null]"),
+    ("null in front of Flate", b"/Filter[null/FlateDecode]"),
+    ("two nulls are still two elements", b"/Filter[null null]"),
+    ("a name literally called /null", b"/Filter/null"),
+    ("an image codec with a null beside it", b"/Subtype/Image/Filter[null/DCTDecode]"),
+    # An object stream is refused for being an uninflatable container, which is
+    # exactly what "no filter" leaves it as.
+    ("an /ObjStm whose filter is null", b"/Type/ObjStm/N 1/First 6/Filter null"),
+    ("an /ObjStm whose filter array is empty", b"/Type/ObjStm/N 1/First 6/Filter[]"),
+)
+
+
+@pytest.mark.parametrize(
+    ("label", "dictionary"), _NULL_STAYS_REFUSED, ids=[c[0] for c in _NULL_STAYS_REFUSED]
+)
+def test_a_null_beside_a_refused_filter_changes_nothing(label: str, dictionary: bytes) -> None:
+    rejection = _rejects(_stream(dictionary), label)
+    assert rejection.code == "PDF_UNINSPECTABLE", label
+    assert rejection.details == fixtures.INFLATE_DETAILS, label
+
+
+def test_the_null_forms_are_classified_as_no_filter() -> None:
+    """The three shapes §7.3.7 makes equivalent to an absent entry, pinned on the
+    classifier itself. `null` is a keyword, not a name, so it can never collide
+    with the name `/null` one entry below."""
+    assert storage._filter_kind({b"Filter": b"null"}) == storage._FILTER_NONE
+    assert storage._filter_kind({b"Filter": []}) == storage._FILTER_NONE
+    assert storage._filter_kind({b"Filter": [b"null"]}) == storage._FILTER_NONE
+    assert storage._filter_kind({b"Filter": b"/null"}) == storage._FILTER_REFUSE
+    assert storage._filter_kind({b"Filter": [b"null", b"null"]}) == storage._FILTER_REFUSE
+    assert storage._filter_kind({b"Filter": [b"null", b"/FlateDecode"]}) == storage._FILTER_REFUSE
+    # `null` is not a watched name, so a stream that writes one still accounts
+    # for exactly the zero Flate and zero `/ObjStm` tokens it carries.
+    assert storage._PDF_NULL not in storage._PDF_WATCHED_NAMES
+    assert storage._watched_names_in([b"/Filter", [b"null"]]) == 0
+
+
 #: Results the allowlist must not change, each one a rule that already held.
 _ALLOWLIST_CONTROLS: tuple[tuple[str, bytes, str | None], ...] = (
     ("no filter at all", b"1 0 obj\n<</Length 16>>\nstream\nsynthetic-opaque\nendstream\nendobj",

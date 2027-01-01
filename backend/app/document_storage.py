@@ -612,6 +612,11 @@ _PDF_INTEGER = re.compile(rb"[0-9]+")
 _PDF_STRING_ITEM = b"\x00string"
 _PDF_INDIRECT_ITEM = b"\x00indirect"
 
+#: The `null` keyword, as :func:`_lex_stream_dict` lexes it — one regular-character
+#: run, with no leading `/`. A name is kept with its slash, so the keyword `null`
+#: and the name `/null` are distinct items and can never be confused.
+_PDF_NULL: Final = b"null"
+
 
 class _PdfDict(tuple):  # type: ignore[type-arg]
     """One nested dictionary's items, in order.
@@ -1056,9 +1061,10 @@ def _direct_name(value: Any) -> bytes | None:
     return None
 
 
-#: The four cases of :func:`_filter_kind`. `_FILTER_NONE` is a stream with no
-#: `/Filter` at all, whose raw body the file-wide name scan has already read;
-#: `_FILTER_REFUSE` is every filter this gate does not carry out.
+#: The four cases of :func:`_filter_kind`. `_FILTER_NONE` is a stream whose
+#: `/Filter` applies nothing — absent, `null` or an empty array — and whose raw
+#: body the file-wide name scan has therefore already read; `_FILTER_REFUSE` is
+#: every filter this gate does not carry out.
 _FILTER_NONE: Final = "none"
 _FILTER_FLATE: Final = "flate"
 _FILTER_IMAGE: Final = "image"
@@ -1085,7 +1091,16 @@ def _filter_kind(entries: dict[bytes, Any]) -> str:
       is not an image is a transformation this gate performs no part of, so it
       is refused like any other;
     * no `/Filter` at all is not a decoding question: those bytes are in this
-      file and :func:`_scan_names` has already read them;
+      file and :func:`_scan_names` has already read them. **`/Filter null` and
+      `/Filter []` say the same thing** and are read the same way: ISO 32000-1
+      §7.3.7 makes an entry whose value is the null object equivalent to an
+      absent entry, and a filter array applies its elements in order, so an
+      empty one applies none. A one-element array holding `null` is that same
+      array written long. Nothing is decoded in any of those cases, so there is
+      nothing this gate failed to carry out — the raw body behind them is the
+      same already-scanned body an unencoded stream has. Two or more elements
+      stay a chain whatever they hold, and `null` is a *keyword*, so the name
+      `/null` is refused here like any other name no filter registry holds;
     * and everything else — `/ASCIIHexDecode`, `/ASCII85Decode`, `/LZWDecode`,
       `/RunLengthDecode`, `/Crypt`, the inline abbreviations, a name no filter
       registry has ever held — is refused. A hex-encoded `/JS` action is exactly
@@ -1109,7 +1124,11 @@ def _filter_kind(entries: dict[bytes, Any]) -> str:
         return _FILTER_NONE
     value = entries[b"Filter"]
     if isinstance(value, list):
+        if not value:  # `/Filter []` — an array that applies no filter at all
+            return _FILTER_NONE
         value = value[0] if len(value) == 1 else None
+    if value == _PDF_NULL:
+        return _FILTER_NONE
     name = _direct_name(value)
     if name in _PDF_FLATE_NAMES:
         return _FILTER_FLATE
