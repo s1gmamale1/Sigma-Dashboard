@@ -209,12 +209,49 @@ function withoutChangeClaim(message: string): string | null {
  * true of the writes it was written for, and wrong on the one read that raises
  * these codes (`useAttachment`: a download whose action the server withdrew, an
  * export on a shell that draws no control for it). That hook raises the accurate
- * sentence itself, so on a read it is preferred over the table.
+ * sentence itself, so on a read it is preferred over the table — but preferred,
+ * not exempt: the same codes are minted in `deliveryApi` with the *write*
+ * wording ("This change is already being saved."), so the error's own sentence
+ * is put through the guard exactly as the table's is.
  */
 const READ_NOT_SENT_HINT: Record<string, string> = {
   action_withdrawn: "Check the screen — this may no longer be offered.",
   read_only_surface: "Open the project on a wider screen.",
 };
+
+/**
+ * The server's per-field messages, read back as a read's.
+ *
+ * `WriteNotice` renders every entry as its own `<field>: <text>` line, so a
+ * field message is copy a person reads exactly like the headline above it — and
+ * it reached them without passing the guard: a 422 on a read published
+ * *"The change could not be confirmed, so it is not known whether it was
+ * saved."* underneath a sanitized sentence. Each entry is cut the same way the
+ * headline is, and one with nothing left that is about the read is dropped
+ * rather than rewritten, because this app does not own the server's wording for
+ * a field and has nothing honest to put in its place.
+ *
+ * What survives is the useful half: a `GET` rejected on its own query is
+ * answered per parameter ("limit: Input should be less than or equal to 100"),
+ * which claims nothing about a change and is the most specific thing the screen
+ * can say.
+ */
+function readFields(fields: Record<string, string>): Record<string, string> {
+  const kept: Record<string, string> = {};
+  for (const [field, text] of Object.entries(fields)) {
+    const own = withoutChangeClaim(text);
+    if (own !== null) kept[field] = own;
+  }
+  return kept;
+}
+
+/**
+ * The one hint either table writes *about* the fields below it
+ * (`classify`'s 422 branch). When none of them survived `readFields` it points
+ * at nothing, so it goes with them; every other hint is about the cause and is
+ * judged on its own words.
+ */
+const FIELD_POINTER = /\bfields?\b[^.]*\bbelow\b/i;
 
 /**
  * One classified refusal, re-read as the answer to a **read**.
@@ -225,6 +262,12 @@ const READ_NOT_SENT_HINT: Record<string, string> = {
  * vocabulary to a read by mistake — cannot put the unknown-outcome copy back in
  * front of somebody whose records simply did not arrive. `unknown` is a write's
  * kind by construction and can never survive this function.
+ *
+ * Every piece of copy it carries goes through the guard, not just the headline:
+ * the hint, the server's per-field messages (`WriteNotice` draws one line each)
+ * and — in the `not_sent` branch — the error's own sentence. A guard applied to
+ * one of the four is a guard with three ways round it, and two of them were
+ * found this way.
  *
  * `fallback` names what could not be had where the surface knows better than
  * "these records": a revision download and a ZIP export are reads too, and a
@@ -251,20 +294,30 @@ export function asReadFailure(
   if (detail.kind === "not_sent") {
     const code = error instanceof ApiError ? error.code : "";
     const own = error instanceof ApiError && error.message.trim().length > 0 ? error.message : null;
-    const message = own === null ? withoutChangeClaim(detail.message) : own;
+    /* The error's own sentence first, then the table's — both through the guard.
+       `useAttachment` mints the accurate one for the read that raises these
+       codes, but `deliveryApi` mints the same codes for the write hook with the
+       write wording, and taking `error.message` verbatim handed that wording
+       straight back to a reader ("This change is already being saved.") through
+       the one branch that reads the error instead of the table. */
+    const message = (own === null ? null : withoutChangeClaim(own)) ?? withoutChangeClaim(detail.message);
     if (message === null) return unavailable();
-    return { ...detail, message, hint: READ_NOT_SENT_HINT[code] ?? null, refetch: false, retryable: false };
+    return { ...detail, message, hint: READ_NOT_SENT_HINT[code] ?? null, fields: {}, refetch: false, retryable: false };
   }
 
   const message = withoutChangeClaim(detail.message);
   if (message === null) return unavailable();
+  const fields = readFields(detail.fields);
+  const lost = Object.keys(fields).length === 0 && Object.keys(detail.fields).length > 0;
+  const hint = detail.hint;
   return {
     ...detail,
     // The unknown *outcome* is a write's; what is left of its sentence is only
     // the cause, which is an honest thing to tell a reader whose read failed.
     kind: detail.kind === "unknown" ? "unavailable" : detail.kind,
     message,
-    hint: detail.hint !== null && CHANGE_CLAIM.test(detail.hint) ? null : detail.hint,
+    hint: hint !== null && !CHANGE_CLAIM.test(hint) && !(lost && FIELD_POINTER.test(hint)) ? hint : null,
+    fields,
     // Nothing was written, so nothing behind this screen moved: the records are
     // re-asked by the Retry the surface itself offers.
     refetch: false,

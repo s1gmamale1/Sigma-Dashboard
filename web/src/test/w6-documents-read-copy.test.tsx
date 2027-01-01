@@ -34,6 +34,23 @@
  * What is **not** changed, and is pinned here too: the same 500 on a *write*
  * keeps §11's unknown-outcome copy, because there the outcome really is
  * unknown.
+ *
+ * The review of the first fix (`i4-review1`) found the guard had been applied to
+ * the headline and the hint only, which left two ways round it — and a guard
+ * with a way round it is not one. Both are pinned below, at the level each is
+ * reachable at:
+ *
+ * - the **error's own sentence**, preferred over the table in the `not_sent`
+ *   branch, which is minted with the write wording for the write hook
+ *   (`deliveryApi.ts:3077-3092`) — a classification-level case, since no surface
+ *   today hands a read's `describe` a write's self-refusal;
+ * - the **per-field messages**, which `WriteNotice` draws as a line each under
+ *   the sentence — driven through a refused download as well as swept.
+ *
+ * The same review asked for the binary reads to be swept completely rather than
+ * by example: both `useAttachment` instances (the list's and the record's) and
+ * all four controls they serve (a revision download from either screen, a
+ * project export, one document's export from its row and from its record).
  */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, waitFor } from "@testing-library/react";
@@ -219,6 +236,23 @@ describe.each([1440, 390, 320])("a failed documents read at %i px", (width) => {
       await waitFor(() => expect(document.body.textContent).toMatch(shows));
       expect(document.body.textContent).not.toMatch(CLAIMS_A_CHANGE);
     });
+
+    /* The same binary read, pressed from the record screen. It is a surface of
+       its own — its own `useAttachment`, its own notice, its own `describe` —
+       and §5.8/D10 keeps a single-revision download at every width, so it is
+       driven at all three like the list's. */
+    it("answers a refused revision download from the record as a read", async () => {
+      setViewport(width);
+      route(recordPath, () => json(200, envelope(documentRead(), documentMeta()), { ETag: '"4"' }), "GET");
+      route(historyPath, () => json(200, envelope(revisionList())), "GET");
+      route(contentPath, answer, "GET");
+      mountRecord();
+
+      const downloads = await screen.findAllByRole("button", { name: "Download" });
+      await userEvent.click(downloads[0]);
+      await waitFor(() => expect(document.body.textContent).toMatch(shows));
+      expect(document.body.textContent).not.toMatch(CLAIMS_A_CHANGE);
+    });
   });
 });
 
@@ -228,13 +262,37 @@ describe.each([1440, 390, 320])("a failed documents read at %i px", (width) => {
 
 describe.each(FAULTS)("a refused export on $label", ({ answer, shows }) => {
   /* Export is absent from the DOM at ≤ 860 px (§5.8, D10), so 1440 is the only
-     width this surface exists at to be driven. */
-  it("answers as a read, not as a change", async () => {
+     width these surfaces exist at to be driven. All three of them: the project
+     archive, one document's archive from its row in the list, and the same
+     document's archive from its own record — three controls, three subjects,
+     two `useAttachment` instances. */
+  it("answers a project export as a read, not as a change", async () => {
     listRoute();
     route(exportPath, answer, "GET");
     mountList();
 
     await userEvent.click(await screen.findByRole("button", { name: "Export all (ZIP)" }));
+    await waitFor(() => expect(document.body.textContent).toMatch(shows));
+    expect(document.body.textContent).not.toMatch(CLAIMS_A_CHANGE);
+  });
+
+  it("answers a single document's export from the list as a read", async () => {
+    listRoute();
+    route(`${recordPath}/export`, answer, "GET");
+    mountList();
+
+    await userEvent.click(await screen.findByRole("button", { name: "Export" }));
+    await waitFor(() => expect(document.body.textContent).toMatch(shows));
+    expect(document.body.textContent).not.toMatch(CLAIMS_A_CHANGE);
+  });
+
+  it("answers a document's export from the record as a read", async () => {
+    route(recordPath, () => json(200, envelope(documentRead(), documentMeta()), { ETag: '"4"' }), "GET");
+    route(historyPath, () => json(200, envelope(revisionList())), "GET");
+    route(`${recordPath}/export`, answer, "GET");
+    mountRecord();
+
+    await userEvent.click(await screen.findByRole("button", { name: "Export document (ZIP)" }));
     await waitFor(() => expect(document.body.textContent).toMatch(shows));
     expect(document.body.textContent).not.toMatch(CLAIMS_A_CHANGE);
   });
@@ -337,6 +395,57 @@ describe("nothing in the documents vocabulary can describe a read as a change", 
       label: "an export on the compact shell",
       error: new ApiError("This screen is read-only on a small screen.", { status: 0, code: "read_only_surface" }),
     },
+    /* The same four codes as the *write* hook's own refusals are minted with
+       (`deliveryApi.ts:3077-3092`). They reach a read surface because the code
+       is the only thing that separates them from `useAttachment`'s — and the
+       sentence they carry is the write's, which the `not_sent` branch preferred
+       over the table verbatim. A read surface sharing a notice with a write is
+       all it takes: `deliveryMessage(error, "read")` answered "This change is
+       already being saved." (review i4-review1, Important 1). */
+    ...[
+      "This change is already being saved.",
+      "There is nothing to retry.",
+      "This change is no longer available to you.",
+      "This screen is read-only on a small screen.",
+    ].flatMap((message) =>
+      ["write_in_flight", "no_intent", "action_withdrawn", "read_only_surface"].map((code) => ({
+        label: `a write this client refused itself — ${code} / "${message}"`,
+        error: new ApiError(message, { status: 0, code }),
+      })),
+    ),
+    /* A refusal whose **per-field** messages speak about a change. `WriteNotice`
+       draws one `<field>: <text>` line each, so they are copy a person reads
+       exactly like the headline — and they reached them unguarded while the
+       headline above was sanitized (review i4-review1, Important 2). Row 27 /
+       `TYPE_MISMATCH` is the carrier because its own sentence *survives* the
+       guard ("The file's contents do not match the kind of file it was sent
+       as."), which is the only shape in which a field line is drawn at all. */
+    {
+      label: "a 422 whose own field messages speak about a change",
+      error: new ApiError("Rejected", {
+        status: 422,
+        code: "DOCUMENT_REJECTED",
+        details: {
+          reason: "TYPE_MISMATCH",
+          errors: [
+            {
+              type: "value_error",
+              loc: ["body", "file"],
+              msg: "The change could not be confirmed, so it is not known whether it was saved.",
+            },
+            { type: "value_error", loc: ["body", "note"], msg: "Nothing was saved." },
+          ],
+        },
+      }),
+    },
+    {
+      label: "a 422 whose field messages are a flat map speaking about a change",
+      error: new ApiError("Rejected", {
+        status: 422,
+        code: "DOCUMENT_REJECTED",
+        details: { reason: "TYPE_MISMATCH", title: "That title was not saved." },
+      }),
+    },
     { label: "something that is not an ApiError at all", error: new Error("boom") },
   ];
 
@@ -348,6 +457,12 @@ describe("nothing in the documents vocabulary can describe a read as a change", 
       expect(detail.message).not.toMatch(/\bchanges?\b|\bchanged\b/i);
       expect(detail.hint ?? "").not.toMatch(CLAIMS_A_CHANGE);
       expect(detail.hint ?? "").not.toMatch(/\bchanges?\b|\bchanged\b/i);
+      // The per-field lines are copy too — `WriteNotice` draws one each, as
+      // `<field>: <text>`, under the sentence above.
+      for (const [field, text] of Object.entries(detail.fields)) {
+        expect(`${field}: ${text}`).not.toMatch(CLAIMS_A_CHANGE);
+        expect(`${field}: ${text}`).not.toMatch(/\bchanges?\b|\bchanged\b/i);
+      }
       // A read is always safe to re-ask, and nothing it failed at left a write
       // behind for the screen to refetch around.
       expect(detail.refetch).toBe(false);
@@ -376,6 +491,92 @@ describe("nothing in the documents vocabulary can describe a read as a change", 
 });
 
 /* -------------------------------------------------------------------------- */
+/* What the guard must not cost: everything that is about the read survives     */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The two bypasses above are fixed by putting the error's own sentence and the
+ * per-field messages through the same cut the headline gets — not by dropping
+ * them. These pin the other side of each, so "delete the copy" is not a way to
+ * make the sweep green.
+ */
+describe("the read guard keeps what is about the read", () => {
+  /** `useAttachment`'s own sentences for the codes it raises. */
+  it("prefers the read surface's own wording over the shared table", () => {
+    const withdrawn = documentReadMessage(
+      new ApiError("This download is no longer available to you.", { status: 0, code: "action_withdrawn" }),
+      DOWNLOAD_FAILURE_MESSAGE,
+    );
+    expect(withdrawn?.message).toBe("This download is no longer available to you.");
+    expect(withdrawn?.hint).toBe("Check the screen — this may no longer be offered.");
+    const compact = documentReadMessage(
+      new ApiError("This screen is read-only on a small screen.", { status: 0, code: "read_only_surface" }),
+      DOWNLOAD_FAILURE_MESSAGE,
+    );
+    expect(compact?.message).toBe("This screen is read-only on a small screen.");
+    expect(compact?.hint).toBe("Open the project on a wider screen.");
+  });
+
+  /** The write's own wording for the same codes is untouched — see below. */
+  it("leaves the write's own refusals alone", () => {
+    const inFlight = deliveryMessage(new ApiError("This change is already being saved.", { status: 0, code: "write_in_flight" }));
+    expect(inFlight?.message).toBe("This change is already being saved.");
+    expect(inFlight?.hint).toBe("Wait for it to finish.");
+  });
+
+  it("keeps a field message that is about the request rather than a change", () => {
+    const detail = deliveryMessage(
+      new ApiError("Taken", {
+        status: 422,
+        code: "SLUG_TAKEN",
+        details: {
+          errors: [
+            { type: "int_parsing", loc: ["query", "limit"], msg: "Input should be less than or equal to 100" },
+            { type: "value_error", loc: ["body", "note"], msg: "Nothing was saved." },
+          ],
+        },
+      }),
+      "read",
+    );
+    // The honest one stays, word for word: this app does not own the server's
+    // wording for a field and has nothing of its own to put in its place.
+    expect(detail?.fields).toEqual({ limit: "Input should be less than or equal to 100" });
+    // And the hint that points at the fields below is still true of that one.
+    expect(detail?.hint).toBe("Check the fields marked below.");
+  });
+
+  it("drops the hint that points at fields once none of them survived", () => {
+    const detail = deliveryMessage(
+      new ApiError("Taken", {
+        status: 422,
+        code: "SLUG_TAKEN",
+        details: { errors: [{ type: "value_error", loc: ["body", "note"], msg: "Nothing was saved." }] },
+      }),
+      "read",
+    );
+    expect(detail?.message).toBe("That short name is already in use.");
+    expect(detail?.fields).toEqual({});
+    // "Check the fields marked below." over nothing marked below.
+    expect(detail?.hint).toBeNull();
+  });
+
+  it("keeps a hint that is about the cause when the fields go", () => {
+    const detail = documentReadMessage(
+      new ApiError("Rejected", {
+        status: 422,
+        code: "DOCUMENT_REJECTED",
+        details: { reason: "TYPE_MISMATCH", errors: [{ type: "value_error", loc: ["body", "file"], msg: "Nothing was saved." }] },
+      }),
+      DOWNLOAD_FAILURE_MESSAGE,
+    );
+    expect(detail?.message).toBe("The file's contents do not match the kind of file it was sent as.");
+    expect(detail?.fields).toEqual({});
+    // §11 row 27's hint says nothing about a change and nothing about a field.
+    expect(detail?.hint).toBe("Send it as the type it actually is.");
+  });
+});
+
+/* -------------------------------------------------------------------------- */
 /* The read states that are about the records keep their own sentence           */
 /* -------------------------------------------------------------------------- */
 
@@ -388,6 +589,50 @@ describe("a read failure that has something to say still says it", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Export all (ZIP)" }));
     expect(await screen.findByText(/The document was busy/)).toBeInTheDocument();
     expect(document.body.textContent).not.toMatch(CLAIMS_A_CHANGE);
+  });
+
+  /**
+   * The headline is only the first line of a notice.
+   *
+   * `WriteNotice` draws the server's per-field messages under it, one
+   * `<field>: <text>` line each — and on a read they reached the screen without
+   * the guard: this download's notice showed the sanitized sentence with *"The
+   * change could not be confirmed, so it is not known whether it was saved."*
+   * printed beneath it (review i4-review1, Important 2).
+   */
+  it("says nothing about a change in the field lines under the sentence", async () => {
+    listRoute();
+    route(
+      contentPath,
+      () =>
+        json(422, {
+          data: null,
+          meta: {},
+          error: {
+            code: "DOCUMENT_REJECTED",
+            message: "Rejected",
+            details: {
+              reason: "TYPE_MISMATCH",
+              errors: [
+                {
+                  type: "value_error",
+                  loc: ["body", "file"],
+                  msg: "The change could not be confirmed, so it is not known whether it was saved.",
+                },
+              ],
+            },
+          },
+        }),
+      "GET",
+    );
+    mountList();
+
+    await userEvent.click(await screen.findByRole("button", { name: /^Download r/ }));
+    // The cause still arrives — §12.3's whole point is that a blank panel is
+    // the failure these sentences prevent.
+    expect(await screen.findByText(/do not match the kind of file it was sent as/)).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(CLAIMS_A_CHANGE);
+    expect(screen.queryByText(/^file:/)).toBeNull();
   });
 
   it("keeps §11 row 25 on an export the server will not assemble", async () => {
