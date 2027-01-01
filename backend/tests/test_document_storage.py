@@ -902,6 +902,139 @@ def test_a_name_that_sanitizes_to_nothing_still_gets_a_member_name() -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Member names cannot be made to read as a path or a direction (§8, W6-M4).
+# --------------------------------------------------------------------------- #
+#
+# A member name is the one output of §4.4 that an extractor treats as a *path*,
+# and `export.py` builds it from `original_filename` — the raw uploaded name,
+# which §4.4 step 1 has never seen. Two classes of character survive steps 1-4
+# and mean something to a reader that they do not mean to `str.split("/")`: the
+# bidi controls, which can reverse how a name is displayed so that
+# `evil\u202etxt.exe` reads as `evil.exe` written backwards, and the slash
+# lookalikes, which look like a separator in a listing without being one.
+
+#: Every bidi control W6-M4 names, each one a `Cf` character that step 2's `Cc`
+#: and `Cs` categories deliberately do not cover.
+BIDI_CONTROLS: tuple[str, ...] = (
+    "\u202a",  # LEFT-TO-RIGHT EMBEDDING
+    "\u202b",  # RIGHT-TO-LEFT EMBEDDING
+    "\u202c",  # POP DIRECTIONAL FORMATTING
+    "\u202d",  # LEFT-TO-RIGHT OVERRIDE
+    "\u202e",  # RIGHT-TO-LEFT OVERRIDE
+    "\u2066",  # LEFT-TO-RIGHT ISOLATE
+    "\u2067",  # RIGHT-TO-LEFT ISOLATE
+    "\u2068",  # FIRST STRONG ISOLATE
+    "\u2069",  # POP DIRECTIONAL ISOLATE
+    "\u200e",  # LEFT-TO-RIGHT MARK
+    "\u200f",  # RIGHT-TO-LEFT MARK
+    "\u061c",  # ARABIC LETTER MARK
+)
+
+#: Every separator lookalike, with the real separator it is mapped to.
+SEPARATOR_LOOKALIKES: tuple[str, ...] = (
+    "\u1735",  # PHILIPPINE SINGLE PUNCTUATION
+    "\u2044",  # FRACTION SLASH
+    "\u2215",  # DIVISION SLASH
+    "\u27cb",  # MATHEMATICAL RISING DIAGONAL
+    "\u27cd",  # MATHEMATICAL FALLING DIAGONAL
+    "\u29f5",  # REVERSE SOLIDUS OPERATOR
+    "\u29f8",  # BIG SOLIDUS
+    "\u29f9",  # BIG REVERSE SOLIDUS
+    "\ufe68",  # SMALL REVERSE SOLIDUS
+    "\uff0f",  # FULLWIDTH SOLIDUS
+    "\uff3c",  # FULLWIDTH REVERSE SOLIDUS
+    "\U0001f67c",  # VERY HEAVY SOLIDUS
+    "\U0001f67d",  # VERY HEAVY REVERSE SOLIDUS
+)
+
+
+def test_the_member_name_character_classes_are_exactly_the_ones_documented() -> None:
+    """Asserted as data, both ways: a character added to the module's table has
+    to be added to the lists above, and nothing else is quietly stripped."""
+    assert {ord(character) for character in BIDI_CONTROLS} | {
+        ord(character) for character in SEPARATOR_LOOKALIKES
+    } == set(storage._SPOOFED_SEPARATORS)
+    for character in BIDI_CONTROLS:
+        assert storage._SPOOFED_SEPARATORS[ord(character)] is None, character
+    for character in SEPARATOR_LOOKALIKES:
+        assert storage._SPOOFED_SEPARATORS[ord(character)] in ("/", "\\"), character
+
+
+@pytest.mark.parametrize("control", BIDI_CONTROLS, ids=[hex(ord(c)) for c in BIDI_CONTROLS])
+def test_a_bidi_control_never_reaches_a_member_name(control: str) -> None:
+    """Removed rather than replaced: a bidi control is not a separator and not a
+    character anyone meant to name a file with."""
+    assert archive_member_name(f"a{control}b.txt", 1, taken=set()) == "1-ab.txt"
+    assert archive_member_name(f"{control}report.pdf", 2, taken=set()) == "2-report.pdf"
+    assert archive_member_name(f"evil{control}txt.exe", 3, taken=set()) == "3-eviltxt.exe"
+
+
+@pytest.mark.parametrize(
+    "lookalike", SEPARATOR_LOOKALIKES, ids=[hex(ord(c)) for c in SEPARATOR_LOOKALIKES]
+)
+def test_a_separator_lookalike_is_read_as_the_separator_it_imitates(lookalike: str) -> None:
+    """Mapped to the real separator *before* step 1 splits, so it is handled
+    exactly as `/` already is: the final segment wins and nothing that looks like
+    a path survives into the member name."""
+    assert archive_member_name(f"a{lookalike}..{lookalike}b.txt", 1, taken=set()) == "1-b.txt"
+    assert archive_member_name(f"dir{lookalike}report.pdf", 2, taken=set()) == "2-report.pdf"
+    assert lookalike not in archive_member_name(f"a{lookalike}b.txt", 3, taken=set())
+
+
+def test_a_member_name_of_nothing_but_lookalikes_still_gets_one() -> None:
+    """Every segment is empty once the lookalikes are separators, so step 7's
+    fallback is what is left — not a name made of leftover punctuation."""
+    assert archive_member_name("\uff0f\u2215\u202e", 7, taken=set()) == "7-document"
+
+
+def test_the_cap_and_the_collision_suffix_hold_on_a_spoofed_name() -> None:
+    """The two invariants most likely to be broken by a pre-pass: a name whose
+    bytes are mostly strippable must still come out inside 255 bytes, and two of
+    them must still differ."""
+    long_name = "世\u202e" * 400 + "\u200f" * 50 + ".pdf"
+    taken: set[str] = set()
+    first = archive_member_name(long_name, 12, taken=taken)
+    second = archive_member_name(long_name, 12, taken=taken)
+    for name in (first, second):
+        assert len(name.encode("utf-8")) <= 255
+        assert name.startswith("12-") and name.endswith(".pdf")
+        assert name.encode("utf-8").decode("utf-8") == name, "no codepoint was split"
+        assert not any(character in name for character in BIDI_CONTROLS + SEPARATOR_LOOKALIKES)
+    assert first != second and second.endswith(" (2).pdf")
+    # The 255 bytes are spent on the name, not on characters that were going to
+    # be removed: every `世` here is paired with a three-byte control, so a strip
+    # that ran after the truncation would leave only about half as many.
+    assert first.count("世") >= 80
+    assert taken == {first, second}
+
+
+def test_no_member_name_can_carry_a_spoofing_character_at_all() -> None:
+    """The closure check over every name this file drives, the device and
+    collision paths included."""
+    taken: set[str] = set()
+    spoofed = "".join(BIDI_CONTROLS) + "".join(SEPARATOR_LOOKALIKES)
+    for raw in (f"CON{spoofed}.pdf", f"{spoofed}CON.pdf", f"a{spoofed}b.txt", spoofed, spoofed):
+        member = archive_member_name(raw, 9, taken=taken)
+        assert not any(character in member for character in spoofed), raw
+
+
+def test_the_stored_upload_name_is_deliberately_left_alone() -> None:
+    """W6-M4 option (b): the pre-pass is `archive_member_name`'s own, so an
+    upload's stored name keeps the bytes §4.4 steps 1-7 have always kept.
+
+    The stored name is a published contract value — the API returns it, the
+    manifest repeats it and §5.7 is written against exactly the characters §4.4
+    can produce — and it is never used as a path, while a member name is a path
+    by definition. Widening step 2 instead would change that contract for every
+    name carrying a `Cf` character, which is a §4.4 decision rather than a §8 fix.
+    """
+    stored = validate_upload(b"synthetic text\n", "text/plain", "a\u202eb\uff0fc")
+    assert stored.filename == "a\u202eb\uff0fc.txt"
+    # And the member name built from that same raw upload name is not.
+    assert archive_member_name("a\u202eb\uff0fc", 1, taken=set()) == "1-c"
+
+
+# --------------------------------------------------------------------------- #
 # Export serialization (§8).
 # --------------------------------------------------------------------------- #
 

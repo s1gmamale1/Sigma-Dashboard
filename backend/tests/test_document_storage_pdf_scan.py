@@ -9,13 +9,20 @@ than the window, a token budget — plus the three arithmetic boundaries the rul
 rests on (the inflate ratio's denominator, the 50 MiB total, and the chunk
 boundary the name scan carries across).
 
-Nothing here reads a file: every PDF is assembled from `_w6_document_fixtures`
-so the assertions can depend on its exact bytes.
+Every synthetic PDF here is assembled from `_w6_document_fixtures` so the
+assertions can depend on its exact bytes. The one exception is the real-PDF
+control at the end of this file, which is the whole reason it exists: a gate
+that refuses everything it cannot see into is only useful if the files real
+producers write still go through, and that cannot be proved by bytes the test
+wrote itself. Those eight files are committed under
+`backend/tests/fixtures/w6_real_pdfs/`.
 """
 
 from __future__ import annotations
 
+import re
 import zlib
+from pathlib import Path
 
 import pytest
 
@@ -818,3 +825,414 @@ def test_the_scan_stays_linear_on_a_file_of_many_tiny_streams() -> None:
     raw = fixtures.pdf_document(objects)
     assert len(raw) <= PDF_CAP and raw.count(b"endstream") == 100_000
     _accepts(raw)
+
+
+# --------------------------------------------------------------------------- #
+# The filter allowlist (§4.2.5 step 5, W6-I1).
+# --------------------------------------------------------------------------- #
+#
+# Step 5 and this module's own docstring both say an unknown filter is
+# `PDF_UNINSPECTABLE`. The accounting alone did not deliver that: it watches
+# `/FlateDecode`, `/Fl` and `/ObjStm`, so a stream whose single filter is some
+# *other* name carried no watched token, was counted as accounted for, and the
+# file was accepted with a body nothing had looked into. The allowlist below is
+# the rule stated positively — Flate is inflated, the four image codecs are
+# waved through beside `/Subtype /Image`, a stream with no `/Filter` keeps being
+# read raw, and every other name is refused.
+
+
+def _stream(dictionary: bytes, body: bytes = b"synthetic-opaque") -> bytes:
+    """A one-object PDF whose only stream carries `dictionary` in front of it."""
+    return fixtures.pdf_document(fixtures.pdf_stream_object(1, dictionary, body))
+
+
+#: `/JS <</S/JavaScript>>` written as ASCII hex. A reader decodes it and finds an
+#: action; this gate decodes nothing of the kind, which is exactly why it may not
+#: call the stream inspected. Hex digits and spaces only, so the bytes cannot be
+#: read as a name token and the refusal can only be about the filter.
+_HEX_ENCODED_JS = b"/JS <</S/JavaScript>>".hex().upper().encode("ascii")
+
+
+def test_the_hex_encoded_action_body_carries_no_name_token_of_its_own() -> None:
+    """So every refusal below is about the filter and nothing else."""
+    assert b"/" not in _HEX_ENCODED_JS
+    assert fixtures.name_clean(_HEX_ENCODED_JS)
+
+
+#: Every non-Flate filter name on a plain stream — the full codec names, the
+#: inline-image abbreviations, `/Crypt` and an invented one. None of these bodies
+#: holds an active-content token of its own (the hex body *encodes* one, which is
+#: the point), so `PDF_UNINSPECTABLE` is the only verdict any of them can get.
+_REFUSED_FILTERS: tuple[tuple[str, bytes, bytes], ...] = (
+    ("/ASCIIHexDecode over a hex-encoded /JS action", b"/Filter/ASCIIHexDecode", _HEX_ENCODED_JS),
+    ("/ASCII85Decode", b"/Filter/ASCII85Decode", b"synthetic-opaque"),
+    ("/LZWDecode", b"/Filter/LZWDecode", b"synthetic-opaque"),
+    ("/RunLengthDecode", b"/Filter/RunLengthDecode", b"synthetic-opaque"),
+    ("an invented filter name", b"/Filter/FooDecode", b"synthetic-opaque"),
+    ("/AHx", b"/Filter/AHx", _HEX_ENCODED_JS),
+    ("/A85", b"/Filter/A85", b"synthetic-opaque"),
+    ("/LZW", b"/Filter/LZW", b"synthetic-opaque"),
+    ("/RL", b"/Filter/RL", b"synthetic-opaque"),
+    ("/Crypt", b"/Filter/Crypt", b"synthetic-opaque"),
+    # The allowlist compares *decoded* names, so an escape cannot sneak a
+    # refused name past it — `/ASCII#48exDecode` is `/ASCIIHexDecode`.
+    ("a name-escaped /ASCIIHexDecode", b"/Filter/ASCII#48exDecode", _HEX_ENCODED_JS),
+    # An image codec is only waved through beside `/Subtype /Image`; on a plain
+    # stream it is a transformation this gate carries out no part of.
+    ("/DCTDecode with no /Subtype", b"/Filter/DCTDecode", b"synthetic-opaque"),
+    ("/JPXDecode with no /Subtype", b"/Filter/JPXDecode", b"synthetic-opaque"),
+    ("/CCITTFaxDecode with no /Subtype", b"/Filter/CCITTFaxDecode", b"synthetic-opaque"),
+    ("/JBIG2Decode with no /Subtype", b"/Filter/JBIG2Decode", b"synthetic-opaque"),
+    (
+        "/DCTDecode on another subtype",
+        b"/Type/XObject/Subtype/Form/Filter/DCTDecode",
+        b"synthetic-opaque",
+    ),
+    (
+        "/DCTDecode whose /Subtype is indirect",
+        b"/Type/XObject/Subtype 2 0 R/Filter/DCTDecode",
+        b"synthetic-opaque",
+    ),
+    # `/DCT` and `/CCF` are the inline-image abbreviations of two of the codecs.
+    # An inline image is not a stream, so as a stream `/Filter` they are a name
+    # no producer writes: only the full codec names are on the allowlist.
+    (
+        "the /DCT abbreviation on an image",
+        b"/Type/XObject/Subtype/Image/Filter/DCT",
+        b"synthetic-opaque",
+    ),
+    (
+        "the /CCF abbreviation on an image",
+        b"/Type/XObject/Subtype/Image/Filter/CCF",
+        b"synthetic-opaque",
+    ),
+    # `/DecodeParms` may not turn a refused filter into an accepted one: the
+    # parameters are read only where the filter is one this gate carries out.
+    (
+        "/LZWDecode on an image, with parameters this gate can read",
+        (
+            b"/Type/XObject/Subtype/Image/Filter/LZWDecode"
+            b"/DecodeParms<</Predictor 12/Columns 5>>"
+        ),
+        b"synthetic-opaque",
+    ),
+    (
+        "an image codec chained with itself",
+        b"/Type/XObject/Subtype/Image/Filter[/DCTDecode/DCTDecode]",
+        b"synthetic-opaque",
+    ),
+    (
+        "an image codec beside an external body",
+        b"/Type/XObject/Subtype/Image/Filter/DCTDecode/F(synthetic.jpg)",
+        b"synthetic-opaque",
+    ),
+    # The existing rule, restated against an image codec: an object stream this
+    # gate cannot inflate is refused whatever else its dictionary claims.
+    (
+        "an /ObjStm wearing an image codec",
+        b"/Type/ObjStm/Subtype/Image/N 1/First 6/Filter/DCTDecode",
+        b"synthetic-opaque",
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("label", "dictionary", "body"), _REFUSED_FILTERS, ids=[c[0] for c in _REFUSED_FILTERS]
+)
+def test_a_filter_outside_the_allowlist_is_refused(
+    label: str, dictionary: bytes, body: bytes
+) -> None:
+    rejection = _rejects(_stream(dictionary, body), label)
+    assert rejection.code == "PDF_UNINSPECTABLE", label
+    assert rejection.details == fixtures.INFLATE_DETAILS, label
+
+
+#: The other side of the same rule. Each of these is a real shape a producer
+#: writes: an image XObject whose codec this gate deliberately does not decode,
+#: with `/Subtype /Image` as the deciding key and `/Type /XObject` optional.
+_ACCEPTED_IMAGE_CODECS: tuple[tuple[str, bytes], ...] = (
+    ("/DCTDecode with /Type /XObject", b"/Type/XObject/Subtype/Image/Filter/DCTDecode"),
+    ("/DCTDecode without /Type", b"/Subtype/Image/Width 2/Height 2/Filter/DCTDecode"),
+    ("/JPXDecode", b"/Type/XObject/Subtype/Image/Filter/JPXDecode"),
+    ("/CCITTFaxDecode", b"/Type/XObject/Subtype/Image/Filter/CCITTFaxDecode"),
+    ("/JBIG2Decode", b"/Type/XObject/Subtype/Image/Filter/JBIG2Decode"),
+    # A one-element array is how a producer writes a bare name, exactly as Flate
+    # already accepts one; a second element would be a chain and is refused above.
+    ("a one-element filter array", b"/Type/XObject/Subtype/Image/Filter[/DCTDecode]"),
+    # DCT and JPX ignore `/DecodeParms` altogether, so carrying one changes
+    # nothing about what this gate did or did not decode.
+    (
+        "/DCTDecode beside /DecodeParms",
+        b"/Type/XObject/Subtype/Image/Filter/DCTDecode/DecodeParms<</ColorTransform 0>>",
+    ),
+    (
+        "/CCITTFaxDecode beside its own parameters",
+        (
+            b"/Type/XObject/Subtype/Image/Filter/CCITTFaxDecode"
+            b"/DecodeParms<</K -1/Columns 1728/Rows 2>>"
+        ),
+    ),
+    # Decoded on this side too: `/DCTD#65code` is `/DCTDecode`.
+    ("a name-escaped /DCTDecode", b"/Type/XObject/Subtype/Image/Filter/DCTD#65code"),
+)
+
+
+@pytest.mark.parametrize(
+    ("label", "dictionary"), _ACCEPTED_IMAGE_CODECS, ids=[c[0] for c in _ACCEPTED_IMAGE_CODECS]
+)
+def test_an_image_codec_beside_subtype_image_is_accepted(label: str, dictionary: bytes) -> None:
+    _accepts(_stream(dictionary), label)
+
+
+# --------------------------------------------------------------------------- #
+# `/Filter null` is no filter at all (ISO 32000-1 §7.3.7).
+# --------------------------------------------------------------------------- #
+#
+# "A dictionary entry whose value is the null object shall be treated the same
+# as if the entry does not exist." So `/Filter null` says what an absent
+# `/Filter` says — nothing was encoded — and the raw body behind it is already
+# read by the file-wide name scan. An empty array is the same statement written
+# the other way: a filter array applies its elements in order, and there are
+# none. These are shapes real producers write, and the first cut of the
+# allowlist refused all of them (W6-I1 fix 1).
+
+#: Each of these is "no filter", so each must be accepted on a benign body.
+_NULL_FILTERS: tuple[tuple[str, bytes], ...] = (
+    ("/Filter null", b"/Filter null"),
+    ("/Filter null beside /Length", b"/Length 16/Filter null"),
+    ("an empty filter array", b"/Filter[]"),
+    ("an array holding only null", b"/Filter[null]"),
+    ("an array holding only null, spaced", b"/Filter [ null ]"),
+    # The deciding key for an image codec is `/Subtype`, but a null filter needs
+    # no codec at all: an image whose body was never encoded reads raw like any
+    # other unencoded stream.
+    ("/Filter null on an image", b"/Subtype/Image/Filter null"),
+    ("an empty filter array on an image", b"/Type/XObject/Subtype/Image/Filter[]"),
+)
+
+
+@pytest.mark.parametrize(("label", "dictionary"), _NULL_FILTERS, ids=[c[0] for c in _NULL_FILTERS])
+def test_a_null_filter_is_read_as_no_filter_at_all(label: str, dictionary: bytes) -> None:
+    _accepts(_stream(dictionary), label)
+
+
+@pytest.mark.parametrize(("label", "dictionary"), _NULL_FILTERS, ids=[c[0] for c in _NULL_FILTERS])
+def test_a_null_filter_does_not_stop_the_raw_body_being_scanned(
+    label: str, dictionary: bytes
+) -> None:
+    """Accepting "no filter" is only sound because those bytes were read: the same
+    dictionary over a body carrying a raw `/JS` is `PDF_ACTIVE_CONTENT`, the
+    verdict a stream with no `/Filter` has always got."""
+    rejection = _rejects(_stream(dictionary, b"2 0 <</S/JS>>"), label)
+    assert rejection.code == "PDF_ACTIVE_CONTENT", label
+    assert rejection.details == {"found": "JS"}, label
+
+
+#: The other side: `null` buys nothing for a filter this gate still cannot carry
+#: out, and it is not a name, so `/null` is refused like any other invented one.
+_NULL_STAYS_REFUSED: tuple[tuple[str, bytes], ...] = (
+    ("null in front of a refused filter", b"/Filter[null/ASCIIHexDecode]"),
+    ("null behind a refused filter", b"/Filter[/ASCIIHexDecode null]"),
+    ("null in front of Flate", b"/Filter[null/FlateDecode]"),
+    ("two nulls are still two elements", b"/Filter[null null]"),
+    ("a name literally called /null", b"/Filter/null"),
+    ("an image codec with a null beside it", b"/Subtype/Image/Filter[null/DCTDecode]"),
+    # An object stream is refused for being an uninflatable container, which is
+    # exactly what "no filter" leaves it as.
+    ("an /ObjStm whose filter is null", b"/Type/ObjStm/N 1/First 6/Filter null"),
+    ("an /ObjStm whose filter array is empty", b"/Type/ObjStm/N 1/First 6/Filter[]"),
+)
+
+
+@pytest.mark.parametrize(
+    ("label", "dictionary"), _NULL_STAYS_REFUSED, ids=[c[0] for c in _NULL_STAYS_REFUSED]
+)
+def test_a_null_beside_a_refused_filter_changes_nothing(label: str, dictionary: bytes) -> None:
+    rejection = _rejects(_stream(dictionary), label)
+    assert rejection.code == "PDF_UNINSPECTABLE", label
+    assert rejection.details == fixtures.INFLATE_DETAILS, label
+
+
+def test_the_null_forms_are_classified_as_no_filter() -> None:
+    """The three shapes §7.3.7 makes equivalent to an absent entry, pinned on the
+    classifier itself. `null` is a keyword, not a name, so it can never collide
+    with the name `/null` one entry below."""
+    assert storage._filter_kind({b"Filter": b"null"}) == storage._FILTER_NONE
+    assert storage._filter_kind({b"Filter": []}) == storage._FILTER_NONE
+    assert storage._filter_kind({b"Filter": [b"null"]}) == storage._FILTER_NONE
+    assert storage._filter_kind({b"Filter": b"/null"}) == storage._FILTER_REFUSE
+    assert storage._filter_kind({b"Filter": [b"null", b"null"]}) == storage._FILTER_REFUSE
+    assert storage._filter_kind({b"Filter": [b"null", b"/FlateDecode"]}) == storage._FILTER_REFUSE
+    # `null` is not a watched name, so a stream that writes one still accounts
+    # for exactly the zero Flate and zero `/ObjStm` tokens it carries.
+    assert storage._PDF_NULL not in storage._PDF_WATCHED_NAMES
+    assert storage._watched_names_in([b"/Filter", [b"null"]]) == 0
+
+
+#: Results the allowlist must not change, each one a rule that already held.
+_ALLOWLIST_CONTROLS: tuple[tuple[str, bytes, str | None], ...] = (
+    ("no filter at all", b"1 0 obj\n<</Length 16>>\nstream\nsynthetic-opaque\nendstream\nendobj",
+     None),
+    (
+        "a benign Flate stream",
+        b"1 0 obj\n<</Filter/FlateDecode>>\nstream\n"
+        + _flate(b"synthetic page content")
+        + b"\nendstream\nendobj",
+        None,
+    ),
+    (
+        "a Flate stream hiding /JS",
+        b"1 0 obj\n<</Filter/FlateDecode>>\nstream\n"
+        + _flate(b"2 0 <</S/JS>>")
+        + b"\nendstream\nendobj",
+        "PDF_ACTIVE_CONTENT",
+    ),
+    (
+        "a Flate filter written with an escape",
+        b"1 0 obj\n<</Filter/Flat#65Decode>>\nstream\n"
+        + _flate(b"2 0 <</S/JS>>")
+        + b"\nendstream\nendobj",
+        "PDF_ACTIVE_CONTENT",
+    ),
+    (
+        "a chain ending in Flate",
+        b"1 0 obj\n<</Filter[/ASCII85Decode/FlateDecode]>>\nstream\n"
+        + _flate(b"synthetic")
+        + b"\nendstream\nendobj",
+        "PDF_UNINSPECTABLE",
+    ),
+    (
+        "an indirect /Filter",
+        b"1 0 obj\n<</Filter 2 0 R>>\nstream\n" + _flate(b"synthetic") + b"\nendstream\nendobj",
+        "PDF_UNINSPECTABLE",
+    ),
+    (
+        "an /ObjStm with /LZWDecode",
+        (
+            b"1 0 obj\n<</Type/ObjStm/N 1/First 6/Filter/LZWDecode>>\n"
+            b"stream\nsynthetic-opaque\nendstream\nendobj"
+        ),
+        "PDF_UNINSPECTABLE",
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("label", "body", "code"), _ALLOWLIST_CONTROLS, ids=[c[0] for c in _ALLOWLIST_CONTROLS]
+)
+def test_the_allowlist_leaves_every_existing_verdict_where_it_was(
+    label: str, body: bytes, code: str | None
+) -> None:
+    raw = fixtures.pdf_document(body)
+    if code is None:
+        _accepts(raw, label)
+    else:
+        assert _rejects(raw, label).code == code, label
+
+
+def test_the_allowlist_is_exactly_the_names_it_documents() -> None:
+    """The two sets, asserted as data: a name added to either is a decision about
+    what this gate claims to have decoded, and has to be made here as well."""
+    assert storage._PDF_FLATE_NAMES == {b"FlateDecode", b"Fl"}
+    assert storage._PDF_IMAGE_CODEC_NAMES == {
+        b"DCTDecode",
+        b"JPXDecode",
+        b"CCITTFaxDecode",
+        b"JBIG2Decode",
+    }
+    # The image codecs are *not* watched names: an image stream is skipped rather
+    # than inflated, so there is no "did I inflate every one of these" question to
+    # answer about them, and the Flate/ObjStm counts the accounting compares are
+    # the same ones they were.
+    assert storage._PDF_WATCHED_NAMES == {b"FlateDecode", b"Fl", b"ObjStm"}
+    # And the classifier's four answers, driven on dictionaries directly so that
+    # each one is pinned to a shape rather than to a whole file's verdict.
+    image = {b"Subtype": b"/Image"}
+    assert storage._filter_kind({}) == storage._FILTER_NONE
+    assert storage._filter_kind({b"Filter": b"/FlateDecode"}) == storage._FILTER_FLATE
+    assert storage._filter_kind({b"Filter": b"/Fl"}) == storage._FILTER_FLATE
+    assert storage._filter_kind({b"Filter": b"/DCTDecode", **image}) == storage._FILTER_IMAGE
+    assert storage._filter_kind({b"Filter": [b"/DCTDecode"], **image}) == storage._FILTER_IMAGE
+    assert storage._filter_kind({b"Filter": b"/DCTDecode"}) == storage._FILTER_REFUSE
+    assert storage._filter_kind({b"Filter": b"/LZWDecode", **image}) == storage._FILTER_REFUSE
+    assert storage._filter_kind({b"Filter": storage._PDF_INDIRECT_ITEM}) == storage._FILTER_REFUSE
+    assert (
+        storage._filter_kind({b"Filter": [b"/FlateDecode", b"/DCTDecode"]})
+        == storage._FILTER_REFUSE
+    )
+
+
+# --------------------------------------------------------------------------- #
+# The real-PDF control: the gate must still pass what producers actually write.
+# --------------------------------------------------------------------------- #
+
+#: Eight files from two producers — LibreOffice (`out/`, `pdfa/`) and Pillow
+#: (`out/pillow-*`) — committed so this control needs nothing outside the
+#: repository. They are the only binaries the document tests read: every
+#: hostile fixture is still generated in code, because a refusal has to be able
+#: to depend on exact bytes, while an *acceptance* is only worth something if the
+#: bytes came from somewhere else.
+_REAL_PDF_DIR = Path(__file__).parent / "fixtures" / "w6_real_pdfs"
+
+REAL_PDFS: tuple[str, ...] = (
+    "out/links.pdf",
+    "out/page.pdf",
+    "out/pillow-multi.pdf",
+    "out/pillow-single.pdf",
+    "out/plain.pdf",
+    "out/sheet.pdf",
+    "pdfa/page.pdf",
+    "pdfa/plain.pdf",
+)
+
+#: The `/Filter` names each fixture writes, counted over its raw bytes. Listed
+#: rather than merely measured so that the control is known to exercise both
+#: branches of the allowlist: six LibreOffice files are Flate throughout, and the
+#: two Pillow files carry `/DCTDecode` image XObjects and no Flate at all — the
+#: case that would be refused if an image codec were not on the allowlist.
+_REAL_PDF_FILTERS: dict[str, dict[str, int]] = {
+    "out/links.pdf": {"FlateDecode": 5},
+    "out/page.pdf": {"FlateDecode": 5},
+    "out/pillow-multi.pdf": {"DCTDecode": 2},
+    "out/pillow-single.pdf": {"DCTDecode": 1},
+    "out/plain.pdf": {"FlateDecode": 3},
+    "out/sheet.pdf": {"FlateDecode": 3},
+    "pdfa/page.pdf": {"FlateDecode": 6},
+    "pdfa/plain.pdf": {"FlateDecode": 4},
+}
+
+_FILTER_ENTRY = re.compile(rb"/Filter\s*/([A-Za-z0-9#]+)")
+
+
+def test_the_real_pdf_fixture_set_is_exactly_these_eight_files() -> None:
+    """Named rather than globbed: a fixture that went missing must fail here, not
+    quietly shrink the parametrization below to seven passing cases."""
+    on_disk = sorted(
+        path.relative_to(_REAL_PDF_DIR).as_posix() for path in _REAL_PDF_DIR.rglob("*.pdf")
+    )
+    assert on_disk == sorted(REAL_PDFS)
+    assert sorted(_REAL_PDF_FILTERS) == sorted(REAL_PDFS)
+
+
+@pytest.mark.parametrize("name", REAL_PDFS, ids=REAL_PDFS)
+def test_the_filters_each_real_pdf_uses_are_the_ones_documented(name: str) -> None:
+    raw = (_REAL_PDF_DIR / name).read_bytes()
+    counts: dict[str, int] = {}
+    for match in _FILTER_ENTRY.finditer(raw):
+        key = match.group(1).decode("ascii")
+        counts[key] = counts.get(key, 0) + 1
+    assert counts == _REAL_PDF_FILTERS[name], name
+    assert b"/Filter" not in raw.replace(b"/Filter/", b"").replace(b"/Filter /", b""), (
+        "a /Filter written as an array or an indirect reference is not covered above"
+    )
+
+
+@pytest.mark.parametrize("name", REAL_PDFS, ids=REAL_PDFS)
+def test_every_real_pdf_is_accepted(name: str) -> None:
+    """The control on the whole §4.2 gate: eight files no test wrote, each one
+    accepted, byte for byte as stored."""
+    raw = (_REAL_PDF_DIR / name).read_bytes()
+    stored = validate_upload(raw, "application/pdf", name.replace("/", "-"))
+    assert stored.content_type == "application/pdf", name
+    assert stored.size_bytes == len(raw), name
+    assert bytes(stored.data) == raw, name

@@ -38,7 +38,7 @@ import zipfile
 import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import IO, Any
+from typing import IO, Any, Final
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -297,6 +297,47 @@ _FALLBACK_STEM = "document"
 #: clash; the bound keeps `archive_member_name` from spinning.
 _MAX_COLLISION_SUFFIXES = 10_000
 
+#: Characters that mean one thing to a person reading a **ZIP member path** and
+#: another to `str.split("/")`, mapped to what they imitate (§8, W6-M4). Applied
+#: by :func:`archive_member_name` alone — see its docstring for why the stored
+#: upload name is deliberately left out of this.
+#:
+#: Two classes, and the mapping says which is which. A bidi control is deleted
+#: (``None``): it is not a separator and nobody names a file with one, but it can
+#: reverse how the rest of the name is displayed, so `evil<RLO>txt.exe` shows in
+#: a listing as `evil.exe` read backwards. A separator lookalike is replaced by
+#: the real separator it imitates, which is stronger than dropping it: the
+#: replacement happens *before* §4.4 step 1 splits, so `a／..／b.txt` is a path
+#: with a final segment of `b.txt` exactly as `a/../b.txt` already was, rather
+#: than a single name with `..` sitting in the middle of it.
+_SPOOFED_SEPARATORS: dict[int, str | None] = {
+    0x202A: None,  # LEFT-TO-RIGHT EMBEDDING
+    0x202B: None,  # RIGHT-TO-LEFT EMBEDDING
+    0x202C: None,  # POP DIRECTIONAL FORMATTING
+    0x202D: None,  # LEFT-TO-RIGHT OVERRIDE
+    0x202E: None,  # RIGHT-TO-LEFT OVERRIDE
+    0x2066: None,  # LEFT-TO-RIGHT ISOLATE
+    0x2067: None,  # RIGHT-TO-LEFT ISOLATE
+    0x2068: None,  # FIRST STRONG ISOLATE
+    0x2069: None,  # POP DIRECTIONAL ISOLATE
+    0x200E: None,  # LEFT-TO-RIGHT MARK
+    0x200F: None,  # RIGHT-TO-LEFT MARK
+    0x061C: None,  # ARABIC LETTER MARK
+    0x1735: "/",  # PHILIPPINE SINGLE PUNCTUATION
+    0x2044: "/",  # FRACTION SLASH
+    0x2215: "/",  # DIVISION SLASH
+    0x27CB: "/",  # MATHEMATICAL RISING DIAGONAL
+    0x29F8: "/",  # BIG SOLIDUS
+    0xFF0F: "/",  # FULLWIDTH SOLIDUS
+    0x1F67C: "/",  # VERY HEAVY SOLIDUS
+    0x27CD: "\\",  # MATHEMATICAL FALLING DIAGONAL
+    0x29F5: "\\",  # REVERSE SOLIDUS OPERATOR
+    0x29F9: "\\",  # BIG REVERSE SOLIDUS
+    0xFE68: "\\",  # SMALL REVERSE SOLIDUS
+    0xFF3C: "\\",  # FULLWIDTH REVERSE SOLIDUS
+    0x1F67D: "\\",  # VERY HEAVY REVERSE SOLIDUS
+}
+
 
 def _split_extension(name: str) -> tuple[str, str]:
     """``("notes", ".exe")`` — the **last** dot-segment is the extension.
@@ -353,7 +394,12 @@ def _truncate_text(text: str, limit_bytes: int) -> str:
 
 
 def _sanitize_name(raw: str) -> str:
-    """§4.4 steps 1-4, shared by the stored name and by ZIP member names (§8)."""
+    """§4.4 steps 1-4, shared by the stored name and by ZIP member names (§8).
+
+    Shared unchanged: the member name's extra pre-pass over separator lookalikes
+    and bidi controls is :func:`archive_member_name`'s own, applied to the raw
+    name before this runs, so both callers still get the same four steps.
+    """
     # (1) The final path segment only: every `/`, `\` and `..` segment is gone,
     #     so `../../etc/passwd` is `passwd` and nothing here is ever a path.
     segments = [
@@ -492,6 +538,19 @@ _PDF_ENCRYPT_NAME = b"Encrypt"
 #: means inspecting *more*, which is the safe direction to be wrong in.
 _PDF_FLATE_NAMES: frozenset[bytes] = frozenset({b"FlateDecode", b"Fl"})
 
+#: The four image codecs a stream may carry **uninflated** — and only beside
+#: `/Subtype /Image`, see :func:`_filter_kind`. They are the one exception to
+#: "an undecoded stream is refused", and they earn it because none of them is a
+#: container: a DCT, JPX, CCITT or JBIG2 body decodes to samples, never to an
+#: object graph, so there is no `/JS` a reader could find in one that this gate
+#: would have had to inflate to see. The inline-image abbreviations of two of
+#: them (`/DCT`, `/CCF`) are deliberately absent: an inline image is not a
+#: stream, so as a stream `/Filter` they are a name no producer writes, and the
+#: safe reading of a name nobody writes is to refuse it.
+_PDF_IMAGE_CODEC_NAMES: frozenset[bytes] = frozenset(
+    {b"DCTDecode", b"JPXDecode", b"CCITTFaxDecode", b"JBIG2Decode"}
+)
+
 #: Names whose every appearance in the raw file has to be accounted for by a
 #: dictionary this scan actually classified (§4.2 step 5, the accounting below).
 _PDF_WATCHED_NAMES: frozenset[bytes] = _PDF_FLATE_NAMES | {b"ObjStm"}
@@ -552,6 +611,11 @@ _PDF_INTEGER = re.compile(rb"[0-9]+")
 #: token — it is PDF whitespace — so neither can collide with one.
 _PDF_STRING_ITEM = b"\x00string"
 _PDF_INDIRECT_ITEM = b"\x00indirect"
+
+#: The `null` keyword, as :func:`_lex_stream_dict` lexes it — one regular-character
+#: run, with no leading `/`. A name is kept with its slash, so the keyword `null`
+#: and the name `/null` are distinct items and can never be confused.
+_PDF_NULL: Final = b"null"
 
 
 class _PdfDict(tuple):  # type: ignore[type-arg]
@@ -997,19 +1061,84 @@ def _direct_name(value: Any) -> bytes | None:
     return None
 
 
-def _claims_flate(entries: dict[bytes, Any]) -> bool:
-    """True only when `/Filter` is Flate, bare or as a one-element array.
+#: The four cases of :func:`_filter_kind`. `_FILTER_NONE` is a stream whose
+#: `/Filter` applies nothing — absent, `null` or an empty array — and whose raw
+#: body the file-wide name scan has therefore already read; `_FILTER_REFUSE` is
+#: every filter this gate does not carry out.
+_FILTER_NONE: Final = "none"
+_FILTER_FLATE: Final = "flate"
+_FILTER_IMAGE: Final = "image"
+_FILTER_REFUSE: Final = "refuse"
 
-    A filter chain, an unknown filter, an indirect reference (`5 0 R`) and an
-    absent `/Filter` all answer False. Answering False is not the same as
-    accepting the stream: the caller counts the watched names the dictionary
-    really holds, so a chain — or a Flate name anywhere else in it — is refused
-    rather than passed over as "no filter this gate knows".
+
+def _filter_kind(entries: dict[bytes, Any]) -> str:
+    """Which of §4.2 step 5's four cases this stream dictionary's `/Filter` is.
+
+    **The allowlist, stated positively.** Step 5 says a filter this gate cannot
+    decode is `PDF_UNINSPECTABLE`, so the question a stream has to answer is not
+    "is this Flate?" but "is this a name I am willing to claim something about?",
+    and everything outside the two sets below answers no:
+
+    * `/FlateDecode` and `/Fl` are inflated and scanned, which is the only
+      decoding this module does;
+    * an image codec of :data:`_PDF_IMAGE_CODEC_NAMES` is accepted **without**
+      inflation, and only when the same dictionary carries `/Subtype /Image` as
+      its own direct entry. `/Subtype` is the deciding key rather than `/Type`
+      because that is the one producers always write on an image XObject — the
+      committed Pillow fixtures write `/Type /XObject` too, and LibreOffice's
+      inline shapes are reached the same way — while `/Type` is the key an
+      `/ObjStm` uses to say it is a container. An image codec on anything that
+      is not an image is a transformation this gate performs no part of, so it
+      is refused like any other;
+    * no `/Filter` at all is not a decoding question: those bytes are in this
+      file and :func:`_scan_names` has already read them. **`/Filter null` and
+      `/Filter []` say the same thing** and are read the same way: ISO 32000-1
+      §7.3.7 makes an entry whose value is the null object equivalent to an
+      absent entry, and a filter array applies its elements in order, so an
+      empty one applies none. A one-element array holding `null` is that same
+      array written long. Nothing is decoded in any of those cases, so there is
+      nothing this gate failed to carry out — the raw body behind them is the
+      same already-scanned body an unencoded stream has. Two or more elements
+      stay a chain whatever they hold, and `null` is a *keyword*, so the name
+      `/null` is refused here like any other name no filter registry holds;
+    * and everything else — `/ASCIIHexDecode`, `/ASCII85Decode`, `/LZWDecode`,
+      `/RunLengthDecode`, `/Crypt`, the inline abbreviations, a name no filter
+      registry has ever held — is refused. A hex-encoded `/JS` action is exactly
+      what that closes: a reader decodes it, this gate does not, so calling the
+      stream inspected would be a claim about bytes nothing here looked at.
+
+    Names are compared **decoded**, so `/ASCII#48exDecode` is `/ASCIIHexDecode`
+    on the refusing side and `/DCTD#65code` is `/DCTDecode` on the accepting one.
+    A one-element array is read as the bare name it is written for, exactly as
+    Flate has always read one; two elements are a chain, i.e. two
+    transformations this gate carries out neither of. An indirect `/Filter`
+    (`5 0 R`) is not a name written down at all, so it is refused here rather
+    than resolved. `/DecodeParms` is not consulted: parameters are only read
+    where the filter is one this gate actually carries out, which is what keeps
+    a parameter set from dressing up a refused filter as an accepted one. `/F`
+    refuses an image codec for the same reason it refuses Flate — an external
+    body is not in this file, so the raw bytes the acceptance rests on are not
+    here to have been scanned.
     """
-    value = entries.get(b"Filter")
+    if b"Filter" not in entries:
+        return _FILTER_NONE
+    value = entries[b"Filter"]
     if isinstance(value, list):
+        if not value:  # `/Filter []` — an array that applies no filter at all
+            return _FILTER_NONE
         value = value[0] if len(value) == 1 else None
-    return _direct_name(value) in _PDF_FLATE_NAMES
+    if value == _PDF_NULL:
+        return _FILTER_NONE
+    name = _direct_name(value)
+    if name in _PDF_FLATE_NAMES:
+        return _FILTER_FLATE
+    if (
+        name in _PDF_IMAGE_CODEC_NAMES
+        and _direct_name(entries.get(b"Subtype")) == b"Image"
+        and b"F" not in entries
+    ):
+        return _FILTER_IMAGE
+    return _FILTER_REFUSE
 
 
 def _is_object_stream(entries: dict[bytes, Any]) -> bool:
@@ -1240,10 +1369,16 @@ def _scan_pdf_streams(data: bytes, found: _NameFindings) -> list[tuple[int, int]
     * an `/ObjStm` it cannot inflate — no filter, another filter, a chain, an
       indirect reference — is `PDF_UNINSPECTABLE` as before;
     * and so is **any** stream whose decoding this gate cannot carry out in
-      full: a filter it would have to chain or resolve, a predictor it would
-      have to undo, a body that is not in this file. Inflating part of a
-      transformation is "parsed as much as we could" by another name, so such a
-      stream is refused rather than counted as inspected.
+      full: a filter outside the allowlist of :func:`_filter_kind`, one it would
+      have to chain or resolve, a predictor it would have to undo, a body that
+      is not in this file. Inflating part of a transformation is "parsed as much
+      as we could" by another name, so such a stream is refused rather than
+      counted as inspected. The filter allowlist is *not* the watched-name
+      accounting: accounting answers "is there a Flate or `/ObjStm` name here I
+      never read?", which says nothing about a stream whose one filter is a name
+      this gate does not inflate in the first place. That stream used to be
+      counted as accounted for and accepted uninspected (W6-I1), and the
+      allowlist is what refuses it.
 
     A keyword no reader would honour is skipped as **one word**, never as a body:
     jumping to the `endstream` of a stream that was never there would carry the
@@ -1273,15 +1408,21 @@ def _scan_pdf_streams(data: bytes, found: _NameFindings) -> list[tuple[int, int]
         body, position = _locate_stream_body(data, keyword_end)
         if body is None:
             raise _pdf_uninspectable()
-        flate = _claims_flate(entries)
+        kind = _filter_kind(entries)
+        flate = kind == _FILTER_FLATE
         objstm = _is_object_stream(entries)
         # A watched name anywhere but the one or two entries just read — a filter
         # chain, a nested or indirect element, a second `/ObjStm` further in — is
         # a stream this gate cannot be sure it inflated, so step 5 refuses it.
         if _watched_names_in(items) != int(flate) + int(objstm):
             raise _pdf_uninspectable()
-        if entries.get(b"Filter") == _PDF_INDIRECT_ITEM:
+        # The allowlist, including an indirect `/Filter`, which is a name this
+        # gate cannot read rather than one it can refuse on its merits.
+        if kind == _FILTER_REFUSE:
             raise _pdf_uninspectable()
+        # Checked after the allowlist, so an `/ObjStm` that claims an image codec
+        # beside `/Subtype /Image` is still refused for being an uninflatable
+        # container rather than waved through as an image.
         if objstm and not flate:
             raise _pdf_uninspectable()
         if flate:
@@ -1661,8 +1802,29 @@ def archive_member_name(filename: str, revision_no: int, *, taken: set[str]) -> 
     `taken` is one set per document directory; `revision_no` leads the name, so
     a collision needs two revisions whose sanitized names match after
     truncation.
+
+    **Steps 1-4 plus one pre-pass this name needs and the stored name does not**
+    (§8, W6-M4). The characters of :data:`_SPOOFED_SEPARATORS` are resolved
+    first, because a member name is the one §4.4 output an extractor reads as a
+    *path* — and `export.py` builds it from `original_filename`, the raw
+    uploaded name, which steps 1-4 see here for the first time. The stored
+    filename is deliberately not put through the same pre-pass: it is a
+    published contract value (the API returns it, the manifest repeats it, §5.7
+    is written against exactly the characters §4.4 can produce) and it is never
+    used as a path, so widening step 2 for it would change §4.4's output for
+    every name carrying one of these characters — a plan decision rather than
+    the §8 fix this is. The residual it leaves is display-only: a bidi control
+    can still reach a `Content-Disposition` filename, which is Leonardo's half.
+
+    Order inside the pre-pass does not matter — the two classes are disjoint —
+    but its position does: it runs before step 1 so a lookalike splits like the
+    separator it imitates, and before step 6's truncation so the 255 bytes are
+    spent on characters that are really going to be in the name. Nothing after
+    it can reintroduce a separator or a control, because every step that follows
+    only ever removes characters or prepends `_`.
     """
-    base = _sanitize_name(normalize_filename(filename)) or _FALLBACK_STEM
+    base = _sanitize_name(normalize_filename(filename).translate(_SPOOFED_SEPARATORS))
+    base = base or _FALLBACK_STEM
     stem, extension = _split_extension(base)
     if not extension:
         stem = base
