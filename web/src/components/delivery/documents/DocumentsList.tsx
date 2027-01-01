@@ -56,7 +56,13 @@ import {
 } from "../shared";
 import { Panel, ScreenState, WriteNotice, WriteNoticeList } from "../project/parts";
 import { UploadDialog } from "./dialogs";
-import { documentMessage, documentReadsStale, documentRefusalConceals } from "./errors";
+import {
+  DOWNLOAD_FAILURE_MESSAGE,
+  documentMessage,
+  documentReadMessage,
+  documentReadsStale,
+  documentRefusalConceals,
+} from "./errors";
 import { ArchivedChip, DecisionChip, StoredFile, historyText, latestRevisionText } from "./parts";
 import { useAttachment } from "./useAttachment";
 import type { AttachmentTarget } from "./useAttachment";
@@ -358,7 +364,11 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
         <ScreenState
           state={documents}
           empty="No documents on this project."
-          describe={documentMessage}
+          /* The §11 table read back as the answer to a *read* — see
+             `documentReadMessage`. The write vocabulary here is what reported
+             "it is not known whether this change was saved" to somebody whose
+             list simply did not arrive (W6-I4). */
+          describe={documentReadMessage}
           ready={(list: DocumentList) =>
             list.items.length === 0 ? (
               <p className="support">No documents on this project.</p>
@@ -453,7 +463,10 @@ export function ProjectDocuments({ projectId }: ProjectDocumentsProps) {
              which is the one window the message's `canRetry` cannot speak for. */
           readOnly={attachment.retryBlocked}
           identity={String(projectId)}
-          describe={documentMessage}
+          /* A download and an export are **reads** (`useAttachment`): nothing on
+             the server moves, so this notice may not speak about a change
+             either — and what it could not get is the file, not the records. */
+          describe={(error) => documentReadMessage(error, DOWNLOAD_FAILURE_MESSAGE)}
         />
         {/* A refusal can withdraw the action it refused, which closes the dialog
             that was carrying its explanation. The sentence stays, on the panel

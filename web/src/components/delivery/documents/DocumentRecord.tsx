@@ -64,7 +64,9 @@ import {
 import { Panel, ScreenState, WriteNotice, WriteNoticeList } from "../project/parts";
 import { DecisionDialog, RestoreDialog, UploadDialog } from "./dialogs";
 import {
+  DOWNLOAD_FAILURE_MESSAGE,
   documentMessage,
+  documentReadMessage,
   documentReadsStale,
   documentReasonText,
   documentRefusalConceals,
@@ -466,7 +468,10 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
         <ScreenState
           state={document}
           empty="That document is not available."
-          describe={documentMessage}
+          /* §11's table as the answer to a *read* — see `documentReadMessage`.
+             This panel is what told a reader whose record read was dropped that
+             it was "not known whether this change was saved" (W6-I4). */
+          describe={documentReadMessage}
           ready={(data: DocumentRead) => (
             <>
               <div className="d-chips docs-record__chips">
@@ -518,7 +523,9 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
           pending={attachment.pending}
           readOnly={attachment.retryBlocked}
           identity={openId}
-          describe={documentMessage}
+          /* A download and an export are **reads** (`useAttachment`), so this
+             notice says what could not be fetched and nothing about a change. */
+          describe={(error) => documentReadMessage(error, DOWNLOAD_FAILURE_MESSAGE)}
         />
         {/* A refusal can withdraw the very action it refused — a 409
             `REVISION_ALREADY_DECIDED` is answered, the reads it left stale are
@@ -567,7 +574,9 @@ export function DocumentRecord({ projectId, documentId }: DocumentRecordProps) {
         <ScreenState
           state={revisions}
           empty="No revisions to show."
-          describe={documentMessage}
+          /* The history is a read of its own, refused on its own — see
+             `documentReadMessage`. */
+          describe={documentReadMessage}
           ready={(list: RevisionList) => (
             <ul className="docs-history">
               {list.items.map((revision) => (

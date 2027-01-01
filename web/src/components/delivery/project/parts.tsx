@@ -11,7 +11,7 @@ import type { CSSProperties, ReactNode } from "react";
 
 import type { ApiError } from "../../../lib/api";
 import type { OutstandingWrite, ProgressOut, ProjectSummary } from "../../../lib/deliveryApi";
-import { deliveryMessage, useRetryControl, type DeliveryMessage } from "../shared";
+import { READ_FAILURE_MESSAGE, asReadFailure, deliveryMessage, useRetryControl, type DeliveryMessage } from "../shared";
 
 /** The contract's `Ratio`, named through the summary that carries it. */
 export type Ratio = ProjectSummary["progress"]["ratio"];
@@ -87,6 +87,18 @@ export function ScreenState<T>({
   /* The press-holding and the focus park are `useRetryControl`'s, shared with
      the Reviews queue, which renders its own read states beside this one. */
   const { host, control: retryControl, retrying, retry } = useRetryControl(state.refetch);
+  /**
+   * This component *is* a read surface, so whatever vocabulary it was handed is
+   * read back as the answer to a read.
+   *
+   * Finding W6-I4: the documents tab passes `documentMessage`, whose tables
+   * describe §11's 43 states as what they do to a **change** — so a list read
+   * that dropped its connection reported "it is not known whether this change
+   * was saved / Retrying is safe" with a Retry, about a change nobody had
+   * attempted. The screens pass the read entry point now; this is the half that
+   * cannot be forgotten by the next screen or the next table entry.
+   */
+  const described = (error: unknown) => asReadFailure(describe?.(error) ?? null, error);
   const failed = state.error !== null && state.error !== undefined;
   const canRetry = (retrying || failed) && !state.denied && !state.concealed && !!state.refetch;
   const notice = state.preview ? (
@@ -99,12 +111,10 @@ export function ScreenState<T>({
           general sentence where it does not. A retry in flight outranks both:
           what is happening now is the ask, not the answer it replaced. */}
       <p className="support">
-        {retrying
-          ? "Asking again…"
-          : describe?.(state.error)?.message ?? "These records are unavailable right now."}
+        {retrying ? "Asking again…" : described(state.error)?.message ?? READ_FAILURE_MESSAGE}
       </p>
       {retrying ? null : (() => {
-        const hint = describe?.(state.error)?.hint ?? null;
+        const hint = described(state.error)?.hint ?? null;
         return hint ? <p className="support">{hint}</p> : null;
       })()}
       {canRetry ? (
