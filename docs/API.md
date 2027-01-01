@@ -475,6 +475,13 @@ resource is ever fetched on a user's behalf.
   revision** unless they are a Global Admin (409 `SELF_APPROVAL_FORBIDDEN`). `rejected` requires a
   non-empty `note`. Supersession is derived from `MAX(revision_no)` and never stored, which is what
   keeps revisions, their contents and approvals append-only.
+- **Decision and restore body size: a 64 KiB memory guard.** Both bodies are read as they stream,
+  and one larger than `65536` bytes — by its declared `Content-Length` or by its running total — is
+  refused with the identical **422 `VALIDATION_ERROR`** *before it is parsed*, with
+  `Connection: close`. That ceiling is about transport memory only, not about the note: 64 KiB
+  clears the worst legal encoding of a maximal body (UTF-32 with every character escaped) with
+  headroom, and the `note` rule — ≤ 2000 **bytes** of UTF-8 — is unchanged and still decided on the
+  parsed body.
 - **Upload shape.** `multipart/form-data` with **exactly one** `file` part (carrying its own
   `Content-Type`), plus `title` (create only, 1–200 characters) and an optional `note` (≤ 2000
   **bytes** of UTF-8). A second `file` part, a repeated text part, an unknown field, a missing

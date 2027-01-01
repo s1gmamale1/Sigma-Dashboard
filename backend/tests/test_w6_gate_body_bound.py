@@ -5,18 +5,27 @@ memory before anything is measured — a 256 MiB body raised RSS by 783 MB in Ra
 full-W6 gate. The two uploads have been streamed-and-bounded since §5.4; these two JSON
 writes were the only body-carrying routes in the lane that were not.
 
+The bound is a **memory guard on the transport, not the note limit** (r10 review). It was
+first written as arithmetic over a maximal UTF-8 body, which refused legitimate ones:
+`json.loads` decodes the bytes itself, so a client may send UTF-16 or UTF-32 — a maximal
+note is ~24 KB as UTF-16 JSON and ~48 KB as UTF-32 — and insignificant whitespace is legal
+between any two tokens. It is now a flat 64 KiB, and §11's 2000-bytes-of-UTF-8 note rule
+still runs on the parsed body, unchanged.
+
 What is asserted here, in the order the rule is stated:
 
 * **(a)** A body at `MAX_JSON_BODY_BYTES + 1`, and a multi-MiB body sent chunked with no
   `Content-Length` at all, get the **identical** refusal on *both* routes — and that
-  refusal is byte-for-byte the one the model itself answers for an over-long `note`,
-  which is the only thing a body that large can be.
+  refusal is byte-for-byte the one the model itself answers for an over-long `note`.
 * **(b)** The read is bounded rather than buffered: the test's own body generator records
   exactly how many bytes the route pulled, and a multi-MiB arm must stop inside the bound
   plus at most one chunk.
 * **(c)** Containment still comes first: a caller who may not write this document gets the
   generic 404 with **zero** body bytes read, never the size refusal.
-* **(d)** The ordinary paths and the idempotency replay are unchanged.
+* **(d)** The ordinary paths and the idempotency replay are unchanged — and so is every
+  *legitimate* body the guard must not refuse: a maximal note as UTF-16 JSON, as UTF-32
+  JSON and padded with ~40 KB of insignificant whitespace, each answered exactly as the
+  compact UTF-8 body carrying the same note is.
 
 `Request.stream` is patched for the same reason `test_w6_upload_ordering` patches it:
 `TestClient` hands the whole body to the app in one `http.request` message, so an
@@ -26,6 +35,8 @@ imported from that module rather than copied.
 """
 
 from __future__ import annotations
+
+import json
 
 import pytest
 
@@ -47,11 +58,19 @@ from backend.tests.test_w6_upload_ordering import (  # noqa: PLC0414 -- pytest f
     streamed as streamed,
 )
 
-#: The §11 derivation, spelled out here rather than imported, so these tests depend on
-#: the *rule* and not on the constant they are checking: a `note` is at most 2000 bytes
-#: of UTF-8, one source byte costs at most six inside a JSON string (`\uXXXX` for a C0
-#: control), and the rest of either object is well under the fixed slack.
-BODY_CAP = 512 + limits.JSON_ESCAPE_FACTOR * limits.MAX_NOTE_BYTES
+#: The guard, spelled out here rather than imported, so these tests depend on the *rule*
+#: — a fixed, generous 64 KiB of transport headroom — and not on the constant they check.
+BODY_CAP = 64 * 1024
+
+#: The largest `note` §11 permits: 2000 bytes of UTF-8. Every byte is a C0 control, so
+#: `json.dumps` writes each as a six-character `\uXXXX` escape — the worst legal case, and
+#: the one the guard's headroom is stated against.
+MAXIMAL_NOTE = "\x01" * limits.MAX_NOTE_BYTES
+
+#: How far the whitespace arm pads a compact UTF-8 body. Well over the old derived bound
+#: of 12,512 and well under the guard: insignificant whitespace is legal between any two
+#: JSON tokens, so this body is as legitimate as the compact one it is built from.
+WHITESPACE_BODY_BYTES = 40 * 1024
 
 #: Several MiB, which is what the finding was about. Nothing this large is ever
 #: materialized: the generator stops the instant the route stops asking.
@@ -83,6 +102,33 @@ def decision_body(filler: int) -> LazyBody:
 
 def restore_body(filler: int) -> LazyBody:
     return LazyBody(b'{"note":"', filler, b'"}')
+
+
+def payload_for(route: str, note: str) -> dict:
+    """The smallest accepted object each route takes, carrying `note`."""
+    return {"decision": "approved", "note": note} if route == "decision" else {"note": note}
+
+
+def encoded(route: str, note: str, *, encoding: str) -> bytes:
+    """One route's body in `encoding`, ASCII-escaped — the worst legal case.
+
+    Python's `utf-16` and `utf-32` codecs emit a BOM, which is what `json.detect_encoding`
+    keys off; `json.loads` then decodes the bytes itself, which is exactly why a UTF-8 byte
+    count is not a bound on what a client may legitimately send.
+    """
+    return json.dumps(payload_for(route, note), ensure_ascii=True).encode(encoding)
+
+
+def whitespace_padded(route: str, note: str, *, total: int) -> bytes:
+    """A compact UTF-8 body padded to `total` bytes with insignificant whitespace.
+
+    The spaces go *before* the closing brace, between two tokens, so they are not part of
+    the `note` and the parsed object is identical to the compact body's.
+    """
+    compact = json.dumps(payload_for(route, note), ensure_ascii=True).encode()
+    padded = compact[:-1] + b" " * (total - len(compact)) + b"}"
+    assert len(padded) == total and json.loads(padded) == json.loads(compact)
+    return padded
 
 
 def sized(build, total: int) -> LazyBody:
@@ -181,16 +227,71 @@ def _assert_note_refusal(response):
 ROUTES = ("decision", "restore")
 BUILDERS = {"decision": decision_body, "restore": restore_body}
 
+#: The two non-UTF-8 encodings `json.loads` sniffs from a BOM. Both are legal JSON on the
+#: wire and both blow past a ceiling derived from a maximal body's UTF-8 length.
+ENCODINGS = ("utf-16", "utf-32")
+
+#: What each route answers a body it accepts.
+ACCEPTED_STATUS = {"decision": 200, "restore": 201}
+
+
+def target(client, settings, pid, streamed, *, route, key) -> dict:
+    """A **fresh** document, ready for `route`.
+
+    Each accepted arm needs its own: a revision carries only one decision (409
+    `REVISION_ALREADY_DECIDED`), so two accepted decisions cannot share a document, and a
+    restore needs a revision that is no longer the latest.
+
+    The holder is released first for the same reason `_send` releases it: these setup
+    uploads must read their own real bodies, not the previous arm's lazy generator.
+    """
+    streamed.pop("body", None)
+    created, _ = create_document(client, settings, pid, title=f"Doc {key}", key=f"mk-{key}")
+    document = created["document"]
+    if route == "restore":
+        upload_revision(
+            client, settings, pid, document["id"], document["version"], key=f"rev-{key}"
+        )
+        document = {**document, "version": document["version"] + 1}
+    return document
+
+
+def _accepted(response, route: str) -> dict:
+    """The part of an accepted response that must not depend on how the body was encoded.
+
+    Ids, timestamps and the document itself differ per arm — each arm writes its own
+    document — so the comparison is over what the body actually said.
+    """
+    data = envelope(response, ACCEPTED_STATUS[route])["data"]
+    if route == "decision":
+        approval = data["approval"]
+        return {"decision": approval["decision"], "note": approval["note"]}
+    revision = data["revision"]
+    return {
+        "note": revision["note"],
+        "restored": revision["restored_from_revision_id"] is not None,
+    }
+
 
 # --------------------------------------------------------------------------- #
 # The bound itself
 # --------------------------------------------------------------------------- #
 
 
-def test_the_bound_is_the_note_cap_fully_escaped_plus_fixed_slack():
-    """One constant, derived from §11, so the published cap and the enforced one cannot
-    drift — and large enough that no body a client may legitimately send reaches it."""
-    assert limits.MAX_JSON_BODY_BYTES == BODY_CAP
+def test_the_bound_is_a_fixed_64_kib_memory_guard():
+    """A flat 64 KiB, not arithmetic over a maximal UTF-8 body."""
+    assert limits.MAX_JSON_BODY_BYTES == BODY_CAP == 65_536
+
+
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("encoding", ENCODINGS)
+def test_the_guard_clears_the_worst_legal_encoding_of_a_maximal_body(route, encoding):
+    """The headroom claim, measured rather than asserted: the largest body §11 permits,
+    in the widest encoding `json.loads` accepts, with every character escaped — and the
+    bound derived from its UTF-8 length, which this replaced, refuses all of them."""
+    body = encoded(route, MAXIMAL_NOTE, encoding=encoding)
+    assert len(body) < limits.MAX_JSON_BODY_BYTES, (encoding, len(body))
+    assert len(body) > 512 + limits.JSON_ESCAPE_FACTOR * limits.MAX_NOTE_BYTES, len(body)
 
 
 # --------------------------------------------------------------------------- #
@@ -393,3 +494,83 @@ def test_a_note_at_exactly_its_cap_is_accepted(documents, streamed):
     )
     data = envelope(response, 200)["data"]
     assert data["approval"]["note"] == note
+
+
+# --------------------------------------------------------------------------- #
+# (d) The legitimate bodies the guard must not refuse (r10 review)
+# --------------------------------------------------------------------------- #
+
+
+def _send_raw(client, settings, pid, streamed, raw: bytes, *, route, key, arm):
+    """One accepted arm: a fresh document, then `raw` as the whole streamed body."""
+    document = target(client, settings, pid, streamed, route=route, key=f"{arm}-{key}")
+    body = LazyBody(raw, 0, b"")
+    response = _send(
+        client, settings, pid, document, streamed, body, route=route, key=f"{arm}-{key}"
+    )
+    # The whole body was read: nothing here is over the guard, so nothing may stop short.
+    assert body.sent == len(raw), (body.sent, len(raw))
+    return response
+
+
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("encoding", ENCODINGS)
+def test_a_maximal_note_sent_as_utf16_or_utf32_json_is_accepted(
+    documents, streamed, route, encoding
+):
+    """The r10 finding: `json.loads` decodes the bytes itself, so a 2000-byte note sent as
+    UTF-16 or UTF-32 JSON is a legitimate body measuring far more than 2000 bytes on the
+    wire — and must be answered exactly as the compact UTF-8 body carrying it is."""
+    client, _db, settings, pid, _document = documents
+    wide = _send_raw(
+        client,
+        settings,
+        pid,
+        streamed,
+        encoded(route, MAXIMAL_NOTE, encoding=encoding),
+        route=route,
+        key=f"{encoding}-{route}",
+        arm="wide",
+    )
+    compact = _send_raw(
+        client,
+        settings,
+        pid,
+        streamed,
+        encoded(route, MAXIMAL_NOTE, encoding="utf-8"),
+        route=route,
+        key=f"{encoding}-{route}",
+        arm="compact",
+    )
+    assert _accepted(wide, route) == _accepted(compact, route)
+    assert _accepted(wide, route)["note"] == MAXIMAL_NOTE
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_a_body_padded_with_insignificant_whitespace_is_accepted(documents, streamed, route):
+    """The other half of the finding: whitespace between tokens is legal JSON and says
+    nothing about the note, so ~40 KB of it is still a body the guard must let through."""
+    client, _db, settings, pid, _document = documents
+    note = "needs review"
+    padded = _send_raw(
+        client,
+        settings,
+        pid,
+        streamed,
+        whitespace_padded(route, note, total=WHITESPACE_BODY_BYTES),
+        route=route,
+        key=f"pad-{route}",
+        arm="padded",
+    )
+    compact = _send_raw(
+        client,
+        settings,
+        pid,
+        streamed,
+        encoded(route, note, encoding="utf-8"),
+        route=route,
+        key=f"pad-{route}",
+        arm="compact",
+    )
+    assert _accepted(padded, route) == _accepted(compact, route)
+    assert _accepted(padded, route)["note"] == note

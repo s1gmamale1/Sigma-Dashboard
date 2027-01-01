@@ -119,12 +119,22 @@ JSON_ESCAPE_FACTOR = 6
 #: `await request.body()` buffers whatever a client sends before anything is measured
 #: (a 256 MiB body raised RSS by 783 MB).
 #:
-#: Derived from §11 rather than chosen: the only unbounded field either body carries is
-#: `note`, capped at `MAX_NOTE_BYTES` bytes of UTF-8, and one source byte costs at most
-#: `JSON_ESCAPE_FACTOR` inside a JSON string. The fixed slack covers both objects' keys,
-#: punctuation and any insignificant whitespace — `{"decision":"approved","note":""}` is
-#: 32 bytes — so no body a client may legitimately send can reach this bound.
-MAX_JSON_BODY_BYTES = 512 + JSON_ESCAPE_FACTOR * MAX_NOTE_BYTES
+#: **A memory guard on the transport, not the semantic limit.** The §11 rule is still
+#: `note` <= `MAX_NOTE_BYTES` bytes of UTF-8, it still runs on the parsed body, and it is
+#: unchanged by this number: this one only bounds how much a client can make the server
+#: hold before anything can be parsed at all.
+#:
+#: So it is a fixed, generous 64 KiB rather than arithmetic over a maximal UTF-8 body.
+#: The wire is not UTF-8: `json.loads` decodes the bytes itself and accepts UTF-16 and
+#: UTF-32, and insignificant whitespace is legal between any two tokens — so a bound
+#: derived from the UTF-8 length of a maximal body refuses legitimate bodies (a maximal
+#: note serialised as UTF-32 JSON measures ~24 KB with two bytes per character and ~48 KB
+#: with four). 64 KiB covers the worst *legal* encoding of a maximal body — UTF-32, four
+#: bytes per character, with every character written as a six-character `\uXXXX` escape,
+#: about 48 KB — with headroom, and no claim is made that it fits every legitimate body
+#: exactly: whitespace is unbounded in principle, and a body over the guard is refused
+#: before parsing whatever it would have contained.
+MAX_JSON_BODY_BYTES = 65_536
 
 #: An upper bound on the `manifest.json` bytes one revision contributes: its fixed keys
 #: and numeric/timestamp values, its `original_filename` and `note` at their §11 ceilings
@@ -278,14 +288,16 @@ def text_part_too_long(field: str) -> DeliveryError:
 
 
 def json_body_too_long() -> DeliveryError:
-    """The streaming bound on the decision and restore bodies (§5.5, §5.6).
+    """The 64 KiB memory guard on the decision and restore bodies (§5.5, §5.6).
 
-    **Byte for byte the refusal the model itself answers** for an over-long `note`, for
-    the reason `text_part_too_long` states: a body past `MAX_JSON_BODY_BYTES` cannot
-    carry a `note` inside its §11 cap, so the code a client sees must not depend on
-    whether the read stopped on the byte that crossed the bound or the model caught it
-    after the whole body arrived. Raised mid-body, so it carries `Connection: close`
-    like every other refusal of §5.4c.
+    **Byte for byte the refusal the model itself answers** for an over-long `note`, which
+    is deliberate and not a claim about the body: `note` is the only unbounded field
+    either body carries, so it is the field a client over the guard has to look at, and
+    reusing that refusal keeps a transport bound from adding a status code or an error
+    code to the lane's published contract. It also means the code a client sees does not
+    depend on whether the read stopped on the byte that crossed the guard or the model
+    caught an over-long note after the whole body arrived (M1). Raised mid-body, so it
+    carries `Connection: close` like every other refusal of §5.4c.
     """
     return text_part_too_long("note")
 

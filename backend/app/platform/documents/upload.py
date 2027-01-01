@@ -26,7 +26,8 @@ authorization window, open.
 shares its `Content-Length` rule rather than spelling it a second time. Those two used
 `await request.body()`, which buffers whatever a client sends before anything is measured
 — a 256 MiB body raised RSS by 783 MB in the W6 gate. They have no parts and no framing,
-so their whole bound is one running total.
+so their whole bound is one running total: a flat 64 KiB memory guard that is about the
+transport only and leaves every §11 field rule to run, unchanged, on the parsed body.
 """
 
 from __future__ import annotations
@@ -83,6 +84,11 @@ async def read_bounded_body(
     `refuse` is a callable the caller supplies rather than a code this module picks: the
     refusal belongs to the route's contract, and for these two bodies it is byte for byte
     the one the model answers for an over-long `note`.
+
+    `max_bytes` is a **memory** bound, not a field limit. Nothing here decodes, so nothing
+    here can know what encoding the bytes are in or how much of them is whitespace; the
+    caller's ceiling has to be generous enough for the worst legal encoding of whatever it
+    permits, and the semantic rules run afterwards on the parsed body.
     """
     if _declared_length_over(request, max_bytes):
         raise refuse()

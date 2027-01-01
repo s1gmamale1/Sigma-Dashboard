@@ -256,14 +256,19 @@ def _json_body(model: type[_BodyModel], raw: bytes) -> _BodyModel:
 
 
 async def _read_json_body(request: Request) -> bytes:
-    """The body of a decision or a restore, read under the §11 bound (gate I2).
+    """The body of a decision or a restore, read under the 64 KiB memory guard (gate I2).
 
     `await request.body()` buffers whatever the client chose to send before anything is
-    measured — a 256 MiB body raised RSS by 783 MB — even though the only unbounded
-    field either body carries is a `note` capped at 2000 bytes of UTF-8. This reads
-    through the same streamed bound the uploads use, so the memory a request can cost is
-    fixed by `MAX_JSON_BODY_BYTES` rather than by its sender, and over that bound the
-    refusal is byte for byte the one the model answers for an over-long `note`.
+    measured — a 256 MiB body raised RSS by 783 MB. This reads through the same streamed
+    bound the uploads use, so the memory a request can cost is fixed by
+    `MAX_JSON_BODY_BYTES` rather than by its sender, and over that bound the refusal is
+    byte for byte the one the model answers for an over-long `note`.
+
+    The guard is **not** the lane's note limit: §11's 2000 bytes of UTF-8 is still decided
+    by `DecisionCreate`/`RestoreCreate` on the *parsed* body, unchanged. 64 KiB is well
+    clear of the worst legal encoding of a maximal body, because `json.loads` decodes the
+    bytes itself and a client may legitimately send UTF-16 or UTF-32 — and insignificant
+    whitespace — none of which a UTF-8 byte count would have allowed for.
 
     Called **after** `_require_document_write_authority`, never before: containment and
     object authority decide first, so an unauthorized caller's oversized body still gets
