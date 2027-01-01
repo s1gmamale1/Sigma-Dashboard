@@ -312,8 +312,12 @@ export function asReadFailure(
   const hint = detail.hint;
   return {
     ...detail,
-    // The unknown *outcome* is a write's; what is left of its sentence is only
-    // the cause, which is an honest thing to tell a reader whose read failed.
+    /* `unknown` is a write's kind by construction, and nothing this file
+       classifies for a read produces one any more — `classify` answers the
+       unknown-outcome branch with the fallback, and the documents tables answer
+       it through `Copy.read: null`. This stays as the net it is named for: a
+       `describe` written by hand, or a table entry that declares the kind
+       carelessly, must not land a write's outcome on a read surface. */
     kind: detail.kind === "unknown" ? "unavailable" : detail.kind,
     message,
     hint: hint !== null && !CHANGE_CLAIM.test(hint) && !(lost && FIELD_POINTER.test(hint)) ? hint : null,
@@ -512,6 +516,16 @@ function classify(
   }
 
   if (outcomeUnknown(error)) {
+    /* A read has no outcome to be unsure about, so this branch has no read face
+       to write — the fallback its surface named is the whole answer.
+       (`i4-review3`, Important.) Selected *before* the sentence is built rather
+       than filtered after it, because the cut in `asReadFailure` only removes
+       the claim: a 408 kept "The server did not answer in time.", which claims
+       nothing and is still not what the three W5 screens beside this tab say
+       for the same deadline. The 500/0 spelling happened to be caught by that
+       cut — its head says "The change could not be confirmed" — which is the
+       whole reason this was one status wide and not two. */
+    if (intent === "read") return unreadable();
     return {
       kind: "unknown",
       message:

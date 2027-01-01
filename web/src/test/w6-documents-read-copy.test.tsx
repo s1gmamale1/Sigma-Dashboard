@@ -21,15 +21,25 @@
  * 5. an export — `GET …/documents/export`, which that shell renders no control
  *    for, so it is driven at 1440 only.
  *
- * Two faults per surface, the two the gate's own probe and §11 row 31 produce:
- * a dropped connection (`route.abort('failed')`, here a rejected fetch) and a
- * 500 `INTERNAL_ERROR`. What none of them may show is a sentence about
- * something being saved, unsaved or safe to re-apply. What each shows instead
- * is the read answer it has: a dropped connection has nothing to report beyond
- * "these records could not be had", which is the W5 fallback; a 500 does — the
- * server itself failed — and §12.3 asks for that to be said, so the sentence
- * keeps its cause and loses only its claim about a change ("Something went
- * wrong on the server." and no more).
+ * Three faults per surface — the three ways a read ends with nobody having
+ * answered it: a dropped connection (`route.abort('failed')`, here a rejected
+ * fetch), a 500 `INTERNAL_ERROR` (§11 row 31) and the deadline this client
+ * imposes on itself (`DELIVERY_TIMEOUT_MS`, raised as the neutral
+ * `408 delivery_timeout`). What none of them may show is a sentence about
+ * something being saved, unsaved or safe to re-apply.
+ *
+ * What each shows instead is the one sentence the W5 screens beside this tab
+ * show for all three: *"These records are unavailable right now."*, or the
+ * surface's own `fallback` where it has one ("That download is unavailable
+ * right now."). The first fix kept each fault's *cause* on screen and cut only
+ * the claim off it ("Something went wrong on the server.", "The server did not
+ * answer in time."); the gate asked for parity instead — `i4-review2`
+ * Important 2 for the 500, `i4-review3` Important for the timeout — because
+ * naming a fault the reader can do nothing about gives them nothing the
+ * fallback and the Retry beside it do not already give. §12.3's "an
+ * unexplained blank panel is the failure these prevent" is answered by the
+ * *state* copy, each of §11's rows stating its own read sentence, and not by
+ * reporting which way the connection died.
  *
  * What is **not** changed, and is pinned here too: the same 500 on a *write*
  * keeps §11's unknown-outcome copy, because there the outcome really is
@@ -102,6 +112,16 @@ const CLAIMS_A_CHANGE =
 /** The read answer the W5 screens already give (`project/parts.tsx:104`). */
 const READ_FALLBACK = /unavailable right now/i;
 
+/**
+ * The cause a read with no answer may not name.
+ *
+ * Neither sentence claims a change, so `CLAIMS_A_CHANGE` passes them both —
+ * which is how "The server did not answer in time." survived the first two
+ * rounds of this fix on a read. The rule the gate settled on is parity, not
+ * honesty: all three no-answer faults say what the W5 screens say.
+ */
+const NAMES_THE_FAULT = /did not answer in time|Something went wrong on the server/i;
+
 function json(status: number, body: unknown, headers: Record<string, string> = {}) {
   return new Response(JSON.stringify(body), {
     status,
@@ -165,6 +185,18 @@ const mountRecord = () => mount(<DocumentRecord projectId={PROJECT} documentId={
 const dropped = () => Promise.reject(new TypeError("Failed to fetch"));
 /** §11 row 31 on a read. */
 const internal = () => refusal(500, "INTERNAL_ERROR", "Something went wrong. Try again.");
+/**
+ * The deadline this client imposes on itself, as the reads see it.
+ *
+ * `deliveryApi.timedOut` and `fetchAttachment` both raise `408 delivery_timeout`
+ * with "The request took too long to answer." — deliberately a neutral status,
+ * so it is never read as a refusal and never buries a record. Driven as a 408
+ * answer rather than by holding a request past `DELIVERY_TIMEOUT_MS`, because
+ * both paths build the identical `ApiError` (status, code, message) and the
+ * classification is the whole subject here; the real deadline is pinned by
+ * `w5-delivery-api.test.ts:168`.
+ */
+const timedOut = () => refusal(408, "delivery_timeout", "The request took too long to answer.");
 
 const FAULTS = [
   { label: "a dropped connection", answer: dropped, shows: READ_FALLBACK },
@@ -180,6 +212,17 @@ const FAULTS = [
    * server, one fault, one sentence.
    */
   { label: "a 500 INTERNAL_ERROR", answer: internal, shows: READ_FALLBACK },
+  /**
+   * The third no-answer fault (`i4-review3`, Important).
+   *
+   * A neutral `408` carries no code any table here owns, so it fell through to
+   * the shared classifier's unknown-outcome branch — the write's own — and the
+   * guard on top of it cut the claim and left the cause: *"The server did not
+   * answer in time."*, on a read, beside W5 screens saying "These records are
+   * unavailable right now." for the same deadline. A read has no outcome to be
+   * unsure about, so that branch has no read face at all.
+   */
+  { label: "a 408 delivery_timeout", answer: timedOut, shows: READ_FALLBACK },
 ] as const;
 
 /** The server-failure sentence §11 row 31 keeps **on a write** and nowhere else. */
@@ -217,6 +260,7 @@ describe.each([1440, 390, 320])("a failed documents read at %i px", (width) => {
 
       expect(await screen.findByText(shows)).toBeInTheDocument();
       expect(document.body.textContent).not.toMatch(CLAIMS_A_CHANGE);
+      expect(document.body.textContent).not.toMatch(NAMES_THE_FAULT);
       // Recovery is kept: the read is re-askable from the panel it failed on.
       expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
     });
@@ -229,6 +273,7 @@ describe.each([1440, 390, 320])("a failed documents read at %i px", (width) => {
 
       expect(await screen.findByText(shows)).toBeInTheDocument();
       expect(document.body.textContent).not.toMatch(CLAIMS_A_CHANGE);
+      expect(document.body.textContent).not.toMatch(NAMES_THE_FAULT);
     });
 
     it("answers the revision history read as a read, not as a change", async () => {
@@ -239,6 +284,7 @@ describe.each([1440, 390, 320])("a failed documents read at %i px", (width) => {
 
       expect(await screen.findByText(shows)).toBeInTheDocument();
       expect(document.body.textContent).not.toMatch(CLAIMS_A_CHANGE);
+      expect(document.body.textContent).not.toMatch(NAMES_THE_FAULT);
     });
 
     it("answers a refused revision download as a read, not as a change", async () => {
@@ -250,6 +296,7 @@ describe.each([1440, 390, 320])("a failed documents read at %i px", (width) => {
       await userEvent.click(await screen.findByRole("button", { name: /^Download r/ }));
       await waitFor(() => expect(document.body.textContent).toMatch(shows));
       expect(document.body.textContent).not.toMatch(CLAIMS_A_CHANGE);
+      expect(document.body.textContent).not.toMatch(NAMES_THE_FAULT);
     });
 
     /* The same binary read, pressed from the record screen. It is a surface of
@@ -267,6 +314,7 @@ describe.each([1440, 390, 320])("a failed documents read at %i px", (width) => {
       await userEvent.click(downloads[0]);
       await waitFor(() => expect(document.body.textContent).toMatch(shows));
       expect(document.body.textContent).not.toMatch(CLAIMS_A_CHANGE);
+      expect(document.body.textContent).not.toMatch(NAMES_THE_FAULT);
     });
   });
 });
@@ -289,6 +337,7 @@ describe.each(FAULTS)("a refused export on $label", ({ answer, shows }) => {
     await userEvent.click(await screen.findByRole("button", { name: "Export all (ZIP)" }));
     await waitFor(() => expect(document.body.textContent).toMatch(shows));
     expect(document.body.textContent).not.toMatch(CLAIMS_A_CHANGE);
+    expect(document.body.textContent).not.toMatch(NAMES_THE_FAULT);
   });
 
   it("answers a single document's export from the list as a read", async () => {
@@ -299,6 +348,7 @@ describe.each(FAULTS)("a refused export on $label", ({ answer, shows }) => {
     await userEvent.click(await screen.findByRole("button", { name: "Export" }));
     await waitFor(() => expect(document.body.textContent).toMatch(shows));
     expect(document.body.textContent).not.toMatch(CLAIMS_A_CHANGE);
+    expect(document.body.textContent).not.toMatch(NAMES_THE_FAULT);
   });
 
   it("answers a document's export from the record as a read", async () => {
@@ -310,6 +360,7 @@ describe.each(FAULTS)("a refused export on $label", ({ answer, shows }) => {
     await userEvent.click(await screen.findByRole("button", { name: "Export document (ZIP)" }));
     await waitFor(() => expect(document.body.textContent).toMatch(shows));
     expect(document.body.textContent).not.toMatch(CLAIMS_A_CHANGE);
+    expect(document.body.textContent).not.toMatch(NAMES_THE_FAULT);
   });
 });
 
@@ -462,12 +513,24 @@ describe("nothing in the documents vocabulary can describe a read as a change", 
       }),
     },
     { label: "something that is not an ApiError at all", error: new Error("boom") },
+    /* The two transports' own deadline, which carries no code any table here
+       owns and so reaches the shared classifier's write-only branch
+       (`i4-review3`). Both spellings, since a server 408 would say `HTTP_ERROR`
+       where the client says `delivery_timeout`. */
+    ...["delivery_timeout", "HTTP_ERROR"].map((code) => ({
+      label: `a neutral 408 ${code}`,
+      error: new ApiError("The request took too long to answer.", { status: 408, code }),
+    })),
   ];
 
   it.each(CASES)("$label", ({ error }) => {
     for (const detail of [documentReadMessage(error), documentReadMessage(error, DOWNLOAD_FAILURE_MESSAGE), deliveryMessage(error, "read")]) {
       if (detail === null) continue;
       expect(detail.kind).not.toBe("unknown");
+      // Nor the cause of a fault nobody can act on — parity with W5, which is
+      // the other half of the rule and the half `CLAIMS_A_CHANGE` passes.
+      expect(detail.message).not.toMatch(NAMES_THE_FAULT);
+      expect(detail.hint ?? "").not.toMatch(NAMES_THE_FAULT);
       expect(detail.message).not.toMatch(CLAIMS_A_CHANGE);
       expect(detail.message).not.toMatch(/\bchanges?\b|\bchanged\b/i);
       expect(detail.hint ?? "").not.toMatch(CLAIMS_A_CHANGE);
@@ -672,6 +735,47 @@ describe("no read surface repeats a §11 sentence about an upload (i4-review2)",
     // The write keeps the unknown outcome: there, the outcome really is unknown.
     expect(documentMessage(error)?.message).toMatch(SERVER_FAILED);
     expect(documentMessage(error)?.kind).toBe("unknown");
+  });
+
+  /**
+   * `i4-review3`, Important: the same for the deadline.
+   *
+   * A neutral timeout names no §11 state, so every table here passes it down to
+   * the shared classifier, whose unknown-outcome branch is the **write's** —
+   * "The server did not answer in time, so it is not known whether this change
+   * was saved." The guard cut the claim and left the cause standing on a read.
+   * There is no read face of that branch to write: a read attempted nothing, so
+   * it has no outcome to be unsure about, and what it has instead is the
+   * fallback its surface named.
+   *
+   * Driven on both spellings a 408 reaches a screen as: the code the two
+   * transports mint (`delivery_timeout`) and the generic `HTTP_ERROR` a server
+   * 408 would carry — the status is the whole answer either way.
+   */
+  it.each(["delivery_timeout", "HTTP_ERROR"])("answers a neutral 408 %s with the read fallback", (code) => {
+    const error = new ApiError("The request took too long to answer.", { status: 408, code });
+    for (const read of [documentReadMessage(error), deliveryMessage(error, "read")]) {
+      expect(read?.message).toBe(READ_FAILURE_MESSAGE);
+      expect(read?.hint).toBeNull();
+      // A read carries no key and cannot land twice, and nothing behind the
+      // screen moved — the same two facts every other read failure carries.
+      expect(read?.retryable).toBe(true);
+      expect(read?.refetch).toBe(false);
+      // `unknown` is a write's kind by construction (`DeliveryErrorKind`).
+      expect(read?.kind).toBe("unavailable");
+    }
+    // The surface that knows better than "these records" keeps its own words.
+    expect(documentReadMessage(error, DOWNLOAD_FAILURE_MESSAGE)?.message).toBe(DOWNLOAD_FAILURE_MESSAGE);
+    expect(deliveryMessage(error, "read", DOWNLOAD_FAILURE_MESSAGE)?.message).toBe(DOWNLOAD_FAILURE_MESSAGE);
+
+    // And the write, where the outcome really is unknown, is untouched.
+    for (const write of [documentMessage(error), deliveryMessage(error)]) {
+      expect(write?.kind).toBe("unknown");
+      expect(write?.message).toMatch(/did not answer in time, so it is not known whether this change was saved/);
+      expect(write?.hint).toMatch(/Retrying is safe/);
+      expect(write?.retryable).toBe(true);
+      expect(write?.refetch).toBe(true);
+    }
   });
 
   it("shows the 500 read fallback on the list and on a download, at every width", async () => {
