@@ -65,10 +65,11 @@ INDEXES: dict[str, list[str]] = {
 HEAD_REVISION = "0005_review_queue_index"
 PRIOR_REVISION = "0004_project_icons"
 #: The migration head the models now describe. `0006_audit_log_widths` widens two
-#: `audit_logs` columns, so the no-drift comparison below — which is what proves this
-#: revision renders what the models declare — has to be read at the head, not at
-#: `0005`, where those columns are deliberately still narrow.
-MODEL_HEAD_REVISION = "0006_audit_log_widths"
+#: `audit_logs` columns and `0007_delivery_documents` adds the four W6 document tables,
+#: so the no-drift comparison below — which is what proves this revision renders what the
+#: models declare — has to be read at the head, not at `0005`, where those columns are
+#: deliberately still narrow and those tables do not exist yet.
+MODEL_HEAD_REVISION = "0007_delivery_documents"
 
 #: What the predicate must mention. Asserted as terms rather than as text because
 #: each server renders it its own way — PostgreSQL stores

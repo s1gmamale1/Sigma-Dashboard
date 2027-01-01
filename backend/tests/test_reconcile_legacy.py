@@ -371,7 +371,8 @@ def pair(tmp_path: Path) -> Iterator[Pair]:
     Base.metadata.create_all(snapshot)
     Base.metadata.create_all(target)
     # A real snapshot predates every table in `PG_ONLY_TABLES` — ADR 0003
-    # sessions, background jobs and the eight W4 delivery tables — and its
+    # sessions, background jobs, the eight W4 delivery tables, W5's icons and
+    # W6's four `delivery_document*` tables — and its
     # `audit_logs` still has only the six columns it had before 0003 added
     # `actor_user_id` and `project_id`. Make the snapshot genuinely pre-W4 so
     # both the PG-only skip path and the legacy-column projection are exercised.
@@ -553,11 +554,11 @@ def test_clean_match_passes_every_check_category(pair: Pair) -> None:
     for name in rl.CHECK_NAMES:
         assert [c for c in report.checks if c.check == name], f"no {name} results"
     # 15 domain tables; the PG-only ones are skipped with a reason, not failed —
-    # including the eight W4 delivery tables and W5's `delivery_project_icons`
-    # that a pre-W4 snapshot cannot have.
+    # including the eight W4 delivery tables, W5's `delivery_project_icons` and W6's
+    # four `delivery_document*` tables that a pre-W4 snapshot cannot have.
     assert len(report.tables) == 15
     assert set(report.skipped) == set(rl.PG_ONLY_TABLES)
-    assert len(rl.PG_ONLY_TABLES) == 11
+    assert len(rl.PG_ONLY_TABLES) == 15
     for name in rl.PG_ONLY_TABLES:
         assert "pg only" in report.skipped[name]
     assert "pg only" in report.skipped["auth_sessions"]

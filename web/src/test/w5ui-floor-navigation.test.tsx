@@ -33,6 +33,7 @@ import { guardKeys, useDeliveryWrite, useVersionFloor } from "../lib/deliveryApi
 import type { WriteResult } from "../lib/deliveryApi";
 import { usePinnedDraft } from "../components/delivery/shared";
 import { ProjectWorkspace } from "../components/delivery/project";
+import { OutlivedWriteNotices } from "../app/OutlivedWrites";
 import { serverAreas } from "./serverFixtures";
 import { envelope, projectDetail } from "./deliveryFixtures";
 
@@ -196,6 +197,10 @@ function mountWorkspace(path: string) {
       <QueryClientProvider client={client}>
         <AuthProvider>
           <MemoryRouter initialEntries={[path]}>
+            {/* The shell's own notice region, because that is where a write
+                that outlived its screen — or one the server refused — is
+                reported. */}
+            <OutlivedWriteNotices />
             <Routes>
               <Route path="/projects/:projectId" element={<ProjectWorkspace />}>
                 <Route index element={<GoTo />} />
@@ -282,7 +287,15 @@ describe("a write that lands after the screen has navigated", () => {
     });
   });
 
-  it("refuses the project it was sent for, not the one now on screen", async () => {
+  /**
+   * A 404 on A's write is "you may not make that change to project 12" — the
+   * generic status the authz matrix gives every write refused for want of
+   * authority, never "project 12 does not exist" (`isWriteRefusal`). It used to
+   * bury project 12's records, which was narrowed so that B's screen did not
+   * become the generic not-found with it; now it buries nothing at all, and the
+   * press is reported where the person can actually read it.
+   */
+  it("reports A's refusal on the screen now showing B, and buries nothing", async () => {
     const { client } = await startOnSiblingThenMain();
 
     const answer = held<Response>();
@@ -295,16 +308,17 @@ describe("a write that lands after the screen has navigated", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open the sibling project" }));
     await screen.findByRole("heading", { name: "Sibling Project" });
 
-    // A 404 on A's write is "you may not see project 12", whatever the screen
-    // has moved on to. Burying B's records on the strength of it would answer
-    // the sibling project with the generic not-found page.
-    answer.release(json(404, { data: null, meta: {}, error: { code: "NOT_FOUND", message: "Not found." } }));
-    await waitFor(() => expect(concealedKeys(client).length).toBeGreaterThan(0));
-    const buried = concealedKeys(client).map((key) => JSON.stringify(key));
-    expect({
-      twelve: buried.some((key) => key.includes('"project",12')),
-      thirteen: buried.some((key) => key.includes('"project",13')),
-    }).toEqual({ twelve: true, thirteen: false });
+    answer.release(json(404, { data: null, meta: {}, error: { code: "NOT_FOUND", message: "You may not do that." } }));
+
+    // Named, on the screen the person is on now, for the record it was about —
+    // and with nothing to press, since a Try again here would re-send 12's
+    // request from 13's screen.
+    const named = await screen.findByText("Academy Platform", { selector: ".outlived__record" });
+    expect(named.closest(".outlived__item")).toHaveTextContent("You may not do that.");
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    // Neither project's records were concealed: a write's 404 refuses the
+    // change, not the record, so no screen becomes the not-found page.
+    expect(concealedKeys(client)).toEqual([]);
     expect(screen.getByRole("heading", { name: "Sibling Project" })).toBeInTheDocument();
   });
 
@@ -333,8 +347,10 @@ describe("a write that lands after the screen has navigated", () => {
           run: async (version) => {
             attempts += 1;
             if (attempts === 1) throw new ApiError("Gateway", { status: 503, code: "HTTP_ERROR" });
-            return { data: { id }, version, replayed: false };
+            return { data: { id }, meta: {}, version, replayed: false };
           },
+          // The screen's own record, which is what `rerender` below moves.
+          identity: { key: guardKeys.project(id), label: `Project ${id}` },
           authority: () => ({ authorized: true, eligible: null, reason: null }),
           guards: () => guardKeys.project(id),
         }),
@@ -389,8 +405,9 @@ describe("a write that lands after the screen has navigated", () => {
         write: useDeliveryWrite<number, { id: number }>({
           run: async (version) => {
             await gate.promise;
-            return { data: { id }, version, replayed: false };
+            return { data: { id }, meta: {}, version, replayed: false };
           },
+          identity: { key: guardKeys.project(id), label: `Project ${id}` },
           authority: () => ({ authorized: true, eligible: null, reason: null }),
           guards: () => guardKeys.project(id),
         }),

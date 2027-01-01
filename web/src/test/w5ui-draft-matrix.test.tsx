@@ -639,11 +639,19 @@ describe("a save that lands after the screen has moved on", () => {
     await waitFor(() => expect(client.isFetching()).toBe(0));
     expect(rows["/projects/12/tasks/301"]).toBe(START_ROWS["/projects/12/tasks/301"] + 1);
 
-    // A's save landed, and a landed save closes the editor it was pressed in —
-    // the screen it closes on is B's, because this is one component with a new
-    // id. So the draft that matters is the next one opened here: on B's record,
-    // not on a wait for a refetch of A's that has already been and gone.
-    await waitFor(() => expect(screen.queryByLabelText("Title")).toBeNull());
+    /* A's save landed on the record this screen has *left*, so nothing of it
+       may finish here: B's open editor is still B's editor, holding B's fields.
+       This case used to assert the opposite — "a landed save closes the editor
+       it was pressed in", and the editor it closed was B's, mid-edit, on a
+       record nobody had saved. A superseded answer now reports that there is
+       nothing here to finish (`WriteSuperseded`), which is review1's G9
+       finding; this is the one assertion in this file that pinned the old
+       behaviour. */
+    expect(screen.getByLabelText("Title")).toHaveValue(SECOND_TASK);
+
+    // So the draft that matters is the next one opened here: on B's record, not
+    // on a wait for a refetch of A's that has already been and gone.
+    await closeEditor(TASK);
     await TASK.openEditor();
     expect(screen.queryByText(/Loading the latest version of this record/)).toBeNull();
     expect(screen.getByLabelText("Title")).toHaveValue(SECOND_TASK);

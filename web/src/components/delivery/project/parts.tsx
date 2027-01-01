@@ -6,12 +6,12 @@
  * rounded percentage is what makes 99.6% read as finished; completion is
  * `complete`, a field, and it is the only thing that says "Complete".
  */
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useId, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 
 import type { ApiError } from "../../../lib/api";
-import type { ProgressOut, ProjectSummary } from "../../../lib/deliveryApi";
-import { deliveryMessage, type DeliveryMessage } from "../shared";
+import type { OutstandingWrite, ProgressOut, ProjectSummary } from "../../../lib/deliveryApi";
+import { READ_FAILURE_MESSAGE, asReadFailure, deliveryMessage, useRetryControl, type DeliveryMessage } from "../shared";
 
 /** The contract's `Ratio`, named through the summary that carries it. */
 export type Ratio = ProjectSummary["progress"]["ratio"];
@@ -62,48 +62,61 @@ export interface ReadState<T> {
  * Empty, it leaves the layout (`project.css`) so no gapped grid pays a track
  * for a box with nothing in it.
  */
-export function ScreenState<T>({ state, empty, ready }: { state: ReadState<T>; empty: string; ready: (data: T) => ReactNode }) {
-  const host = useRef<HTMLDivElement | null>(null);
-  const retryControl = useRef<HTMLButtonElement | null>(null);
-  /** The visitor pressed Retry, so their focus is this component's to look after. */
-  const pressedRetry = useRef(false);
+export function ScreenState<T>({
+  state,
+  empty,
+  ready,
+  describe,
+}: {
+  state: ReadState<T>;
+  empty: string;
+  ready: (data: T) => ReactNode;
   /**
-   * ...and the read they asked for is still out. Held by `refetch`'s own
-   * promise rather than by the query's pending flags: React Query notifies its
-   * observers from a scheduler, so the render right after the press still reads
-   * the old values — and refetching a query that failed with no data resets
-   * `error` to null and `status` to pending (query-core's `fetchState`), which
-   * is the bare "Loading records…" paragraph that would otherwise replace the
-   * button mid-press.
+   * How to turn a failed read into copy, where the area has a vocabulary for it.
+   *
+   * The W5 screens have none — every delivery read fails the same handful of
+   * ways and "these records are unavailable" is the honest summary — but the
+   * documents tab does: plan §12.3 holds it to a forceable, *named* state for
+   * every row of §11, reads included, and "an unexplained blank panel is the
+   * failure these prevent". So it passes `documentMessage`, and a read that
+   * answered 500 or 413 says which of the two it was. Unset keeps the sentence
+   * every other screen shows.
    */
-  const [retrying, setRetrying] = useState(false);
-  // Layout effect: focus is restored before paint, so nothing renders a frame
-  // with the keyboard sitting on the document. Runs after every render, because
-  // what it watches for is the render the control disappeared in.
-  useLayoutEffect(() => {
-    if (!pressedRetry.current || retryControl.current) return;
-    pressedRetry.current = false;
-    // `<body>` is the signature of a focus dropped by an unmount. Anywhere else
-    // is a place the visitor went, and may not be taken from them.
-    if (document.activeElement === document.body) host.current?.focus();
-  });
+  describe?: (error: unknown) => DeliveryMessage | null;
+}) {
+  /* The press-holding and the focus park are `useRetryControl`'s, shared with
+     the Reviews queue, which renders its own read states beside this one. */
+  const { host, control: retryControl, retrying, retry } = useRetryControl(state.refetch);
+  /**
+   * This component *is* a read surface, so whatever vocabulary it was handed is
+   * read back as the answer to a read.
+   *
+   * Finding W6-I4: the documents tab passes `documentMessage`, whose tables
+   * describe §11's 43 states as what they do to a **change** — so a list read
+   * that dropped its connection reported "it is not known whether this change
+   * was saved / Retrying is safe" with a Retry, about a change nobody had
+   * attempted. The screens pass the read entry point now; this is the half that
+   * cannot be forgotten by the next screen or the next table entry.
+   */
+  const described = (error: unknown) => asReadFailure(describe?.(error) ?? null, error);
   const failed = state.error !== null && state.error !== undefined;
   const canRetry = (retrying || failed) && !state.denied && !state.concealed && !!state.refetch;
-  const retry = () => {
-    if (retrying) return;
-    pressedRetry.current = true;
-    setRetrying(true);
-    // `refetch` settles with a result object either way — it rejects nothing —
-    // so this is the read's own end, not a guess about when it ended.
-    void Promise.resolve(state.refetch?.()).finally(() => setRetrying(false));
-  };
   const notice = state.preview ? (
     <p className="support">Sign in to see delivery records.</p>
   ) : /* A retry the visitor started outranks the query's own pending state:
        that state is what takes the control away from under their keyboard. */
   retrying || failed ? (
     <>
-      <p className="support">{retrying ? "Asking again…" : "These records are unavailable right now."}</p>
+      {/* The area's own words for this refusal where it has them, and the
+          general sentence where it does not. A retry in flight outranks both:
+          what is happening now is the ask, not the answer it replaced. */}
+      <p className="support">
+        {retrying ? "Asking again…" : described(state.error)?.message ?? READ_FAILURE_MESSAGE}
+      </p>
+      {retrying ? null : (() => {
+        const hint = described(state.error)?.hint ?? null;
+        return hint ? <p className="support">{hint}</p> : null;
+      })()}
       {canRetry ? (
         <button
           type="button"
@@ -169,6 +182,35 @@ export interface WriteNoticeProps {
    * surface marked `data-read-only="true"`, and pressing it issued the write.
    */
   readOnly?: boolean;
+  /**
+   * How to turn this error into copy. Defaults to `deliveryMessage`, the W5
+   * vocabulary every screen in this folder shares.
+   *
+   * The documents tab passes `documentMessage` instead: its refusals are the 33
+   * rows of plan §11, eleven of which hide behind one code in `details.reason`,
+   * and none of them is in `deliveryMessage`'s table. Everything else about this
+   * component — the held message-and-callback pair, the retry gate, the focus
+   * park — is identical, which is why this is a parameter rather than a second
+   * notice component.
+   */
+  describe?: (error: unknown) => DeliveryMessage | null;
+  /**
+   * What the retained message is **about** — the record, or whatever identity
+   * the screen above serves many of through one mounted component.
+   *
+   * The pair below outlives the error on purpose: it is what keeps the focused
+   * button mounted through its own retry. What it must not outlive is the
+   * subject. One component serves every `/projects/:projectId/documents/:id`,
+   * so moving between two records is a prop change, not a remount: a failed
+   * export on document 41 whose Try again was in flight carried "The document
+   * was busy" — and the callback that re-sends 41's request — onto document 42,
+   * where the hook's own held subject had already been cleared.
+   *
+   * Unset means "this notice is only ever about one thing", which is true of
+   * every surface that is itself remounted per record (a dialog) or mounted
+   * once per screen (the W5 panels).
+   */
+  identity?: string;
 }
 
 /**
@@ -180,8 +222,8 @@ export interface WriteNoticeProps {
  * is absolutely positioned when it has nothing to say) so a gapped grid parent
  * keeps no track for it.
  */
-export function WriteNotice({ error, onRetry, pending = false, readOnly = false }: WriteNoticeProps) {
-  const detail = deliveryMessage(error);
+export function WriteNotice({ error, onRetry, pending = false, readOnly = false, describe = deliveryMessage, identity }: WriteNoticeProps) {
+  const detail = describe(error);
   /**
    * The retry this notice itself started.
    *
@@ -206,14 +248,52 @@ export function WriteNotice({ error, onRetry, pending = false, readOnly = false 
    * flight keeps running the callback it was started with.
    */
   const held = useRef<{ detail: DeliveryMessage; retry: WriteNoticeProps["onRetry"] } | null>(null);
+  /**
+   * The identity that pair belongs to.
+   *
+   * Dropped during the render that first sees a new one (React's documented
+   * "adjust state while rendering" — never an effect, so nothing is committed
+   * holding the old record's sentence against the new one). The screen resets
+   * its own writes on the same render; this is the half of that reset that
+   * lives in here, because `retrying` and the held pair are this component's
+   * state and no caller can reach them. The retry already in flight still
+   * settles — it is the request it always was — it simply has nowhere to
+   * report, which is the same rule the binary read's generation keeps.
+   */
+  /**
+   * Which retry `retrying` is about.
+   *
+   * Clearing the flag was only half of dropping the pair: the *completion* of
+   * the retry started on the old record was still live, and it clears whatever
+   * `retrying` it finds. Start A's retry, move to B, start B's retry, then let
+   * A settle, and B's own message and Try again vanish under it — with the
+   * keyboard on that button, focus parked on an empty notice, until B's own
+   * answer brought them back.
+   *
+   * So the flag is raised per retry and lowered only by the retry that raised
+   * it. Bumped on an identity change for the same reason the pair is dropped
+   * there: the request already out is the request it always was, it simply has
+   * nowhere to report any more.
+   */
+  const run = useRef(0);
+  const [shownFor, setShownFor] = useState(identity);
+  if (shownFor !== identity) {
+    setShownFor(identity);
+    held.current = null;
+    run.current += 1;
+    setRetrying(false);
+  }
   if (detail) held.current = { detail, retry: onRetry };
   const message = detail ?? (retrying ? held.current?.detail ?? null : null);
   const retry = detail ? onRetry : retrying ? held.current?.retry : undefined;
 
   const again = () => {
     if (retrying || pending || readOnly || !retry) return;
+    const mine = (run.current += 1);
     setRetrying(true);
-    void Promise.resolve(retry()).finally(() => setRetrying(false));
+    void Promise.resolve(retry()).finally(() => {
+      if (run.current === mine) setRetrying(false);
+    });
   };
 
   /**
@@ -229,14 +309,31 @@ export function WriteNotice({ error, onRetry, pending = false, readOnly = false 
    */
   const host = useRef<HTMLDivElement | null>(null);
   const wasShowing = useRef(false);
+  const wasOffering = useRef(false);
   const showing = message !== null;
+  /**
+   * Whether the retry control is drawn at all.
+   *
+   * `retry` is the held pair's callback, so it is defined for the length of a
+   * retry this notice started — which is what keeps the focused button mounted
+   * through its own request. What it must **not** survive is the callback going
+   * away: a surface that draws no control for this request (the compact shell
+   * and an export, §5.8/D10) or an action the server withdrew has to leave the
+   * button out of the DOM, not merely refuse the press, and `retrying` alone
+   * kept it keyboard-reachable through exactly that transition.
+   */
+  const offering = message !== null && message.retryable && Boolean(retry) && !readOnly;
   useEffect(() => {
-    const went = wasShowing.current && !showing;
+    // The button can go while the message stays — its action was withdrawn, or
+    // the window narrowed onto a shell that renders no control for it — and the
+    // element deleted is the one the keyboard was on either way.
+    const went = (wasShowing.current && !showing) || (wasOffering.current && !offering);
     wasShowing.current = showing;
+    wasOffering.current = offering;
     if (!went) return;
     if (document.activeElement !== document.body) return;
     host.current?.focus();
-  }, [showing]);
+  }, [showing, offering]);
 
   return (
     <div
@@ -253,11 +350,12 @@ export function WriteNotice({ error, onRetry, pending = false, readOnly = false 
           {Object.entries(message.fields).map(([field, text]) => (
             <p className="support" key={field}>{field}: {text}</p>
           ))}
-          {/* `retrying` keeps it mounted through its own request: the keyboard
-              is on this button, and letting it go because `onRetry` turned
-              `undefined` mid-flight is the focus drop the whole held pair
-              above exists to prevent. */}
-          {message.retryable && (retry || retrying) && !readOnly ? (
+          {/* The held pair is what keeps this mounted through its own request:
+              `retry` stays defined for the length of the retry it started, so
+              the keyboard keeps its button. It is not kept on `retrying`
+              alone — a callback that has become unavailable is a control this
+              surface may not draw, and the effect above hands the focus back. */}
+          {offering ? (
             <button
               type="button"
               className="action action--quiet"
@@ -269,6 +367,178 @@ export function WriteNotice({ error, onRetry, pending = false, readOnly = false 
           ) : null}
         </>
       ) : null}
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Several outcomes at once, one per target                                     */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The class and role vocabulary a notice host is drawn with.
+ *
+ * Two sheets own notices in this area — `project.css`'s `.delivery-notice` and
+ * `work.css`'s `.delivery-work__notice` — and both are styled, focus-managed and
+ * asserted against by name. The list below serves panels under either, so the
+ * names are a parameter rather than a third sheet nobody would keep in step.
+ */
+export interface NoticeSkin {
+  host: string;
+  subject: string;
+  message: string;
+  role: "status" | "alert";
+}
+
+export const PROJECT_NOTICE_SKIN: NoticeSkin = {
+  host: "delivery-notice",
+  subject: "delivery-notice__subject",
+  message: "delivery-notice__message",
+  role: "status",
+};
+
+export const WORK_NOTICE_SKIN: NoticeSkin = {
+  host: "delivery-work__notice",
+  subject: "delivery-work__notice-subject",
+  message: "delivery-work__notice-text",
+  role: "alert",
+};
+
+export interface WriteNoticeListProps {
+  /**
+   * Every outcome still outstanding across the writes this notice serves —
+   * `[...patch.outstanding, ...remove.outstanding]` — one entry per target.
+   */
+  outcomes: readonly OutstandingWrite[];
+  /** A request is out on this surface, so no Try again may start a second one. */
+  pending?: boolean;
+  /** The compact shell renders no write control, and a retry is a write. */
+  readOnly?: boolean;
+  /** How to turn each error into copy. Defaults to the W5 vocabulary. */
+  describe?: (error: unknown) => DeliveryMessage | null;
+  skin?: NoticeSkin;
+}
+
+/**
+ * A panel's outcomes, each naming the row it is about and each with its own
+ * "Try again".
+ *
+ * This replaces a single notice per *operation*. A panel serves many rows
+ * through one hook, and a hook holds one error, so the press made second used to
+ * take the press made first's only voice: a failed role change for member 31
+ * followed by a successful removal of member 32 left nothing on screen at all,
+ * and a failed removal of 32 replaced 31's sentence under a Try again that
+ * patched 31. Neither the row nor the operation was recoverable from what was
+ * drawn. Here each entry carries its own target's name, its own words and its
+ * own re-send.
+ *
+ * There is no held message-and-callback pair, which every single-outcome notice
+ * needs: an entry is kept in `outstanding` until its own retry *settles*, so the
+ * message a person is reading and the button they are on both survive the
+ * request they started, without this component holding a copy of either.
+ *
+ * Mounted in every state with only its contents conditional — a `role="status"`
+ * that appears with its text is not a live region, because the text arrives with
+ * the node — and out of the layout while empty, so a gapped grid parent keeps no
+ * track for it.
+ */
+export function WriteNoticeList({
+  outcomes,
+  pending = false,
+  readOnly = false,
+  describe = deliveryMessage,
+  skin = PROJECT_NOTICE_SKIN,
+}: WriteNoticeListProps) {
+  const shown = outcomes
+    .map((outcome) => ({ outcome, detail: describe(outcome.error) }))
+    .filter((entry): entry is { outcome: OutstandingWrite; detail: DeliveryMessage } => entry.detail !== null);
+  /**
+   * Which entries have a retry of their own in flight.
+   *
+   * Per id, not one flag for the panel: two rows may be waiting at once, and
+   * `aria-disabled` on the one that is not retrying would refuse a press nothing
+   * is stopping. Lowered only by the press that raised it.
+   */
+  const [retrying, setRetrying] = useState<readonly string[]>([]);
+  const again = (outcome: OutstandingWrite) => {
+    if (readOnly || pending || retrying.includes(outcome.id) || !outcome.canRetry) return;
+    setRetrying((was) => [...was, outcome.id]);
+    void Promise.resolve(outcome.retry()).finally(() => {
+      setRetrying((was) => was.filter((id) => id !== outcome.id));
+    });
+  };
+
+  /**
+   * Where the keyboard stands once the button it was on has gone.
+   *
+   * An entry leaves when its write finally lands, and its button leaves on its
+   * own when the action behind it is withdrawn — the element deleted is the one
+   * the keyboard was on either way, and on a panel nothing takes its place. This
+   * host is mounted in every state, so it can hold the focus: only from
+   * `<body>`, so a visitor who has moved on keeps their place.
+   */
+  const host = useRef<HTMLDivElement | null>(null);
+  /**
+   * The name of each entry's subject line, so its own Try again can point at it.
+   *
+   * Through `aria-describedby` rather than the accessible *name*: with several
+   * entries the panel holds several buttons reading "Try again", and the row
+   * each one belongs to is the description a screen reader needs to tell them
+   * apart. The visible word stays one word, which is what the eye needs beside
+   * the sentence it sits under.
+   */
+  const group = useId();
+  const nameOfSubject = (id: string) => `${group}${id}`.replace(/[^\w:-]+/g, "-");
+  const buttons = shown.filter(({ outcome, detail }) => detail.retryable && outcome.canRetry && !readOnly).length;
+  const wasButtons = useRef(0);
+  useEffect(() => {
+    const went = buttons < wasButtons.current;
+    wasButtons.current = buttons;
+    if (!went) return;
+    if (document.activeElement !== document.body) return;
+    host.current?.focus();
+  }, [buttons]);
+
+  return (
+    <div
+      className={skin.host}
+      role={skin.role}
+      data-empty={shown.length > 0 ? undefined : "true"}
+      ref={host}
+      tabIndex={-1}
+    >
+      {/* Flat children rather than a wrapper per entry: the host is a grid whose
+          `> .action` rule is what keeps a Try again from stretching the whole
+          panel wide, and a wrapper would take every entry out of that rule. The
+          subject line is the separator between one row's outcome and the next. */}
+      {shown.map(({ outcome, detail }) => (
+        <Fragment key={outcome.id}>
+          {/* Which row this is about. A panel notice that named only the project
+              was true of every press the panel can make, which is to say it told
+              the person nothing about the one that failed. */}
+          <p className={skin.subject} id={nameOfSubject(outcome.id)}>{outcome.label}</p>
+          <p className={skin.message}>{detail.message}</p>
+          {detail.hint ? <p className="support">{detail.hint}</p> : null}
+          {Object.entries(detail.fields).map(([field, text]) => (
+            <p className="support" key={`${outcome.id}:${field}`}>{field}: {text}</p>
+          ))}
+          {/* Drawn from this entry's own live authority and refused on it again
+              in the handler — a retry is the same write once more. The entry
+              outlives its own request, so the button is never deleted under the
+              keyboard by the press that is holding it. */}
+          {detail.retryable && outcome.canRetry && !readOnly ? (
+            <button
+              type="button"
+              className="action action--quiet"
+              aria-disabled={pending || retrying.includes(outcome.id) ? true : undefined}
+              aria-describedby={nameOfSubject(outcome.id)}
+              onClick={() => again(outcome)}
+            >
+              Try again
+            </button>
+          ) : null}
+        </Fragment>
+      ))}
     </div>
   );
 }

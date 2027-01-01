@@ -214,7 +214,11 @@ export function ProjectOverview({ projectId }: ProjectScreenProps) {
             </Panel>
 
             <ScopeEditor projectId={projectId} progress={data} />
-            <MembersPanel projectId={projectId} addAction={project.data?.allowed_actions?.["member.add"]} />
+            <MembersPanel
+              projectId={projectId}
+              addAction={project.data?.allowed_actions?.["member.add"]}
+              projectName={project.data?.name}
+            />
           </>
         )}
       />

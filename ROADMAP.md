@@ -6,7 +6,7 @@ Each wave below is a contract: goal, deliverables, scope, evidence, risks, and a
 definition of done. This file is the phase plan; [WISHLIST.md](WISHLIST.md) is the append-only
 capture inbox; [docs/adr/](docs/adr/) holds the architecture decisions this plan depends on.
 
-**Status: W1, W2, W3 and W4 Built and merged · W5 phase 2 is Built on `wave5-ui` — the delivery screens, the approved Glass Console restyle, the `member-candidates` endpoint and the synthetic E2E seed — pending the signed-in E2E QA gate and merge; W6 and later remain Spec-only.**
+**Status: W1, W2, W3, W4 and W5 Built and merged (W5 = PR #21, squash `a74c770`) · W6 Documents is Built on the PR #22 branch — the schema, migration and storage module (Donatello), the Documents API (Leonardo) and the Documents tab (Michelangelo) all land there — and is not merged and not deployed, pending its QA gate (Raphael), which has run and is not yet green; three `[Proposed]` owner decisions (D1, D5, D6) are built against their defaults pending sign-off; W7 and later remain Spec-only.**
 
 ## Product-truth legend
 
@@ -455,9 +455,10 @@ condition with a JSON checklist (`backend/app/models.py:142-167`).
 
 # W5 — Delivery UI
 
-**Status: Built (phase 1 backend merged; phase 2 delivery UI, Glass Console restyle,
-member-candidates endpoint, and synthetic E2E seed Built in `wave5-ui`, pending signed-in E2E QA
-gate).** Built in phase 1: the delivery read models, the cross-project Reviews queue, server-computed
+**Status: Built and merged (PR #21, squash `a74c770`). The paragraph below is the pre-merge statement,
+kept verbatim: the signed-in E2E QA gate it names was not run before merge, so this wave's QA evidence
+is the automated backend and frontend gates, not an end-to-end browser pass.**
+Built in phase 1: the delivery read models, the cross-project Reviews queue, server-computed
 `allowed_actions`, project icons, and the frontend carry-forward fixes. Built in phase 2, unlocked by
 Leo's Dec 28, 2026 decisions (4, 8 and the restyle approval) and folded into `wave5-ui`: the W5
 screens with the approved liquid-glass restyle from the Glass Console design, the per-project
@@ -569,7 +570,13 @@ end-to-end proof was never done for the platform UI at all
 
 # W6 — Documents
 
-**Status: Spec-only · Locked**
+**Status: Built on the PR #22 branch — not merged, not deployed. Steps 1, 2 and 2′ of the plan's
+§13 are Built there: `backend/app/models.py` + migration `0007` +
+`backend/app/document_storage.py` (Donatello), `backend/app/platform/documents/` + `contracts/` +
+`docs/API.md` (Leonardo) and `web/src/components/delivery/documents/` +
+`web/src/lib/documentsApi.ts` (Michelangelo). Step 3, the QA gate (Raphael), is pending: it has run
+and is not yet green, and W6 stays unmerged until it is. The `[Proposed]` owner decisions D1, D5,
+D6, D7 and D11 are built against their defaults pending sign-off.**
 Nov phase mapping: **P3** (immutable document revisions, approval, restore, export).
 
 ### Goal

@@ -45,7 +45,9 @@
  * - **It failed.** Nothing is coming, and falling back to a record this app
  *   knows is stale would hide that. The draft says so and offers Try again.
  * - **It never came back at all.** `DRAFT_WAIT_LIMIT_MS` bounds the spinner
- *   whatever the read is doing, and ends in the same Try again.
+ *   whatever the read is doing — a hung connection, or an offline browser
+ *   holding the request back with no idea when it will send it — and ends in
+ *   the same Try again, which asks again the moment there is a connection.
  */
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 
@@ -134,7 +136,19 @@ export interface PinnedDraftOptions<S, R> {
  * `retry` would leave the person nothing to press.
  */
 export interface DraftRefresh {
-  /** A read that could answer with the newer record is in flight. */
+  /**
+   * A read that could answer with the newer record is out — on the wire, or
+   * waiting for a connection to put it there.
+   *
+   * The second half is not a detail. React Query has two axes: a query is
+   * `pending`/`success`/`error` *and* `fetching`/`paused`/`idle`, and with the
+   * default `networkMode` a refetch started while the browser is offline is
+   * **paused** — no request, no error, and `isFetching === false`. Read through
+   * `isFetching` alone that is indistinguishable from "the read answered", so
+   * the draft would open on the record its own save replaced, pin the version
+   * that save moved past, and be refused with a 412 nobody else caused the
+   * moment the connection came back.
+   */
   pending: boolean;
   /** The last read failed, and nothing newer has answered since. */
   failed: boolean;
@@ -150,21 +164,29 @@ export interface DraftRefresh {
   retry: () => unknown;
 }
 
-/** `DraftRefresh` from a delivery read: the three facts, off the one query. */
+/**
+ * `DraftRefresh` from a delivery read: the three facts, off the one query.
+ *
+ * `fetchStatus` rather than `isFetching`, because `isFetching` is only its
+ * `"fetching"` member: a read the browser is holding back for want of a
+ * connection is `"paused"`, which is every bit as much "no answer yet" as a
+ * request in flight — see `DraftRefresh.pending`. `"idle"` is the only value
+ * that means nothing is coming.
+ */
 export function draftRefresh(query: {
-  isFetching: boolean;
+  fetchStatus: "fetching" | "paused" | "idle";
   error: unknown;
   refetch: () => unknown;
 }): DraftRefresh {
   return {
-    pending: query.isFetching,
+    pending: query.fetchStatus !== "idle",
     failed: query.error !== null && query.error !== undefined,
     retry: () => query.refetch(),
   };
 }
 
 /** Is there a record here for a draft to be read from, and if not, why not? */
-type WaitState = "ready" | "waiting" | "stalled";
+export type WaitState = "ready" | "waiting" | "stalled";
 
 /**
  * `record` is behind a write this app has landed, or it is not.
@@ -197,6 +219,56 @@ function waitStateOf<R>(
   return "ready";
 }
 
+export interface SupersededWaitOptions<R> {
+  /** The record as the live read holds it right now, or `null`. */
+  record: R | null;
+  /** `useVersionFloor(guardKeys.…)` — the newest version this app has written. */
+  floor: number | null;
+  /** The version the route these controls write to guards. */
+  versionOf: (record: R) => number | null;
+  /** `draftRefresh(query)` on the read `record` comes out of. */
+  refresh: DraftRefresh;
+}
+
+/**
+ * "The record on screen is one this app's own write has already moved past."
+ *
+ * The question `usePinnedDraft` asks about a *draft*, asked on its own — because
+ * a surface can be in that window without holding any draft at all. The W6
+ * documents record is exactly that surface: it has no edit form (there is no
+ * route in plan §5.3 that replaces a field, so nothing seeds from the server),
+ * yet every one of its writes names `If-Match` off the live record — so a
+ * decision landing at version 4 while the cached document still reads 3 would
+ * make the very next press send a validator its own write replaced, and collect
+ * a 412 nobody else caused.
+ *
+ * Same three exits as the draft's, for the same reasons: the read failed, it
+ * never came back inside `DRAFT_WAIT_LIMIT_MS`, or it answered and the record is
+ * *still* behind — which is the newest record there is, so the controls come
+ * back and the server's own 412 is the authority if it really has moved on.
+ */
+export function useSupersededWait<R>({
+  record,
+  floor,
+  versionOf,
+  refresh,
+}: SupersededWaitOptions<R>): { wait: WaitState; waiting: boolean; stalled: boolean; expired: boolean } {
+  const [expired, setExpired] = useState(false);
+  const behindFloor = record !== null && floor !== null && (versionOf(record) ?? 0) < floor;
+  const armed = behindFloor && refresh.pending;
+  useEffect(() => {
+    if (!armed) {
+      setExpired(false);
+      return;
+    }
+    setExpired(false);
+    const timer = setTimeout(() => setExpired(true), DRAFT_WAIT_LIMIT_MS);
+    return () => clearTimeout(timer);
+  }, [armed]);
+  const wait = waitStateOf(record, floor, versionOf, refresh, expired);
+  return { wait, waiting: wait !== "ready", stalled: wait === "stalled", expired };
+}
+
 interface Pin<S> {
   key: string | number | null;
   /** Was there a record to seed from? A draft opened over a read that had not
@@ -216,35 +288,17 @@ export function usePinnedDraft<S, R>({
   refresh,
 }: PinnedDraftOptions<S, R>): PinnedDraft<S> {
   /**
-   * The wait has been running long enough that something has gone wrong.
-   *
-   * Armed only while there is a wait to bound — the record is behind a write of
-   * ours *and* a read is out — and reset whenever that stops being true, so the
-   * next wait starts from zero. A read that fails and is then asked again
-   * re-arms it, which is what makes Try again mean something.
-   */
-  const [expired, setExpired] = useState(false);
-  const behindFloor = record !== null && floor !== null && (versionOf(record) ?? 0) < floor;
-  const armed = behindFloor && refresh.pending;
-  useEffect(() => {
-    if (!armed) {
-      setExpired(false);
-      return;
-    }
-    setExpired(false);
-    const timer = setTimeout(() => setExpired(true), DRAFT_WAIT_LIMIT_MS);
-    return () => clearTimeout(timer);
-  }, [armed]);
-
-  /**
    * The record this app holds is older than a write this app has landed: its
    * fields are the ones that save replaced and its version is the one the
    * server moved past, so there is no moment here for a draft to be read from.
    * Treated exactly like a record that has not arrived yet, because that is
    * what it is — the refetch is out, and this copy is already history. See
-   * `waitStateOf` for the three ways that wait ends.
+   * `waitStateOf` for the three ways that wait ends, and `useSupersededWait`,
+   * which is this same question asked by a surface that holds no draft. The
+   * timer it owns (`expired`) is read back below because `reload()` asks the
+   * question again, off a ref, and the two answers have to be one answer.
    */
-  const wait = waitStateOf(record, floor, versionOf, refresh, expired);
+  const { wait, expired } = useSupersededWait({ record, floor, versionOf, refresh });
   const superseded = wait !== "ready";
   const usable = record !== null && !superseded;
   const open = (): Pin<S> => ({

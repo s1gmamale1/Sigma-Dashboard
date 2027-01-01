@@ -154,6 +154,35 @@ DeliveryErrorCode = Literal[
     # 408: the body did not finish arriving inside the route's read deadline, so the
     # request was never complete enough to judge and nothing was stored.
     "ICON_UPLOAD_TIMEOUT",
+    # Documents (W6 §11). Every one of them fires on an object the actor can already
+    # read or write, so none discloses existence. The generic refusals this surface
+    # also produces — 401, the generic 403/404 and the 500 — deliberately stay outside
+    # this union, because they carry `HTTP_ERROR` and `INTERNAL_ERROR` instead.
+    #
+    # 403 — authentication, not authority: a decision route reached with a bearer JWT.
+    "APPROVAL_REQUIRES_HUMAN_SESSION",
+    # 408 — the body never finished arriving, so there was nothing to judge.
+    "DOCUMENT_UPLOAD_TIMEOUT",
+    # 409 — business conflicts on a visible document, revision or export.
+    "DOCUMENT_ARCHIVED",
+    "DOCUMENT_NOT_ARCHIVED",
+    "DOCUMENT_REVISION_LIMIT_REACHED",
+    "REVISION_NOT_LATEST",
+    "REVISION_ALREADY_DECIDED",
+    "REVISION_ALREADY_LATEST",
+    "SELF_APPROVAL_FORBIDDEN",
+    "REVISION_SEQUENCE_CONFLICT",
+    "EXPORT_EMPTY",
+    # 413 — a size limit, named by the limit that was breached and never by the payload.
+    "DOCUMENT_TOO_LARGE",
+    "REQUEST_TOO_LARGE",
+    "DOCUMENT_REENCODE_TOO_LARGE",
+    "EXPORT_TOO_LARGE",
+    # 415 — the declared media type is outside the six families documents accept.
+    "DOCUMENT_TYPE_UNSUPPORTED",
+    # 422 — the bytes, or the multipart envelope, were refused.
+    "DOCUMENT_REJECTED",
+    "MULTIPART_INVALID",
     # Legacy `delete_user`, refusing on delivery history it must not erase (§2.0)
     "USER_HAS_DELIVERY_HISTORY",
     # Contention, not conflict (503)

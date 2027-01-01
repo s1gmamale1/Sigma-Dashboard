@@ -108,6 +108,30 @@ _INTEGRITY_CONFLICTS: tuple[tuple[tuple[str, ...], int, str, str], ...] = (
         "Another baseline for this project committed first; re-read and retry.",
     ),
     (
+        # W6 §10. The next `revision_no` is `MAX(revision_no) + 1`, read under the
+        # project lock, so two writers inside one project cannot fork the sequence —
+        # this mapping is the backstop for the case the lock does not cover (a bug, a
+        # future unlocked path), and it must be the matching 409 rather than a 500.
+        (
+            "uq_delivery_document_revision_number",
+            "delivery_document_revisions.document_id, delivery_document_revisions.revision_no",
+        ),
+        409,
+        "REVISION_SEQUENCE_CONFLICT",
+        "Another revision landed first; re-read and retry.",
+    ),
+    (
+        # W6 §10: one decision per revision. The service layer pre-checks it, so
+        # reaching here means two deciders passed the same pre-check.
+        (
+            "uq_delivery_document_approval_revision",
+            "delivery_document_approvals.revision_id",
+        ),
+        409,
+        "REVISION_ALREADY_DECIDED",
+        "That revision already carries a decision.",
+    ),
+    (
         ("uq_delivery_project_slug", "delivery_projects.slug"),
         409,
         "SLUG_TAKEN",
@@ -201,6 +225,18 @@ def _idempotency_key(request: Request, *, required: bool) -> str | None:
             {"max_length": MAX_IDEMPOTENCY_KEY_LENGTH},
         )
     return key
+
+
+def idempotency_key(request: Request, *, required: bool) -> str | None:
+    """The public spelling of the header parse above.
+
+    `run_write` resolves the key for itself, so no route needed this until W6: a
+    document upload has to resolve its **receipt before it validates the bytes** (§5.4
+    steps 7-8), which means calling `authorized_replay` directly, which means holding
+    the key. Exposing the existing parse is strictly better than a route re-deriving
+    the 400s for a missing or over-long key.
+    """
+    return _idempotency_key(request, required=required)
 
 
 def route_template(request: Request) -> str:
@@ -645,22 +681,39 @@ def is_write_contention(exc: OperationalError) -> bool:
     return any(fragment in blob for fragment in _SQLITE_CONTENTION_TEXT)
 
 
-def _data_version(data: Any) -> int | None:
+def _nested_version(data: Any, key: str) -> int | None:
+    """`data[key].version` under either attribute or dict access, or None."""
+    nested = data.get(key) if isinstance(data, dict) else getattr(data, key, None)
+    if nested is None:
+        return None
+    version = getattr(nested, "version", None)
+    if version is None and isinstance(nested, dict):
+        version = nested.get("version")
+    return version if isinstance(version, int) else None
+
+
+def _data_version(data: Any, version_key: str | None = None) -> int | None:
     """The `version` an `ETag` is built from — the payload's own, or its project's.
 
     `POST /scope/baseline` returns `{baseline, project}`: the baseline row has no
     version (it is append-only), so the ETag comes from the project row the same
     call bumped, which is also what the client's next `If-Match` must carry.
+
+    `version_key` names a *different* nesting for a route whose aggregate root is not
+    the project: W6's document writes return `{document, revision}`, and the token a
+    client echoes back is `document.version`. Default `None` keeps the behaviour of
+    every existing caller byte-identical; the lookup works on the live payload and on
+    a parsed receipt alike, because both accesses are tried.
     """
+    if version_key is not None:
+        keyed = _nested_version(data, version_key)
+        if keyed is not None:
+            return keyed
     version = getattr(data, "version", None)
     if version is None and isinstance(data, dict):
         version = data.get("version")
     if version is None:
-        nested = data.get("project") if isinstance(data, dict) else getattr(data, "project", None)
-        if nested is not None:
-            version = getattr(nested, "version", None)
-            if version is None and isinstance(nested, dict):
-                version = nested.get("version")
+        version = _nested_version(data, "project")
     return version if isinstance(version, int) else None
 
 
@@ -700,6 +753,26 @@ def _read_receipt(
     if version is not None:
         headers[ETAG_HEADER] = etag(version)
     return _json_response(record.response_status, body, headers), body
+
+
+def _retag_replay(replay: JSONResponse, body: dict, version_key: str) -> None:
+    """The `version_key` half of a replay's `ETag` (§5.2), applied to the parsed receipt.
+
+    **Why here and not inside `_read_receipt`.** That function has to keep *exactly one
+    call site and exactly its Built four-argument call shape*: one structural gate counts
+    how many times that function's name appears followed by an open parenthesis, to prove
+    no receipt is ever returned unauthorized — so a sentence naming it here would itself
+    break the count — and two existing regressions monkeypatch it with four-parameter
+    stubs to force the
+    `IntegrityError` rollback path. An extra argument broke both. The effect is identical
+    — the replay carries the `ETag` the original carried — because both are read from the
+    same stored body, and a receipt whose body resolves no keyed version is left exactly
+    as `_read_receipt` built it.
+    """
+    stored = body.get("data")
+    version = _data_version(stored, version_key) if isinstance(stored, dict) else None
+    if version is not None:
+        replay.headers[ETAG_HEADER] = etag(version)
 
 
 def authorize_attempt(
@@ -785,6 +858,7 @@ def authorized_replay(
     route_authorize: "RouteAuthorize",
     key: str,
     fingerprint: str,
+    version_key: str | None = None,
 ) -> JSONResponse | None:
     """**The only way a stored receipt is ever returned.**
 
@@ -812,6 +886,8 @@ def authorized_replay(
     if found is None:
         return None
     replay, body = found
+    if version_key is not None:
+        _retag_replay(replay, body, version_key)
     if project_id is None:
         # Project creation is the one write with no project row to authorize against
         # before the fact (§3.0.3), so the stored receipt is the only thing that names
@@ -853,6 +929,7 @@ def run_write(
     body: Any = None,
     area_write: bool = True,
     route_authorize: "RouteAuthorize",
+    version_key: str | None = None,
 ) -> JSONResponse:
     """Run one delivery write as a bounded-retry, lock-ordered transaction.
 
@@ -868,6 +945,11 @@ def run_write(
     disagree, and it must check authorization only — never a version or a state
     precondition, because a replay legitimately holds a stale version and the effect
     it receipts has already happened.
+
+    `version_key` names the nested object whose `version` becomes the `ETag` when the
+    route's aggregate root is neither the payload itself nor the project — W6's
+    document writes pass `"document"`. It is threaded to the replay path too, so the
+    original and the replay publish the same validator.
     """
     actor_id = actor.id
     # Resolved from the request rather than passed per route, so the 20 call sites cannot
@@ -892,6 +974,7 @@ def run_write(
             route_authorize=route_authorize,
             key=key,
             fingerprint=fingerprint,
+            version_key=version_key,
         )
         if replay is not None:
             return replay
@@ -912,6 +995,7 @@ def run_write(
                 perform=perform,
                 key=key,
                 fingerprint=fingerprint,
+                version_key=version_key,
             )
         except HTTPException:
             # Authorization and existence refusals. A rollback must not leave the
@@ -938,6 +1022,7 @@ def run_write(
                     route_authorize=route_authorize,
                     key=key,
                     fingerprint=fingerprint,
+                    version_key=version_key,
                 )
                 if replay is not None:
                     return replay
@@ -962,6 +1047,7 @@ def run_write(
                     route_authorize=route_authorize,
                     key=key,
                     fingerprint=fingerprint,
+                    version_key=version_key,
                 )
                 if replay is not None:
                     return replay
@@ -1019,6 +1105,7 @@ def _attempt_write(
     perform: Perform,
     key: str | None,
     fingerprint: str,
+    version_key: str | None = None,
 ) -> JSONResponse:
     # End the read transaction `get_current_user` opened. On SQLite a transaction
     # that has already read holds a shared snapshot, so the no-op write below would
@@ -1062,6 +1149,7 @@ def _attempt_write(
             route_authorize=route_authorize,
             key=key,
             fingerprint=fingerprint,
+            version_key=version_key,
         )
         if replay is not None:
             db.rollback()
@@ -1093,7 +1181,7 @@ def _attempt_write(
     db.commit()
 
     headers: dict[str, str] = {}
-    version = _data_version(data)
+    version = _data_version(data, version_key)
     if version is not None:
         headers[ETAG_HEADER] = etag(version)
     return _json_response(status_code, envelope, headers or None)
@@ -1132,6 +1220,7 @@ __all__ = [
     "check_credential_expiry",
     "count_project_managers",
     "etag",
+    "idempotency_key",
     "is_write_contention",
     "lock_credential",
     "take_credential_lock",

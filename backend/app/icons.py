@@ -83,6 +83,17 @@ _MESSAGES: dict[str, str] = {
     "ICON_ANIMATED": "The icon must be a single still image, not an animation.",
 }
 
+#: Messages for codes that only an **opt-in** caller can reach, kept out of
+#: `_MESSAGES` on purpose. `test_w5_icons.py` asserts that every key of
+#: `_MESSAGES` is exercised by a `normalize_icon(raw)` call taking the defaults;
+#: `ICON_OUTPUT_TOO_LARGE` fires only when a caller passes `max_output_bytes`, so
+#: it is unreachable with the defaults and would make that assertion impossible
+#: to satisfy. Splitting the mapping keeps the icon contract exactly as it was
+#: and still gives the new code a fixed message rather than the fallback.
+_OPT_IN_MESSAGES: dict[str, str] = {
+    "ICON_OUTPUT_TOO_LARGE": "The re-encoded image is larger than the requested output limit.",
+}
+
 #: Fallback for a code this module does not know, so a future caller cannot turn
 #: a typo into a `KeyError` traceback.
 _FALLBACK_MESSAGE = _MESSAGES["ICON_INVALID_IMAGE"]
@@ -96,7 +107,7 @@ class IconRejected(Exception):
 
     def __init__(self, code: str) -> None:
         self.code = code
-        super().__init__(_MESSAGES.get(code, _FALLBACK_MESSAGE))
+        super().__init__(_MESSAGES.get(code) or _OPT_IN_MESSAGES.get(code) or _FALLBACK_MESSAGE)
 
 
 @dataclass(frozen=True)
@@ -400,19 +411,35 @@ def _output_mode(image: Image.Image) -> str:
     return "RGB"
 
 
-def normalize_icon(raw: bytes) -> NormalizedIcon:
+def normalize_icon(
+    raw: bytes,
+    *,
+    max_input_bytes: int = MAX_INPUT_BYTES,
+    target_side: int | None = TARGET_SIDE,
+    max_output_bytes: int | None = None,
+) -> NormalizedIcon:
     """Validate `raw` and return the PNG to store, or raise `IconRejected`.
 
     The ordering is the security property: non-bytes, empty and oversized are
     settled without a decoder; format comes from magic bytes; dimensions come
     from the header; only then are pixels decoded.
+
+    The three keyword-only parameters exist for W6 documents, which share this
+    pipeline but not its limits. **Their defaults reproduce the icon behaviour
+    byte for byte**, so the icon route — which passes none of them — is
+    unchanged: `max_input_bytes` is the 2 MiB cap, `target_side` is the 256 px
+    fit box (`None` re-encodes without downscaling at all), and
+    `max_output_bytes` is unbounded (a number caps the re-encoded PNG and is the
+    only way to reach `ICON_OUTPUT_TOO_LARGE`). `MAX_SOURCE_SIDE` and
+    `MAX_SOURCE_PIXELS` are *not* parameters: they bound the decode itself and
+    both callers want the same bound.
     """
     if not isinstance(raw, (bytes, bytearray, memoryview)):
         raise IconRejected("ICON_INVALID_IMAGE")
     raw = bytes(raw)
     if not raw:
         raise IconRejected("ICON_EMPTY")
-    if len(raw) > MAX_INPUT_BYTES:
+    if len(raw) > max_input_bytes:
         raise IconRejected("ICON_TOO_LARGE")
     if len(raw) < _MAGIC_WINDOW:
         raise IconRejected("ICON_UNSUPPORTED_FORMAT")
@@ -459,7 +486,10 @@ def normalize_icon(raw: bytes) -> NormalizedIcon:
         raise IconRejected("ICON_INVALID_IMAGE") from None
 
     # Never upscales: `thumbnail` is a no-op when the image already fits.
-    converted.thumbnail((TARGET_SIDE, TARGET_SIDE), Image.Resampling.LANCZOS)
+    # `target_side=None` skips the fit box entirely — documents keep their own
+    # dimensions and are re-encoded, not resized.
+    if target_side is not None:
+        converted.thumbnail((target_side, target_side), Image.Resampling.LANCZOS)
 
     # Rebuild from raw pixel data. `converted` still carries the source's `info`
     # (EXIF, ICC, PNG text chunks) and `save` would copy parts of it forward;
@@ -469,6 +499,12 @@ def normalize_icon(raw: bytes) -> NormalizedIcon:
     buffer = io.BytesIO()
     clean.save(buffer, format="PNG", optimize=True)
     data = buffer.getvalue()
+
+    # A photographic JPEG can grow as a PNG, so the output bound is checked on
+    # the encoded bytes rather than predicted from the dimensions. Unreachable
+    # with the default `max_output_bytes=None`.
+    if max_output_bytes is not None and len(data) > max_output_bytes:
+        raise IconRejected("ICON_OUTPUT_TOO_LARGE")
 
     return NormalizedIcon(
         data=data,

@@ -251,17 +251,19 @@ describe("the portfolio", () => {
 /* -------------------------------------------------------------------------- */
 
 describe("the workspace shell", () => {
-  it("shows the project identity and exactly the four sections that exist", async () => {
+  it("shows the project identity and exactly the five sections that exist", async () => {
     mountWorkspace();
 
     expect(await screen.findByRole("heading", { name: "Academy Platform", level: 1 })).toBeInTheDocument();
     expect(screen.getByText("academy-platform")).toBeInTheDocument();
     const nav = screen.getByRole("navigation", { name: "Project sections" });
+    /* W6 adds Documents (plan §5.3). This list used to end at "Activity" and
+       pin the *absence* of a Documents tab, which was right only while the
+       documents API was Spec-only; the tab now exists, lazy-loaded from
+       `router.tsx`. */
     expect(within(nav).getAllByRole("link").map((link) => link.textContent)).toEqual([
-      "Overview", "Work", "Milestones", "Activity",
+      "Overview", "Work", "Milestones", "Documents", "Activity",
     ]);
-    // No Documents tab: the documents API does not exist in this build.
-    expect(within(nav).queryByText("Documents")).toBeNull();
   });
 
   it("uploads an icon as raw bytes guarded by the project version", async () => {

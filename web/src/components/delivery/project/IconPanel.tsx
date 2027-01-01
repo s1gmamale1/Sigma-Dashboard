@@ -15,11 +15,17 @@
  */
 import { useEffect, useRef, useState } from "react";
 
-import { ApiError, isPasswordChangeRequired } from "../../../lib/api";
-import { deliveryApi, guardKeys, projectReadKeys, useDeliveryRefusal, useDeliveryWrite } from "../../../lib/deliveryApi";
+import {
+  deliveryApi,
+  deliveryKeys,
+  guardKeys,
+  projectReadKeys,
+  useDeliveryRefusal,
+  useDeliveryWrite,
+} from "../../../lib/deliveryApi";
 import type { DeletedOut, IconDetail, IconUploaded } from "../../../lib/deliveryApi";
-import { ActionButton, isActionLive } from "../shared";
-import { WriteNotice } from "./parts";
+import { ActionButton, isActionLive, rowLabel, useClearWhenWithdrawn, useReseedWhenRecordChanges } from "../shared";
+import { WriteNoticeList } from "./parts";
 
 /** The client-side hint. The server's own cap is what actually decides. */
 const SIZE_HINT_BYTES = 2 * 1024 * 1024;
@@ -40,6 +46,20 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
   const [hint, setHint] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  /**
+   * The hint is about a file picked for *this* project's icon.
+   *
+   * One workspace shell serves every `/projects/:projectId`, so a walk to an
+   * already-cached sibling re-renders this panel rather than remounting it:
+   * "That image is over 2 MB" stayed under the new project's header, said about
+   * a file nobody offered it. There is no held draft to carry here — the upload
+   * goes out on the pick itself — so the hint is the whole of what this panel
+   * knows about a project it has left. The file input's own chosen-file name is
+   * a DOM value and cannot be cleared from a render-phase re-seed; it is
+   * rewritten by the next pick, and either refusal above already empties it.
+   * See `useReseedWhenRecordChanges`.
+   */
+  useReseedWhenRecordChanges(projectId, () => setHint(null));
 
   // The refusal handling every delivery call shares, through a ref so the read
   // effect below does not re-run on each render of this panel.
@@ -72,21 +92,25 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
         setObjectUrl(url);
       } catch (error) {
         if (revoked) return;
-        // A 401, or the 403 that means this account owes a password change, is
-        // about the session and not about this image: it buries the delivery
-        // cache and asks who is signed in, exactly as a refused read does.
+        // Classified by its key, like every other delivery read. The icon's
+        // bytes are an **auxiliary** read — this route answers one
+        // indistinguishable 404 for "no access *or* no icon"
+        // (`icon_routes.read_project_icon`) while the project header beside this
+        // panel has already been read successfully — so a 403/404 buries the
+        // icon's own family and nothing else, which is no cache entry at all:
+        // nothing is stored under `deliveryKeys.icon`, the bytes become an
+        // object URL. Concealing the project over a deleted icon would hide a
+        // record the server is still serving.
         //
-        // A 403/404 is **not** forwarded as a project refusal: this route
-        // answers one indistinguishable 404 for "no access *or* no icon"
-        // (`icon_routes.read_project_icon`), and the project header beside this
-        // panel has already been read successfully. Concealing the project over
-        // a deleted icon would hide a record the server is still serving.
-        if (error instanceof ApiError && (error.status === 401 || isPasswordChangeRequired(error))) {
-          refusalRef.current(error);
-          return;
-        }
-        // Anything else — refused bytes, a timeout, an unreachable API — is
-        // simply no icon: the monogram shows.
+        // A 401, or the 403 that means this account owes a password change, is
+        // about the session and not about this image, and the handler's session
+        // branches are not scoped by the read: they bury the delivery cache and
+        // ask who is signed in, exactly as a refused cached read does. This
+        // panel used to pick those two statuses out by hand — the per-screen
+        // exception the central classification was written to replace.
+        refusalRef.current(error, projectId, { read: deliveryKeys.icon(projectId) });
+        // Whatever it was — refused bytes, a timeout, an unreachable API — this
+        // panel shows no icon either way: the monogram stands in.
       }
     })();
     return () => {
@@ -97,6 +121,25 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
     };
   }, [projectId, stamp]);
 
+  /**
+   * The record both writes are about: this project, named as the header names
+   * it.
+   *
+   * One mounted panel serves every project — a walk to an already-cached
+   * sibling re-renders it rather than remounting it — so this is what closes the
+   * generation the previous project's notice and retry belonged to.
+   */
+  const identity = {
+    key: guardKeys.project(projectId),
+    /* The whole target, not only the project: a notice reading "Academy
+       Platform" is true of every press this panel — and of every press the
+       Members table and the board make — so it tells the person nothing about
+       the one that failed. What these two writes are about is this project's
+       icon, and unlike a member or a milestone there is only ever one of it, so
+       the name is fixed rather than resolved from the variables. */
+    label: rowLabel(projectName, "project icon"),
+  };
+
   const upload = useDeliveryWrite<File, IconUploaded>({
     run: (file, ctx) =>
       deliveryApi.putIcon(projectId, file, file.type, {
@@ -105,6 +148,7 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
       }),
     invalidate: () => projectReadKeys(projectId),
     projectId,
+    identity,
     // Both props are the live record as the header re-reads it each render.
     authority: () => uploadAction,
     // The icon routes are guarded on the **project's** version, not the icon's.
@@ -117,22 +161,29 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
       deliveryApi.deleteIcon(projectId, { ifMatch: projectVersion, idempotencyKey: ctx.idempotencyKey }),
     invalidate: () => projectReadKeys(projectId),
     projectId,
+    identity,
     authority: () => icon?.allowed_actions?.["icon.delete"],
     guards: () => guardKeys.project(projectId),
     blocked: readOnly,
   });
 
   /**
-   * Which of the two writes this panel's notice is about.
+   * Both writes' outstanding outcomes, each under its own name.
    *
-   * Recorded when the request is started, never derived from which write is
-   * *carrying* an error: pressing Try again clears that error, so one render
-   * later the derived answer was the other write's retry — or, with no icon yet,
-   * `undefined`, which deleted the button the keyboard was on and dropped focus
-   * to `<body>` mid-upload. With an icon present it was worse than a lost
-   * focus: the upload's Try again became the icon's delete.
+   * Never derived from which write is *carrying* an error: pressing Try again
+   * clears that error, so one render later the derived answer was the other
+   * write's retry — or, with no icon yet, `undefined`, which deleted the button
+   * the keyboard was on and dropped focus to `<body>` mid-upload. With an icon
+   * present it was worse than a lost focus: the upload's Try again became the
+   * icon's delete.
+   *
+   * Both operations name the *same* object — the icon routes are guarded on the
+   * project's version — so the entry key carries the operation as well as the
+   * target: a delete that succeeded is not an answer to an upload that failed,
+   * and collapsing the two is how the panel came to go quiet over an upload
+   * whose retry failed after a successful remove. See `OutstandingWrite`.
    */
-  const [subject, setSubject] = useState<"upload" | "remove" | null>(null);
+  const outcomes = [...upload.outstanding, ...remove.outstanding].sort((a, b) => a.at - b.at);
 
   const onPick = (file: File | null) => {
     setHint(null);
@@ -145,12 +196,10 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
       if (inputRef.current) inputRef.current.value = "";
       return;
     }
-    setSubject("upload");
     void upload.submit(file);
   };
 
   const label = icon ? "Replace the project icon" : "Add a project icon";
-  const error = upload.error ?? remove.error;
   /* An `<img>` whose bytes 404, decode-fail or are refused draws the browser's
      broken-image glyph, which is worse than no icon at all. `onError` puts the
      initials back, keyed on the URL that failed so a replacement gets a fresh
@@ -167,6 +216,20 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
      carry a reason the way `ActionButton` does, so it fails closed instead. */
   const canUpload = isActionLive(uploadAction);
   const canRemove = icon !== null && isActionLive(icon.allowed_actions?.["icon.delete"]);
+  /** Are the icon's write controls offered at all on this shell, by this read? */
+  const controlsOffered = !readOnly && (canUpload || canRemove);
+  /** Is the disclosure actually showing them? The expression it is drawn with. */
+  const controlsOpen = open && controlsOffered;
+  /**
+   * And the disclosure closes with the controls it discloses.
+   *
+   * `controlsOpen` hides them on a withdrawal — the *render* only. `open` stayed
+   * `true`, so the next read to answer with `icon.upload` back reopened the
+   * picker on its own, under a trigger nobody pressed. The notice row below is
+   * not inside the disclosure (it stays for as long as an outcome does), so
+   * closing loses no failed upload. See `useClearWhenWithdrawn`.
+   */
+  useClearWhenWithdrawn(!open || controlsOffered, () => setOpen(false));
 
   return (
     <div className="delivery-icon">
@@ -188,18 +251,29 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
           </span>
         )}
       </div>
-      {readOnly || !(canUpload || canRemove) ? null : (
-        <>
-          <button
-            type="button"
-            className="action action--quiet delivery-icon__toggle"
-            aria-expanded={open}
-            onClick={() => setOpen((was) => !was)}
-          >
-            Project icon
-          </button>
-          {open ? (
-            <div className="delivery-icon__controls">
+      {controlsOffered ? (
+        <button
+          type="button"
+          className="action action--quiet delivery-icon__toggle"
+          aria-expanded={open}
+          onClick={() => setOpen((was) => !was)}
+        >
+          Project icon
+        </button>
+      ) : null}
+      {/* The disclosure's row — and, whenever a press is still waiting on an
+          answer, the row that answer is read in. The notice used to live only
+          inside the open disclosure, which is hidden by things that are not the
+          person reading it: the compact shell, and a refetch that withdraws
+          both icon actions — the fact a failed upload's own refetch is the one
+          most likely to bring back. Fail an upload, press Try again, let the
+          503's refetch take `icon.upload`, and the second failure was filed and
+          drawn nowhere. The row stays for as long as an outcome does; the
+          controls inside it still follow the disclosure. */}
+      {controlsOpen || outcomes.length > 0 ? (
+        <div className="delivery-icon__controls">
+          {controlsOpen ? (
+            <>
               {canUpload ? (
                 <>
                   {/* The file input itself stays — it is the accessible control
@@ -230,7 +304,6 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
                      deletes nothing. */
                   onClick={() => {
                     if (!canRemove || readOnly) return;
-                    setSubject("remove");
                     void remove.submit(undefined);
                   }}
                 >
@@ -238,26 +311,22 @@ export function IconPanel({ projectId, projectName, icon, projectVersion, upload
                 </ActionButton>
               ) : null}
               {hint ? <p className="support" role="status">{hint}</p> : null}
-              {/* The retry follows the write that was *started*, and that
-                  write's own live authority — not whichever one happens to be
-                  holding an error, which is the thing pressing Try again
-                  clears. */}
-              <WriteNotice
-                error={error instanceof ApiError ? error : null}
-                onRetry={
-                  subject === "upload"
-                    ? upload.canRetry ? upload.retry : undefined
-                    : subject === "remove"
-                      ? remove.canRetry ? remove.retry : undefined
-                      : undefined
-                }
-                pending={upload.pending || remove.pending}
-                readOnly={readOnly}
-              />
-            </div>
+            </>
           ) : null}
-        </>
-      )}
+          {/* Each outcome keeps its own sentence and its own retry. The
+              message used to come from `upload.error ?? remove.error` while
+              the retry came from the write that was started, so the two
+              disagreed: a failed upload followed by a failed delete showed
+              the upload's sentence over the delete's Try again. A retry is a
+              write: `readOnly` keeps the sentence and drops the control, and
+              each entry's own live authority does the same. */}
+          <WriteNoticeList
+            outcomes={outcomes}
+            pending={upload.pending || remove.pending}
+            readOnly={readOnly}
+          />
+        </div>
+      ) : null}
     </div>
   );
 }

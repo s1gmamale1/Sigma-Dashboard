@@ -457,7 +457,8 @@ describe("the version floor", () => {
         floor: useVersionFloor(guardKeys.task(12, 301)),
         other: useVersionFloor(guardKeys.task(12, 302)),
         write: useDeliveryWrite<number, { id: number }>({
-          run: async (version) => ({ data: { id: 301 }, version, replayed: false }),
+          run: async (version) => ({ data: { id: 301 }, meta: {}, version, replayed: false }),
+          identity: { key: guardKeys.task(12, 301), label: "Task 301" },
           authority: () => ({ authorized: true, eligible: null, reason: null }),
           guards: () => guardKeys.task(12, 301),
         }),

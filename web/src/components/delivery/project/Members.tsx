@@ -13,9 +13,9 @@
 import { useProjectMembers } from "../../../lib/deliveryApi";
 import { deliveryApi, guardKeys, projectReadKeys, useDeliveryWrite } from "../../../lib/deliveryApi";
 import type { ActionState, DeletedOut, MemberList, MemberOut } from "../../../lib/deliveryApi";
-import { ActionButton, useMobileReadOnly } from "../shared";
+import { ActionButton, rowLabel, useMobileReadOnly } from "../shared";
 import { AddMemberForm } from "./AddMemberForm";
-import { Panel, ScreenState, WriteNotice } from "./parts";
+import { Panel, ScreenState, WriteNoticeList } from "./parts";
 
 type Member = MemberList["items"][number];
 
@@ -23,11 +23,34 @@ export interface MembersPanelProps {
   projectId: number;
   /** `member.add` from the project record. */
   addAction: ActionState | undefined;
+  /**
+   * How a notice names this project after the screen has left it.
+   *
+   * Optional, and neutral when absent, for the same reason the shell's
+   * breadcrumb trail is: an id is not a label, but `Project 12` is at least
+   * true, and the identity this panel's writes turn on is the id either way.
+   */
+  projectName?: string;
 }
 
-export function MembersPanel({ projectId, addAction }: MembersPanelProps) {
+export function MembersPanel({ projectId, addAction, projectName }: MembersPanelProps) {
   const members = useProjectMembers(projectId);
   const readOnly = useMobileReadOnly();
+
+  /**
+   * The record these writes are about: the project whose members these are.
+   *
+   * One mounted panel serves every project — the overview renders it unkeyed,
+   * and a walk to an already-cached sibling re-renders rather than remounts it —
+   * so this is what closes the generation the previous project's notice and
+   * retry belonged to. The member rows live inside it, which is why the project
+   * is the identity and the member row is only the guard.
+   *
+   * The *name* each write reports under is the row's, though — see `rowLabel`
+   * below. "That change could not be saved · Academy Platform" is true of a
+   * removed member and says nothing about which one.
+   */
+  const identity = { key: guardKeys.project(projectId), label: projectName ?? `Project ${projectId}` };
 
   /**
    * The member row as the **latest** read holds it — looked up by id, never
@@ -51,6 +74,11 @@ export function MembersPanel({ projectId, addAction }: MembersPanelProps) {
       }),
     invalidate: () => projectReadKeys(projectId),
     projectId,
+    /* The project is the key — a role change is submitted straight from its row,
+       and nothing on this panel selects that row — but the *name* is resolved as
+       the request goes out, so a failure reported after the person has left the
+       project says which member it was about rather than only which project. */
+    identity: { key: identity.key, label: ({ member }) => rowLabel(identity.label, member.display_name) },
     authority: ({ member }) => liveActions(member.id)?.["member.update"],
     guards: ({ member }) => guardKeys.member(projectId, member.id),
     blocked: readOnly,
@@ -64,10 +92,26 @@ export function MembersPanel({ projectId, addAction }: MembersPanelProps) {
       }),
     invalidate: () => projectReadKeys(projectId),
     projectId,
+    /* Named by the member it removes, for the same reason the patch is. */
+    identity: { key: identity.key, label: (member) => rowLabel(identity.label, member.display_name) },
     authority: (member) => liveActions(member.id)?.["member.delete"],
     guards: (member) => guardKeys.member(projectId, member.id),
     blocked: readOnly,
   });
+
+  /**
+   * Every outcome this panel is still waiting on, one per member and operation.
+   *
+   * One notice about one write cannot serve a table: both hooks hold a single
+   * `error`, and both are above every row, so whichever press was made second
+   * took the first's only voice. Fail a role change for member 31, then fail a
+   * removal of member 32, and the notice showed 31's sentence — `patch` came
+   * first in the `??` expression — under a Try again that patched 31 again. Fail
+   * 31's change, start its retry and remove 32 successfully, and when 31's retry
+   * failed there was nothing on screen at all: 32 was the newest press and 32
+   * had nothing to report. See `OutstandingWrite`.
+   */
+  const outcomes = [...patch.outstanding, ...remove.outstanding].sort((a, b) => a.at - b.at);
 
   return (
     <Panel title="Members">
@@ -99,7 +143,9 @@ export function MembersPanel({ projectId, addAction }: MembersPanelProps) {
                         action={member.allowed_actions?.["member.update"]}
                         pending={patch.pending}
                         className="action action--quiet"
-                        onClick={() => void patch.submit({ member, kind: member.kind === "manager" ? "member" : "manager" })}
+                        onClick={() =>
+                          void patch.submit({ member, kind: member.kind === "manager" ? "member" : "manager" })
+                        }
                       >
                         {member.kind === "manager" ? "Make member" : "Make manager"}
                       </ActionButton>
@@ -121,26 +167,21 @@ export function MembersPanel({ projectId, addAction }: MembersPanelProps) {
       />
       {/* A retry is a write: the compact shell takes its control with every
           other one, and so does a refetch that withdraws the action behind the
-          intent being held — `canRetry` is that same authority, re-read on
-          every render. The message it explains stays either way.
+          row it would re-send — `canRetry` is that same authority, per entry and
+          re-read on every render. The message it explains stays either way.
 
-          Which write to re-send is decided by which one is *carrying* the
-          error, which is the thing a retry clears — so the notice holds the
-          pair it started with rather than re-reading this expression mid-flight.
-          Both branches are gated, not just the first. */}
-      <WriteNotice
-        error={patch.error ?? remove.error}
-        onRetry={
-          patch.error
-            ? patch.canRetry ? patch.retry : undefined
-            : remove.canRetry ? remove.retry : undefined
-        }
-        pending={patch.pending || remove.pending}
-        readOnly={readOnly}
-      />
-      {readOnly ? null : (
-        <AddMemberForm projectId={projectId} action={addAction} />
-      )}
+          One entry per member and operation, each naming its own row, so a
+          failure is never replaced by a press on another member — see
+          `WriteNoticeList`. */}
+      <WriteNoticeList outcomes={outcomes} pending={patch.pending || remove.pending} readOnly={readOnly} />
+      {/* Mounted at every width, and it decides for itself whether to draw a
+          picker. Gating it on `readOnly` here is what made a rotation past 860px
+          erase an add nobody had an answer to: the outcome is that form's own
+          hook state, the request had already settled, so there was no in-flight
+          answer left for the shell's `OutlivedWriteNotices` to carry either —
+          which is the same silence G4 was un-waived to end. Down here the form
+          renders its report and no control. */}
+      <AddMemberForm projectId={projectId} action={addAction} projectName={projectName} />
     </Panel>
   );
 }

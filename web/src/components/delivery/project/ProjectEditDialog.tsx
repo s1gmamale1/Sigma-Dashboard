@@ -15,7 +15,7 @@ import { deliveryApi, guardKeys, projectReadKeys, useDeliveryWrite, useVersionFl
 import type { ProjectDetail, ProjectOut, ProjectPatch } from "../../../lib/deliveryApi";
 import { Dialog, DraftConflict, DraftWaiting, isActionLive, useMobileReadOnly, usePinnedDraft } from "../shared";
 import type { DraftRefresh } from "../shared";
-import { WriteNotice } from "./parts";
+import { WriteNotice, WriteNoticeList } from "./parts";
 
 /** What this dialog holds: the two fields `PATCH /projects/{id}` takes here. */
 interface ProjectDraft {
@@ -78,6 +78,12 @@ export function ProjectEditDialog({ open, project, version, refresh, onClose }: 
       deliveryApi.patchProject(project.id, body, { ifMatch: draft.version, idempotencyKey: ctx.idempotencyKey }),
     invalidate: () => projectReadKeys(project.id),
     projectId: project.id,
+    /* The record this editor is editing. The workspace renders this dialog
+       without a key, so a walk to an already-cached sibling re-renders it with
+       the sibling's record rather than unmounting it — the same prop change the
+       draft above pins its fields on, and the one that has to close the
+       generation the previous project's notice and retry belonged to. */
+    identity: { key: guardKeys.project(project.id), label: project.name },
     // `project` is the live record the shell re-reads, so this is the authority
     // as the last refetch left it — a manager demoted mid-edit loses the write
     // and its retry together, not just the buttons.
@@ -109,11 +115,23 @@ export function ProjectEditDialog({ open, project, version, refresh, onClose }: 
   const blocked = patch.pending || !authorized || draft.waiting;
 
   return (
+    <>
     <Dialog
       open={open}
       title="Edit project"
       busy={patch.pending}
-      onClose={() => { if (!patch.pending) { patch.reset(); onClose(); } }}
+      /* Closing is not an answer to the save.
+       *
+       * This used to `patch.reset()` first, which dropped the outstanding
+       * outcome along with the error — so Escape or the backdrop, the only two
+       * dismissals this dialog has, erased a failure the panel notice below was
+       * built to carry. A 5xx leaves the outcome *unknown*: the PATCH may well
+       * have landed, and the person who pressed it had been told nothing. The
+       * identity does not move when the dialog closes (same project), so the
+       * hook does not route the answer to the shell either; the sentence had
+       * nowhere left to go. Nothing is in flight here — the handler refuses
+       * while `pending` — so there is no generation that needs closing. */
+      onClose={() => { if (!patch.pending) onClose(); }}
       footer={
         <>
           <button
@@ -178,12 +196,34 @@ export function ProjectEditDialog({ open, project, version, refresh, onClose }: 
           pending={patch.pending}
           readOnly={readOnly}
         />
+        {/* The notice's own half of the identity change. The hook drops its
+            `error` when the workspace re-renders this unkeyed dialog on a cached
+            sibling, but the held message-and-callback pair is this component's
+            state and no caller can reach it — so a Try again *in flight* on
+            project 41 carried 41's sentence, and a button that re-sends 41's
+            `PATCH` under 41's key, into 42's editor. */}
         <WriteNotice
           error={patch.error}
           onRetry={patch.canRetry ? patch.retry : undefined}
           pending={patch.pending}
+          identity={`project:${project.id}`}
         />
       </form>
     </Dialog>
+    {/* Where the patch's outcome lives once this dialog has closed on its own.
+        The workspace keeps this component mounted and drives `open`, closing
+        it on the compact breakpoint and on a refetch that withdraws
+        `project.update` — the one a failed save's own refetch is most likely
+        to bring back. Closing leaves the hook's identity unchanged (same
+        project), so the failure is not routed to the shell's outlived notice
+        either; it was filed and drawn nowhere. The shared panel list, always
+        mounted and out of flow while empty, carries it while the dialog is
+        not actually on screen. */}
+    <WriteNoticeList
+      outcomes={open ? [] : patch.outstanding}
+      pending={patch.pending}
+      readOnly={readOnly}
+    />
+    </>
   );
 }

@@ -1,0 +1,391 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>W6 Documents tab — mockup (MOCKED)</title>
+<link rel="stylesheet" href="documents.css" />
+</head>
+<body>
+<div class="page">
+
+  <p class="mock-note">
+    <strong>MOCKED.</strong> Static HTML and CSS, no build step and no network. Every title,
+    filename, digest, person, count and timestamp below is fake placeholder data. Nothing here is
+    built: it is the template for the W6 Documents tab, drawn against
+    <code>docs/plans/w6-documents.md</code> §5.1–§5.8 and §11.
+  </p>
+
+  <p>
+    <button type="button" class="action action--quiet" id="theme">Switch theme</button>
+  </p>
+
+  <!-- ====================================================================
+       1440 — the Documents tab, list
+       ==================================================================== -->
+  <section class="mock-frame">
+    <p class="mock-frame__label">Documents — list · 1440 · manager authority</p>
+    <div class="shell">
+
+      <div class="topbar">
+        <span class="brand"><span class="brand__orb" aria-hidden="true"></span> Sigma</span>
+        <p class="crumbs">Projects / Academy Platform / Documents</p>
+      </div>
+
+      <div class="identity">
+        <h1>Academy Platform</h1>
+        <p>
+          <span>academy-platform</span>
+          <span class="chip chip--ok">Active</span>
+          <span>6 members</span>
+          <span>Manager: Anna Karimova</span>
+        </p>
+      </div>
+
+      <nav class="tabs" aria-label="Project sections">
+        <a href="#">Overview</a>
+        <a href="#">Work</a>
+        <a href="#">Milestones</a>
+        <a href="#" aria-current="page">Documents</a>
+        <a href="#">Activity</a>
+      </nav>
+
+      <section class="card">
+        <header class="card__head">
+          <h2 class="card__title">Documents</h2>
+          <p class="support">8 documents · 10 revisions · 2 decisions recorded</p>
+          <div class="card__actions">
+            <!-- Rendered only from allowed_actions: document.create (eligible null,
+                 because the bytes are the body) and documents.export. -->
+            <button type="button" class="action">New document</button>
+            <button type="button" class="action action--quiet">Export all (ZIP)</button>
+          </div>
+        </header>
+
+        <div class="filters">
+          <label for="order">Order</label>
+          <select class="field" id="order">
+            <option>Recently updated</option>
+            <option>Title</option>
+            <option>Created</option>
+          </select>
+          <label><input type="checkbox" /> Include archived</label>
+          <span class="support">Showing 1–8 of 8</span>
+        </div>
+
+        <div class="table-scroll">
+        <table class="docs">
+          <thead>
+            <tr>
+              <th scope="col">Document</th>
+              <th scope="col">Latest revision</th>
+              <th scope="col">Revisions</th>
+              <th scope="col">Approval</th>
+              <th scope="col" class="hide-narrow">Updated</th>
+              <th scope="col" class="hide-narrow">Added by</th>
+              <th scope="col">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>
+                <span class="title-cell">
+                  <a href="#record">Statement of work</a>
+                  <!-- D8: original_filename is escaped text, never a link target. -->
+                  <span class="filename">sow-v3.pdf · application/pdf · 1.2 MB</span>
+                </span>
+              </td>
+              <td class="num">r3 of 3</td>
+              <td class="num">3 revisions · 2 decided</td>
+              <td><span class="chip">Awaiting decision</span></td>
+              <td class="num hide-narrow">29 Dec 2026, 04:12</td>
+              <td class="hide-narrow">Anna Karimova</td>
+              <td>
+                <div class="row-actions">
+                  <button type="button" class="action action--quiet">Download r3</button>
+                  <button type="button" class="action action--quiet">Export</button>
+                </div>
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <span class="title-cell">
+                  <a href="#record">Attendance policy</a>
+                  <span class="filename">attendance-policy.md · text/markdown · 8.4 kB</span>
+                </span>
+              </td>
+              <td class="num">r2 of 2</td>
+              <td class="num">2 revisions · 1 decided</td>
+              <td><span class="chip chip--ok">Approved · r2</span></td>
+              <td class="num hide-narrow">28 Dec 2026, 18:40</td>
+              <td class="hide-narrow">Davron Saidov</td>
+              <td>
+                <div class="row-actions">
+                  <button type="button" class="action action--quiet">Download r2</button>
+                  <button type="button" class="action action--quiet">Export</button>
+                </div>
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <span class="title-cell">
+                  <a href="#record">Parent portal wireframes</a>
+                  <span class="filename">wireframes.png · image/png · 420 kB</span>
+                </span>
+              </td>
+              <td class="num">r1 of 1</td>
+              <td class="num">1 revision · 1 decided</td>
+              <td><span class="chip chip--bad">Rejected · r1</span></td>
+              <td class="num hide-narrow">24 Dec 2026, 09:05</td>
+              <td class="hide-narrow">Anna Karimova</td>
+              <td>
+                <div class="row-actions">
+                  <button type="button" class="action action--quiet">Download r1</button>
+                  <button type="button" class="action action--quiet">Export</button>
+                </div>
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <span class="title-cell">
+                  <a href="#record">Legacy import notes</a>
+                  <span class="filename">import-notes.txt · text/plain · 2.1 kB</span>
+                </span>
+              </td>
+              <td class="num">r1 of 1</td>
+              <td class="num">1 revision · 0 decided</td>
+              <td>
+                <span class="chip">Awaiting decision</span>
+                <span class="chip chip--open">Archived</span>
+              </td>
+              <td class="num hide-narrow">12 Dec 2026, 11:30</td>
+              <td class="hide-narrow">Davron Saidov</td>
+              <td>
+                <div class="row-actions">
+                  <button type="button" class="action action--quiet">Download r1</button>
+                  <!-- Every other write on an archived document is 409
+                       DOCUMENT_ARCHIVED, so only unarchive is offered. -->
+                  <button type="button" class="action action--quiet">Unarchive</button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+        </div>
+      </section>
+
+    </div>
+  </section>
+
+  <!-- ====================================================================
+       1440 — one document's record, newest revision first
+       ==================================================================== -->
+  <section class="mock-frame" id="record">
+    <p class="mock-frame__label">Document record — revision history · 1440 · manager authority</p>
+    <div class="shell">
+
+      <div class="topbar">
+        <span class="brand"><span class="brand__orb" aria-hidden="true"></span> Sigma</span>
+        <p class="crumbs">Projects / Academy Platform / Documents / Statement of work</p>
+      </div>
+
+      <section class="card">
+        <header class="card__head">
+          <h2 class="card__title">Statement of work</h2>
+          <span class="chip">Awaiting decision</span>
+          <div class="card__actions">
+            <button type="button" class="action">Upload new revision</button>
+            <button type="button" class="action action--quiet">Export document (ZIP)</button>
+            <button type="button" class="action action--quiet">Archive</button>
+          </div>
+        </header>
+
+        <dl class="facts">
+          <div><dt>Version</dt><dd>7</dd></div>
+          <div><dt>Revisions</dt><dd>3</dd></div>
+          <div><dt>Decisions recorded</dt><dd>2 of 3 revisions</dd></div>
+          <div><dt>Latest revision</dt><dd>r3 of 3</dd></div>
+          <div><dt>Added by</dt><dd>Anna Karimova · 14 Sep 2026</dd></div>
+          <div><dt>Last changed</dt><dd>29 Dec 2026, 04:12</dd></div>
+        </dl>
+
+        <h3 class="support" id="history-head">Revision history — newest first</h3>
+        <ul class="history" aria-labelledby="history-head">
+
+          <li class="revision revision--restored">
+            <div class="revision__head">
+              <span class="revision__no">r3</span>
+              <span class="chip chip--ok">Latest</span>
+              <span class="chip">Awaiting decision</span>
+              <span class="chip">Restored from r1</span>
+            </div>
+            <p class="revision__meta">
+              <span>application/pdf</span>
+              <span>1,210,112 bytes</span>
+              <span>sow-v3.pdf</span>
+              <span>Anna Karimova</span>
+              <span>29 Dec 2026, 04:12</span>
+            </p>
+            <p class="revision__note">Reverted to the signed December draft after the scope review.</p>
+            <p class="revision__sha">sha256 3f1c9a77b0e4d2518ac6f0b39d7e1142cc84ab5590df66a21e73b0c4d9f8e501</p>
+            <div class="revision__actions">
+              <button type="button" class="action action--quiet">Download</button>
+              <button type="button" class="action">Approve</button>
+              <button type="button" class="action action--quiet">Reject</button>
+            </div>
+          </li>
+
+          <li class="revision">
+            <div class="revision__head">
+              <span class="revision__no">r2</span>
+              <span class="chip chip--bad">Rejected</span>
+            </div>
+            <p class="revision__meta">
+              <span>application/pdf</span>
+              <span>1,180,004 bytes</span>
+              <span>sow-v2.pdf</span>
+              <span>Davron Saidov</span>
+              <span>22 Dec 2026, 09:30</span>
+            </p>
+            <p class="revision__note">Payment milestones did not match the signed annex.</p>
+            <p class="support">
+              Rejected by Anna Karimova, 23 Dec 2026, 10:02 — “Annex C still lists the old milestone
+              dates.”
+            </p>
+            <p class="revision__sha">sha256 8b2104ef55cc7390a16e0b2d4477aa91cf3e60d8b215749ac0f3e6d41b88a277</p>
+            <div class="revision__actions">
+              <button type="button" class="action action--quiet">Download</button>
+              <!-- revision.approve / .reject publish REVISION_NOT_LATEST and
+                   REVISION_ALREADY_DECIDED here, so neither control renders. -->
+              <button type="button" class="action action--quiet">Restore this revision</button>
+            </div>
+          </li>
+
+          <li class="revision">
+            <div class="revision__head">
+              <span class="revision__no">r1</span>
+              <span class="chip chip--ok">Approved</span>
+            </div>
+            <p class="revision__meta">
+              <span>application/pdf</span>
+              <span>1,210,112 bytes</span>
+              <span>sow-v1.pdf</span>
+              <span>Anna Karimova</span>
+              <span>14 Sep 2026, 08:12</span>
+            </p>
+            <p class="revision__note">Initial signed statement of work.</p>
+            <p class="support">Approved by Davron Saidov, 15 Sep 2026, 11:20 — no note.</p>
+            <p class="revision__sha">sha256 3f1c9a77b0e4d2518ac6f0b39d7e1142cc84ab5590df66a21e73b0c4d9f8e501</p>
+            <div class="revision__actions">
+              <button type="button" class="action action--quiet">Download</button>
+              <button type="button" class="action action--quiet">Restore this revision</button>
+            </div>
+          </li>
+
+        </ul>
+      </section>
+
+    </div>
+  </section>
+
+  <!-- ====================================================================
+       390 — read-only mobile (D10)
+       ==================================================================== -->
+  <section class="mock-frame mock-frame--narrow">
+    <p class="mock-frame__label">Documents — 390 · read-only (D10): single download only</p>
+    <div class="shell">
+      <div class="topbar">
+        <span class="brand"><span class="brand__orb" aria-hidden="true"></span> Sigma</span>
+      </div>
+      <nav class="tabs" aria-label="Project sections (compact)">
+        <a href="#">Work</a>
+        <a href="#" aria-current="page">Documents</a>
+        <a href="#">Activity</a>
+      </nav>
+      <section class="card">
+        <header class="card__head">
+          <h2 class="card__title">Documents</h2>
+          <p class="support">8 documents · read-only on this screen</p>
+        </header>
+        <table class="docs">
+          <tbody>
+            <tr>
+              <td>
+                <span class="title-cell">
+                  <a href="#">Statement of work</a>
+                  <span class="filename">sow-v3.pdf · r3 of 3 · 1.2 MB</span>
+                </span>
+                <p><span class="chip">Awaiting decision</span></p>
+                <div class="row-actions">
+                  <button type="button" class="action action--quiet">Download r3</button>
+                </div>
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <span class="title-cell">
+                  <a href="#">Attendance policy</a>
+                  <span class="filename">attendance-policy.md · r2 of 2 · 8.4 kB</span>
+                </span>
+                <p><span class="chip chip--ok">Approved · r2</span></p>
+                <div class="row-actions">
+                  <button type="button" class="action action--quiet">Download r2</button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+        <p class="support">
+          Upload, approve, reject, restore, archive and export are not available on a small screen.
+          Open the project on a wider screen to make changes.
+        </p>
+      </section>
+    </div>
+  </section>
+
+  <!-- ====================================================================
+       States
+       ==================================================================== -->
+  <section class="mock-frame">
+    <p class="mock-frame__label">States — a refusal always says which limit or rule it was</p>
+    <div class="shell">
+      <section class="card">
+        <header class="card__head"><h2 class="card__title">Refusals</h2></header>
+
+        <div class="notice" role="status">
+          <p class="notice__message">That file is larger than this document type accepts, so nothing was uploaded.</p>
+          <p class="support">413 DOCUMENT_TOO_LARGE — the limit for this type is 1,048,576 bytes (1 MiB).</p>
+        </div>
+        <p></p>
+        <div class="notice" role="status">
+          <p class="notice__message">This file carries active content, so it was not stored.</p>
+          <p class="support">422 DOCUMENT_REJECTED · PDF_ACTIVE_CONTENT — found /JavaScript.</p>
+        </div>
+        <p></p>
+        <div class="notice" role="status">
+          <p class="notice__message">Approvals need a signed-in browser session.</p>
+          <p class="support">403 APPROVAL_REQUIRES_HUMAN_SESSION — a token cannot approve a revision.</p>
+        </div>
+        <p></p>
+        <div class="notice" role="status">
+          <p class="notice__message">This record changed while you were working on it, so nothing was saved.</p>
+          <p class="support">412 VERSION_CONFLICT — the record is now at version 8. The screen has been reloaded with it.</p>
+        </div>
+
+        <h3 class="support">Empty</h3>
+        <p class="support">No documents on this project.</p>
+      </section>
+    </div>
+  </section>
+
+</div>
+
+<script>
+  /* The four-line theme switch the other mockups use. No other JavaScript. */
+  document.getElementById("theme").addEventListener("click", function () {
+    var root = document.documentElement;
+    root.dataset.theme = root.dataset.theme === "dark" ? "light" : "dark";
+  });
+</script>
+</body>
+</html>

@@ -7,8 +7,10 @@
  * not-found *without asking the server*, and passes the number down through the
  * outlet. A screen that takes the number cannot send `/projects/NaN`.
  *
- * There is no Documents tab: the documents API does not exist in this build, and
- * a dimmed tab that cannot be opened is a promise this build cannot keep.
+ * The Documents tab is here but lives behind `React.lazy` (`router.tsx`), so its
+ * screens, dialogs and §11 copy table are not in the chunk the app boots from.
+ * Its route element is the only tab element the shell does not import directly,
+ * which is the whole point of the split.
  */
 import { useState } from "react";
 import { NavLink, Outlet, useOutletContext, useParams } from "react-router-dom";
@@ -16,7 +18,16 @@ import { NavLink, Outlet, useOutletContext, useParams } from "react-router-dom";
 import NotFoundPage from "../../../routes/NotFoundPage";
 import { useCrumbTitle } from "../../../app/crumbTitles";
 import { parseRecordId, useProject } from "../../../lib/deliveryApi";
-import { ActionButton, countLabel, draftRefresh, isActionLive, useCloseWhenReadOnly, useMobileReadOnly } from "../shared";
+import {
+  ActionButton,
+  countLabel,
+  draftRefresh,
+  isActionLive,
+  readAnswered,
+  useClearWhenWithdrawn,
+  useCloseWhenReadOnly,
+  useMobileReadOnly,
+} from "../shared";
 import { IconPanel } from "./IconPanel";
 import { ProjectEditDialog } from "./ProjectEditDialog";
 import "./project.css";
@@ -56,11 +67,12 @@ const WORKSPACE_TABS = [
   { to: ".", end: true, label: "Overview" },
   { to: "work", end: false, label: "Work" },
   { to: "milestones", end: false, label: "Milestones" },
+  { to: "documents", end: false, label: "Documents" },
   { to: "activity", end: false, label: "Activity" },
 ] as const;
 
 /**
- * The shell every project tab renders inside — identity header, the four-tab
+ * The shell every project tab renders inside — identity header, the five-tab
  * sub-nav, and the outlet.
  */
 export function ProjectWorkspace() {
@@ -70,6 +82,33 @@ export function ProjectWorkspace() {
   const mobileReadOnly = useMobileReadOnly();
   const [editing, setEditing] = useState(false);
   useCloseWhenReadOnly(mobileReadOnly, () => setEditing(false));
+  /**
+   * And the flag goes with `project.update`.
+   *
+   * The dialog's `open` below already closes it when a refetch demotes the
+   * visitor — the *render* only. `editing` stayed `true`, so the next read to
+   * answer with the action back (a retried read, a tab return, the refetch a
+   * failed save's own Try again sets off) put the editor on screen again, draft
+   * and all, for an edit nobody re-asked for. `ProjectEditDialog` keeps its own
+   * always-mounted notice, so the save's outcome is not lost by closing. See
+   * `useClearWhenWithdrawn`.
+   *
+   * A record the read has not produced is **not** a withdrawal: this shell is
+   * one component for every `/projects/:projectId`, so a walk to a sibling is a
+   * param change with the next read in flight, and there is no `project.update`
+   * on it to be live until it answers.
+   *
+   * A record the server **refused** is a different answer, not a missing one.
+   * The page below is the generic not-found — a refused project is
+   * indistinguishable from a missing one by contract — and `editing` outlived
+   * it, so a later authorized read (this screen's own retry, a tab return) put
+   * the editor back over a project the visitor had just been told was not
+   * there. `readAnswered` reads the burial `project.data === undefined` hides.
+   */
+  useClearWhenWithdrawn(
+    !editing || !readAnswered(project) || isActionLive(project.data?.allowed_actions?.["project.update"]),
+    () => setEditing(false),
+  );
   // The trail says "Academy Platform", not "12". Published while this shell is
   // mounted and dropped with it, so no name outlives the record it came from.
   useCrumbTitle(projectId === null ? null : `/projects/${projectId}`, project.data?.name);

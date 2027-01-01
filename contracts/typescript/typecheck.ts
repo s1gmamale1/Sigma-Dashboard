@@ -16,6 +16,9 @@ import {
   type ApiData,
   type ApiJsonMethod,
   type ApiMethod,
+  type ApiMultipartMethod,
+  type ApiMultipartPostRoute,
+  type ApiMultipartPutRoute,
   type ApiPathParams,
   type ApiQueryParams,
   type ApiRequestBody,
@@ -103,6 +106,30 @@ export async function binary() {
   };
 }
 
+const DOCUMENTS_ROUTE = "/api/v1/platform/projects/{project_id}/documents";
+const REVISIONS_ROUTE =
+  "/api/v1/platform/projects/{project_id}/documents/{document_id}/revisions";
+
+export async function multipart() {
+  const bytes = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
+  // A create: `title` is a required text part, so `fields` is required with it.
+  const created = await client.postMultipart(DOCUMENTS_ROUTE, {
+    params: { project_id: 7 },
+    fields: { title: "Statement of work", note: "first draft" },
+    file: { data: bytes, filename: "sow.pdf", contentType: "application/pdf" },
+  });
+  // Still the JSON envelope, so `data` is typed from the snapshot.
+  const revisionNo: number = created.data.document.latest_revision_no;
+
+  // A revision upload: every text part is optional, so `fields` may be omitted whole.
+  const replaced = await client.putMultipart(REVISIONS_ROUTE, {
+    params: { project_id: 7, document_id: 3 },
+    file: { data: bytes, filename: "sow.pdf", contentType: "application/pdf" },
+    ifMatch: 4,
+  });
+  return { revisionNo, version: replaced.data.document.version };
+}
+
 // --- The mistakes must not compile. ------------------------------------------------
 
 export async function mistakes() {
@@ -186,6 +213,57 @@ export async function mistakes() {
     body: { icon: "data:image/png;base64,..." },
   });
 
+  // --- Multipart routes are not `putBinary` routes (I4) ---
+  //
+  // This call used to compile, and was the review's finding: the revision upload is
+  // `multipart/form-data`, so `putBinary` would have sent the bare buffer under a
+  // hand-written header with no `boundary` — a request no server can parse.
+
+  // @ts-expect-error — `putBinary` takes raw bytes; this route takes parts.
+  await client.putBinary(REVISIONS_ROUTE, {
+    params: { project_id: 1, document_id: 2 },
+    body: new Uint8Array(),
+  });
+
+  await client.putBinary("/api/v1/platform/projects/{project_id}/icon", {
+    params: { project_id: 1 },
+    body: new Uint8Array(),
+    // @ts-expect-error — and `multipart/form-data` is not one of a raw upload's types.
+    contentType: "multipart/form-data",
+  });
+
+  // @ts-expect-error — `postMultipart` refuses a route whose POST takes JSON.
+  await client.postMultipart("/api/v1/platform/projects", {
+    file: { data: new Uint8Array(), filename: "x", contentType: "text/plain" },
+  });
+
+  // @ts-expect-error — `putMultipart` refuses a route whose PUT takes raw bytes.
+  await client.putMultipart("/api/v1/platform/projects/{project_id}/icon", {
+    params: { project_id: 1 },
+    file: { data: new Uint8Array(), filename: "x", contentType: "image/png" },
+  });
+
+  await client.postMultipart(DOCUMENTS_ROUTE, {
+    params: { project_id: 1 },
+    // @ts-expect-error — `title` is a required text part of a document create. The
+    // directive sits on the property, not on the call: it suppresses only the next line.
+    fields: { note: "no title" },
+    file: { data: new Uint8Array(), filename: "x", contentType: "text/plain" },
+  });
+
+  // @ts-expect-error — the file part is required: an upload with no file is not one.
+  await client.postMultipart(DOCUMENTS_ROUTE, {
+    params: { project_id: 1 },
+    fields: { title: "No file" },
+  });
+
+  await client.putMultipart(REVISIONS_ROUTE, {
+    params: { project_id: 1, document_id: 2 },
+    // @ts-expect-error — an invented text part is not in the declared body.
+    fields: { summary: "not a declared part" },
+    file: { data: new Uint8Array(), filename: "x", contentType: "text/plain" },
+  });
+
   // --- The JSON methods must refuse the binary operations (the reciprocal rule) ---
   //
   // Dedicated binary helpers are only half the guarantee. Both calls below used to
@@ -235,4 +313,16 @@ export const assertions = {
   // `delete` is still in it. These two lines are what keep the exclusion precise.
   iconJsonMethods: "delete" satisfies ApiJsonMethod<IconRoute>,
   iconBinaryMethods: ["get", "put"] satisfies ApiBinaryMethod<IconRoute>[],
+  // The multipart unions hold exactly the two document uploads, and the revision upload
+  // is *not* in the raw-byte upload union — which is finding I4 stated as a type.
+  multipartPost: DOCUMENTS_ROUTE satisfies ApiMultipartPostRoute,
+  multipartPut: REVISIONS_ROUTE satisfies ApiMultipartPutRoute,
+  multipartMethods: ["put"] satisfies ApiMultipartMethod<typeof REVISIONS_ROUTE>[],
+  // The icon route has no multipart operation at all, so its multipart method set is
+  // empty — `never[]`, which only `[]` satisfies.
+  iconHasNoMultipart: [] satisfies ApiMultipartMethod<IconRoute>[],
+  // @ts-expect-error — and the exclusion stated directly: a multipart upload is not a
+  // raw-byte one. If `ApiBinaryUploadRoute` ever readmitted it, this line would compile
+  // and the assertion would fail.
+  revisionIsNotARawUpload: REVISIONS_ROUTE satisfies ApiBinaryUploadRoute,
 };

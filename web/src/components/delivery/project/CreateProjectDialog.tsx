@@ -14,7 +14,7 @@ import { useNavigate } from "react-router-dom";
 import { deliveryApi, deliveryKeys, useDeliveryWrite } from "../../../lib/deliveryApi";
 import type { ActionState, ProjectCreate, ProjectOut } from "../../../lib/deliveryApi";
 import { Dialog, isActionLive, useMobileReadOnly } from "../shared";
-import { WriteNotice } from "./parts";
+import { WriteNotice, WriteNoticeList } from "./parts";
 
 export interface CreateProjectDialogProps {
   open: boolean;
@@ -41,6 +41,10 @@ export function CreateProjectDialog({ open, action, onClose }: CreateProjectDial
     // The create response carries no `allowed_actions`, so the list is re-read
     // rather than patched from it.
     invalidate: () => [deliveryKeys.projects()],
+    /* The portfolio itself: a create has no row yet, and there is no second
+       collection this dialog could be re-pointed at, so this identity never
+       changes — which is the honest answer rather than a missing one. */
+    identity: { key: deliveryKeys.projects(), label: "New project" },
     // `project.create` from the live list read the portfolio re-reads on every
     // render: the create and its retry are refused the moment the server stops
     // offering it, not only when the portfolio gets round to closing this.
@@ -71,15 +75,27 @@ export function CreateProjectDialog({ open, action, onClose }: CreateProjectDial
   };
 
   return (
+    <>
     <Dialog
       open={open}
       title="New project"
       description="The short name appears in links and cannot be changed later."
       busy={create.pending}
-      onClose={() => { if (!create.pending) { create.reset(); onClose(); } }}
+      /* Cancel and Escape close the dialog; they do not answer the create.
+       *
+       * Both used to `create.reset()` first, which dropped the outstanding
+       * outcome with the error — so a create that failed and was then cancelled
+       * said nothing anywhere, while the same create closed by the compact
+       * breakpoint or by a withdrawn `project.create` reported on the panel
+       * notice below. A 5xx leaves the outcome unknown, and an unknown create
+       * is the one answer a person most needs: the project may exist. The
+       * fields are kept too — they always were, since nothing clears them short
+       * of a create that landed — so re-opening shows the same draft under the
+       * same explanation. */
+      onClose={() => { if (!create.pending) onClose(); }}
       footer={
         <>
-          <button type="button" className="action action--quiet" aria-disabled={create.pending ? true : undefined} onClick={() => { if (!create.pending) { create.reset(); onClose(); } }}>
+          <button type="button" className="action action--quiet" aria-disabled={create.pending ? true : undefined} onClick={() => { if (!create.pending) onClose(); }}>
             Cancel
           </button>
           <button type="button" className="action" aria-disabled={create.pending ? true : undefined} onClick={submit}>
@@ -124,5 +140,20 @@ export function CreateProjectDialog({ open, action, onClose }: CreateProjectDial
         />
       </form>
     </Dialog>
+    {/* Where the create's outcome lives once this dialog has closed on its
+        own. The portfolio keeps this component mounted and drives `open`, and
+        it closes the dialog on things that are not the person reading the
+        sentence — the compact breakpoint, and a refetch that withdraws
+        `project.create`, which a failed create's own refetch is the one most
+        likely to bring back. The hook is this component's, so only this
+        component can hand the failure to a notice that is still drawn: the
+        shared panel list, always mounted and out of flow while empty, with
+        the outcomes only while the dialog is not actually on screen. */}
+    <WriteNoticeList
+      outcomes={open ? [] : create.outstanding}
+      pending={create.pending}
+      readOnly={readOnly}
+    />
+    </>
   );
 }

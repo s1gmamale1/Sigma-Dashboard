@@ -13,6 +13,9 @@ from sqlalchemy.orm import Session
 
 from ...models import (
     AuditLog,
+    DeliveryDocument,
+    DeliveryDocumentApproval,
+    DeliveryDocumentRevision,
     DeliveryProject,
     DeliveryProjectIcon,
     DeliveryProjectMember,
@@ -51,6 +54,28 @@ _HISTORY_REFERENCES = (
         "delivery_project_icon.uploaded_by_user_id",
         DeliveryProjectIcon,
         DeliveryProjectIcon.uploaded_by_user_id,
+    ),
+    # W6 §3.6. Document custody is history: who put a file here, who put each
+    # revision here and who decided it. `ON DELETE RESTRICT` covers PostgreSQL and
+    # nothing at all on SQLite (`models.py` — SQLite enforces no FKs here), so
+    # without these three entries SQLite user-deletion protection for document
+    # history does not exist. `cleanup_user_delivery_rows` is deliberately *not*
+    # extended: none of this is a membership, a replayable key or a nullable
+    # attribution, and nulling any of it would be the erasure RESTRICT prevents.
+    (
+        "delivery_document.created_by_user_id",
+        DeliveryDocument,
+        DeliveryDocument.created_by_user_id,
+    ),
+    (
+        "delivery_document_revision.created_by_user_id",
+        DeliveryDocumentRevision,
+        DeliveryDocumentRevision.created_by_user_id,
+    ),
+    (
+        "delivery_document_approval.actor_user_id",
+        DeliveryDocumentApproval,
+        DeliveryDocumentApproval.actor_user_id,
     ),
 )
 

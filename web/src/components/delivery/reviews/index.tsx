@@ -48,9 +48,18 @@ import {
   isActionLive,
   Pagination,
   ReopenDialog,
+  readAnswered,
+  useClearWhenWithdrawn,
   useCompactShell,
   useLastValidPage,
+  useRetryControl,
 } from "../shared";
+/* The shared outcome list rather than a second implementation: this queue's
+   decisions need exactly what every project panel needs — one entry per row,
+   each naming its own task and re-sending its own request. See
+   `WriteNoticeList`; `.delivery-notice` is `project.css`'s, which is in the
+   same bundle (the projects routes are not lazy). */
+import { WriteNoticeList } from "../project/parts";
 import "./reviews.css";
 
 const PAGE_SIZE = 50;
@@ -123,11 +132,39 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
   const projects = useProjectFilterOptions(data);
   const projectOptions = projects.options;
 
+  /**
+   * May the screen choose a review for the person?
+   *
+   * `true` while nothing has been taken from them: before the first page, after
+   * a filter or a page change, and after a decision of their own drained the row
+   * they were reading. `false` once a selection was **withdrawn** — see
+   * `decided` and the clear below.
+   */
+  const [offerFirst, setOfferFirst] = useState(true);
+  /**
+   * Which rows left the queue because *this* visitor finished with them.
+   *
+   * A row leaves on an accept or a reopen, and falling to the next review there
+   * is the queue-working flow the panel was built for. It also leaves when the
+   * actor's authority over its project is withdrawn — `/reviews` returns only
+   * tasks in projects where the caller resolves to admin or manager
+   * (docs/authz-matrix.md), so a demotion takes every one of that project's rows
+   * out — and that is the opposite case: nothing was finished, something was
+   * removed, and selecting another project's review for them puts an Accept they
+   * never asked for under their cursor. Raphael's live check watched the panel
+   * walk from one task to the next on a demotion.
+   *
+   * A ref rather than state: it is read and emptied in the same breath as the
+   * selection it explains, and it must not be a render of its own.
+   */
+  const decided = useRef<Set<number>>(new Set());
+
   /** A filter change starts again: page 3 of the old filter is not page 3 of the new one. */
   const refilter = (apply: () => void) => {
     apply();
     setOffset(0);
     setSelectedTaskId(null);
+    setOfferFirst(true);
   };
 
   /**
@@ -143,10 +180,36 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
    */
   const firstTaskId = items.length > 0 ? items[0].task.id : null;
   const hasSelection = selectedTaskId !== null && items.some((item) => item.task.id === selectedTaskId);
+  /**
+   * A selection the queue stopped holding, and whether it was taken or finished.
+   *
+   * Decided during the render that first sees the row gone — React's documented
+   * "adjust state while rendering" — so the panel never commits a row nobody
+   * selected.
+   *
+   * The gate is "the server answered with a **list**", which is narrower than
+   * `readAnswered` on purpose, and the two differ in exactly the case that
+   * matters. `items` is empty before the first reply and between two filters,
+   * where nothing left anything. It is also empty when the read was **refused**:
+   * `readAnswered` counts that as an answer, rightly — the records are buried
+   * and the queue says it is unavailable — but a burial is not a row leaving a
+   * list, and holding the panel empty across it would mean a visitor whose
+   * refused read later recovered found no review selected and no reason why.
+   * A refusal is already answered one line down, where it closes the dialog.
+   */
+  if (data !== undefined && selectedTaskId !== null && !hasSelection) {
+    const finished = decided.current.delete(selectedTaskId);
+    setSelectedTaskId(null);
+    /* Withdrawn, not finished: the panel empties and stays empty until the
+       person picks a review themselves. Choosing one for them is what put
+       another project's Accept in front of somebody who had just had this
+       project's taken away. */
+    if (!finished) setOfferFirst(false);
+  }
   useEffect(() => {
-    if (compact || firstTaskId === null || hasSelection) return;
+    if (compact || firstTaskId === null || hasSelection || !offerFirst) return;
     setSelectedTaskId(firstTaskId);
-  }, [compact, firstTaskId, hasSelection]);
+  }, [compact, firstTaskId, hasSelection, offerFirst]);
 
   const byTaskId = (taskId: number | null) =>
     taskId === null ? null : items.find((item) => item.task.id === taskId) ?? null;
@@ -174,6 +237,58 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
   };
   const accepting = decidable(acceptingTaskId, "task.accept");
   const reopening = decidable(reopeningTaskId, "task.reopen");
+  /**
+   * Is each decision dialog actually on screen? The same expression it is drawn
+   * with, named once so the panel notice below cannot drift from it — and not
+   * the selection (`acceptingTaskId`), which outlives the dialog when a refetch
+   * withdraws the decision. No read-only gate here: this screen is usable on a
+   * phone (see the header), so the dialog is drawn wherever the row is live.
+   */
+  const acceptOpen = accepting !== null;
+  const reopenOpen = reopening !== null;
+  /**
+   * And the selection goes with the decision it was for.
+   *
+   * `decidable` closes the dialog whenever the queue stops offering that
+   * decision on that row — the *render* only. `acceptingTaskId` stayed pointing
+   * at the task, so the next read to answer with `task.accept` back on it put
+   * the confirmation on screen again, note and all, for a decision nobody
+   * re-asked for: a refused accept refetches the queue, and the row coming back
+   * with its action restored is exactly what that refetch may answer. The
+   * outcome survives the clear — an absent key member is read as *unchanged* —
+   * so the notice below keeps the sentence under the task's own name. See
+   * `useClearWhenWithdrawn`.
+   *
+   * A queue read that has not answered is **not** a withdrawal — `items` is
+   * empty before the first reply and between two filters, and an empty queue
+   * has no row's `allowed_actions` to be live. A queue the server **refused**
+   * has answered: the rows are buried, the screen says so, and a later
+   * authorized read would otherwise put the confirmation back over them. See
+   * `readAnswered`, which is that distinction named.
+   */
+  const queueAnswered = readAnswered(reviews);
+  useClearWhenWithdrawn(
+    acceptingTaskId === null || !queueAnswered || accepting !== null,
+    () => setAcceptingTaskId(null),
+  );
+  useClearWhenWithdrawn(
+    reopeningTaskId === null || !queueAnswered || reopening !== null,
+    () => setReopeningTaskId(null),
+  );
+
+  /**
+   * The decision surface's identity: which decision, on which row, named by the
+   * task the person is looking at.
+   *
+   * The id comes from the dialog's own selection rather than from `decidable`,
+   * which also answers "is the server still offering this": a row whose action
+   * the last refetch withdrew is still the row this notice is about, and
+   * changing identity on a withdrawal would drop the sentence explaining it.
+   */
+  const identityOf = (decision: "accept" | "reopen", taskId: number | null) => ({
+    key: ["reviews", decision, taskId] as const,
+    label: taskId === null ? "this review" : byTaskId(taskId)?.task.title ?? `Task ${taskId}`,
+  });
 
   const accept = useDeliveryWrite<{ item: ReviewItem; note: string }, TaskOut>({
     run: (v, ctx) =>
@@ -189,6 +304,17 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
     // This queue spans projects, so which project a refusal conceals is the
     // row's, not the screen's.
     projectId: (v) => v.item.project.id,
+    /**
+     * The row this queue is deciding on right now.
+     *
+     * This hook belongs to the queue, not to the dialog — one mounted screen
+     * serves every row, every filter and every page — so the selected task is
+     * what its state is *about*: an acceptance refused for task 41, cancelled,
+     * and then opened on 42 put 41's sentence and 41's Try again in 42's
+     * dialog. Nothing is selected between decisions, which is an identity of
+     * its own and no write can start in it.
+     */
+    identity: identityOf("accept", acceptingTaskId),
     // The row as the *queue* holds it now, by task id: the intent keeps the
     // record its `If-Match` and key were minted against, while the authority
     // comes from the latest read. A decided or refused row has left the queue,
@@ -197,6 +323,11 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
     // The task row this queue is deciding — its version is what `If-Match`
     // names, and what an edit draft opened on that task has to be above.
     guards: (v) => guardKeys.task(v.item.project.id, v.item.task.id),
+    /* The row is about to leave the queue because this person finished with it,
+       so the next review is the right place for them to land — see `decided`.
+       Recorded on the landed write rather than on the press: an accept that was
+       refused leaves the row exactly where it was. */
+    onSuccess: (_result, v) => decided.current.add(v.item.task.id),
   });
   const reopen = useDeliveryWrite<{ item: ReviewItem; reason: string }, TaskOut>({
     run: (v, ctx) =>
@@ -208,9 +339,38 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
       ),
     invalidate: (v) => projectReadKeys(v.item.project.id),
     projectId: (v) => v.item.project.id,
+    identity: identityOf("reopen", reopeningTaskId),
     authority: (v) => liveActions(v.item.task.id)?.["task.reopen"],
     guards: (v) => guardKeys.task(v.item.project.id, v.item.task.id),
+    /* Same as the accept beside it: a reopened task leaves the queue because
+       this person reopened it. */
+    onSuccess: (_result, v) => decided.current.add(v.item.task.id),
   });
+
+  /**
+   * Every decision this queue is still waiting on an answer for — one entry per
+   * task and decision, shown beside the queue rather than inside a dialog.
+   *
+   * A dialog is the wrong — and often the only — place a decision's outcome can
+   * be read. `accepting` is the **live row and its live authority**, so the
+   * dialog closes on its own whenever the queue stops holding that row: every
+   * write refetches the queue, and the decided, refused or handed-over row is
+   * exactly the row that leaves it. Start a retry on task X, let that refetch
+   * take X out of the queue, and X's second failure had nowhere to be: the
+   * dialog had gone, the queue has no panel notice, and `acceptingTaskId` was
+   * still X — so the hook's identity had not moved either, which is what routes
+   * a failure to the shell's outlived notice. The press simply disappeared.
+   *
+   * Only while the dialog that owns it is shut: while it is open the sentence
+   * belongs in it, and rendering both would say it twice. Each entry carries the
+   * task's own name, resolved when its request went out, and offers a retry only
+   * while the queue still holds that task's own action — never a Try again
+   * aimed at whichever row is selected now.
+   */
+  const outcomes = [
+    ...(acceptOpen ? [] : accept.outstanding),
+    ...(reopenOpen ? [] : reopen.outstanding),
+  ].sort((a, b) => a.at - b.at);
 
   /**
    * "Nothing is waiting" is a claim about the server's answer, so it waits for
@@ -238,6 +398,8 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
     onOffsetChange: (next) => {
       setOffset(next);
       setSelectedTaskId(null);
+      /* A new page is a new set of rows, so the panel may fill itself again. */
+      setOfferFirst(true);
     },
   });
 
@@ -319,22 +481,18 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
 
       <div className="delivery-reviews__body">
         <div className="delivery-reviews__queue">
-          {loading ? (
-            <p className="support" role="status">
-              Loading the queue…
-            </p>
-          ) : null}
-          {unavailable ? (
-            <p className="support" role="status">
-              The queue is unavailable right now.
-            </p>
-          ) : null}
-          {/* Not while the window is past the end: an empty page 2 of a queue of
-              fifty is a page that drained, not an empty queue, and the step-back
-              above is already on its way. */}
-          {answered && !unavailable && !pastEnd && items.length === 0 ? (
-            <p className="support">Nothing is waiting for a decision.</p>
-          ) : null}
+          <QueueState
+            loading={loading}
+            unavailable={unavailable}
+            /* A refusal is the server's answer, not an outage: re-asking a
+               concealed read would be a 403 on a loop. Same rule, and the same
+               wording, as `ScreenState` on the projects screens. */
+            refetch={reviews.error != null && !reviews.denied && !reviews.concealed ? reviews.refetch : undefined}
+            /* Not while the window is past the end: an empty page 2 of a queue
+               of fifty is a page that drained, not an empty queue, and the
+               step-back above is already on its way. */
+            empty={answered && !unavailable && !pastEnd && items.length === 0}
+          />
           {items.length > 0 ? (
             <ul className="delivery-reviews__rows" aria-label="Review queue, oldest first">
               {items.map((item) => (
@@ -344,7 +502,12 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
                     className="d-card delivery-reviews__row"
                     aria-current={item.task.id === selectedTaskId ? "true" : undefined}
                     aria-controls="delivery-reviews-panel"
-                    onClick={() => setSelectedTaskId(item.task.id)}
+                    onClick={() => {
+                      setSelectedTaskId(item.task.id);
+                      /* Their own choice ends the hold a withdrawal put on the
+                         panel filling itself — see `offerFirst`. */
+                      setOfferFirst(true);
+                    }}
                   >
                     <span className="delivery-reviews__row-title">{item.task.title}</span>
                     <span className="d-row__meta">
@@ -368,6 +531,14 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
         {compact ? null : panel}
       </div>
 
+      {/* Where a decision's outcome lives once its dialog has closed on its own.
+          One entry per task and decision, each naming the task it is about, each
+          with its own re-send — and no re-send at all for a task whose action
+          the queue no longer offers. This screen is usable on a phone (§ the
+          header), so there is no read-only gate here: a decision waiting on
+          someone has to be recoverable from the same place it was made. */}
+      <WriteNoticeList outcomes={outcomes} pending={accept.pending || reopen.pending} />
+
       <Pagination
         label="Reviews"
         offset={offset}
@@ -386,8 +557,11 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
           run — a retry is the same request once more, so it is refused on the
           same fact the confirm is. */}
       <AcceptDialog
-        open={accepting !== null}
+        open={acceptOpen}
         taskTitle={accepting?.task.title ?? ""}
+        /* The row this decision is on; the queue serves many through one
+           mounted dialog, and the held message is the dialog's own state. */
+        identity={`${accepting?.project.id ?? "none"}:${accepting?.task.id ?? "none"}`}
         onClose={() => setAcceptingTaskId(null)}
         pending={accept.pending}
         error={accept.error}
@@ -398,8 +572,9 @@ export function ReviewsQueue({ projectId = null }: ReviewsQueueProps) {
         }}
       />
       <ReopenDialog
-        open={reopening !== null}
+        open={reopenOpen}
         taskTitle={reopening?.task.title ?? ""}
+        identity={`${reopening?.project.id ?? "none"}:${reopening?.task.id ?? "none"}`}
         onClose={() => setReopeningTaskId(null)}
         pending={reopen.pending}
         error={reopen.error}
@@ -440,6 +615,80 @@ function useProjectFilterOptions(data: ReviewList | undefined): {
     const total = typeof projects.data?.total === "number" ? projects.data.total : options.length;
     return { options, listed: listed?.length ?? options.length, total: Math.max(total, options.length) };
   }, [listed, rows, projects.data]);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Read state                                                                  */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * What the queue says when it has no rows to show, and what can be done about
+ * it — the projects screens' `ScreenState`, for a screen that renders its rows
+ * itself.
+ *
+ * The queue is not rendered through `ScreenState`: that component *replaces*
+ * the subtree below it, and this screen's rows, pagination and decision panel
+ * are laid out around this notice rather than inside it. What it does share is
+ * the part that matters — a failed read that offers nothing to press is a dead
+ * end whose only way out is a browser reload, and this is the one delivery
+ * screen a person is expected to use from a phone. Same copy, same control,
+ * same `action--quiet` styling, same held press and focus park
+ * (`useRetryControl`).
+ *
+ * Mounted in every state with only its contents conditional: a `role="status"`
+ * that arrives with its text is not reliably announced, and the Retry is the
+ * element the keyboard is on when the rows it asked for finally render, so this
+ * host is where that focus parks. Empty, the sheet takes it out of flow so the
+ * queue's own grid pays no track for it.
+ */
+function QueueState({
+  loading,
+  unavailable,
+  empty,
+  refetch,
+}: {
+  loading: boolean;
+  unavailable: boolean;
+  empty: boolean;
+  /** Ask the queue again, or `undefined` when there is nothing to re-ask. */
+  refetch?: () => unknown;
+}) {
+  const { host, control, retrying, retry } = useRetryControl(refetch);
+  /* A retry the visitor started outranks the query's own pending state: that
+     state is what takes the control away from under their keyboard. */
+  const notice =
+    retrying || unavailable ? (
+      <>
+        <p className="support">{retrying ? "Asking again…" : "The queue is unavailable right now."}</p>
+        {refetch || retrying ? (
+          <button
+            type="button"
+            className="action action--quiet"
+            ref={control}
+            aria-disabled={retrying || undefined}
+            onClick={retry}
+          >
+            Retry
+          </button>
+        ) : null}
+      </>
+    ) : loading ? (
+      <p className="support">Loading the queue…</p>
+    ) : empty ? (
+      <p className="support">Nothing is waiting for a decision.</p>
+    ) : null;
+
+  return (
+    <div
+      className="delivery-read-state"
+      role="status"
+      data-empty={notice ? undefined : "true"}
+      ref={host}
+      tabIndex={-1}
+    >
+      {notice}
+    </div>
+  );
 }
 
 /* -------------------------------------------------------------------------- */

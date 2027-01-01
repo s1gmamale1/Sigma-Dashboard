@@ -22,7 +22,19 @@ from .schemas import Envelope, ErrorBody
 # Headers the SPA must be able to read off a platform response. `X-Sigma-Auth-State`
 # drives the temp-password flow; `ETag` is the `If-Match` token a client echoes back;
 # `Idempotency-Replayed` tells a retry it was a replay; `Retry-After` paces a 503.
-_EXPOSED_PLATFORM_HEADERS = (AUTH_STATE_HEADER, "ETag", "Idempotency-Replayed", "Retry-After")
+# `Content-Disposition` carries the filename a W6 document download or export arrives
+# under, and `X-Sigma-Manifest-SHA256` the digest of an export's `manifest.json` —
+# verifying the manifest against a line inside the file it would have to trust proves
+# nothing on its own (W6 §8). There is no CORSMiddleware in this app; this tuple,
+# applied below, is the whole mechanism.
+_EXPOSED_PLATFORM_HEADERS = (
+    AUTH_STATE_HEADER,
+    "ETag",
+    "Idempotency-Replayed",
+    "Retry-After",
+    "Content-Disposition",
+    "X-Sigma-Manifest-SHA256",
+)
 
 # Use uvicorn's logger so scheduler + sync messages appear in the normal server output.
 logger = logging.getLogger("uvicorn.error")
@@ -214,6 +226,9 @@ def create_app() -> FastAPI:
 
     from .platform.delivery.icon_routes import router as delivery_icon_router
     app.include_router(delivery_icon_router)
+
+    from .platform.documents.routes import router as delivery_documents_router
+    app.include_router(delivery_documents_router)
 
     @app.middleware("http")
     async def _no_store_platform(request, call_next):

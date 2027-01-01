@@ -18,7 +18,7 @@
 import type { ReactNode } from "react";
 
 import { isActionLive } from "../../../lib/deliveryApi";
-import type { ActionState } from "../../../lib/deliveryApi";
+import type { ActionLike } from "../../../lib/deliveryApi";
 import { reasonText } from "./errors";
 
 /**
@@ -38,7 +38,7 @@ export interface ResolvedAction {
   /** The server's reason, as readable copy, when there is one worth showing. */
   reason: string | null;
   /** The stable code behind `reason`, for tests and for `data-` attributes. */
-  code: ActionState["reason"];
+  code: string | null;
 }
 
 /**
@@ -58,9 +58,29 @@ const EXPLAINED_REASONS = new Set<string>([
   "CANNOT_UNCOMMIT_ACCEPTED",
   "WEIGHT_IMMUTABLE",
   "USER_HAS_DELIVERY_HISTORY",
+  /**
+   * W6, §5.2: the one documents reason this set has to carry.
+   *
+   * `document.upload_revision` publishes `eligible: false` with an ordered
+   * reason — `DOCUMENT_ARCHIVED` first, then this — and the document record's
+   * Upload control is a plain `ActionButton`, so an unexplained reason simply
+   * **removed** it: a visitor looking at a document that has reached its
+   * revision ceiling found no Upload control and no reason for its absence
+   * anywhere on the screen. The §11 sentence names something they can act on
+   * ("Start a new document instead"), which is exactly this set's rule.
+   *
+   * `DOCUMENT_ARCHIVED` stays out on purpose: the record wears an Archived chip
+   * beside its title and an Unarchive control under it, so a disabled Upload
+   * restating it would be the noise this set exists to avoid. The revision
+   * ceiling has no such cue — nothing on the screen counts revisions against a
+   * limit. The revision rows' own reasons (`SELF_APPROVAL_FORBIDDEN`,
+   * `EXPORT_TOO_LARGE`) are answered by `documents/errors.ts`'s own set, which
+   * this one deliberately does not absorb: those controls are drawn per row.
+   */
+  "DOCUMENT_REVISION_LIMIT_REACHED",
 ]);
 
-export function resolveAction(state: ActionState | undefined | null): ResolvedAction {
+export function resolveAction(state: ActionLike | undefined | null): ResolvedAction {
   // The one predicate the write hook also refuses on, so "enabled" here and
   // "the request will be sent" there cannot come apart.
   if (isActionLive(state)) return { visibility: "enabled", reason: null, code: state?.reason ?? null };
@@ -75,7 +95,7 @@ export function resolveAction(state: ActionState | undefined | null): ResolvedAc
 }
 
 export interface ActionButtonProps {
-  action: ActionState | undefined | null;
+  action: ActionLike | undefined | null;
   children: ReactNode;
   onClick: () => void;
   /** Pending keeps the control focusable: `aria-disabled`, never `disabled`. */

@@ -32,6 +32,11 @@
    wide. */
 .delivery-work__notice > .action { justify-self: start; }
 .delivery-work__notice-text { font-weight: 600; color: var(--error); }
+/* Which card an outcome is about, where the board holds more than one at once.
+   Quieter than the sentence it introduces, and separated from the entry above it
+   so the list reads as one block per card. */
+.delivery-work__notice-subject { color: var(--text-2); font-weight: 600; }
+.delivery-work__notice > * + .delivery-work__notice-subject { margin-block-start: var(--sp-2); }
 
 .delivery-board__columns {
   display: grid;

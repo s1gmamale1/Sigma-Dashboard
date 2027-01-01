@@ -72,10 +72,11 @@ ALEMBIC_INI = str(REPO_ROOT / "backend" / "alembic.ini")
 #: The revision this wave adds, and the one it revises.
 W4_REVISION = "0003_delivery_core"
 W3_REVISION = "0002_background_jobs"
-#: W5's revisions, stacked on top of W4's; the last one is the head.
+#: W5's revisions, stacked on top of W4's, and W6's on top of those; the last is the head.
 W5_REVISION = "0004_project_icons"
 W5_INDEX_REVISION = "0005_review_queue_index"
-HEAD_REVISION = "0006_audit_log_widths"
+W5_AUDIT_REVISION = "0006_audit_log_widths"
+HEAD_REVISION = "0007_delivery_documents"
 
 #: The eight tables `0003_delivery_core` creates, parents before children —
 #: which is also the order `upgrade()` creates them in.
@@ -1077,9 +1078,9 @@ def test_pg_revision_chain_places_0003_after_0002(migration_url: URL) -> None:
     linear, so `init_db`'s Alembic guard has exactly one revision to expect.
 
     W5 stacks `0004_project_icons`, `0005_review_queue_index` and then
-    `0006_audit_log_widths` on top of W4's; this test owns the 0002→0003 link, and
-    the W5 chain is pinned here so a second head (a branch) still fails loudly from
-    the W4 side.
+    `0006_audit_log_widths` on top of W4's, and W6 `0007_delivery_documents` on top of
+    those; this test owns the 0002→0003 link, and the whole chain above it is pinned here
+    so a second head (a branch) still fails loudly from the W4 side.
     """
     from alembic.script import ScriptDirectory
 
@@ -1088,7 +1089,8 @@ def test_pg_revision_chain_places_0003_after_0002(migration_url: URL) -> None:
     assert scripts.get_revision(W4_REVISION).down_revision == W3_REVISION
     assert scripts.get_revision(W5_REVISION).down_revision == W4_REVISION
     assert scripts.get_revision(W5_INDEX_REVISION).down_revision == W5_REVISION
-    assert scripts.get_revision(HEAD_REVISION).down_revision == W5_INDEX_REVISION
+    assert scripts.get_revision(W5_AUDIT_REVISION).down_revision == W5_INDEX_REVISION
+    assert scripts.get_revision(HEAD_REVISION).down_revision == W5_AUDIT_REVISION
 
 
 # --------------------------------------------------------------------------- #

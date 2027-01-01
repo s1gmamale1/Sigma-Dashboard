@@ -48,6 +48,7 @@ from .schemas import (
     ValidationErrorEnvelope,
     DeletedOut,
     DeliveryErrorEnvelope,
+    HttpErrorEnvelope,
     IconActions,
     IconDetail,
     ManagerRef,
@@ -109,8 +110,39 @@ def write_envelope(model: type, status_code: int = 200) -> dict:
 #: runtime bodies and headers are unchanged, and the legacy `ErrorBody` is untouched.
 DELIVERY_ERROR_RESPONSES: dict[int | str, dict] = {
     400: {"model": DeliveryErrorEnvelope, "description": "Malformed `If-Match` or `Idempotency-Key`."},
+    # Two shapes really do arrive here, and OpenAPI selects a response schema by
+    # **status**, so the generic one cannot stay "undeclared" beneath a coded
+    # declaration: the coded `APPROVAL_REQUIRES_HUMAN_SESSION` (W6 §2.1 item 3) and the
+    # generic refusals every `HTTPException` renders — a disabled account and a missing
+    # or wrong CSRF token (`auth.py`), plus the password-change gate — whose
+    # `HTTP_ERROR` is deliberately *not* a member of `DeliveryErrorCode`. Declaring only
+    # the coded envelope published a schema those real bodies fail. Same union, same
+    # reason as 422 below; declared once here, so every operation carries it.
+    403: {
+        "model": Union[HttpErrorEnvelope, DeliveryErrorEnvelope],
+        "description": (
+            "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the "
+            "password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document "
+            "decision needs a cookie session."
+        ),
+    },
+    408: {
+        "model": DeliveryErrorEnvelope,
+        "description": "`DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time.",
+    },
     409: {"model": DeliveryErrorEnvelope, "description": "Business conflict on a visible object."},
     412: {"model": DeliveryErrorEnvelope, "description": "`If-Match` is stale; see `details.current_version`."},
+    413: {
+        "model": DeliveryErrorEnvelope,
+        "description": (
+            "A size limit was breached: `REQUEST_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, "
+            "`DOCUMENT_REENCODE_TOO_LARGE` or `EXPORT_TOO_LARGE`. `details` names the limit."
+        ),
+    },
+    415: {
+        "model": DeliveryErrorEnvelope,
+        "description": "`DOCUMENT_TYPE_UNSUPPORTED` — see `details.allowed_media_types`.",
+    },
     # Two different shapes really do arrive here: pydantic's `VALIDATION_ERROR`
     # (unknown field, explicit null on a NOT NULL column, bad enum) and the coded
     # delivery refusals (`FIELD_NOT_PERMITTED`, `WEIGHT_INVALID`,

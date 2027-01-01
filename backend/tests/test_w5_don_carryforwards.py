@@ -86,6 +86,9 @@ def _settle(predicate, *, what: str) -> None:
 
 #: Every table the models carry ``sqlite_autoincrement`` on, named here as well
 #: so the flag cannot be dropped from a table without this test saying so.
+#: ``delivery_document_revision_contents`` is the one W6 table absent: its
+#: primary key *is* the revision id, so there is no sequence to reuse a value
+#: from — and ``AUTOINCREMENT`` is only definable on an integer surrogate key.
 EXPECTED_AUTOINCREMENT_TABLES = {
     "delivery_projects",
     "delivery_project_members",
@@ -95,7 +98,18 @@ EXPECTED_AUTOINCREMENT_TABLES = {
     "delivery_scope_events",
     "delivery_repo_links",
     "platform_idempotency_keys",
+    "delivery_documents",
+    "delivery_document_revisions",
+    "delivery_document_approvals",
 }
+
+#: The subset a *genuine W4 file* is missing the flag on, which is exactly the
+#: frozen W4 DDL's tables: everything later than W4 was created from the models
+#: and so was born with ``AUTOINCREMENT``. Derived from `W4_SQLITE_SCHEMA` rather
+#: than listed, so a table joining or leaving the frozen DDL cannot leave this
+#: stale — and pinned against the set above, which must contain it.
+W4_AUTOINCREMENT_TABLES = set(W4_SQLITE_SCHEMA)
+assert W4_AUTOINCREMENT_TABLES <= EXPECTED_AUTOINCREMENT_TABLES
 
 
 def _user(db: Session, username: str) -> User:
@@ -189,6 +203,20 @@ def test_deleting_the_highest_row_does_not_hand_its_id_to_the_next_insert(
 # --- the upgrade path for a file that already exists ------------------------ #
 
 
+#: Tables a genuine W4 file cannot contain, so ``_write_w4_sqlite`` must not
+#: create them. W6's four arrived in ``0007_delivery_documents``, long after; a
+#: W4 file carrying them would be a W4 file only in name, and every assertion
+#: about what the rebuild touches would be measured against the wrong schema.
+#: (``delivery_project_icons`` is W5 and is created here, as it always has been:
+#: it is not subject to the rebuild and no assertion here keys on it.)
+POST_W4_TABLES = frozenset({
+    "delivery_documents",
+    "delivery_document_revisions",
+    "delivery_document_revision_contents",
+    "delivery_document_approvals",
+})
+
+
 def _write_w4_sqlite(
     path: Path, customize: Callable[[str, str], str] | None = None,
 ) -> None:
@@ -198,7 +226,7 @@ def _write_w4_sqlite(
         with engine.begin() as conn:
             Base.metadata.create_all(conn, tables=[
                 table for table in Base.metadata.sorted_tables
-                if table.name not in W4_SQLITE_SCHEMA
+                if table.name not in W4_SQLITE_SCHEMA and table.name not in POST_W4_TABLES
             ])
             for name, rows in W4_SQLITE_SCHEMA.items():
                 for kind, _, sql in sorted(rows, key=lambda row: row[0] != "table"):
@@ -303,20 +331,20 @@ def test_the_upgrade_command_rebuilds_a_w4_file_and_stops_the_reuse(tmp_path: Pa
     ids = _populate(target)
     before = _sqlite_schema(target)
     assert set(app_db.sqlite_tables_missing_autoincrement(create_engine(f"sqlite:///{target}"))) == (
-        EXPECTED_AUTOINCREMENT_TABLES
+        W4_AUTOINCREMENT_TABLES
     )
 
     applied = app_db.upgrade_sqlite_audit_columns(target)
 
     assert {change.split()[1] for change in applied if change.startswith("rebuilt")} == (
-        EXPECTED_AUTOINCREMENT_TABLES
+        W4_AUTOINCREMENT_TABLES
     )
     after = _sqlite_schema(target)
-    for name in EXPECTED_AUTOINCREMENT_TABLES:
+    for name in W4_AUTOINCREMENT_TABLES:
         # Current models may add indexes; every W4 index must survive.
         assert set(after[name].pop("indexes")) >= set(before[name].pop("indexes"))
     assert after == before
-    assert _autoincrement_ddl(target) == EXPECTED_AUTOINCREMENT_TABLES
+    assert _autoincrement_ddl(target) == W4_AUTOINCREMENT_TABLES
 
     engine = create_engine(f"sqlite:///{target}")
     try:
@@ -618,7 +646,7 @@ def test_a_w4_table_carrying_the_word_is_still_missing_autoincrement(
     engine = create_engine(f"sqlite:///{target}")
     try:
         assert set(app_db.sqlite_tables_missing_autoincrement(engine)) == (
-            EXPECTED_AUTOINCREMENT_TABLES
+            W4_AUTOINCREMENT_TABLES
         )
     finally:
         engine.dispose()
@@ -686,7 +714,7 @@ def test_a_table_level_autoincrement_counts_and_is_left_alone(tmp_path: Path) ->
     engine = create_engine(f"sqlite:///{target}")
     try:
         assert set(app_db.sqlite_tables_missing_autoincrement(engine)) == (
-            EXPECTED_AUTOINCREMENT_TABLES - {MILESTONES}
+            W4_AUTOINCREMENT_TABLES - {MILESTONES}
         )
         with Session(engine, expire_on_commit=False) as db:
             # SQLite's own record of the keyword, and the behaviour behind it.
@@ -806,7 +834,7 @@ def test_genuine_w4_upgrades_with_a_later_model_index(tmp_path: Path) -> None:
             app_db.upgrade_sqlite_audit_columns(target)
 
             assert ("index", index.name) in _objects(target)
-            assert _autoincrement_ddl(target) == EXPECTED_AUTOINCREMENT_TABLES
+            assert _autoincrement_ddl(target) == W4_AUTOINCREMENT_TABLES
             with engine.connect() as conn:
                 for name, expected_ids in ids.items():
                     kept = conn.execute(text(f'SELECT id FROM "{name}" ORDER BY id')).scalars().all()
@@ -837,7 +865,7 @@ def test_the_upgrade_ignores_additions_outside_the_tables_it_rebuilds(tmp_path: 
     applied = app_db.upgrade_sqlite_audit_columns(target)
 
     assert {change.split()[1] for change in applied if change.startswith("rebuilt")} == (
-        EXPECTED_AUTOINCREMENT_TABLES
+        W4_AUTOINCREMENT_TABLES
     )
     assert {"ops_notes", "ix_ops_audit_action"} <= {name for _, name in _objects(target)}
     engine = create_engine(f"sqlite:///{target}")

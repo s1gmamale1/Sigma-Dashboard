@@ -52,6 +52,7 @@ import {
   type TaskPatch,
   type TaskRefs,
   type TaskStatus,
+  type WriteTarget,
 } from "../../../lib/deliveryApi";
 import { formatTimestamp } from "../../w3/primitives";
 import { ScreenState, useWorkspaceContext } from "../project";
@@ -67,11 +68,19 @@ import {
   deliveryMessage,
   draftRefresh,
   isActionLive,
+  readAnswered,
+  rowLabel,
+  useClearWhenWithdrawn,
   useCloseWhenReadOnly,
   useMobileReadOnly,
   usePinnedDraft,
+  useReseedWhenRecordChanges,
 } from "../shared";
 import type { DraftRefresh } from "../shared";
+/* The board's own notices are a list of per-card outcomes, and that list is one
+   component for the whole area — drawn here with the work sheet's own class and
+   role names (`NoticeSkin`) rather than copied into a second implementation. */
+import { WORK_NOTICE_SKIN, WriteNoticeList } from "../project/parts";
 import "./work.css";
 
 export interface WorkBoardProps {
@@ -161,6 +170,41 @@ interface TaskAuthority {
 }
 
 /**
+ * Which record each of these writes is about right now.
+ *
+ * Two scales, because the two screens have two: the *screen's* record (the
+ * project, or the one task a record route is showing) is what navigation
+ * changes, and the *selected row* is what a decision dialog changes without any
+ * navigation at all. Both are the same mistake — a hook mounted above the thing
+ * it is writing to — so both are named here rather than left to whichever
+ * surface remembers.
+ */
+interface TaskWriteTargets {
+  /**
+   * Patch, create, submit and commit: presses on a row or the collection.
+   *
+   * A plain name, because this is the record the *screen* is of — the key and
+   * the label say the same thing, and `taskName` below is what adds the row.
+   */
+  screen: { key: readonly unknown[]; label: string };
+  /**
+   * How a press on one task is named once its screen has moved on.
+   *
+   * The key cannot hold that task: a move, a submit and a commit are each
+   * pressed straight from the card, with nothing on the board selecting it. The
+   * *name* can, because it is resolved as the request goes out — and on the
+   * board it has to, or a failure reported after the person walks away names the
+   * project and leaves out which of its forty cards moved. The record screen is
+   * already one task, so there it is simply that task's own title.
+   */
+  taskName: (task: TaskRefs) => string;
+  /** The row the accept dialog is open on — the board picks one card at a time. */
+  accept: WriteTarget;
+  /** The row the reopen dialog is open on. */
+  reopen: WriteTarget;
+}
+
+/**
  * Every write the two screens make, in one place.
  *
  * `If-Match` is always the **task's** own version, because the task row is what
@@ -175,17 +219,37 @@ interface TaskAuthority {
  * gating them one surface at a time is how four of those surfaces ended up with
  * no gate at all.
  */
-function useTaskWrites(projectId: number, live: TaskAuthority): TaskWrites {
+function useTaskWrites(projectId: number, live: TaskAuthority, targets: TaskWriteTargets): TaskWrites {
   const invalidate = () => projectReadKeys(projectId);
-  // Which project a refused write conceals: this one, never the whole area.
-  const options = { invalidate, projectId, blocked: live.readOnly };
+  /* Which project a refused write conceals: this one, never the whole area.
+
+     `targets.screen` is the record the *screen* is about — the project for the
+     board, the one task for the record screen — and it is what the four
+     press-driven writes turn on. Both screens are one mounted component per
+     route pattern, so a walk to an already-cached project or task is a prop
+     change rather than a remount: without it the board kept project 41's notice
+     and its retry while showing 42, and the record screen kept task 41's.
+
+     The two decisions are the surfaces that *also* serve a selection, so they
+     get their own target below — the board's accept dialog opens on one card at
+     a time, and 41's refusal has no business in 42's dialog. */
+  const options = { invalidate, projectId, blocked: live.readOnly, identity: targets.screen };
   const taskAction = (taskId: number, action: keyof TaskRefs["allowed_actions"]) =>
     live.actionsFor(taskId)?.[action];
+  /* The screen's key, named by the card the press was made on — see
+     `TaskWriteTargets.taskName`. The key stays the screen's because no selection
+     on the board points at that card; only the report needs the row. */
+  const onCard = <V extends { task: TaskRefs }>(): WriteTarget<V> => ({
+    key: targets.screen.key,
+    label: (vars) => targets.taskName(vars.task),
+  });
   return {
     patch: useDeliveryWrite<TaskPatchVars, TaskOut>({
       run: (v, ctx) =>
         deliveryApi.patchTask(projectId, v.task.id, v.body, { ifMatch: v.version, idempotencyKey: ctx.idempotencyKey }),
       ...options,
+      /* Named by the card it moves — see `onCard`. */
+      identity: onCard<TaskPatchVars>(),
       authority: (v) => taskAction(v.task.id, "task.update"),
       guards: (v) => guardKeys.task(projectId, v.task.id),
     }),
@@ -194,6 +258,8 @@ function useTaskWrites(projectId: number, live: TaskAuthority): TaskWrites {
       // what makes a retry after a timeout safe.
       run: (v, ctx) => deliveryApi.createTask(projectId, v.body, { idempotencyKey: ctx.idempotencyKey }),
       ...options,
+      /* The one write here with no card: a create is named by the collection it
+         creates into, which is what `targets.screen` already is. */
       // A create guards nothing: there is no task row yet.
       guards: () => null,
       authority: () => live.create,
@@ -202,6 +268,8 @@ function useTaskWrites(projectId: number, live: TaskAuthority): TaskWrites {
       run: (v, ctx) =>
         deliveryApi.submitTask(projectId, v.task.id, { note: v.note }, { ifMatch: v.task.version, idempotencyKey: ctx.idempotencyKey }),
       ...options,
+      /* Named by the card it submits — see `onCard`. */
+      identity: onCard<{ task: TaskRefs; note: string }>(),
       authority: (v) => taskAction(v.task.id, "task.submit"),
       guards: (v) => guardKeys.task(projectId, v.task.id),
     }),
@@ -209,6 +277,7 @@ function useTaskWrites(projectId: number, live: TaskAuthority): TaskWrites {
       run: (v, ctx) =>
         deliveryApi.acceptTask(projectId, v.task.id, { note: v.note }, { ifMatch: v.task.version, idempotencyKey: ctx.idempotencyKey }),
       ...options,
+      identity: targets.accept,
       authority: (v) => taskAction(v.task.id, "task.accept"),
       guards: (v) => guardKeys.task(projectId, v.task.id),
     }),
@@ -216,6 +285,7 @@ function useTaskWrites(projectId: number, live: TaskAuthority): TaskWrites {
       run: (v, ctx) =>
         deliveryApi.reopenTask(projectId, v.task.id, { reason: v.reason }, { ifMatch: v.task.version, idempotencyKey: ctx.idempotencyKey }),
       ...options,
+      identity: targets.reopen,
       authority: (v) => taskAction(v.task.id, "task.reopen"),
       guards: (v) => guardKeys.task(projectId, v.task.id),
     }),
@@ -227,6 +297,8 @@ function useTaskWrites(projectId: number, live: TaskAuthority): TaskWrites {
           : deliveryApi.uncommitTask(projectId, v.task.id, { reason: v.reason }, headers);
       },
       ...options,
+      /* Named by the card it commits — see `onCard`. */
+      identity: onCard<{ task: TaskRefs; reason: string; on: boolean }>(),
       // Commit and uncommit are one write with two directions, so the intent's
       // own direction picks the action it is authorized by.
       authority: (v) => taskAction(v.task.id, v.on ? "task.commit" : "task.uncommit"),
@@ -248,6 +320,7 @@ function WriteNotice({
   label,
   onRetry,
   readOnly = false,
+  identity,
 }: {
   /**
    * `canRetry` is the authority the Try again control is drawn from: the same
@@ -282,6 +355,17 @@ function WriteNotice({
    * `data-read-only="true"`, and pressing it issued the write.
    */
   readOnly?: boolean;
+  /**
+   * What the held message below is **about**.
+   *
+   * The hook drops its own `error` when the record changes, but the held message
+   * is this component's state and no caller can reach it: a Try again in flight
+   * on project 41's board, or on task 41's record screen, carried 41's sentence
+   * onto the screen that replaced it. Both screens are one mounted component per
+   * route pattern, so the move is a prop change and this notice is never
+   * remounted.
+   */
+  identity?: string;
 }) {
   const detail = deliveryMessage(write.error);
   /**
@@ -295,6 +379,21 @@ function WriteNotice({
    */
   const [retrying, setRetrying] = useState(false);
   const held = useRef<ReturnType<typeof deliveryMessage>>(null);
+  /* Which retry `retrying` is about. Raised per press and lowered only by the
+     press that raised it: the completion of a retry started on the record before
+     this one otherwise clears a flag that is not its own. */
+  const run = useRef(0);
+  /* Dropped during the render that first sees a new record — React's documented
+     "adjust state while rendering", never an effect, so nothing is committed
+     holding the old record's sentence against the new one. The request already
+     out still settles; it simply has nowhere left to report. */
+  const [shownFor, setShownFor] = useState(identity);
+  if (shownFor !== identity) {
+    setShownFor(identity);
+    held.current = null;
+    run.current += 1;
+    setRetrying(false);
+  }
   if (detail) held.current = detail;
   const shown = detail ?? (retrying ? held.current : null);
   /* Drawn from the live action, and refused on it again in the handler — a
@@ -304,8 +403,11 @@ function WriteNotice({
 
   const again = () => {
     if (retrying || !offered) return;
+    const mine = (run.current += 1);
     setRetrying(true);
-    void Promise.resolve(onRetry ? onRetry() : write.retry()).finally(() => setRetrying(false));
+    void Promise.resolve(onRetry ? onRetry() : write.retry()).finally(() => {
+      if (run.current === mine) setRetrying(false);
+    });
   };
 
   /**
@@ -378,6 +480,31 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
    */
   const [acceptingId, setAcceptingId] = useState<number | null>(null);
   const [reopeningId, setReopeningId] = useState<number | null>(null);
+  /**
+   * Everything this board holds that is about *one* project.
+   *
+   * One board serves every `/projects/:projectId/work`, so a walk to an
+   * already-cached sibling is a prop change: the two filters name milestones and
+   * members of the project that has left (filtering 13's board by 12's
+   * milestone 7 asks the server about a row that is not 13's), and the window is
+   * a page of the old board.
+   *
+   * The two decision ids need no clearing — a task id is unique across projects,
+   * so `byId` finds nothing in the new board and `useClearWhenWithdrawn` below
+   * drops them — but `creating` does: `createOpen` reads the **new** project's
+   * own `task.create`, so for anyone who manages both, the New task dialog
+   * stayed on screen holding the title typed for the project they left, one
+   * press away from creating that task here. The dialog stays open and
+   * `CreateTaskDialog` re-seeds its fields on the same fact, which is what G7
+   * pins for the milestone create one tab over — see
+   * `useReseedWhenRecordChanges` for why this is a re-seed and not a close.
+   */
+  useReseedWhenRecordChanges(projectId, () => {
+    setPages(1);
+    setMilestoneId(null);
+    setAssigneeId(null);
+    setCommitted(null);
+  });
 
   const params = useMemo<Omit<TaskListParams, "limit" | "offset">>(
     () => ({
@@ -403,11 +530,38 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
      from the board as the last refetch left it, not from the card the press was
      made on. A new closure each render is the point: the hook reads it through
      a ref as the request goes out. */
-  const writes = useTaskWrites(projectId, {
-    actionsFor: (taskId) => byId(taskId)?.allowed_actions,
-    create: project.data?.allowed_actions?.["task.create"],
-    readOnly,
+  /** The card a decision is open on, as its own write target. */
+  const decisionTarget = (taskId: number | null): WriteTarget => ({
+    key: [...guardKeys.project(projectId), "task", taskId],
+    /* The project *and* the card, like every other entry this board's notice
+       draws — a decision's outcome is read on that list once its dialog has
+       closed, and a bare title there has nothing to place it against. */
+    label: taskId === null
+      ? project.data?.name ?? `Project ${projectId}`
+      : rowLabel(project.data?.name ?? `Project ${projectId}`, byId(taskId)?.title ?? `Task ${taskId}`),
   });
+  const writes = useTaskWrites(
+    projectId,
+    {
+      actionsFor: (taskId) => byId(taskId)?.allowed_actions,
+      create: project.data?.allowed_actions?.["task.create"],
+      readOnly,
+    },
+    {
+      // The board's cards, its create and its moves are the project's.
+      screen: { key: guardKeys.project(projectId), label: project.data?.name ?? `Project ${projectId}` },
+      /* A move, a submit or a commit is pressed on one card, and that card is
+         the half of the target the key cannot hold: nothing on the board selects
+         it. Resolved as the request goes out, so a failure read after the person
+         has left names the card and not only the project. */
+      taskName: (task) => rowLabel(project.data?.name ?? `Project ${projectId}`, task.title),
+      // Its decisions are one card's. Accepting task 41, failing, cancelling and
+      // then opening Accept on 42 put 41's sentence and 41's Try again in 42's
+      // dialog: the project never changed, and this hook lives above the cards.
+      accept: decisionTarget(acceptingId),
+      reopen: decisionTarget(reopeningId),
+    },
+  );
   /**
    * The card a decision dialog is deciding on — and only while the server still
    * offers that decision on it.
@@ -425,8 +579,20 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
   };
   const accepting = decidable(acceptingId, "task.accept");
   const reopening = decidable(reopeningId, "task.reopen");
+  /**
+   * Is each decision dialog actually on screen? The same expression it is drawn
+   * with, named once so the panel notice below cannot drift from it.
+   */
+  const acceptOpen = accepting !== null && !readOnly;
+  const reopenOpen = reopening !== null && !readOnly;
   /** The new-task dialog is a write control too, under the project's own action. */
   const canCreate = isActionLive(project.data?.allowed_actions?.["task.create"]);
+  /**
+   * Is the new-task dialog actually on screen? The same expression it is drawn
+   * with, named once — not `creating`, which is the *selection* and outlives
+   * the dialog when a refetch withdraws `task.create` out from under it.
+   */
+  const createOpen = creating && !readOnly && canCreate;
   const closeDialogs = useCallback(() => {
     setCreating(false);
     setAcceptingId(null);
@@ -435,6 +601,30 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
   // The breakpoint hides every write control, so it also dismisses the ones
   // already open: a dialog opened at a desktop width is a write control.
   useCloseWhenReadOnly(readOnly, closeDialogs);
+  /**
+   * And a withdrawal takes the selection with the dialog it closed.
+   *
+   * `decidable` and `canCreate` above close the dialog on a refetch that
+   * withdraws the action — the *render* only. `acceptingId` stayed pointing at
+   * the card, and `creating` stayed `true`, so the next read to answer with the
+   * action back (a retried read, a tab return, the refetch a failed decision's
+   * own Try again sets off) put the confirmation on screen again, note and all,
+   * for a decision nobody re-asked for. Each outcome survives the clear — an
+   * absent key member is read as *unchanged* — so the panel notice above keeps
+   * the sentence under the card's own name. See `useClearWhenWithdrawn`.
+   *
+   * A read that has not answered is **not** a withdrawal: with the board or the
+   * project record in flight there is no `allowed_actions` to be live, and this
+   * one component serves every project. A read the server **refused** has
+   * answered — see `readAnswered`: the cards are buried behind the not-found,
+   * and a selection held across that put the confirmation back on screen the
+   * moment a later read answered authorized.
+   */
+  const boardAnswered = readAnswered(tasks);
+  const projectAnswered = readAnswered(project);
+  useClearWhenWithdrawn(acceptingId === null || !boardAnswered || accepting !== null, () => setAcceptingId(null));
+  useClearWhenWithdrawn(reopeningId === null || !boardAnswered || reopening !== null, () => setReopeningId(null));
+  useClearWhenWithdrawn(!creating || !projectAnswered || canCreate, () => setCreating(false));
 
   /**
    * The card a transition has just been asked for, so the keyboard can follow it.
@@ -465,6 +655,37 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
     setFollowTaskId(null);
   }, [loaded]);
 
+  /**
+   * Every press on this board still waiting on an answer, decisions included.
+   *
+   * A decision dialog closes on things that are not the person reading its
+   * sentence: `useCloseWhenReadOnly` closes it when the window narrows past the
+   * compact breakpoint, and `decidable` closes it the moment a refetch withdraws
+   * the action — which is exactly what a refusal of that action tends to cause.
+   * Fail an Accept, start its Try again, narrow the window, and the second
+   * failure had nowhere to be: the dialog had gone, and because closing leaves
+   * the hook's identity member `null` (read as *unchanged*, deliberately) the
+   * failure was not routed to the shell's outlived notice either. It was filed,
+   * and drawn nowhere. The same sentence as `ScopeEditor`'s and the reviews
+   * queue's, which carry this list for the same reason.
+   *
+   * Only while the dialog that owns it is shut: while it is open the sentence
+   * belongs in it, and rendering both would say it twice.
+   *
+   * The create is the same case one dialog over: `CreateTaskDialog` drew its
+   * only notice, and that dialog closes on the compact breakpoint and on a
+   * refetch that withdraws `task.create` — the fact a failed create's own
+   * refetch is the most likely to bring back. Each gate is the expression its
+   * dialog is *drawn* with, never the selection behind it.
+   */
+  const outcomes = [
+    ...writes.patch.outstanding,
+    ...writes.submit.outstanding,
+    ...(createOpen ? [] : writes.create.outstanding),
+    ...(acceptOpen ? [] : writes.accept.outstanding),
+    ...(reopenOpen ? [] : writes.reopen.outstanding),
+  ].sort((a, b) => a.at - b.at);
+
   /** A filter change starts the board again: a wider page of the old filter is
       not a page of the new one. */
   const refilter = (apply: () => void) => {
@@ -484,8 +705,32 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
         onAssignee={(value) => refilter(() => setAssigneeId(value))}
         onCommitted={(value) => refilter(() => setCommitted(value))}
       />
-      <WriteNotice write={writes.patch} label="move" readOnly={readOnly} />
-      <WriteNotice write={writes.submit} label="submit" readOnly={readOnly} />
+      {/* One entry per card and operation, each naming its own card and each
+          re-sending its own request.
+
+          Two notices, one per write, could only ever report the press made last:
+          both hooks sit above every card and each holds a single `error`, so
+          moving card 7, failing, and then moving card 9 replaced 7's sentence
+          with a request about another card — and when 9 succeeded the board went
+          quiet over a move that never landed. See `WriteNoticeList`.
+
+          The board is one mounted component for every project; the entries go
+          when the project does, because the hook's own identity closes them.
+
+          The create and the two decisions join it whenever their own dialog is
+          shut — see `outcomes` above. */}
+      <WriteNoticeList
+        outcomes={outcomes}
+        pending={
+          writes.patch.pending ||
+          writes.submit.pending ||
+          writes.create.pending ||
+          writes.accept.pending ||
+          writes.reopen.pending
+        }
+        readOnly={readOnly}
+        skin={WORK_NOTICE_SKIN}
+      />
       <ScreenState
         state={tasks}
         empty="No tasks on this project."
@@ -544,7 +789,8 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
         )}
       />
       <CreateTaskDialog
-        open={creating && !readOnly && canCreate}
+        open={createOpen}
+        projectId={projectId}
         authorized={canCreate}
         onClose={() => setCreating(false)}
         milestones={milestones.data}
@@ -556,8 +802,11 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
           question again as they run — a retry is the same request once more, so
           it is refused on the same fact the confirm is. */}
       <AcceptDialog
-        open={accepting !== null && !readOnly}
+        open={acceptOpen}
         taskTitle={accepting?.title ?? ""}
+        /* The row this decision is on — the held message's own half of the
+           hook's `identity`, which no caller can reach from outside. */
+        identity={`${projectId}:${accepting?.id ?? "none"}`}
         onClose={() => setAcceptingId(null)}
         pending={writes.accept.pending}
         error={writes.accept.error}
@@ -568,8 +817,9 @@ export function WorkBoard({ projectId }: WorkBoardProps) {
         }}
       />
       <ReopenDialog
-        open={reopening !== null && !readOnly}
+        open={reopenOpen}
         taskTitle={reopening?.title ?? ""}
+        identity={`${projectId}:${reopening?.id ?? "none"}`}
         onClose={() => setReopeningId(null)}
         pending={writes.reopen.pending}
         error={writes.reopen.error}
@@ -807,6 +1057,7 @@ function BoardCard({
  */
 function CreateTaskDialog({
   open,
+  projectId,
   authorized,
   onClose,
   milestones,
@@ -814,6 +1065,9 @@ function CreateTaskDialog({
   write,
 }: {
   open: boolean;
+  /** The collection this create creates into — what the notice's held message
+      is about, since one mounted board serves every project. */
+  projectId: number;
   /**
    * `task.create`, as the latest read left it. The caller already closes this
    * dialog when the server withdraws it; the handlers below refuse on the same
@@ -830,6 +1084,26 @@ function CreateTaskDialog({
   const [weight, setWeight] = useState("1");
   const [milestoneId, setMilestoneId] = useState("");
   const [assigneeId, setAssigneeId] = useState("");
+  /**
+   * The draft belongs to the collection it creates into.
+   *
+   * This dialog is mounted for as long as the board is (`Dialog` returns `null`
+   * when closed, so only its contents come and go), and one board serves every
+   * project — so a title typed for project 12, with the dialog left open across
+   * a walk to 13, was still in the fields while `write.submit` posts to 13. The
+   * milestone create next door had the same defect and Raphael's live check
+   * drove it end to end there. The chosen milestone and assignee are worse than
+   * stale: they are rows of the project that has left, which is what
+   * `ASSIGNEE_NOT_MEMBER` exists to refuse. Re-seeded, like every other draft
+   * whose record changed — see `useReseedWhenRecordChanges`.
+   */
+  useReseedWhenRecordChanges(projectId, () => {
+    setTitle("");
+    setDescription("");
+    setWeight("1");
+    setMilestoneId("");
+    setAssigneeId("");
+  });
   const detail = deliveryMessage(write.error);
   const fields = detail?.fields ?? {};
   const weightNumber = Number(weight);
@@ -967,7 +1241,7 @@ function CreateTaskDialog({
         </select>
         {fields.assignee_user_id ? <p className="d-field__error">{fields.assignee_user_id}</p> : null}
       </div>
-      <WriteNotice write={write} label="create" onRetry={write.canRetry ? again : undefined} />
+      <WriteNotice write={write} label="create" onRetry={write.canRetry ? again : undefined} identity={String(projectId)} />
     </Dialog>
   );
 }
@@ -985,6 +1259,18 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
    * screen hides.
    */
   const [historyOffset, setHistoryOffset] = useState(0);
+  /**
+   * The window is a page of *this* task's history.
+   *
+   * One component serves every `/projects/:p/work/:taskId`, so a walk to a
+   * sibling record is a prop change: page 3 of 301's changes is not page 3 of
+   * 302's, and asking for it is a read of a window the new record may not have.
+   * The four dialog flags are deliberately **not** cleared — `w6-identity-review1`
+   * finding 2 pins that a decision dialog stays open across exactly this step —
+   * so what re-seeds is the text inside them, keyed on the record by each
+   * dialog's own `identity`.
+   */
+  useReseedWhenRecordChanges(`${projectId}/${taskId}`, () => setHistoryOffset(0));
   const historyParams = useMemo(
     () => ({ limit: HISTORY_PAGE, offset: historyOffset }),
     [historyOffset],
@@ -994,14 +1280,30 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
   const milestones = useProjectMilestones(projectId);
   const members = useProjectMembers(projectId);
   const readOnly = useMobileReadOnly();
+  /* This screen is one task's. `/projects/:p/work/:t` is served by one
+     component, so both ids are part of what it is about — and the decisions
+     here are about that same one task, selection and all, so there is no second
+     scale to name. */
+  /* A plain name rather than a `WriteTarget`'s union: this one target serves
+     the screen (which takes a string) and both decisions alike. */
+  const record: { key: readonly unknown[]; label: string } = {
+    key: guardKeys.task(projectId, taskId),
+    label: task.data?.title ?? `Task ${taskId}`,
+  };
   /* One record rather than a page, so the resolver answers for that one id. A
      task the read has not produced (loading, concealed, refused) answers
      `undefined`, and every write and retry on this screen fails closed. */
-  const writes = useTaskWrites(projectId, {
-    actionsFor: (id) => (task.data?.id === id ? task.data.allowed_actions : undefined),
-    create: undefined,
-    readOnly,
-  });
+  const writes = useTaskWrites(
+    projectId,
+    {
+      actionsFor: (id) => (task.data?.id === id ? task.data.allowed_actions : undefined),
+      create: undefined,
+      readOnly,
+    },
+    /* This screen is one task's, so the row and the record are the same thing:
+       the card's own name is the screen's name, with nothing to add to it. */
+    { screen: record, taskName: () => record.label, accept: record, reopen: record },
+  );
   // The trail names the task, not its id, for as long as this record is open.
   useCrumbTitle(`/projects/${projectId}/work/${taskId}`, task.data?.title);
   const [editing, setEditing] = useState(false);
@@ -1016,6 +1318,39 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
     setReopening(false);
     setScoping(false);
   });
+  /**
+   * And each flag goes with the authority behind it.
+   *
+   * `live.*` inside the render below already closes each dialog on a withdrawal
+   * — the render only. The flag stayed `true`, so the next read to answer with
+   * `task.accept` (or `task.reopen`, `task.update`, the scope action) back put
+   * the dialog on screen again on its own, for a decision nobody re-asked for.
+   * Read from `task.data` rather than from the `ready` callback's `data`,
+   * because a hook cannot be called inside it.
+   *
+   * A record the read has not produced is **not** a withdrawal, though — and on
+   * this screen that is not a corner case: one component serves every
+   * `/projects/:p/work/:t`, so a walk from 301 to 302 is a prop change with
+   * 302's read in flight, and clearing there closed the dialog review-1's
+   * finding 2 pins open across exactly that step. `answered` is what tells the
+   * two apart; while it is false nothing is drawn either way. A record the
+   * server **refused** is not in that window: `readAnswered` counts the burial
+   * as the answer it is (the screen below is the generic not-found), so a later
+   * authorized read cannot put the dialog back over it.
+   *
+   * Each decision's outcome survives the clear (an absent key member is read as
+   * *unchanged*; this screen's identity is the task either way), so the panel's
+   * `WriteNoticeList` keeps the sentence. See `useClearWhenWithdrawn`.
+   */
+  const answered = readAnswered(task);
+  const liveTaskActions = task.data?.allowed_actions;
+  const liveScopeAction = task.data?.committed === true ? "task.uncommit" : "task.commit";
+  const stillOffered = (held: boolean, action: ActionState | undefined) =>
+    !held || !answered || isActionLive(action);
+  useClearWhenWithdrawn(stillOffered(editing, liveTaskActions?.["task.update"]), () => setEditing(false));
+  useClearWhenWithdrawn(stillOffered(accepting, liveTaskActions?.["task.accept"]), () => setAccepting(false));
+  useClearWhenWithdrawn(stillOffered(reopening, liveTaskActions?.["task.reopen"]), () => setReopening(false));
+  useClearWhenWithdrawn(stillOffered(scoping, liveTaskActions?.[liveScopeAction]), () => setScoping(false));
 
   if (task.denied) return <NotFoundPage />;
 
@@ -1042,6 +1377,29 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
             update: isActionLive(data.allowed_actions?.["task.update"]),
             scope: isActionLive(data.allowed_actions?.[data.committed ? "task.uncommit" : "task.commit"]),
           };
+          /** The expression each decision dialog is drawn with, named once. */
+          const acceptOpen = accepting && !readOnly && live.accept;
+          const reopenOpen = reopening && !readOnly && live.reopen;
+          /**
+           * Both decisions, wherever their dialog is not.
+           *
+           * The dialog is the only place a decision's outcome was ever said, and
+           * it closes on things that are not the person reading that sentence:
+           * `useCloseWhenReadOnly` closes it when the window narrows past the
+           * compact breakpoint, and `live.accept`/`live.reopen` close it the
+           * moment a refetch withdraws the action — which is what a refusal of
+           * that action tends to cause. Fail an Accept, start its Try again,
+           * narrow the window, and the second failure was filed and drawn
+           * nowhere: closing leaves the hook's identity *unchanged* (this screen
+           * is one task's either way), so the shell's outlived notice never sees
+           * it either.
+           *
+           * Only while the owning dialog is shut, or the sentence is said twice.
+           */
+          const decisions = [
+            ...(acceptOpen ? [] : writes.accept.outstanding),
+            ...(reopenOpen ? [] : writes.reopen.outstanding),
+          ].sort((a, b) => a.at - b.at);
           return (
           <>
             <header className="delivery-task__head">
@@ -1092,9 +1450,22 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
                 </ActionButton>
               </div>
             )}
-            <WriteNotice write={writes.submit} label="submit" readOnly={readOnly} />
-            <WriteNotice write={writes.patch} label="update" readOnly={readOnly} />
-            <WriteNotice write={writes.commit} label="scope" readOnly={readOnly} />
+            {/* One mounted component serves every task, so a walk from task
+                41 to 42 is a prop change: the held message is told. */}
+            <WriteNotice write={writes.submit} label="submit" readOnly={readOnly} identity={`${projectId}:${taskId}`} />
+            <WriteNotice write={writes.patch} label="update" readOnly={readOnly} identity={`${projectId}:${taskId}`} />
+            <WriteNotice write={writes.commit} label="scope" readOnly={readOnly} identity={`${projectId}:${taskId}`} />
+            {/* Where an Accept's or a Reopen's outcome lives once its dialog has
+                closed on its own — one entry per decision, each naming the task
+                it was pressed on, each offering a re-send only while the server
+                still offers that decision and the shell still draws write
+                controls. See `decisions` above. */}
+            <WriteNoticeList
+              outcomes={decisions}
+              pending={writes.accept.pending || writes.reopen.pending}
+              readOnly={readOnly}
+              skin={WORK_NOTICE_SKIN}
+            />
 
             <section className="d-card delivery-task__facts" aria-label="Task fields">
               <dl className="delivery-task__fields">
@@ -1172,8 +1543,9 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
             ) : null}
 
             <AcceptDialog
-              open={accepting && !readOnly && live.accept}
+              open={acceptOpen}
               taskTitle={data.title}
+              identity={`${projectId}:${data.id}`}
               onClose={() => setAccepting(false)}
               pending={writes.accept.pending}
               error={writes.accept.error}
@@ -1183,8 +1555,9 @@ export function TaskRecord({ projectId, taskId }: TaskRecordProps) {
               }
             />
             <ReopenDialog
-              open={reopening && !readOnly && live.reopen}
+              open={reopenOpen}
               taskTitle={data.title}
+              identity={`${projectId}:${data.id}`}
               onClose={() => setReopening(false)}
               pending={writes.reopen.pending}
               error={writes.reopen.error}
@@ -1515,7 +1888,7 @@ function EditTaskDialog({
       {/* The notice draws its control from `write.canRetry` and the hook
           refuses the request on the same fact, so the retry only has to carry
           what *finishing* this intent means. */}
-      <WriteNotice write={write} label="update" onRetry={() => write.retry().then(complete)} />
+      <WriteNotice write={write} label="update" onRetry={() => write.retry().then(complete)} identity={String(task.id)} />
     </Dialog>
   );
 }
@@ -1539,6 +1912,17 @@ function ScopeDialog({
   task: TaskDetail;
 }) {
   const [reason, setReason] = useState("");
+  /**
+   * The reason is about the task it is being recorded against.
+   *
+   * This dialog is mounted for as long as the record screen is, and one screen
+   * serves every `/projects/:p/work/:taskId` — and `scoping` is deliberately
+   * kept across that walk (`w6-identity-review1` finding 2), so without this the
+   * reason written about 301 was still in the textarea when the commit went out
+   * for 302, into 302's scope history. Re-seeded instead of closed, for the
+   * reason `useReseedWhenRecordChanges` states.
+   */
+  useReseedWhenRecordChanges(`${task.project_id}/${task.id}`, () => setReason(""));
   const label = committed ? "Take out of scope" : "Commit to scope";
   const empty = reason.trim().length === 0;
 
@@ -1604,7 +1988,7 @@ function ScopeDialog({
           onChange={(event) => setReason(event.target.value)}
         />
       </div>
-      <WriteNotice write={write} label="scope" onRetry={() => write.retry().then(complete)} />
+      <WriteNotice write={write} label="scope" onRetry={() => write.retry().then(complete)} identity={String(task.id)} />
     </Dialog>
   );
 }

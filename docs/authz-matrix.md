@@ -214,3 +214,179 @@ A candidate carries exactly four fields — `user_id`, `username`, `display_name
 `can_manage` — and no more. `account_role` is **not** among them: the account tier is a
 directory fact reserved to `admin`, and `can_manage` already answers the only question
 about it a project manager may ask.
+
+## Documents (W6) — **Built**
+
+This section is the authorization half of `docs/plans/w6-documents.md` §6, and the table
+below is **rendered from `MATRIX` in `backend/tests/test_w6_authz.py`** — every cell is
+one parametrized test driving the real route, and
+`test_row9_the_doc_mirrors_this_table_verbatim` asserts this file contains the rendered
+table verbatim, so it cannot drift from the enforced behaviour. The three `[Proposed]`
+owner decisions the rows depend on (D1 validate-only PDFs, D5 self-approval, D6 audited
+downloads) are **built against their defaults**, pending sign-off before merge.
+
+The columns are the same seven as the main table, and the rules are the same rules:
+project authority is resolved per request from the live `users.role` **and** the
+membership row, and every refusal that is not a business conflict on a visible object is
+the generic 404.
+
+| Action | Global Admin | PM (assigned) | PM (as member) | PM (other) | User (assignee) | User (member) | User (non-member) |
+|---|---|---|---|---|---|---|---|
+| `document.list` | allow | allow | allow | **404** | allow | allow | **404** |
+| `document.read` | allow | allow | allow | **404** | allow | allow | **404** |
+| `document.revisions` | allow | allow | allow | **404** | allow | allow | **404** |
+| `revision.download` | allow | allow | allow | **404** | allow | allow | **404** |
+| `document.export` | allow | allow | allow | **404** | allow | allow | **404** |
+| `documents.export` (project) | allow | allow | allow | **404** | allow | allow | **404** |
+| `document.create` | allow | allow | **404** | **404** | **404** | **404** | **404** |
+| `document.upload_revision` | allow | allow | **404** | **404** | **404** | **404** | **404** |
+| `revision.restore` | allow | allow | **404** | **404** | **404** | **404** | **404** |
+| `document.archive` | allow | allow | **404** | **404** | **404** | **404** | **404** |
+| `document.unarchive` | allow | allow | **404** | **404** | **404** | **404** | **404** |
+| `revision.approve` | allow | allow | **404** | **404** | **404** | **404** | **404** |
+| `revision.reject` | allow | allow | **404** | **404** | **404** | **404** | **404** |
+
+Read-and-download is the one place documents are **wider** than the W4 writes: any
+project member may read, download and export, because a document is evidence the project
+carries and a member who cannot read it cannot do the work. Everything that *changes*
+custody — create, new revision, restore, archive, approve, reject — needs `can_manage`
+(`kind='manager'` **and** a live `users.role` of `admin`/`manager`) or a Global Admin.
+
+`revision.approve` and `revision.reject` carry one further restriction the seven columns
+cannot express: they accept a **cookie session only**, so a caller who is `allow` above
+but authenticated with a bearer JWT is refused 403 before any row is read (rule 1). The
+published `allowed_actions` map says the same thing: both keys answer
+`{authorized: false, eligible: null, reason: null}` to a bearer caller whatever the
+document's state, because advertising a write that necessarily answers 403 would be a
+capability the write cannot honour.
+
+The table is device-independent. Mobile read-only (≤ 860 px) is a `web/` scope
+restriction, not an API rule: the delivery API does not distinguish viewports, and
+`allowed_actions` plus the write guards enforce the same authority on every screen. The
+gate therefore drives **861 px and 860 px** on both sides of the boundary and then issues a
+real write with the UI bypassed at each width, asserting the **server answers identically**
+— a read-only mobile UI must never be the only thing preventing a write.
+
+Seven rules this surface adds, each of which is a test in the W6 plan's test contract,
+`docs/plans/w6-documents-tests.md` §12:
+
+1. **Approval requires a cookie session**, enforced by a named dependency rather than
+   inferred. `X-Viper-Token` does not authenticate a platform route at all, but a *user
+   bearer JWT* does — `require_area` resolves through `require_view` →
+   `get_current_user`, which accepts a bearer token as readily as a cookie — so "no Viper
+   token" is **not** "human session". The decision route therefore depends on
+   `human_session_user` (`backend/app/platform/documents/routes.py`), which reads
+   `RequestCredential.kind` (recorded by the auth dependency itself) and refuses anything
+   but `"session"` with **403 `APPROVAL_REQUIRES_HUMAN_SESSION`**. Three properties are
+   part of the rule. It depends on `require_view` — authentication and the
+   password-change gate — and **not** on the area gate, then re-applies the area's write
+   authority itself: otherwise a `viewer` holding a bearer token would be refused 404
+   while a `manager` holding one got 403, which would make the refusal depend on the
+   caller's role. It runs **before any object is looked up**, so a bearer-holding project
+   manager and a bearer-holding stranger get the identical 403 and membership is never
+   disclosed. And an idempotent **replay re-checks the kind**, because the credential is
+   captured by the route's `route_authorize` closure, which `authorize_attempt` calls on
+   every replay exit.
+2. **A decision is never the uploader's.** The account that uploaded a revision is
+   proposed to be refused **409 `SELF_APPROVAL_FORBIDDEN`** on deciding it, mirroring "an
+   assignee can submit but cannot accept". That self-refusal is a 409 and not a 404 for
+   the same reason `SELF_ACCEPTANCE_FORBIDDEN` is: the actor demonstrably uploaded the
+   revision, so hiding it would be theatre. **It is an open owner decision (plan §14,
+   D5), carrying a `[Proposed]` default that is built against pending sign-off: forbidden
+   unless the approver is a Global Admin** — otherwise a single-manager project needs an
+   admin to approve its own documents.
+3. **A decision is about the latest revision.** There is no current-revision pointer —
+   the latest revision is the highest `revision_no` — so deciding a superseded revision is
+   **409 `REVISION_NOT_LATEST`**, and a revision already carrying a decision is **409
+   `REVISION_ALREADY_DECIDED`**: one decision per revision, enforced by a unique
+   constraint on `revision_id`. Both fire only on an object the actor can already read.
+   A revision is always loaded by `(document_id, revision_id)`, never by `id` alone, so a
+   revision belonging to another document — in this project or any other — is the generic
+   404 on every route that names one (plan §3.6).
+4. **Content is served only by an authorized endpoint.** There is no signed URL, no token
+   in a query string and no public path. Document bytes live **in the database**, in a
+   `delivery_document_revision_contents` table, exactly as project icons already do —
+   there is no filesystem path, no blob store and no static mount to misconfigure. A
+   download is authorized on every request, exactly as `GET /{project_id}/icon` is, and it
+   always answers `Content-Disposition: attachment` with `nosniff`; text is always served
+   as `text/plain`, never `text/markdown` and never inline, because an inline render of
+   stored bytes from the app's own origin would be a content channel into the session. A
+   PDF additionally answers `Content-Security-Policy: sandbox`, because a PDF is
+   **validated, not sanitized** — the scan refuses active content and refuses anything it
+   cannot inspect (**422 `PDF_UNINSPECTABLE`**), but it rewrites nothing (plan §4.2, owner
+   decision D1, `[Proposed]` default: validate only).
+5. **Export is authorized per project, and only per project.** There is no cross-project
+   export route. A `document_id` that belongs to another project is the generic 404,
+   decided *after* the project's own authorization, so the refusal is only ever about
+   existence. Authority is **re-resolved inside the export's read snapshot from fresh
+   database rows** — `populate_existing`, never a cached ORM object, because
+   `SessionLocal` uses `expire_on_commit=False` — for the same reason writes re-resolve
+   under their locks (plan §7). Exports, and downloads if owner decision D6 lands, each
+   write one audit row recording a **successfully prepared response**: the row is written
+   in its own short write transaction *after* the bytes are assembled and *before* any
+   header is sent, and if that write fails the request answers 503 and sends nothing.
+   Download auditing is owner decision D6, `[Proposed]` default **yes**, built against.
+6. **Archiving hides, it never withholds.** An archived document is dropped from the
+   default list and refuses every write with **409 `DOCUMENT_ARCHIVED`** — including a
+   repeat `archive`, so there is exactly one archived-document refusal code — **except
+   `unarchive`, which is explicitly exempt**, or archiving would be irreversible. Reads,
+   downloads and exports still succeed for everyone the table allows: hiding evidence from
+   the people who may see it is the opposite of custody. Nothing in W6 deletes a revision,
+   its content or an approval; all three tables are append-only at the database level, by
+   triggers that block `UPDATE` and `DELETE` on PostgreSQL and on SQLite alike, and
+   `delivery_documents` itself may only ever change `version`, `title`, `archived_at` and
+   `updated_at` (plan §3.4). Retention and purge are owner decision D7, `[Proposed]`
+   default **no purge in W6**, built against.
+7. **A capacity refusal is part of the restore contract.** A document is capped at **500
+   revisions**, so `revision.restore` — authorized exactly as the table says — can still
+   be refused **409 `DOCUMENT_REVISION_LIMIT_REACHED`**, and so can a new revision upload.
+   Its precedence is fixed: `DOCUMENT_ARCHIVED` → `REVISION_ALREADY_LATEST` →
+   `DOCUMENT_REVISION_LIMIT_REACHED`, the document-level refusal first, then the request
+   that is a no-op, then capacity. The read-time `allowed_actions` map publishes exactly
+   that code, and row 10 of `docs/plans/w6-documents-tests.md` drives the real write at
+   the cap to prove the two agree (plan §5.2, §5.6, §11).
+
+Four mechanical notes, each of which is now a landed edit rather than a plan:
+
+- The table above is deliberately **not** part of the main table at the top of this file.
+  That one is rendered from `MATRIX` in `backend/tests/test_w4_authz_matrix.py` and pinned
+  verbatim by `test_the_doc_mirrors_this_table_verbatim`, so editing it without editing the
+  test breaks the gate. The W6 rows therefore have their own `MATRIX`, their own renderer
+  and their own mirror test, in `backend/tests/test_w6_authz.py`.
+- A new route under `/api/v1/platform/projects` meets **two** route-enumerating gates, and
+  they do not behave alike. `test_every_delivery_route_is_covered_by_the_matrix` walks
+  `app.routes` filtered on that prefix, so it **does** fail closed; `MATRIX_ROUTE_COVERAGE`
+  has been extended with all thirteen document routes.
+  `test_every_delivery_get_route_is_walked` in `backend/tests/test_w5_timestamps.py`
+  enumerates **only named modules**, so it does **not** discover a new router and a new read
+  route would silently pass it by: that module tuple has been extended with the documents
+  router in both of its comprehensions, and
+  `test_row9_the_timestamps_walk_extension_is_not_vacuous` proves the extension is real by
+  removing one documents GET from the walked set and watching the comparison fail.
+- The 403 of rule 1 is the one refusal on these routes that is neither a generic 404 nor a
+  business conflict, so `DELIVERY_ERROR_RESPONSES`
+  (`backend/app/platform/delivery/routes.py`) — which declared 400/409/412/422/428/503 only
+  — has gained 403, alongside the 408/413/415 the upload and export routes add. The 401, the
+  generic 404 and the 500 stay **undeclared**: the first two carry `HTTP_ERROR`
+  (`backend/app/main.py:169`) and the 500 carries
+  **`INTERNAL_ERROR`**, which the platform middleware emits for any unhandled failure
+  (`backend/app/main.py:243`) — neither is a member of `DeliveryErrorCode`
+  (`backend/app/schemas.py:115`), so declaring a coded envelope for them would publish a
+  schema the real response fails.
+- The **generic 403s cannot** stay undeclared the same way, because 403 *is* declared and OpenAPI
+  gives a status one schema for every body that arrives with it (pre-merge review, 2027-01-01). A
+  disabled account and a missing or wrong CSRF token (`backend/app/auth.py:265-267`) carry
+  `HTTP_ERROR` through the `HTTPException` handler, and all 27 operations that publish a 403 — six
+  of them document writes — published a schema those bodies fail. `DELIVERY_ERROR_RESPONSES[403]`
+  is now `Union[HttpErrorEnvelope, DeliveryErrorEnvelope]`, the shape 422 already carries.
+  `HttpErrorEnvelope` is declared for OpenAPI only: no response body, code or header changed, and
+  the branches are mutually exclusive since `HTTP_ERROR` is not a `DeliveryErrorCode`. The real
+  bodies are validated against the published schema in
+  `backend/tests/test_w6_final_review_fixes.py`, which also sweeps every 403-declaring operation.
+- The two UNIQUE constraints W6 adds — `uq_delivery_document_revision_number` and
+  `uq_delivery_document_approval_revision` — are both mapped in
+  `_INTEGRITY_CONFLICTS`, with the PostgreSQL constraint name *and* the SQLite column
+  wording, so `test_w4_review1_fixes.py`'s mapping gate needs **no new structural
+  exemption**. With
+  no current-revision pointer there is no containment UNIQUE, and the contents table keys
+  on a primary key rather than a `UniqueConstraint`.
