@@ -3,26 +3,33 @@
  * LOCAL CONTRACT TYPES — W6 Documents. Replace with generated types.
  * ============================================================================
  *
- * `contracts/typescript/api.d.ts` has no document schemas yet: the documents
- * router is Spec-only in `docs/plans/w6-documents.md` and nothing has been
- * generated from it. Every other delivery type in this app comes from that file
- * by path alias (`@contracts/api`) and is never copied — a field the backend
- * renames is meant to be a frontend type error — so this module is the one
- * deliberate exception, and it is written to be deleted.
+ * **The documents router is Built**, and so is the contract it publishes:
+ * `contracts/openapi.json` carries the document schemas and
+ * `contracts/typescript/api.d.ts` the generated aliases for all six principal
+ * ones (`DocumentList`, `DocumentRead`, `DocumentWritten`, `DecisionWritten`,
+ * `RevisionList`, `RevisionRead`). This module was written before they existed —
+ * its header said they did not, which stopped being true during W6 — and it is
+ * still what every screen and test reads, so the swap is a change of its own
+ * rather than a claim to correct here. Every other delivery type in this app
+ * comes from that file by path alias (`@contracts/api`) and is never copied — a
+ * field the backend renames is meant to be a frontend type error — so this
+ * module is the one deliberate exception, and it is written to be deleted.
  *
  * It mirrors **plan §5.1 exactly**: every field name, type and nullability, in
- * the plan's own order, with nothing added and nothing omitted. When the
- * contract is regenerated, the swap is one file: re-export the generated
- * `Schema*` aliases from here under these same names and delete the interfaces
- * below. Nothing outside this module declares a document field, so no screen or
- * test has to change for that to happen.
+ * the plan's own order, with nothing added and nothing omitted. The swap is one
+ * file: re-export the generated `Schema*` aliases from here under these same
+ * names and delete the interfaces below. Nothing outside this module declares a
+ * document field, so no screen or test has to change for that to happen.
  *
  * Two deliberate differences from a generated file, both narrowing rather than
  * inventing:
  *
- * 1. `DocumentActionState.reason` carries the W6 refusal codes of §11 on top of
- *    the W5 ones the generated `ActionState` already publishes. The generated
- *    enum cannot know them yet; `DOCUMENT_REASONS` below is the §5.2 list.
+ * 1. `DOCUMENT_ERROR_CODES` below is §11's list as a **runtime** value. The
+ *    generated `ActionState.reason` now publishes the W6 codes too, but a
+ *    generated union is a type and nothing else, and this area needs the names
+ *    at runtime: `documentErrorCode` narrows a wire string against the set built
+ *    from it (`documentsApi.ts`), and `DocumentActionState.reason` is typed from
+ *    the same list so the two cannot drift.
  * 2. Write bodies type their `revision` as `RevisionOut`, the shape §5.1
  *    guarantees, rather than `RevisionRead`. A write response carries no
  *    authority the screen may act on (§5.0: the body *is* the stored receipt, so

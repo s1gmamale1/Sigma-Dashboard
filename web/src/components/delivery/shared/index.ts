@@ -6,8 +6,8 @@ import "./shared.css";
 
 export { ActionButton, isActionLive, resolveAction } from "./actions";
 export type { ActionVisibility, ResolvedAction } from "./actions";
-export { deliveryMessage, reasonText } from "./errors";
-export type { DeliveryErrorKind, DeliveryMessage } from "./errors";
+export { READ_FAILURE_MESSAGE, asReadFailure, deliveryMessage, reasonText } from "./errors";
+export type { DeliveryErrorKind, DeliveryIntent, DeliveryMessage } from "./errors";
 export { Dialog } from "./Dialog";
 export type { DialogProps } from "./Dialog";
 export { DRAFT_WAIT_LIMIT_MS, DraftConflict, DraftWaiting, draftRefresh, usePinnedDraft, useSupersededWait } from "./draft";

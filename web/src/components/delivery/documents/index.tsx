@@ -29,7 +29,7 @@ import { ProjectDocuments } from "./DocumentsList";
 
 export { ProjectDocuments } from "./DocumentsList";
 export { DocumentRecord } from "./DocumentRecord";
-export { documentMessage } from "./errors";
+export { DOWNLOAD_FAILURE_MESSAGE, documentMessage, documentReadMessage } from "./errors";
 
 export function ProjectDocumentsRoute() {
   return <ProjectDocuments projectId={useWorkspaceContext().projectId} />;

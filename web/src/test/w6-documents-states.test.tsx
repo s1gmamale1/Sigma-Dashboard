@@ -45,6 +45,15 @@
  *   `w6-documents-authority.test.tsx`, where it belongs; this entry stays for
  *   the width and theme sweep.
  *
+ * **Eight rows are a write's and are driven here through a read** (`writeOnly`
+ * below). Their sentences describe what became of a change, and no `GET` can
+ * produce them — the header, the key or the validator they are about is only
+ * ever sent by a write. What this surface shows for them is the read answer, at
+ * all three widths, which is finding W6-I4's fix: before it, a dropped list read
+ * told a reader "it is not known whether this change was saved". Each one names
+ * the test that pins its §11 sentence on the surface it can arrive on, so §12.3's
+ * "every state, in words" is still covered and still traceable.
+ *
  * Rows 5 and 6 are two different facts the server tells apart by its own
  * sentence, which an eagerly-refused read never receives — so on this surface
  * both render the generic 403 state, which is the honest screen for "the server
@@ -152,7 +161,28 @@ interface StateRow {
   via?: "download";
   /** The sentence a reader must see, or `password-change` for row 7. */
   shows: RegExp | "password-change";
+  /**
+   * This state is a **write's**, and the surface driven here is a read.
+   *
+   * Eight of the rows describe what happened to a change — an `If-Match` the
+   * request did not carry, a key already spent, a version the server has moved
+   * past, a field it would not accept. A `GET` carries none of those, so the
+   * server cannot answer a read with them, and finding W6-I4 is what it costs to
+   * say them anyway: a dropped list read reported "it is not known whether this
+   * change was saved" about a change nobody attempted. The read surface answers
+   * these with the read sentence at all three widths (which is what this matrix
+   * sweeps), and the §11 sentence itself is pinned on the surface the state can
+   * actually arrive on — named here, so the coverage §12.3 asks for is traceable
+   * rather than assumed.
+   */
+  writeOnly?: string;
 }
+
+/**
+ * The read answer `asReadFailure` leaves when a §11 state has nothing left to
+ * say to somebody whose records did not arrive (`shared/errors.ts`).
+ */
+const READ_FALLBACK = /These records are unavailable right now\./;
 
 const REASON_COPY: Record<(typeof DOCUMENT_REJECTED_REASONS)[number], RegExp> = {
   EMPTY_FILE: /That file is empty/,
@@ -169,8 +199,20 @@ const REASON_COPY: Record<(typeof DOCUMENT_REJECTED_REASONS)[number], RegExp> = 
 };
 
 const STATES: StateRow[] = [
-  { row: "1", status: 400, code: "IF_MATCH_INVALID", shows: /named a version the server could not read/ },
-  { row: "2", status: 400, code: "IDEMPOTENCY_KEY_REQUIRED", shows: /did not carry a request key/ },
+  {
+    row: "1",
+    status: 400,
+    code: "IF_MATCH_INVALID",
+    shows: READ_FALLBACK,
+    writeOnly: 'w6-documents.test.tsx — WRITE_STATES "400 IF_MATCH_INVALID"',
+  },
+  {
+    row: "2",
+    status: 400,
+    code: "IDEMPOTENCY_KEY_REQUIRED",
+    shows: READ_FALLBACK,
+    writeOnly: 'w6-documents.test.tsx — WRITE_STATES "400 IDEMPOTENCY_KEY_REQUIRED"',
+  },
   { row: "3", status: 400, code: "IDEMPOTENCY_KEY_INVALID", details: { max_length: 200 }, shows: /request key could not be read/ },
   /* Rows 4, 5, 6 and 9 are the eagerly-refused statuses: the body is never
      parsed and a denial does not fail the query — `useScopedQuery` buries the
@@ -195,7 +237,14 @@ const STATES: StateRow[] = [
     shows: /signed-in browser session/,
   },
   { row: "9", status: 404, code: "HTTP_ERROR", shows: /These documents are not available/ },
-  { row: "10", status: 408, code: "DOCUMENT_UPLOAD_TIMEOUT", details: { max_seconds: 30 }, shows: /did not finish uploading in time/ },
+  {
+    row: "10",
+    status: 408,
+    code: "DOCUMENT_UPLOAD_TIMEOUT",
+    details: { max_seconds: 30 },
+    shows: READ_FALLBACK,
+    writeOnly: 'w6-documents.test.tsx — UPLOAD_STATES "408 DOCUMENT_UPLOAD_TIMEOUT", and the same-key retry case',
+  },
   { row: "11", status: 409, code: "DOCUMENT_ARCHIVED", shows: /This document is archived/ },
   { row: "12", status: 409, code: "DOCUMENT_NOT_ARCHIVED", shows: /nothing to unarchive/ },
   { row: "13", status: 409, code: "DOCUMENT_REVISION_LIMIT_REACHED", details: { max_revisions: 500 }, shows: /as many revisions as it can hold/ },
@@ -205,9 +254,28 @@ const STATES: StateRow[] = [
   { row: "17", status: 409, code: "SELF_APPROVAL_FORBIDDEN", shows: /a revision you uploaded yourself/ },
   { row: "18", status: 409, code: "REVISION_SEQUENCE_CONFLICT", shows: /Another revision landed first/ },
   { row: "19", status: 409, code: "EXPORT_EMPTY", shows: /nothing here to export/ },
-  { row: "20", status: 409, code: "IDEMPOTENCY_KEY_REUSED", shows: /already used for a different change/ },
-  { row: "21", status: 409, code: "IDEMPOTENCY_IN_PROGRESS", shows: /still being saved/ },
-  { row: "22", status: 412, code: "VERSION_CONFLICT", details: { current_version: 7 }, shows: /changed while you were working on it/ },
+  {
+    row: "20",
+    status: 409,
+    code: "IDEMPOTENCY_KEY_REUSED",
+    shows: READ_FALLBACK,
+    writeOnly: 'w6-documents.test.tsx — WRITE_STATES "409 IDEMPOTENCY_KEY_REUSED"',
+  },
+  {
+    row: "21",
+    status: 409,
+    code: "IDEMPOTENCY_IN_PROGRESS",
+    shows: READ_FALLBACK,
+    writeOnly: 'w6-documents.test.tsx — WRITE_STATES "409 IDEMPOTENCY_IN_PROGRESS"',
+  },
+  {
+    row: "22",
+    status: 412,
+    code: "VERSION_CONFLICT",
+    details: { current_version: 7 },
+    shows: READ_FALLBACK,
+    writeOnly: 'w6-documents.test.tsx — "names the version the server moved to on a 412 and re-asks the read"',
+  },
   { row: "23", status: 413, code: "DOCUMENT_TOO_LARGE", details: { max_bytes: 1_048_576 }, shows: /larger than this document type accepts/ },
   { row: "23b", status: 413, code: "REQUEST_TOO_LARGE", details: { request_max_bytes: 21_037_056 }, shows: /whole upload was larger than the server accepts/ },
   { row: "24", status: 413, code: "DOCUMENT_REENCODE_TOO_LARGE", details: { max_bytes: 20_971_520 }, shows: /re-encoded as PNG/ },
@@ -233,8 +301,21 @@ const STATES: StateRow[] = [
     shows: REASON_COPY[reason],
   })),
   { row: "28", status: 422, code: "MULTIPART_INVALID", details: { errors: [] }, shows: /not formed the way the server expects/ },
-  { row: "29", status: 422, code: "VALIDATION_ERROR", details: { errors: [] }, shows: /could not be saved/ },
-  { row: "30", status: 428, code: "IF_MATCH_REQUIRED", shows: /did not name the version it was replacing/ },
+  {
+    row: "29",
+    status: 422,
+    code: "VALIDATION_ERROR",
+    details: { errors: [] },
+    shows: READ_FALLBACK,
+    writeOnly: 'w6-documents-read-copy.test.tsx — "still says a create\'s own fields could not be saved on a 422"',
+  },
+  {
+    row: "30",
+    status: 428,
+    code: "IF_MATCH_REQUIRED",
+    shows: READ_FALLBACK,
+    writeOnly: 'w6-documents.test.tsx — "reports a 428 as a precondition the request did not carry"',
+  },
   { row: "31", status: 500, code: "INTERNAL_ERROR", shows: /Something went wrong on the server/ },
   { row: "32", status: 503, code: "WRITE_CONFLICT_RETRY", details: { attempts: 3 }, shows: /The document was busy/ },
 ];
@@ -243,6 +324,29 @@ it("counts the 43 states §12.3 holds this tab to", () => {
   // 33 rows (1–32 plus 23b) minus row 27, plus row 27's 11 reasons.
   expect(STATES).toHaveLength(43);
   expect(new Set(STATES.map((state) => state.row)).size).toBe(43);
+});
+
+it("names every state a read cannot be answered with, and where its sentence is pinned", () => {
+  /* Fixed deliberately. These eight are the §11 states whose sentence is about
+     a change — the `If-Match` pair, the idempotency pair that is not about the
+     key's shape, the version conflict, the upload deadline and the field
+     validation — and a `GET` carries nothing that can produce them. A ninth
+     appearing here means either a new state was given change copy, or the read
+     guard (`asReadFailure`) has started swallowing a sentence a reader is owed;
+     both are worth stopping on. */
+  expect(STATES.filter((state) => state.writeOnly).map((state) => state.row)).toEqual([
+    "1",
+    "2",
+    "10",
+    "20",
+    "21",
+    "22",
+    "29",
+    "30",
+  ]);
+  for (const state of STATES) {
+    if (state.writeOnly) expect(state.shows).toBe(READ_FALLBACK);
+  }
 });
 
 /* -------------------------------------------------------------------------- */

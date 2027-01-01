@@ -17,7 +17,7 @@ import {
   documentRejectedReason,
 } from "../../../lib/documentsApi";
 import type { DocumentErrorCode } from "../../../lib/documentTypes";
-import { deliveryMessage } from "../shared";
+import { asReadFailure, deliveryMessage } from "../shared";
 import type { DeliveryMessage } from "../shared";
 import { COUNT, REJECTED_COPY, STATUS_COPY, codeCopy, reasonForm, type Copy } from "./copy";
 
@@ -95,6 +95,34 @@ export function documentMessage(error: unknown): DeliveryMessage | null {
 
   return deliveryMessage(error);
 }
+
+/**
+ * The same refusal, as the answer to a **read** — the list, the record, the
+ * revision history, a single-revision download, a ZIP export.
+ *
+ * §11's table describes each state by what it did to a *change*, because most of
+ * its 33 rows are a write's. A read attempted none, so those sentences have to
+ * lose their claim before a reader sees them: finding W6-I4 is both screens
+ * answering a dropped read with *"it is not known whether this change was saved
+ * / Retrying is safe — it will not apply the change twice"*, beside W5 screens
+ * that said only that the records could not be had.
+ *
+ * `asReadFailure` is the shared rule (`../shared/errors`), applied on top of the
+ * resolution above rather than inside it: the tables keep one entry per state,
+ * written once, in the words a write gets, and the read surface reads them back
+ * as what the server could not give it. What survives is the *cause* — the
+ * server failed, the export is too large, the session ended — and what cannot
+ * survive is the unknown outcome, because a read has none.
+ *
+ * `fallback` is what this surface calls the thing it could not get, for the
+ * states that have nothing else left to say.
+ */
+export function documentReadMessage(error: unknown, fallback?: string): DeliveryMessage | null {
+  return asReadFailure(documentMessage(error), error, fallback);
+}
+
+/** What a failed download or export calls itself — see `documentReadMessage`. */
+export const DOWNLOAD_FAILURE_MESSAGE = "That download is unavailable right now.";
 
 /* -------------------------------------------------------------------------- */
 /* What a refusal means for the screen around it                               */

@@ -89,7 +89,26 @@ export type DeliveryErrorKind =
   | "rate_limited"
   | "unknown"
   | "not_sent"
-  | "refused";
+  | "refused"
+  /**
+   * A **read** could not be had. Never a write's: `unknown` is the write's
+   * settled-but-unconfirmed outcome, and the whole point of this member is that
+   * a read has no outcome to be unsure about — see `asReadFailure`.
+   */
+  | "unavailable";
+
+/**
+ * Which half of the contract a failed call was: asking for records, or changing
+ * them.
+ *
+ * It selects *copy*, not classification. A read and a write can fail in exactly
+ * the same way — a dropped connection, a 500 — and the status is the same fact
+ * either way; what differs is what may be said about it. A write that nobody
+ * answered leaves an outcome genuinely unknown ("it is not known whether this
+ * change was saved"), and a read leaves none at all, because it attempted
+ * nothing.
+ */
+export type DeliveryIntent = "read" | "write";
 
 /**
  * The copy for a refusal this client raised itself, before anything was sent.
@@ -133,12 +152,140 @@ export interface DeliveryMessage {
   retryable: boolean;
 }
 
+/* -------------------------------------------------------------------------- */
+/* A failed read                                                               */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * What a failed read says when it has nothing else it may honestly say — the
+ * sentence the W5 screens have shown all along (`ScreenState`, `project/parts`),
+ * now the fallback every delivery read shares.
+ */
+export const READ_FAILURE_MESSAGE = "These records are unavailable right now.";
+
+/**
+ * This area's vocabulary **for changes**, as both copy tables write it.
+ *
+ * A read attempted no change, so a sentence carrying any of these is a claim
+ * about something that never happened — which is the whole of finding W6-I4: a
+ * documents read that dropped its connection said *"The change could not be
+ * confirmed, so it is not known whether it was saved. / Retrying is safe — it
+ * will not apply the change twice."* under a Retry, while the W5 screens beside
+ * it said only that the records could not be had.
+ *
+ * Claims, not topics. A sentence may name a past change the *records* carry and
+ * still be honest on a read — "a revision you uploaded yourself" (§11 row 17),
+ * "the kind of file it was sent as" (row 27) — so the bare verbs are not in
+ * here; what is in here is the phrasing that asserts something about **this**
+ * request, including "did not finish uploading", which is row 10 claiming an
+ * upload that a `GET` never started.
+ */
+const CHANGE_CLAIM =
+  /\bchanges?\b|\bchanged\b|\bsaved\b|\bstored\b|did not finish uploading|not known whether|could not be confirmed|retrying is safe|nothing was (?:saved|stored|uploaded|added|changed|sent)/i;
+
+/**
+ * One refusal sentence with its claim about a change removed, or `null` when
+ * there is nothing left that is about the read.
+ *
+ * Most of §11's sentences are two clauses — what the server found, and what
+ * that meant for the change ("This document is archived, **so nothing was
+ * changed**"). On a read the first clause is still true and worth saying (§12.3:
+ * "an unexplained blank panel is the failure these prevent"), and only the
+ * second has to go, so the tail is cut rather than the sentence replaced. Where
+ * the *head* is itself about a change — every `If-Match`, idempotency and
+ * version state, which no `GET` can answer with — there is nothing honest left
+ * and the caller falls back to `READ_FAILURE_MESSAGE`.
+ */
+function withoutChangeClaim(message: string): string | null {
+  const tail = /,\s+so\s([^.]*)\.$/i.exec(message);
+  const head = tail !== null && CHANGE_CLAIM.test(tail[1]) ? `${message.slice(0, tail.index)}.` : message;
+  return CHANGE_CLAIM.test(head) ? null : head;
+}
+
+/**
+ * A read this client refused to send, in words about the read.
+ *
+ * `NOT_SENT_COPY` above says "this *change* is no longer available to you" —
+ * true of the writes it was written for, and wrong on the one read that raises
+ * these codes (`useAttachment`: a download whose action the server withdrew, an
+ * export on a shell that draws no control for it). That hook raises the accurate
+ * sentence itself, so on a read it is preferred over the table.
+ */
+const READ_NOT_SENT_HINT: Record<string, string> = {
+  action_withdrawn: "Check the screen — this may no longer be offered.",
+  read_only_surface: "Open the project on a wider screen.",
+};
+
+/**
+ * One classified refusal, re-read as the answer to a **read**.
+ *
+ * Structural, not per-screen: it is applied to whatever a read surface's
+ * `describe` returns (`ScreenState`, and the documents tab's own read entry
+ * point), so a table that grows a new entry — or a screen that passes the write
+ * vocabulary to a read by mistake — cannot put the unknown-outcome copy back in
+ * front of somebody whose records simply did not arrive. `unknown` is a write's
+ * kind by construction and can never survive this function.
+ *
+ * `fallback` names what could not be had where the surface knows better than
+ * "these records": a revision download and a ZIP export are reads too, and a
+ * panel sentence about records is not what a person who pressed Download is
+ * owed.
+ */
+export function asReadFailure(
+  detail: DeliveryMessage | null,
+  error: unknown,
+  fallback: string = READ_FAILURE_MESSAGE,
+): DeliveryMessage | null {
+  if (detail === null) return null;
+  const unavailable = (): DeliveryMessage => ({
+    kind: "unavailable",
+    message: fallback,
+    hint: null,
+    fields: {},
+    refetch: false,
+    // A read is the one request that is always safe to repeat: it carries no
+    // key, changes nothing, and a second one cannot land twice.
+    retryable: true,
+  });
+
+  if (detail.kind === "not_sent") {
+    const code = error instanceof ApiError ? error.code : "";
+    const own = error instanceof ApiError && error.message.trim().length > 0 ? error.message : null;
+    const message = own === null ? withoutChangeClaim(detail.message) : own;
+    if (message === null) return unavailable();
+    return { ...detail, message, hint: READ_NOT_SENT_HINT[code] ?? null, refetch: false, retryable: false };
+  }
+
+  const message = withoutChangeClaim(detail.message);
+  if (message === null) return unavailable();
+  return {
+    ...detail,
+    // The unknown *outcome* is a write's; what is left of its sentence is only
+    // the cause, which is an honest thing to tell a reader whose read failed.
+    kind: detail.kind === "unknown" ? "unavailable" : detail.kind,
+    message,
+    hint: detail.hint !== null && CHANGE_CLAIM.test(detail.hint) ? null : detail.hint,
+    // Nothing was written, so nothing behind this screen moved: the records are
+    // re-asked by the Retry the surface itself offers.
+    refetch: false,
+  };
+}
+
 /**
  * One refusal, classified. The 412/428 pair is the important one: both mean the
  * screen is holding a version the server has moved past, so both say the record
  * changed and both ask for a refetch — never a silent overwrite.
+ *
+ * `intent` selects the vocabulary, never the classification: a read that is
+ * answered by `asReadFailure` is the same refusal, said without any claim about
+ * a change (see `DeliveryIntent`).
  */
-export function deliveryMessage(error: unknown): DeliveryMessage | null {
+export function deliveryMessage(error: unknown, intent: DeliveryIntent = "write"): DeliveryMessage | null {
+  const detail = classify(error);
+  return intent === "read" ? asReadFailure(detail, error) : detail;
+}
+
+function classify(error: unknown): DeliveryMessage | null {
   if (error === null || error === undefined) return null;
   const code = deliveryErrorCode(error);
   const status = error instanceof ApiError ? error.status : 0;
