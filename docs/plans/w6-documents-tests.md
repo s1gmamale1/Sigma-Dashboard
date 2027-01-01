@@ -161,4 +161,3 @@ may assert "both were inside at once".
 - **No-access is indistinguishable from missing**: a document id the caller cannot see and one that
   does not exist produce the same body, headers and query count (asserted server-side).
 - `original_filename` is **rendered as escaped text** (D8), never a link target, a path or markup.
-
