@@ -630,7 +630,11 @@ describe("412 and 428 are told, not swallowed", () => {
 
 describe("a refused read says which refusal it was (§12.3)", () => {
   const READ_STATES: { label: string; response: () => Response; text: RegExp }[] = [
-    { label: "500 INTERNAL_ERROR", response: () => refusal(500, "INTERNAL_ERROR", "Something went wrong. Try again."), text: /Something went wrong on the server/ },
+    /* §11 row 31 on a read is answered the way the W5 screens answer it — "These
+       records are unavailable right now." — rather than with the server's own
+       failure (`i4-review2`, Important 2). Its §11 sentence is pinned on the
+       write below, where the outcome really is unknown. */
+    { label: "500 INTERNAL_ERROR", response: () => refusal(500, "INTERNAL_ERROR", "Something went wrong. Try again."), text: /These records are unavailable right now/ },
     { label: "503 WRITE_CONFLICT_RETRY", response: () => refusal(503, "WRITE_CONFLICT_RETRY", "Busy", { attempts: 3 }), text: /The document was busy/ },
     { label: "409 EXPORT_EMPTY", response: () => refusal(409, "EXPORT_EMPTY", "Nothing to export"), text: /There is nothing here to export/ },
     { label: "413 EXPORT_TOO_LARGE", response: () => refusal(413, "EXPORT_TOO_LARGE", "Too large", { max_bytes: 524_288_000 }), text: /larger than the server will assemble/ },

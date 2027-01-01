@@ -16,7 +16,7 @@ import {
   wasNotSent,
   type DeliveryErrorCode,
 } from "../../../lib/deliveryApi";
-import { W6_REASONS } from "../documents/copy";
+import { W6_READ_REASONS, W6_REASONS, type W6DeliveryCode } from "../documents/copy";
 
 /**
  * One sentence per code in the contract's `DeliveryErrorCode` union.
@@ -333,16 +333,86 @@ export function asReadFailure(
  * answered by `asReadFailure` is the same refusal, said without any claim about
  * a change (see `DeliveryIntent`).
  */
-export function deliveryMessage(error: unknown, intent: DeliveryIntent = "write"): DeliveryMessage | null {
-  const detail = classify(error);
-  return intent === "read" ? asReadFailure(detail, error) : detail;
+export function deliveryMessage(
+  error: unknown,
+  intent: DeliveryIntent = "write",
+  fallback: string = READ_FAILURE_MESSAGE,
+): DeliveryMessage | null {
+  const detail = classify(error, intent, fallback);
+  return intent === "read" ? asReadFailure(detail, error, fallback) : detail;
 }
 
-function classify(error: unknown): DeliveryMessage | null {
+/**
+ * The sentence a code gets in the vocabulary of `intent`, or `null` when the
+ * code says nothing a read may repeat.
+ *
+ * The W6 codes have a read face of their own (`W6_READ_REASONS`, built from the
+ * one table that owns §11's words), because a code's *reason form* is still the
+ * write's subject: "The whole upload was larger than the server accepts." says
+ * nothing about a change having been saved, and is still a claim that this
+ * request uploaded something. Every other code keeps the shared table's sentence
+ * and is judged, as before, by the guard in `asReadFailure`.
+ */
+function codeSentence(code: DeliveryErrorCode | null, intent: DeliveryIntent): string | null {
+  if (intent === "read" && code !== null) {
+    if (code in W6_READ_REASONS) return W6_READ_REASONS[code as W6DeliveryCode];
+    if (NO_READ_ANSWER.has(code)) return null;
+  }
+  return code ? reasonText(code) : null;
+}
+
+/**
+ * The delivery-wide codes a **read** can say nothing about.
+ *
+ * Two families, and what they have in common is that the thing they name is
+ * only ever sent by a write: the request headers and validators of the
+ * idempotency/`If-Match` protocol, and the bytes of an icon upload. Their
+ * sentences carry no claim that anything was saved — "The request key could not
+ * be read.", "Use a PNG, JPEG or WebP image." — which is exactly why the guard
+ * below passes them on, and exactly what `i4-review2` found: a sentence about a
+ * request this read did not make is as false as a sentence about a change it did
+ * not attempt.
+ *
+ * The rest of `REASONS` is a state of the *records* ("That short name is already
+ * in use.", "A project keeps at least one manager.") and stays readable on a
+ * read, for the reason §12.3 gives: an unexplained panel is the failure the copy
+ * exists to prevent.
+ */
+const NO_READ_ANSWER = new Set<DeliveryErrorCode>([
+  "IF_MATCH_REQUIRED",
+  "IF_MATCH_INVALID",
+  "IDEMPOTENCY_KEY_REQUIRED",
+  "IDEMPOTENCY_KEY_INVALID",
+  "IDEMPOTENCY_KEY_REUSED",
+  "IDEMPOTENCY_IN_PROGRESS",
+  "VERSION_CONFLICT",
+  "ICON_EMPTY",
+  "ICON_TOO_LARGE",
+  "ICON_UNSUPPORTED_FORMAT",
+  "ICON_INVALID_IMAGE",
+  "ICON_DIMENSIONS_EXCEEDED",
+  "ICON_ANIMATED",
+  "ICON_UPLOAD_TIMEOUT",
+]);
+
+function classify(
+  error: unknown,
+  intent: DeliveryIntent = "write",
+  fallback: string = READ_FAILURE_MESSAGE,
+): DeliveryMessage | null {
   if (error === null || error === undefined) return null;
   const code = deliveryErrorCode(error);
   const status = error instanceof ApiError ? error.status : 0;
   const serverMessage = error instanceof ApiError ? error.message : "The change could not be saved.";
+  /** A read with nothing of its own left to say — see `asReadFailure`. */
+  const unreadable = (): DeliveryMessage => ({
+    kind: "unavailable",
+    message: fallback,
+    hint: null,
+    fields: {},
+    refetch: false,
+    retryable: true,
+  });
 
   if (isVersionConflict(error)) {
     const version = currentVersionOf(error);
@@ -374,9 +444,11 @@ function classify(error: unknown): DeliveryMessage | null {
   }
 
   if (status === 409) {
+    const message = code === null ? serverMessage : codeSentence(code, intent);
+    if (message === null) return unreadable();
     return {
       kind: "conflict",
-      message: code ? reasonText(code) : serverMessage,
+      message,
       hint: code === "WRITE_CONFLICT_RETRY" || code === "IDEMPOTENCY_IN_PROGRESS" ? "Try again in a moment." : null,
       fields: {},
       refetch: true,
@@ -386,9 +458,11 @@ function classify(error: unknown): DeliveryMessage | null {
 
   if (status === 422) {
     const fields = fieldErrors(error);
+    const message = code === null ? "Some of what was entered could not be saved." : codeSentence(code, intent);
+    if (message === null) return unreadable();
     return {
       kind: "validation",
-      message: code ? reasonText(code) : "Some of what was entered could not be saved.",
+      message,
       hint: Object.keys(fields).length > 0 ? "Check the fields marked below." : null,
       fields,
       refetch: false,
@@ -397,6 +471,10 @@ function classify(error: unknown): DeliveryMessage | null {
   }
 
   if (status === 413) {
+    // The only copy either table writes about a payload with no code to name it
+    // — and a read sent none. (A documents read reaches its own 413 states
+    // through `documentReadMessage`, which has §11's read copy for each.)
+    if (intent === "read") return unreadable();
     return {
       kind: "too_large",
       message: "That file is larger than the server accepts.",
@@ -449,9 +527,11 @@ function classify(error: unknown): DeliveryMessage | null {
     };
   }
 
+  const message = code === null ? serverMessage : codeSentence(code, intent);
+  if (message === null) return unreadable();
   return {
     kind: "refused",
-    message: code ? reasonText(code) : serverMessage,
+    message,
     hint: null,
     fields: {},
     refetch: false,

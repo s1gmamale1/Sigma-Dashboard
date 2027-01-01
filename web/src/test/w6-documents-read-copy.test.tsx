@@ -67,6 +67,7 @@ import {
   documentMessage,
   documentReadMessage,
 } from "../components/delivery/documents";
+import { CODE_COPY, REJECTED_COPY, STATUS_COPY, type Copy } from "../components/delivery/documents/copy";
 import { READ_FAILURE_MESSAGE, deliveryMessage } from "../components/delivery/shared";
 import { DOCUMENT_ERROR_CODES, DOCUMENT_REJECTED_REASONS } from "../lib/documentTypes";
 import { serverAreas } from "./serverFixtures";
@@ -167,8 +168,22 @@ const internal = () => refusal(500, "INTERNAL_ERROR", "Something went wrong. Try
 
 const FAULTS = [
   { label: "a dropped connection", answer: dropped, shows: READ_FALLBACK },
-  { label: "a 500 INTERNAL_ERROR", answer: internal, shows: /Something went wrong on the server\./ },
+  /**
+   * §11 row 31 on a read, answered the way W5 answers it.
+   *
+   * The first fix kept the server's own failure on screen ("Something went
+   * wrong on the server.") and cut only the unknown outcome off it. The gate
+   * asked for W5 parity instead (`i4-review2`, Important 2): the three W5
+   * screens beside this tab answer the identical 500 with "These records are
+   * unavailable right now.", and a reader gets nothing from "the server failed"
+   * that the fallback and the Retry beside it do not already give them. One
+   * server, one fault, one sentence.
+   */
+  { label: "a 500 INTERNAL_ERROR", answer: internal, shows: READ_FALLBACK },
 ] as const;
+
+/** The server-failure sentence §11 row 31 keeps **on a write** and nowhere else. */
+const SERVER_FAILED = /Something went wrong on the server/;
 
 function listRoute() {
   route(listPath, () => json(200, envelope(documentList(), documentMeta())), "GET");
@@ -560,7 +575,7 @@ describe("the read guard keeps what is about the read", () => {
     expect(detail?.hint).toBeNull();
   });
 
-  it("keeps a hint that is about the cause when the fields go", () => {
+  it("keeps the finding about the file when the fields go", () => {
     const detail = documentReadMessage(
       new ApiError("Rejected", {
         status: 422,
@@ -569,10 +584,134 @@ describe("the read guard keeps what is about the read", () => {
       }),
       DOWNLOAD_FAILURE_MESSAGE,
     );
+    // §11 row 27's finding is about the file the records carry, which is a fact
+    // §12.3 asks to be said rather than swallowed.
     expect(detail?.message).toBe("The file's contents do not match the kind of file it was sent as.");
     expect(detail?.fields).toEqual({});
-    // §11 row 27's hint says nothing about a change and nothing about a field.
-    expect(detail?.hint).toBe("Send it as the type it actually is.");
+    /* Its hint, though, is "Send it as the type it actually is." — advice for
+       sending a file, which a read did not do. It was kept by the first fix
+       because the phrase filter found nothing about a change in it, which is
+       exactly the gap `i4-review2` named: an upload instruction is a claim that
+       there was an upload. Every row-27 hint is one of these, so none of the
+       eleven survives into a read. */
+    expect(detail?.hint).toBeNull();
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* `i4-review2` — read copy is selected, not filtered out of the write's        */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The second review found three §11 sentences still reaching a reader whose
+ * `GET` failed, because the guard subtracted *claims about a change* and these
+ * are claims about an **upload**: nothing in them says anything was saved, and
+ * all three describe a request this read never made. A filter that has to
+ * recognise every phrasing is a filter with a next phrasing; the fix is that
+ * each state now declares its own read answer (`Copy.read`), and the ones with
+ * none say what the surface could not get.
+ */
+describe("no read surface repeats a §11 sentence about an upload (i4-review2)", () => {
+  /** The exact headlines and hint the review reproduced, plus their siblings. */
+  const UPLOAD_CLAIM =
+    /whole upload was larger than the server accepts|not formed the way the server expects|Try the upload again|history has been reloaded|larger than this document type accepts|the type you chose|re-encoded as PNG|upload it again|Save it smaller|Send it as the type|not accepted here|request key|Choose the file again|Choose a file with content|single still frame|Re-export it|Remove the password protection|Start a new document instead|Decide on that one|record the decision there/i;
+
+  /** Every code that has one, at the status §11 gives it. */
+  const FORCED: { label: string; status: number; code: string; details?: Record<string, unknown> }[] = [
+    { label: "row 23b — 413 REQUEST_TOO_LARGE", status: 413, code: "REQUEST_TOO_LARGE", details: { request_max_bytes: 21_037_056 } },
+    { label: "row 28 — 422 MULTIPART_INVALID", status: 422, code: "MULTIPART_INVALID", details: { errors: [] } },
+    { label: "row 18 — 409 REVISION_SEQUENCE_CONFLICT", status: 409, code: "REVISION_SEQUENCE_CONFLICT" },
+    { label: "row 3 — 400 IDEMPOTENCY_KEY_INVALID", status: 400, code: "IDEMPOTENCY_KEY_INVALID", details: { max_length: 200 } },
+    { label: "row 12 — 409 DOCUMENT_NOT_ARCHIVED", status: 409, code: "DOCUMENT_NOT_ARCHIVED" },
+    { label: "row 13 — 409 DOCUMENT_REVISION_LIMIT_REACHED", status: 409, code: "DOCUMENT_REVISION_LIMIT_REACHED", details: { max_revisions: 500 } },
+    { label: "row 15 — 409 REVISION_ALREADY_DECIDED", status: 409, code: "REVISION_ALREADY_DECIDED" },
+    { label: "row 23 — 413 DOCUMENT_TOO_LARGE", status: 413, code: "DOCUMENT_TOO_LARGE", details: { max_bytes: 1_048_576 } },
+    { label: "row 24 — 413 DOCUMENT_REENCODE_TOO_LARGE", status: 413, code: "DOCUMENT_REENCODE_TOO_LARGE", details: { max_bytes: 20_971_520 } },
+    { label: "row 26 — 415 DOCUMENT_TYPE_UNSUPPORTED", status: 415, code: "DOCUMENT_TYPE_UNSUPPORTED", details: { allowed_media_types: ["text/plain"] } },
+    { label: "row 27 — 422 DOCUMENT_REJECTED / IMAGE_DECODE_FAILED", status: 422, code: "DOCUMENT_REJECTED", details: { reason: "IMAGE_DECODE_FAILED" } },
+    { label: "row 31 — 500 INTERNAL_ERROR", status: 500, code: "INTERNAL_ERROR" },
+  ];
+
+  it.each(FORCED)("$label says nothing about an upload on a read", ({ status, code, details }) => {
+    const error = new ApiError("Refused", { status, code, details });
+    for (const detail of [
+      documentReadMessage(error),
+      documentReadMessage(error, DOWNLOAD_FAILURE_MESSAGE),
+      deliveryMessage(error, "read"),
+    ]) {
+      if (detail === null) continue;
+      const lines = [detail.message, detail.hint ?? "", ...Object.values(detail.fields)];
+      for (const line of lines) expect(line).not.toMatch(UPLOAD_CLAIM);
+    }
+  });
+
+  /** The three the review reproduced, named one by one. */
+  it("answers the three headlines the review reproduced with the read fallback", () => {
+    const forced = (status: number, code: string, details?: Record<string, unknown>) =>
+      documentReadMessage(new ApiError("Refused", { status, code, details }));
+    expect(forced(413, "REQUEST_TOO_LARGE", { request_max_bytes: 21_037_056 })?.message).toBe(READ_FAILURE_MESSAGE);
+    expect(forced(422, "MULTIPART_INVALID", { errors: [] })?.message).toBe(READ_FAILURE_MESSAGE);
+    const sequence = forced(409, "REVISION_SEQUENCE_CONFLICT");
+    expect(sequence?.message).toBe(READ_FAILURE_MESSAGE);
+    expect(sequence?.hint).toBeNull();
+    // And through the shared classifier, which answers a 409 by its code alone.
+    expect(deliveryMessage(new ApiError("Refused", { status: 409, code: "REQUEST_TOO_LARGE" }), "read")?.message).toBe(
+      READ_FAILURE_MESSAGE,
+    );
+  });
+
+  /** Important 2: the same 500 as the W5 screens, in the same words. */
+  it("answers a 500 with W5's read sentence and keeps §11 row 31 for a write", () => {
+    const error = new ApiError("Refused", { status: 500, code: "INTERNAL_ERROR" });
+    expect(documentReadMessage(error)?.message).toBe(READ_FAILURE_MESSAGE);
+    expect(documentReadMessage(error)?.message).not.toMatch(SERVER_FAILED);
+    expect(documentReadMessage(error, DOWNLOAD_FAILURE_MESSAGE)?.message).toBe(DOWNLOAD_FAILURE_MESSAGE);
+    // Still re-askable, and nothing behind the screen moved.
+    expect(documentReadMessage(error)?.retryable).toBe(true);
+    expect(documentReadMessage(error)?.refetch).toBe(false);
+    // The write keeps the unknown outcome: there, the outcome really is unknown.
+    expect(documentMessage(error)?.message).toMatch(SERVER_FAILED);
+    expect(documentMessage(error)?.kind).toBe("unknown");
+  });
+
+  it("shows the 500 read fallback on the list and on a download, at every width", async () => {
+    for (const width of [1440, 390, 320]) {
+      setViewport(width);
+      route(listPath, internal, "GET");
+      const view = mountList();
+      expect(await screen.findByText(READ_FALLBACK)).toBeInTheDocument();
+      expect(document.body.textContent).not.toMatch(SERVER_FAILED);
+      view.unmount();
+      routes = [];
+    }
+    setViewport(1440);
+    listRoute();
+    route(contentPath, internal, "GET");
+    mountList();
+    await userEvent.click(await screen.findByRole("button", { name: /^Download r/ }));
+    await waitFor(() => expect(document.body.textContent).toMatch(/That download is unavailable right now\./));
+    expect(document.body.textContent).not.toMatch(SERVER_FAILED);
+  });
+
+  /**
+   * The mechanism, not the cases: every §11 state has to *declare* its read
+   * answer. `Copy.read` is a required field, so the compiler asks for one on the
+   * next state the contract adds — this is the runtime half, that each declared
+   * answer is either a sentence with no claim about a change in it or an honest
+   * `null`.
+   */
+  it("declares a read answer for every state, and none of them is a write's", () => {
+    const entries: Copy[] = [...Object.values(CODE_COPY), ...Object.values(REJECTED_COPY), ...Object.values(STATUS_COPY)];
+    // 27 coded rows + 11 reasons + 3 generic statuses.
+    expect(entries).toHaveLength(41);
+    for (const entry of entries) {
+      if (entry.read === null) continue;
+      expect(entry.read.message).not.toMatch(CLAIMS_A_CHANGE);
+      expect(entry.read.message).not.toMatch(UPLOAD_CLAIM);
+      expect(entry.read.message).not.toMatch(/\bchanges?\b|\bchanged\b/i);
+      expect(entry.read.hint ?? "").not.toMatch(CLAIMS_A_CHANGE);
+      expect(entry.read.hint ?? "").not.toMatch(UPLOAD_CLAIM);
+    }
   });
 });
 
