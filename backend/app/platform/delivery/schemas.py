@@ -52,6 +52,30 @@ class DeliveryErrorEnvelope(PlatformModel):
     error: DeliveryErrorBody
 
 
+class HttpErrorBody(PlatformModel):
+    """`error` on a *generic* refusal — the one `main.http_exception_handler` builds.
+
+    Every `HTTPException` on this surface is flattened to `code="HTTP_ERROR"` with an
+    empty `details`, which is deliberate for 401/403/404: a disabled account, a missing
+    or wrong CSRF token and the password-change gate must not be told apart by a code.
+    `HTTP_ERROR` is therefore **not** a member of `DeliveryErrorCode`, so a published
+    schema naming only the coded envelope is one those real bodies fail to validate
+    against — which is exactly what this model exists to fix at 403.
+    """
+
+    code: Literal["HTTP_ERROR"]
+    message: str
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class HttpErrorEnvelope(PlatformModel):
+    """The envelope a generic refusal renders. OpenAPI only — nothing constructs it."""
+
+    data: None = None
+    meta: dict[str, Any] = Field(default_factory=dict)
+    error: HttpErrorBody
+
+
 class ValidationErrorBody(PlatformModel):
     """`error` on an ordinary request-validation 422, which is not a delivery code."""
 

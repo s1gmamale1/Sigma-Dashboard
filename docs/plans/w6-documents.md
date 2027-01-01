@@ -65,11 +65,22 @@ SQLite database.
 | 5 | `delivery/cleanup.py:38-56` | `_HISTORY_REFERENCES` gains the three document person-references (§3.6). Without it, SQLite user-deletion protection for document history **does not exist at all** (`models.py:348-351`: SQLite enforces no FKs) |
 | 6 | `test_w5_timestamps.py:345,351,361` | the module tuple `(delivery_routes, delivery_tasks)` gains the documents router, in **both** comprehensions |
 
-401, the generic 403/404 and the 500 are **not** declared in `DELIVERY_ERROR_RESPONSES`: the first
-three carry `HTTP_ERROR` (`main.py:169`) and the 500 carries `INTERNAL_ERROR` (`main.py:243`),
-neither a member of `DeliveryErrorCode`, so a coded envelope would publish a schema the real
-response fails. The declared 403 therefore describes only `APPROVAL_REQUIRES_HUMAN_SESSION`. [test
-row 13](w6-documents-tests.md) asserts the real bodies.
+401, the generic 404 and the 500 are **not** declared in `DELIVERY_ERROR_RESPONSES`: the first two
+carry `HTTP_ERROR` (`main.py:169`) and the 500 carries `INTERNAL_ERROR` (`main.py:243`), neither a
+member of `DeliveryErrorCode`, so a coded envelope would publish a schema the real response fails.
+[test row 13](w6-documents-tests.md) asserts the real bodies.
+
+**403 is the exception, and this section's earlier claim — "the declared 403 therefore describes
+only `APPROVAL_REQUIRES_HUMAN_SESSION`" — was wrong** (pre-merge review, 2027-01-01). A status that
+declares a response has *one* schema for every body arriving with it, so the generic 403s
+(`"Account is disabled"`, `"CSRF token missing or invalid"`, the password-change gate) could not
+stay undeclared beneath a coded declaration: on 27 operations, six of them document writes, the
+document published a schema those real bodies fail. `DELIVERY_ERROR_RESPONSES[403]` is therefore
+`Union[HttpErrorEnvelope, DeliveryErrorEnvelope]` — exactly the shape 422 already carries, for
+exactly the same reason. `HttpErrorEnvelope` (`delivery/schemas.py`) is an OpenAPI-only model whose
+`code` is `Literal["HTTP_ERROR"]`: nothing constructs it, no response body and no header changed,
+and the two branches stay mutually exclusive because `HTTP_ERROR` is not a `DeliveryErrorCode`.
+401, 404 and 500 declare no response at all, so they still need no model.
 
 The two **route-enumerating gates** differ.
 `test_w4_authz_matrix.py::test_every_delivery_route_is_covered_by_the_matrix:588` walks `app.routes`

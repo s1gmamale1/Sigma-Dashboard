@@ -48,6 +48,7 @@ from .schemas import (
     ValidationErrorEnvelope,
     DeletedOut,
     DeliveryErrorEnvelope,
+    HttpErrorEnvelope,
     IconActions,
     IconDetail,
     ManagerRef,
@@ -109,14 +110,21 @@ def write_envelope(model: type, status_code: int = 200) -> dict:
 #: runtime bodies and headers are unchanged, and the legacy `ErrorBody` is untouched.
 DELIVERY_ERROR_RESPONSES: dict[int | str, dict] = {
     400: {"model": DeliveryErrorEnvelope, "description": "Malformed `If-Match` or `Idempotency-Key`."},
-    # W6 §2.1 item 3. The **only** coded 403 on this surface is
-    # `APPROVAL_REQUIRES_HUMAN_SESSION`: the generic 403s ("Account is disabled",
-    # "CSRF token missing or invalid", the password-change gate) carry `HTTP_ERROR`,
-    # which is not a member of `DeliveryErrorCode`, so declaring a coded envelope for
-    # them would publish a schema the real response fails. They stay undeclared.
+    # Two shapes really do arrive here, and OpenAPI selects a response schema by
+    # **status**, so the generic one cannot stay "undeclared" beneath a coded
+    # declaration: the coded `APPROVAL_REQUIRES_HUMAN_SESSION` (W6 §2.1 item 3) and the
+    # generic refusals every `HTTPException` renders — a disabled account and a missing
+    # or wrong CSRF token (`auth.py`), plus the password-change gate — whose
+    # `HTTP_ERROR` is deliberately *not* a member of `DeliveryErrorCode`. Declaring only
+    # the coded envelope published a schema those real bodies fail. Same union, same
+    # reason as 422 below; declared once here, so every operation carries it.
     403: {
-        "model": DeliveryErrorEnvelope,
-        "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session.",
+        "model": Union[HttpErrorEnvelope, DeliveryErrorEnvelope],
+        "description": (
+            "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the "
+            "password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document "
+            "decision needs a cookie session."
+        ),
     },
     408: {
         "model": DeliveryErrorEnvelope,

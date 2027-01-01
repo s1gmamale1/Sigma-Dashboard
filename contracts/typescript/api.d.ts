@@ -2948,6 +2948,43 @@ export interface components {
             ts?: string | null;
         };
         /**
+         * HttpErrorBody
+         * @description `error` on a *generic* refusal — the one `main.http_exception_handler` builds.
+         *
+         *     Every `HTTPException` on this surface is flattened to `code="HTTP_ERROR"` with an
+         *     empty `details`, which is deliberate for 401/403/404: a disabled account, a missing
+         *     or wrong CSRF token and the password-change gate must not be told apart by a code.
+         *     `HTTP_ERROR` is therefore **not** a member of `DeliveryErrorCode`, so a published
+         *     schema naming only the coded envelope is one those real bodies fail to validate
+         *     against — which is exactly what this model exists to fix at 403.
+         */
+        HttpErrorBody: {
+            /**
+             * Code
+             * @constant
+             */
+            code: "HTTP_ERROR";
+            /** Details */
+            details?: {
+                [key: string]: unknown;
+            };
+            /** Message */
+            message: string;
+        };
+        /**
+         * HttpErrorEnvelope
+         * @description The envelope a generic refusal renders. OpenAPI only — nothing constructs it.
+         */
+        HttpErrorEnvelope: {
+            /** Data */
+            data?: null;
+            error: components["schemas"]["HttpErrorBody"];
+            /** Meta */
+            meta?: {
+                [key: string]: unknown;
+            };
+        };
+        /**
          * IconActions
          * @description `icon.delete` lives on the **icon**, not on the project, because the icon object
          *     only exists when there is a row to delete — exactly like `repo_link.delete`.
@@ -4950,6 +4987,8 @@ export type SchemaGoogleSheetPreview = components['schemas']['GoogleSheetPreview
 export type SchemaGoogleSheetTabPreview = components['schemas']['GoogleSheetTabPreview'];
 export type SchemaHttpValidationError = components['schemas']['HTTPValidationError'];
 export type SchemaHeartbeat = components['schemas']['Heartbeat'];
+export type SchemaHttpErrorBody = components['schemas']['HttpErrorBody'];
+export type SchemaHttpErrorEnvelope = components['schemas']['HttpErrorEnvelope'];
 export type SchemaIconActions = components['schemas']['IconActions'];
 export type SchemaIconDetail = components['schemas']['IconDetail'];
 export type SchemaIconOut = components['schemas']['IconOut'];
@@ -6446,13 +6485,13 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
-            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            /** @description A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["HttpErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
@@ -6593,13 +6632,13 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
-            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            /** @description A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["HttpErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
@@ -6790,13 +6829,13 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
-            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            /** @description A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["HttpErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
@@ -6994,13 +7033,13 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
-            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            /** @description A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["HttpErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
@@ -7215,13 +7254,13 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
-            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            /** @description A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["HttpErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
@@ -7427,13 +7466,13 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
-            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            /** @description A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["HttpErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
@@ -7552,13 +7591,13 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
-            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            /** @description A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["HttpErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
@@ -7665,13 +7704,13 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
-            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            /** @description A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["HttpErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
@@ -7822,13 +7861,13 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
-            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            /** @description A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["HttpErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `ICON_UPLOAD_TIMEOUT` — the body did not finish arriving within the read deadline. */
@@ -7934,13 +7973,13 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
-            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            /** @description A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["HttpErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
@@ -8116,13 +8155,13 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
-            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            /** @description A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["HttpErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
@@ -8229,13 +8268,13 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
-            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            /** @description A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["HttpErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
@@ -8346,13 +8385,13 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
-            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            /** @description A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["HttpErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
@@ -8493,13 +8532,13 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
-            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            /** @description A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["HttpErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
@@ -8606,13 +8645,13 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
-            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            /** @description A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["HttpErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
@@ -8723,13 +8762,13 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
-            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            /** @description A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["HttpErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
@@ -8870,13 +8909,13 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
-            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            /** @description A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["HttpErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
@@ -8983,13 +9022,13 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
-            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            /** @description A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["HttpErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
@@ -9099,13 +9138,13 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
-            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            /** @description A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["HttpErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
@@ -9254,13 +9293,13 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
-            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            /** @description A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["HttpErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
@@ -9406,13 +9445,13 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
-            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            /** @description A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["HttpErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
@@ -9523,13 +9562,13 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
-            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            /** @description A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["HttpErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
@@ -9640,13 +9679,13 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
-            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            /** @description A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["HttpErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
@@ -9757,13 +9796,13 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
-            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            /** @description A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["HttpErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
@@ -9874,13 +9913,13 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
-            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            /** @description A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["HttpErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
@@ -9991,13 +10030,13 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
-            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            /** @description A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["HttpErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */
@@ -10107,13 +10146,13 @@ export interface operations {
                     "application/json": components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
-            /** @description `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
+            /** @description A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DeliveryErrorEnvelope"];
+                    "application/json": components["schemas"]["HttpErrorEnvelope"] | components["schemas"]["DeliveryErrorEnvelope"];
                 };
             };
             /** @description `DOCUMENT_UPLOAD_TIMEOUT` — the body did not finish arriving in time. */

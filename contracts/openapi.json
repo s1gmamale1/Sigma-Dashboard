@@ -3430,6 +3430,55 @@
         "title": "Heartbeat",
         "type": "object"
       },
+      "HttpErrorBody": {
+        "additionalProperties": false,
+        "description": "`error` on a *generic* refusal — the one `main.http_exception_handler` builds.\n\nEvery `HTTPException` on this surface is flattened to `code=\"HTTP_ERROR\"` with an\nempty `details`, which is deliberate for 401/403/404: a disabled account, a missing\nor wrong CSRF token and the password-change gate must not be told apart by a code.\n`HTTP_ERROR` is therefore **not** a member of `DeliveryErrorCode`, so a published\nschema naming only the coded envelope is one those real bodies fail to validate\nagainst — which is exactly what this model exists to fix at 403.",
+        "properties": {
+          "code": {
+            "const": "HTTP_ERROR",
+            "title": "Code",
+            "type": "string"
+          },
+          "details": {
+            "additionalProperties": true,
+            "title": "Details",
+            "type": "object"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "HttpErrorBody",
+        "type": "object"
+      },
+      "HttpErrorEnvelope": {
+        "additionalProperties": false,
+        "description": "The envelope a generic refusal renders. OpenAPI only — nothing constructs it.",
+        "properties": {
+          "data": {
+            "title": "Data",
+            "type": "null"
+          },
+          "error": {
+            "$ref": "#/components/schemas/HttpErrorBody"
+          },
+          "meta": {
+            "additionalProperties": true,
+            "title": "Meta",
+            "type": "object"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "title": "HttpErrorEnvelope",
+        "type": "object"
+      },
       "IconActions": {
         "additionalProperties": false,
         "description": "`icon.delete` lives on the **icon**, not on the project, because the icon object\nonly exists when there is a row to delete — exactly like `repo_link.delete`.\n`icon.upload` is on the project instead: it is the one that must be published when\nthere is no icon at all.",
@@ -10633,11 +10682,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 403 Create Project Api V1 Platform Projects Post"
                 }
               }
             },
-            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+            "description": "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
           },
           "408": {
             "content": {
@@ -10833,11 +10890,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 403 Patch Project Api V1 Platform Projects  Project Id  Patch"
                 }
               }
             },
-            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+            "description": "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
           },
           "408": {
             "content": {
@@ -11193,11 +11258,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 403 Create Document Api V1 Platform Projects  Project Id  Documents Post"
                 }
               }
             },
-            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+            "description": "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
           },
           "408": {
             "content": {
@@ -11466,11 +11539,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 403 Archive Document Api V1 Platform Projects  Project Id  Documents  Document Id  Archive Post"
                 }
               }
             },
-            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+            "description": "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
           },
           "408": {
             "content": {
@@ -11795,11 +11876,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 403 Upload Revision Api V1 Platform Projects  Project Id  Documents  Document Id  Revisions Put"
                 }
               }
             },
-            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+            "description": "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
           },
           "408": {
             "content": {
@@ -12140,11 +12229,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 403 Decide Revision Api V1 Platform Projects  Project Id  Documents  Document Id  Revisions  Revision Id  Decision Post"
                 }
               }
             },
-            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+            "description": "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
           },
           "408": {
             "content": {
@@ -12323,11 +12420,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 403 Restore Revision Api V1 Platform Projects  Project Id  Documents  Document Id  Revisions  Revision Id  Restore Post"
                 }
               }
             },
-            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+            "description": "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
           },
           "408": {
             "content": {
@@ -12478,11 +12583,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 403 Unarchive Document Api V1 Platform Projects  Project Id  Documents  Document Id  Unarchive Post"
                 }
               }
             },
-            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+            "description": "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
           },
           "408": {
             "content": {
@@ -12624,11 +12737,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 403 Delete Project Icon Api V1 Platform Projects  Project Id  Icon Delete"
                 }
               }
             },
-            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+            "description": "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
           },
           "408": {
             "content": {
@@ -12842,11 +12963,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 403 Put Project Icon Api V1 Platform Projects  Project Id  Icon Put"
                 }
               }
             },
-            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+            "description": "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
           },
           "408": {
             "content": {
@@ -13131,11 +13260,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 403 Add Member Api V1 Platform Projects  Project Id  Members Post"
                 }
               }
             },
-            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+            "description": "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
           },
           "408": {
             "content": {
@@ -13285,11 +13422,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 403 Delete Member Api V1 Platform Projects  Project Id  Members  Member Id  Delete"
                 }
               }
             },
-            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+            "description": "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
           },
           "408": {
             "content": {
@@ -13447,11 +13592,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 403 Patch Member Api V1 Platform Projects  Project Id  Members  Member Id  Patch"
                 }
               }
             },
-            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+            "description": "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
           },
           "408": {
             "content": {
@@ -13648,11 +13801,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 403 Create Milestone Api V1 Platform Projects  Project Id  Milestones Post"
                 }
               }
             },
-            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+            "description": "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
           },
           "408": {
             "content": {
@@ -13802,11 +13963,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 403 Delete Milestone Api V1 Platform Projects  Project Id  Milestones  Milestone Id  Delete"
                 }
               }
             },
-            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+            "description": "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
           },
           "408": {
             "content": {
@@ -13964,11 +14133,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 403 Patch Milestone Api V1 Platform Projects  Project Id  Milestones  Milestone Id  Patch"
                 }
               }
             },
-            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+            "description": "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
           },
           "408": {
             "content": {
@@ -14167,11 +14344,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 403 Create Repo Link Api V1 Platform Projects  Project Id  Repo Link Post"
                 }
               }
             },
-            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+            "description": "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
           },
           "408": {
             "content": {
@@ -14322,11 +14507,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 403 Delete Repo Link Api V1 Platform Projects  Project Id  Repo Link  Repo Link Id  Delete"
                 }
               }
             },
-            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+            "description": "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
           },
           "408": {
             "content": {
@@ -14478,11 +14671,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 403 Set Baseline Api V1 Platform Projects  Project Id  Scope Baseline Post"
                 }
               }
             },
-            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+            "description": "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
           },
           "408": {
             "content": {
@@ -14786,11 +14987,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 403 Create Task Api V1 Platform Projects  Project Id  Tasks Post"
                 }
               }
             },
-            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+            "description": "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
           },
           "408": {
             "content": {
@@ -15029,11 +15238,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 403 Patch Task Api V1 Platform Projects  Project Id  Tasks  Task Id  Patch"
                 }
               }
             },
-            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+            "description": "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
           },
           "408": {
             "content": {
@@ -15194,11 +15411,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 403 Accept Task Api V1 Platform Projects  Project Id  Tasks  Task Id  Accept Post"
                 }
               }
             },
-            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+            "description": "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
           },
           "408": {
             "content": {
@@ -15358,11 +15583,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 403 Commit Task Api V1 Platform Projects  Project Id  Tasks  Task Id  Commit Post"
                 }
               }
             },
-            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+            "description": "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
           },
           "408": {
             "content": {
@@ -15522,11 +15755,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 403 Reopen Task Api V1 Platform Projects  Project Id  Tasks  Task Id  Reopen Post"
                 }
               }
             },
-            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+            "description": "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
           },
           "408": {
             "content": {
@@ -15687,11 +15928,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 403 Submit Task Api V1 Platform Projects  Project Id  Tasks  Task Id  Submit Post"
                 }
               }
             },
-            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+            "description": "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
           },
           "408": {
             "content": {
@@ -15851,11 +16100,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 403 Uncommit Task Api V1 Platform Projects  Project Id  Tasks  Task Id  Uncommit Post"
                 }
               }
             },
-            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+            "description": "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
           },
           "408": {
             "content": {
@@ -16066,11 +16323,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpErrorEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeliveryErrorEnvelope"
+                    }
+                  ],
+                  "title": "Response 403 List Reviews Api V1 Platform Reviews Get"
                 }
               }
             },
-            "description": "`APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
+            "description": "A generic authentication refusal (`HTTP_ERROR`: disabled account, CSRF, the password-change gate), or `APPROVAL_REQUIRES_HUMAN_SESSION` — a document decision needs a cookie session."
           },
           "408": {
             "content": {

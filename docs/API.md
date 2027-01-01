@@ -639,6 +639,13 @@ route is **500 `INTERNAL_ERROR`** with one fixed message. Only refusals about an
 read carry a specific code — which is why `SELF_ACCEPTANCE_FORBIDDEN` and `FIELD_NOT_PERMITTED`
 are the only two that diverge from the generic 404.
 
+The **published 403 is therefore a union** of `HttpErrorEnvelope` (`code: "HTTP_ERROR"` — a disabled
+account, a missing or wrong CSRF token, the password-change gate) and `DeliveryErrorEnvelope` (the
+one coded 403), on every delivery operation that declares a 403. OpenAPI gives a status one schema
+for every body that arrives with it, so a client branches on `error.code`: the two branches never
+both match, because `HTTP_ERROR` is not a member of `DeliveryErrorCode`. 401, 404 and 500 declare no
+response at all and stay generic.
+
 A **503 `WRITE_CONFLICT_RETRY`** is not a conflict with the request: it means the project write
 lock was contended past three whole-transaction retries. Retry it, after `Retry-After` seconds.
 

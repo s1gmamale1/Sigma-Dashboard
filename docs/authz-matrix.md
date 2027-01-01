@@ -366,12 +366,23 @@ Four mechanical notes, each of which is now a landed edit rather than a plan:
 - The 403 of rule 1 is the one refusal on these routes that is neither a generic 404 nor a
   business conflict, so `DELIVERY_ERROR_RESPONSES`
   (`backend/app/platform/delivery/routes.py`) — which declared 400/409/412/422/428/503 only
-  — has gained 403, alongside the 408/413/415 the upload and export routes add. The 401, the generic 403/404 and the 500 stay **undeclared**: the
-  first three carry `HTTP_ERROR` (`backend/app/main.py:169`) and the 500 carries
+  — has gained 403, alongside the 408/413/415 the upload and export routes add. The 401, the
+  generic 404 and the 500 stay **undeclared**: the first two carry `HTTP_ERROR`
+  (`backend/app/main.py:169`) and the 500 carries
   **`INTERNAL_ERROR`**, which the platform middleware emits for any unhandled failure
   (`backend/app/main.py:243`) — neither is a member of `DeliveryErrorCode`
   (`backend/app/schemas.py:115`), so declaring a coded envelope for them would publish a
   schema the real response fails.
+- The **generic 403s cannot** stay undeclared the same way, because 403 *is* declared and OpenAPI
+  gives a status one schema for every body that arrives with it (pre-merge review, 2027-01-01). A
+  disabled account and a missing or wrong CSRF token (`backend/app/auth.py:265-267`) carry
+  `HTTP_ERROR` through the `HTTPException` handler, and all 27 operations that publish a 403 — six
+  of them document writes — published a schema those bodies fail. `DELIVERY_ERROR_RESPONSES[403]`
+  is now `Union[HttpErrorEnvelope, DeliveryErrorEnvelope]`, the shape 422 already carries.
+  `HttpErrorEnvelope` is declared for OpenAPI only: no response body, code or header changed, and
+  the branches are mutually exclusive since `HTTP_ERROR` is not a `DeliveryErrorCode`. The real
+  bodies are validated against the published schema in
+  `backend/tests/test_w6_final_review_fixes.py`, which also sweeps every 403-declaring operation.
 - The two UNIQUE constraints W6 adds — `uq_delivery_document_revision_number` and
   `uq_delivery_document_approval_revision` — are both mapped in
   `_INTEGRITY_CONFLICTS`, with the PostgreSQL constraint name *and* the SQLite column
