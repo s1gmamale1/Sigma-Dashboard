@@ -105,7 +105,7 @@ from .schemas import (
     RevisionRead,
     UploadFields,
 )
-from .upload import read_upload
+from .upload import read_bounded_body, read_upload
 
 router = APIRouter(
     prefix="/api/v1/platform/projects", tags=["Delivery"], route_class=BoundedIdRoute
@@ -253,6 +253,25 @@ def _json_body(model: type[_BodyModel], raw: bytes) -> _BodyModel:
         raise RequestValidationError(
             [{**error, "loc": ("body", *error.get("loc", ()))} for error in exc.errors()]
         ) from None
+
+
+async def _read_json_body(request: Request) -> bytes:
+    """The body of a decision or a restore, read under the §11 bound (gate I2).
+
+    `await request.body()` buffers whatever the client chose to send before anything is
+    measured — a 256 MiB body raised RSS by 783 MB — even though the only unbounded
+    field either body carries is a `note` capped at 2000 bytes of UTF-8. This reads
+    through the same streamed bound the uploads use, so the memory a request can cost is
+    fixed by `MAX_JSON_BODY_BYTES` rather than by its sender, and over that bound the
+    refusal is byte for byte the one the model answers for an over-long `note`.
+
+    Called **after** `_require_document_write_authority`, never before: containment and
+    object authority decide first, so an unauthorized caller's oversized body still gets
+    the generic 404 with no byte of it read (§3.6).
+    """
+    return await read_bounded_body(
+        request, max_bytes=limits.MAX_JSON_BODY_BYTES, refuse=limits.json_body_too_long
+    )
 
 
 DECISION_REQUEST_BODY = _json_body_schema(
@@ -1289,7 +1308,7 @@ async def decide_revision(
     actor_id = await run_in_threadpool(
         _require_document_write_authority, db, user, project_id, document_id, revision_id
     )
-    raw = await request.body()
+    raw = await _read_json_body(request)
     return await run_in_threadpool(
         _decide, request, db, actor_id, project_id, document_id, revision_id, raw
     )
@@ -1427,7 +1446,7 @@ async def restore_revision(
     actor_id = await run_in_threadpool(
         _require_document_write_authority, db, user, project_id, document_id, revision_id
     )
-    raw = await request.body()
+    raw = await _read_json_body(request)
     return await run_in_threadpool(
         _restore, request, db, actor_id, project_id, document_id, revision_id, raw
     )

@@ -114,6 +114,18 @@ CHECKSUM_LINE_FIXED_BYTES = 64 + 2 + 1
 #: control byte is written `\uXXXX`, six bytes for one.
 JSON_ESCAPE_FACTOR = 6
 
+#: The ceiling on the two **JSON** write bodies — the decision and the restore (§5.5,
+#: §5.6) — enforced on streamed bytes exactly as the uploads' caps are, because
+#: `await request.body()` buffers whatever a client sends before anything is measured
+#: (a 256 MiB body raised RSS by 783 MB).
+#:
+#: Derived from §11 rather than chosen: the only unbounded field either body carries is
+#: `note`, capped at `MAX_NOTE_BYTES` bytes of UTF-8, and one source byte costs at most
+#: `JSON_ESCAPE_FACTOR` inside a JSON string. The fixed slack covers both objects' keys,
+#: punctuation and any insignificant whitespace — `{"decision":"approved","note":""}` is
+#: 32 bytes — so no body a client may legitimately send can reach this bound.
+MAX_JSON_BODY_BYTES = 512 + JSON_ESCAPE_FACTOR * MAX_NOTE_BYTES
+
 #: An upper bound on the `manifest.json` bytes one revision contributes: its fixed keys
 #: and numeric/timestamp values, its `original_filename` and `note` at their §11 ceilings
 #: and fully escaped, its `path`, and an approval object carrying another maximal note.
@@ -265,6 +277,19 @@ def text_part_too_long(field: str) -> DeliveryError:
     )
 
 
+def json_body_too_long() -> DeliveryError:
+    """The streaming bound on the decision and restore bodies (§5.5, §5.6).
+
+    **Byte for byte the refusal the model itself answers** for an over-long `note`, for
+    the reason `text_part_too_long` states: a body past `MAX_JSON_BODY_BYTES` cannot
+    carry a `note` inside its §11 cap, so the code a client sees must not depend on
+    whether the read stopped on the byte that crossed the bound or the model caught it
+    after the whole body arrived. Raised mid-body, so it carries `Connection: close`
+    like every other refusal of §5.4c.
+    """
+    return text_part_too_long("note")
+
+
 def upload_timeout(deadline: float) -> DeliveryError:
     """408 with the deadline that was breached — never how long this client took."""
     return DeliveryError(
@@ -392,6 +417,7 @@ __all__ = [
     "EXPORT_MAX_BYTES",
     "EXPORT_MAX_DOCUMENTS",
     "EXPORT_MAX_REVISIONS",
+    "MAX_JSON_BODY_BYTES",
     "MAX_LENGTH_DIGITS",
     "MAX_MEMBER_PATH_BYTES",
     "MAX_NOTE_BYTES",
@@ -413,6 +439,7 @@ __all__ = [
     "export_empty",
     "export_size_bound",
     "export_too_large",
+    "json_body_too_long",
     "multipart_field_error",
     "multipart_invalid",
     "published_limits",

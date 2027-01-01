@@ -1,4 +1,4 @@
-"""Reading one upload body, in the order §5.4 fixes.
+"""Reading one request body under a bound, in the order §5.4 fixes.
 
 The ordering **is** the security property, so it is one function rather than a handful
 of checks spread over the route:
@@ -20,34 +20,80 @@ The whole read sits under one total deadline. A per-chunk timeout would not boun
 an attacker simply sends a byte more often — and the byte caps do not either, because a
 client dripping bytes stays under every one of them while holding the request, and its
 authorization window, open.
+
+**The same three rules govern the lane's two JSON bodies** (the decision and the restore,
+§5.5-5.6), which is why `read_bounded_body` lives here beside the multipart reader and
+shares its `Content-Length` rule rather than spelling it a second time. Those two used
+`await request.body()`, which buffers whatever a client sends before anything is measured
+— a 256 MiB body raised RSS by 783 MB in the W6 gate. They have no parts and no framing,
+so their whole bound is one running total.
 """
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 
 from fastapi import Request
 
+from ..delivery.errors import DeliveryError
 from . import limits
 from .multipart import MultipartScanner, UploadParts, parse_content_type
 
 
-def _declared_length_gate(request: Request) -> None:
-    """(a). Refuses before `request.stream()` is touched, or returns and trusts nothing.
+def _declared_length_over(request: Request, max_bytes: int) -> bool:
+    """(a). Answers from the header alone, before `request.stream()` is touched.
 
-    An absent or dishonest `Content-Length` changes nothing: the scanner's running total
-    is the enforcement. Nineteen digits covers every plausible length, and beyond it
-    `int()` on untrusted text is both pointless and — past CPython's 4300-digit
-    conversion limit — a `ValueError` in the middle of a route.
+    An absent or dishonest `Content-Length` changes nothing: the running total is the
+    enforcement, which is why this only ever *adds* a refusal. Nineteen digits covers
+    every plausible length, and beyond it `int()` on untrusted text is both pointless
+    and — past CPython's 4300-digit conversion limit — a `ValueError` in the middle of a
+    route.
     """
     declared = request.headers.get("content-length")
     if declared is None:
-        return
+        return False
     candidate = declared.strip()
     if not (candidate.isascii() and candidate.isdigit()):
-        return
-    if len(candidate) > limits.MAX_LENGTH_DIGITS or int(candidate) > limits.REQUEST_MAX_BYTES:
+        return False
+    return len(candidate) > limits.MAX_LENGTH_DIGITS or int(candidate) > max_bytes
+
+
+def _declared_length_gate(request: Request) -> None:
+    """The upload envelope's half of (a)."""
+    if _declared_length_over(request, limits.REQUEST_MAX_BYTES):
         raise limits.request_too_large()
+
+
+async def read_bounded_body(
+    request: Request, *, max_bytes: int, refuse: Callable[[], DeliveryError]
+) -> bytes:
+    """The whole body, or `refuse()` on the byte that crosses `max_bytes`.
+
+    The three rules of this module's header, for a body with no parts:
+
+    * the declared length is honoured first and **never trusted alone** — a chunked body
+      carries none at all, so the running total below is the real enforcement;
+    * the read stops at `max_bytes + 1` bytes (plus at most the tail of the chunk that
+      crossed it, which is what an iterator yields), so nothing proportional to what the
+      client chose to send is ever held;
+    * the refusal propagates out of the `async for`, abandoning the iterator rather than
+      draining it, and `refuse()` carries `Connection: close` (§5.4c).
+
+    `refuse` is a callable the caller supplies rather than a code this module picks: the
+    refusal belongs to the route's contract, and for these two bodies it is byte for byte
+    the one the model answers for an over-long `note`.
+    """
+    if _declared_length_over(request, max_bytes):
+        raise refuse()
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        chunks.append(chunk)
+        if total > max_bytes:
+            raise refuse()
+    return b"".join(chunks)
 
 
 async def read_upload(
@@ -72,4 +118,4 @@ async def read_upload(
         raise limits.upload_timeout(deadline) from exc
 
 
-__all__ = ["read_upload"]
+__all__ = ["read_bounded_body", "read_upload"]
